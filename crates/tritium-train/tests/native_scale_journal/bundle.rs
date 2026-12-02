@@ -413,7 +413,12 @@ fn real_publication_recovers_without_old_recording_work_and_never_clobbers() {
     advance(&mut s, &mut w, 2);
     let directory = root.0.join("saved");
     let saved = publish(&s, &mut w, &directory, caps()).unwrap();
-    assert!(saved.warnings.is_empty());
+    assert!(
+        saved
+            .warnings
+            .iter()
+            .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+    );
     let id = saved.bundle.id();
     drop(saved);
     let bytes = fs::read(directory.join("resume.tnsb")).unwrap();

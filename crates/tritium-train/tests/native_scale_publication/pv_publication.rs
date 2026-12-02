@@ -80,7 +80,12 @@ fn caps_precede_spool_io_and_success_never_clobbers_any_existing_output() {
     )
     .unwrap();
     assert_eq!(child.sizes, sizes);
-    assert!(child.warnings.is_empty());
+    assert!(
+        child
+            .warnings
+            .iter()
+            .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+    );
     let original = fs::read(out.join("model.trit")).unwrap();
     fs::write(out.join("foreign.keep"), b"keep").unwrap();
     assert!(

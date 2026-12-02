@@ -306,7 +306,12 @@ fn complete_file_backed_pipeline_publishes_and_numerically_reaudits_with_owner_b
                 + (1 << 20)
     );
     assert!(retained < (1 << 20));
-    assert!(child.warnings.is_empty());
+    assert!(
+        child
+            .warnings
+            .iter()
+            .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+    );
     assert_eq!(
         std::fs::metadata(out.join(NATIVE_PV_CHECKPOINT_FILE))
             .unwrap()

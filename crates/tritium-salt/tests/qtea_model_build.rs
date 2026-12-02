@@ -1475,7 +1475,11 @@ fn complete_builders_publish_unqualified_standard_and_hybrid_candidates_without_
         });
         let mut sink = DirectoryTensorSink::new(&dir);
         let (published, warnings) = builder.publish_candidate(&mut sink).unwrap();
-        assert!(warnings.is_empty());
+        assert!(
+            warnings
+                .iter()
+                .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+        );
         assert_eq!(published.package_id(), private_result.package_id());
         let bytes = std::fs::read(dir.join("model.trit")).unwrap();
         assert_eq!(bytes, private_bytes);

@@ -235,7 +235,12 @@ fn actual_file_inspection_replay_publication_and_cold_models() {
                 .as_bool()
                 .unwrap()
         );
-        assert!(result.publication_warnings().is_empty());
+        assert!(
+            result
+                .publication_warnings()
+                .iter()
+                .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+        );
         assert!(result.to_json(1).is_err());
         let bytes = std::fs::read(out.join("model.trit")).unwrap();
         assert_eq!(
@@ -415,7 +420,12 @@ fn file_adapter_cleans_owned_spools_preserves_existing_paths_and_refuses_nonregu
     let out = f.root.join("file-candidate");
     let result =
         run_qtea_file_campaign_to_directory(&f.request, &f.files, &selected, &spool, &out).unwrap();
-    assert!(result.publication_warnings().is_empty());
+    assert!(
+        result
+            .publication_warnings()
+            .iter()
+            .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+    );
     assert!(!spool.exists());
     assert!(
         run_qtea_file_campaign_to_directory(&f.request, &f.files, &selected, &spool, &out).is_err()

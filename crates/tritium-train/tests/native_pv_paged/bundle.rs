@@ -493,7 +493,12 @@ fn file_bundle_stage_open_publish_and_recovery_do_not_buffer_checkpoint_or_prefi
     let directory = files.0.join("published");
     let published = publish(&mut session, &mut journal, &directory, caps()).unwrap();
     assert_eq!(published.bundle.id(), id);
-    assert!(published.warnings.is_empty());
+    assert!(
+        published
+            .warnings
+            .iter()
+            .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+    );
     assert!(publish(&mut session, &mut journal, &directory, caps()).is_err());
     drop(initial);
     drop(session);
