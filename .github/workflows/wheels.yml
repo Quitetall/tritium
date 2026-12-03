@@ -230,7 +230,7 @@ jobs:
           --artifact-id pytritium-${{ matrix.platform.target_id }}
           --output dist/pytritium-${{ matrix.platform.target_id }}.cdx.json
       - name: upload wheel artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: wheel-${{ matrix.platform.os }}-${{ matrix.platform.target }}
           path: |
@@ -259,7 +259,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wheel-${{ matrix.platform.os }}-${{ matrix.platform.target }}
           path: dist
@@ -270,7 +270,7 @@ jobs:
           --target-id ${{ matrix.platform.target_id }}
           --source-revision "$TRITIUM_SOURCE_REVISION"
           --smoke-evidence evidence/${{ matrix.platform.target_id }}-cp${{ matrix.python }}.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: abi3-${{ matrix.platform.os }}-cp${{ matrix.python }}
           path: evidence/*.json
@@ -295,7 +295,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wheel-macos-aarch64
           path: dist
@@ -306,7 +306,7 @@ jobs:
           --target-id macos-arm64-cpu
           --source-revision "$TRITIUM_SOURCE_REVISION"
           --smoke-evidence evidence/macos-arm64-cpu-cp${{ matrix.python }}.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: abi3-macos-cp${{ matrix.python }}
           path: evidence/*.json
@@ -325,7 +325,7 @@ jobs:
       - name: verify checked-out source revision
         shell: bash
         run: python scripts/verify-workflow-source.py --expected-revision "$TRITIUM_SOURCE_REVISION"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: abi3-*
           path: evidence
@@ -337,7 +337,7 @@ jobs:
           --release "${{ needs.wheels.outputs.release }}"
           --run-id github-${{ github.run_id }}-${{ github.run_attempt }}-abi3-matrix
           --output receipts/python-abi3-39-plus.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: abi3-compatibility-receipt
           path: receipts/python-abi3-39-plus.json
@@ -358,7 +358,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wheel-linux-x86_64
           path: dist
@@ -545,7 +545,7 @@ jobs:
             --release "${{ needs.wheels.outputs.release }}" \
             --run-id "github-${{ github.run_id }}-${{ github.run_attempt }}-torch-dispatch-overhead" \
             --output-dir evidence/torch-dispatch-overhead
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: wheel-functional-torch-2.11-python-3.13
           path: |
@@ -566,7 +566,7 @@ jobs:
     # keep the source-free/compiler-free qualification environment immutable.
     container: public.ecr.aws/docker/library/python@sha256:8fb4cfa1a2616d7b8e0c2175cc6ad68f5729c34ea8488c0b360d2934b7be9024
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wheel-linux-x86_64
           path: dist
@@ -666,7 +666,7 @@ jobs:
             --wheel-artifact dist/*.whl \
             --source-revision "$TRITIUM_SOURCE_REVISION" \
             --release "${{ needs.wheels.outputs.release }}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: wheel-tutorial-source-free-python-3.13
           path: |
@@ -692,7 +692,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wheel-linux-x86_64
           path: dist
@@ -770,13 +770,13 @@ jobs:
           exit "$tutorial_status"
       - name: retain opt-in ONNX parity diagnostic
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: smollm2-onnx-parity-diagnostic
           path: ${{ runner.temp }}/tritium-onnx-parity-failure/**
           if-no-files-found: ignore
           retention-days: 7
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: smollm2-cpu-tutorial
           path: evidence/smollm2-cpu/**
@@ -785,7 +785,7 @@ jobs:
       # just to inspect the measured tutorial gate. Keep the full replay archive
       # above and publish its unchanged receipt separately.
       - name: retain lightweight SmolLM2 tutorial receipt
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: smollm2-cpu-tutorial-receipt
           path: evidence/smollm2-cpu/receipt.json
@@ -940,7 +940,7 @@ jobs:
           TRITIUM_OUTPUT_DIR="$PWD/evidence/colab/artifacts" \
             python -m jupyter nbconvert --execute --to notebook --inplace \
               --ExecutePreprocessor.timeout=600 evidence/colab/executed.ipynb
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: wheel-cuda13-torch2.11-python3.13-sm89
           path: |
