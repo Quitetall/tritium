@@ -239,7 +239,7 @@ fn actual_file_inspection_replay_publication_and_cold_models() {
             result
                 .publication_warnings()
                 .iter()
-                .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+                .all(|w| cfg!(windows) && w == "DirectorySync")
         );
         assert!(result.to_json(1).is_err());
         let bytes = std::fs::read(out.join("model.trit")).unwrap();
@@ -424,7 +424,7 @@ fn file_adapter_cleans_owned_spools_preserves_existing_paths_and_refuses_nonregu
         result
             .publication_warnings()
             .iter()
-            .all(|w| cfg!(windows) && format!("{w:?}") == "DirectorySync")
+            .all(|w| cfg!(windows) && w == "DirectorySync")
     );
     assert!(!spool.exists());
     assert!(
