@@ -91,7 +91,8 @@ pub use cuda::DeltaNetResidentState;
 #[cfg(feature = "cuda")]
 pub use cuda::{
     DFlashConfig, DFlashFetch, QWEN35_RESIDENT_MAX_CONTEXT, QWEN35_VERIFY_MAX, Qwen35Resident,
-    Qwen35ResidentLayerSpec, Qwen35ResidentMixerSpec, Qwen35ResidentSnapshot, Qwen35ResidentSpec,
+    Qwen35ResidentBasis, Qwen35ResidentGate, Qwen35ResidentLayerSpec, Qwen35ResidentMixerSpec,
+    Qwen35ResidentSnapshot, Qwen35ResidentSpec,
 };
 
 // plan 0043 Stage 6: direct encoded D2/B3/S34 execution with explicit allocation

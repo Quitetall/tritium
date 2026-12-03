@@ -129,6 +129,226 @@ impl Qwen35GgufLanguageModel {
     }
 }
 
+/// One decoder layer's weights for the resident executor: SALT V2 tensors on the
+/// device, fp32 parameters on the host until the executor uploads them.
+#[cfg(feature = "cuda")]
+struct ResidentLayerParts {
+    input_norm: Vec<f32>,
+    mixer: ResidentMixerParts,
+    post_attention_norm: Vec<f32>,
+    gate: Arc<tritium_cuda::SaltV2ResidentTensor>,
+    up: Arc<tritium_cuda::SaltV2ResidentTensor>,
+    down: Arc<tritium_cuda::SaltV2ResidentTensor>,
+}
+
+#[cfg(feature = "cuda")]
+enum ResidentMixerParts {
+    DeltaNet {
+        qkv: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        z: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        b: Vec<f32>,
+        a: Vec<f32>,
+        out: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        conv_weight: Vec<f32>,
+        norm_weight: Vec<f32>,
+        dt_bias: Vec<f32>,
+        a_log: Vec<f32>,
+    },
+    Attention {
+        q: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        k: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        v: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        o: Arc<tritium_cuda::SaltV2ResidentTensor>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+    },
+}
+
+#[cfg(feature = "cuda")]
+impl Qwen35GgufLanguageModel {
+    /// Build a device-resident decoder straight from `gguf`, without a host model.
+    ///
+    /// Every group-128 ternary tensor is re-expressed losslessly as single-plane
+    /// SALT V2 ([`tritium_format::pq2_0_to_salt_v2_tensor`]) and uploaded in its
+    /// packed codec; the DeltaNet alpha/beta projections stay dense fp32. A
+    /// Hadamard-folded checkpoint hands the executor its basis, so projections
+    /// rotate their inputs and the token table un-rotates its rows on the device.
+    ///
+    /// The executor is fast tier with fp32 activations: it is close to the host
+    /// runner over the same file (which quantizes activations to int8 per token),
+    /// not bit-identical to it.
+    ///
+    /// # Errors
+    /// As [`Self::load`]; also [`NnError::Backend`] for a tensor the executor cannot
+    /// serve (a width that is not a multiple of 256, a ternary tensor whose folding
+    /// disagrees with the checkpoint's basis, ternary alpha/beta) or a device
+    /// failure.
+    pub fn load_cuda_resident(
+        gguf: &Path,
+        config_json: &str,
+        cuda: &tritium_cuda::CudaBackend,
+        max_context: usize,
+    ) -> Result<(Qwen35CheckpointConfig, tritium_cuda::Qwen35Resident), NnError> {
+        use crate::qwen35_config::Qwen35LayerType;
+
+        let config = Qwen35CheckpointConfig::from_hf_config(config_json)?;
+        let text = &config.text;
+        let source = Qwen35GgufSource::open(gguf, text)?;
+        let hidden = text.hidden_size as usize;
+        let intermediate = text.intermediate_size as usize;
+        let vocab = text.vocab_size as usize;
+        let dn = &text.delta_net;
+        let fa = &text.full_attention;
+        let key_width = (dn.num_key_heads * dn.key_head_dim) as usize;
+        let value_heads = dn.num_value_heads as usize;
+        let value_width = value_heads * dn.value_head_dim as usize;
+        let qkv_width = 2 * key_width + value_width;
+        let kernel = dn.conv_kernel_dim as usize;
+        let head_dim = fa.head_dim as usize;
+        let query_width = fa.num_heads as usize * head_dim;
+        let kv_width = fa.num_key_value_heads as usize * head_dim;
+
+        let embedding = source.resident_ternary(
+            cuda,
+            "model.language_model.embed_tokens.weight",
+            vocab,
+            hidden,
+        )?;
+        let mut parts = Vec::with_capacity(text.layer_types.len());
+        for (index, layer_type) in text.layer_types.iter().copied().enumerate() {
+            let name = |suffix: &str| format!("model.language_model.layers.{index}.{suffix}");
+            let ternary = |suffix: &str, rows: usize, cols: usize| {
+                source.resident_ternary(cuda, &name(suffix), rows, cols)
+            };
+            let vector =
+                |suffix: &str, shape: &[usize]| source.tensor_f32_exact(&name(suffix), shape);
+            let mixer = match layer_type {
+                Qwen35LayerType::DeltaNet => ResidentMixerParts::DeltaNet {
+                    qkv: ternary("linear_attn.in_proj_qkv.weight", qkv_width, hidden)?,
+                    z: ternary("linear_attn.in_proj_z.weight", value_width, hidden)?,
+                    b: source.resident_gate(
+                        &name("linear_attn.in_proj_b.weight"),
+                        value_heads,
+                        hidden,
+                    )?,
+                    a: source.resident_gate(
+                        &name("linear_attn.in_proj_a.weight"),
+                        value_heads,
+                        hidden,
+                    )?,
+                    out: ternary("linear_attn.out_proj.weight", hidden, value_width)?,
+                    conv_weight: vector("linear_attn.conv1d.weight", &[qkv_width, 1, kernel])?,
+                    norm_weight: vector("linear_attn.norm.weight", &[dn.value_head_dim as usize])?,
+                    dt_bias: vector("linear_attn.dt_bias", &[value_heads])?,
+                    a_log: vector("linear_attn.A_log", &[value_heads])?,
+                },
+                Qwen35LayerType::FullAttention => ResidentMixerParts::Attention {
+                    q: ternary("self_attn.q_proj.weight", 2 * query_width, hidden)?,
+                    k: ternary("self_attn.k_proj.weight", kv_width, hidden)?,
+                    v: ternary("self_attn.v_proj.weight", kv_width, hidden)?,
+                    o: ternary("self_attn.o_proj.weight", hidden, query_width)?,
+                    q_norm: vector("self_attn.q_norm.weight", &[head_dim])?,
+                    k_norm: vector("self_attn.k_norm.weight", &[head_dim])?,
+                },
+            };
+            parts.push(ResidentLayerParts {
+                input_norm: vector("input_layernorm.weight", &[hidden])?,
+                mixer,
+                post_attention_norm: vector("post_attention_layernorm.weight", &[hidden])?,
+                gate: ternary("mlp.gate_proj.weight", intermediate, hidden)?,
+                up: ternary("mlp.up_proj.weight", intermediate, hidden)?,
+                down: ternary("mlp.down_proj.weight", hidden, intermediate)?,
+            });
+        }
+        let final_norm = source.tensor_f32_exact("model.language_model.norm.weight", &[hidden])?;
+        let lm_head = source.resident_ternary(cuda, "lm_head.weight", vocab, hidden)?;
+
+        let sign_vectors: Vec<Vec<f32>> = source
+            .bases
+            .values()
+            .map(|basis| basis.signs().to_vec())
+            .collect();
+        let basis = source
+            .hadamard_block
+            .map(|block| tritium_cuda::Qwen35ResidentBasis {
+                block,
+                signs: sign_vectors.iter().map(Vec::as_slice).collect(),
+            });
+        let layers = parts
+            .iter()
+            .map(|layer| tritium_cuda::Qwen35ResidentLayerSpec {
+                input_norm: &layer.input_norm,
+                mixer: match &layer.mixer {
+                    ResidentMixerParts::DeltaNet {
+                        qkv,
+                        z,
+                        b,
+                        a,
+                        out,
+                        conv_weight,
+                        norm_weight,
+                        dt_bias,
+                        a_log,
+                    } => tritium_cuda::Qwen35ResidentMixerSpec::DeltaNet {
+                        qkv: Arc::clone(qkv),
+                        z: Arc::clone(z),
+                        b: tritium_cuda::Qwen35ResidentGate::Dense(b),
+                        a: tritium_cuda::Qwen35ResidentGate::Dense(a),
+                        out: Arc::clone(out),
+                        conv_weight,
+                        norm_weight,
+                        dt_bias,
+                        a_log,
+                    },
+                    ResidentMixerParts::Attention {
+                        q,
+                        k,
+                        v,
+                        o,
+                        q_norm,
+                        k_norm,
+                    } => tritium_cuda::Qwen35ResidentMixerSpec::Attention {
+                        q: Arc::clone(q),
+                        k: Arc::clone(k),
+                        v: Arc::clone(v),
+                        o: Arc::clone(o),
+                        q_norm,
+                        k_norm,
+                    },
+                },
+                post_attention_norm: &layer.post_attention_norm,
+                gate: Arc::clone(&layer.gate),
+                up: Arc::clone(&layer.up),
+                down: Arc::clone(&layer.down),
+            })
+            .collect();
+        let spec = tritium_cuda::Qwen35ResidentSpec {
+            embedding,
+            basis,
+            layers,
+            final_norm: &final_norm,
+            lm_head,
+            rms_norm_eps: text.rms_norm_eps as f32,
+            deltanet_key_heads: dn.num_key_heads as usize,
+            deltanet_value_heads: value_heads,
+            deltanet_key_head_dim: dn.key_head_dim as usize,
+            deltanet_value_head_dim: dn.value_head_dim as usize,
+            deltanet_conv_kernel: kernel,
+            attention_heads: fa.num_heads as usize,
+            attention_kv_heads: fa.num_key_value_heads as usize,
+            attention_head_dim: head_dim,
+            attention_rotary_dim: text.rope.rotary_dim as usize,
+            rope_theta: text.rope.theta as f32,
+            max_context: max_context.min(text.max_position_embeddings as usize),
+        };
+        let resident = cuda
+            .build_qwen35_resident(&spec)
+            .map_err(|error| NnError::Backend(error.to_string()))?;
+        drop(spec);
+        Ok((config, resident))
+    }
+}
+
 /// Geometry of the DeltaNet value-head reorder.
 #[derive(Clone, Copy, Debug)]
 struct HeadTiling {
@@ -532,6 +752,69 @@ impl Qwen35GgufSource {
             }
         }
         Ok(linear)
+    }
+
+    /// A group-128 ternary tensor as a single-plane SALT V2 tensor on `cuda`, V heads
+    /// regrouped. Its folding must match the checkpoint's: with a declared basis the
+    /// executor rotates the input of every SALT projection and un-rotates every
+    /// gathered row, so an unfolded tensor beside folded ones would be read wrong.
+    #[cfg(feature = "cuda")]
+    fn resident_ternary(
+        &self,
+        cuda: &tritium_cuda::CudaBackend,
+        hf: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Arc<tritium_cuda::SaltV2ResidentTensor>, NnError> {
+        let (name, info) = self.resolve(hf)?;
+        if info.ggml_type != GGML_TYPE_PQ2_0 {
+            return Err(NnError::MissingTensor(format!(
+                "{name} has ggml type {}, expected PQ2_0 (142)",
+                info.ggml_type
+            )));
+        }
+        self.check_matrix(info, rows, cols)?;
+        let declared = if name == "token_embd.weight" {
+            self.inverse.contains(&name)
+        } else {
+            self.folded.contains(&name)
+        };
+        if declared != self.hadamard_block.is_some()
+            || (declared && !self.bases.contains_key(&cols))
+        {
+            return Err(NnError::Backend(format!(
+                "{name}: folding does not match the checkpoint's Hadamard basis"
+            )));
+        }
+        if !cols.is_multiple_of(PQ2_0_GROUP_SIZE) {
+            return Err(NnError::Shape {
+                expected: PQ2_0_GROUP_SIZE,
+                got: cols,
+            });
+        }
+        let row_bytes = cols / PQ2_0_GROUP_SIZE * PQ2_0_BLOCK_BYTES;
+        let payload = self.regroup_rows(hf, self.bytes(info, rows * row_bytes)?, row_bytes)?;
+        let tensor = tritium_format::pq2_0_to_salt_v2_tensor(name.clone(), rows, cols, &payload)
+            .map_err(|error| NnError::Backend(format!("{name}: {error}")))?;
+        drop(payload);
+        let resident = cuda
+            .upload_salt_v2(&tensor, tritium_format::salt_v2::SaltV2Codec::B3)
+            .map_err(|error| NnError::Backend(format!("{name}: {error}")))?;
+        self.ternary_count.set(self.ternary_count.get() + 1);
+        Ok(Arc::new(resident))
+    }
+
+    /// A dense DeltaNet alpha/beta projection, rows regrouped, as fp32.
+    #[cfg(feature = "cuda")]
+    fn resident_gate(&self, hf: &str, rows: usize, cols: usize) -> Result<Vec<f32>, NnError> {
+        let (name, info) = self.resolve(hf)?;
+        self.check_matrix(info, rows, cols)?;
+        if self.folded.contains(&name) {
+            return Err(NnError::Backend(format!(
+                "{name} is declared Hadamard-folded; the resident path keeps it dense and unfolded"
+            )));
+        }
+        self.regroup_rows(hf, self.f32_values(info)?, cols)
     }
 
     /// Undo llama.cpp's V-head tiling on the rows of a DeltaNet input projection.
