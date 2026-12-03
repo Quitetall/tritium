@@ -1,0 +1,57 @@
+schema: "oh.war/milestones/v1"
+
+milestones:
+  - id: "M1"
+    title: "Source, data roles, harness, and tensor coverage are admitted"
+    stage_refs: ["STAGE-001"]
+    obligation_refs: ["OBL-001"]
+
+  - id: "M2"
+    title: "Candidate artifact family is complete and physically accounted"
+    depends_on: ["M1"]
+    stage_refs: ["STAGE-002"]
+    obligation_refs: ["OBL-002"]
+
+  - id: "M3"
+    title: "Held-out quality and task retention receive valid verdicts"
+    depends_on: ["M2"]
+    stage_refs: ["STAGE-003"]
+    obligation_refs: ["OBL-003"]
+
+  - id: "M4"
+    title: "Native runtime, memory, MTP, and serving are measured"
+    depends_on: ["M2"]
+    stage_refs: ["STAGE-004"]
+    obligation_refs: ["OBL-004"]
+
+  - id: "M5"
+    title: "Independent reproduction and bounded SOTA verdicts exist"
+    depends_on: ["M3", "M4"]
+    stage_refs: ["STAGE-005"]
+    obligation_refs: ["OBL-005"]
+
+stages:
+  - id: "STAGE-001"
+    title: "Admit source, data-role manifests, harness, and complete coverage"
+    executor_kind: "blut"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-002"
+    title: "Fit, refine, pack, reload, and account for candidate bundles"
+    executor_kind: "blut"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-003"
+    title: "Execute sealed held-out quality and task evaluation"
+    executor_kind: "blut"
+    responsibility_tier: "T1"
+
+  - id: "STAGE-004"
+    title: "Execute native runtime, memory, MTP, and serving measurements"
+    executor_kind: "blut"
+    responsibility_tier: "T1"
+
+  - id: "STAGE-005"
+    title: "Independently reproduce and review bounded claims"
+    executor_kind: "human"
+    responsibility_tier: "T1"
