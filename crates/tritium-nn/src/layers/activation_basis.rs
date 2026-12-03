@@ -71,6 +71,12 @@ impl SignedBlockHadamard {
         self.block
     }
 
+    /// The `+/-1` sign of every input feature, in order.
+    #[must_use]
+    pub fn signs(&self) -> &[f32] {
+        &self.signs
+    }
+
     /// Rotate one input row in place: `x ← H·(D·x)`. This is what a projection feeds its tensor.
     ///
     /// # Errors

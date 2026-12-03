@@ -1339,6 +1339,7 @@ impl Qwen35TextRunner {
         ));
         let spec = tritium_cuda::Qwen35ResidentSpec {
             embedding: Arc::clone(embedding),
+            basis: None,
             layers,
             final_norm: &self.final_norm,
             lm_head: Arc::clone(lm_head),

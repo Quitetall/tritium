@@ -573,6 +573,82 @@ extern "C" __global__ void q35_argmax_partial(const float* logits,
   }
 }
 
+// Signed block Walsh-Hadamard transform of `rows` rows of `width` floats.
+//
+// One block per (`block`-wide slice, row), `block / 2` threads, the slice held in
+// shared memory. Forward (`inverse == 0`) is `H·(D·x)`: apply the +/-1 signs,
+// then the normalized Sylvester butterfly; `inverse` is `D·(H·w)`: butterfly,
+// then signs. The butterfly runs the host `fwht_normalized` stages in its order
+// (half = 1, 2, 4, ...), each pair computed as `a + b`, `a - b`, then one multiply
+// by `scale`; a sign is applied as a negation. No sum is reassociated and there
+// is nothing to contract, so the result equals the host transform bit for bit.
+//
+// `in` and `out` may be the same buffer: every lane is read into shared memory
+// before any is written.
+extern "C" __global__ void q35_signed_fwht_rows(const float* in,
+                                                float* out,
+                                                const float* signs,
+                                                int width,
+                                                int block,
+                                                float scale,
+                                                int inverse) {
+  extern __shared__ float lanes[];
+  const int first = static_cast<int>(blockIdx.x) * block;
+  const float* sign = signs + first;
+  const float* src = in + static_cast<int64_t>(blockIdx.y) * width + first;
+  float* dst = out + static_cast<int64_t>(blockIdx.y) * width + first;
+  const int threads = static_cast<int>(blockDim.x);
+  const int thread = static_cast<int>(threadIdx.x);
+  for (int lane = thread; lane < block; lane += threads) {
+    const float value = src[lane];
+    lanes[lane] = (!inverse && sign[lane] < 0.0f) ? -value : value;
+  }
+  __syncthreads();
+  const int pairs = block / 2;
+  for (int half = 1; half < block; half <<= 1) {
+    for (int pair = thread; pair < pairs; pair += threads) {
+      const int low = (pair / half) * 2 * half + (pair % half);
+      const float a = lanes[low];
+      const float b = lanes[low + half];
+      lanes[low] = a + b;
+      lanes[low + half] = a - b;
+    }
+    __syncthreads();
+  }
+  for (int lane = thread; lane < block; lane += threads) {
+    const float value = lanes[lane] * scale;
+    dst[lane] = (inverse && sign[lane] < 0.0f) ? -value : value;
+  }
+}
+
+// Dense `[rows, k]` projection of `m` input rows: one block per (weight row,
+// input row), each thread summing a strided slice and the block folding its
+// warps in a fixed tree. Used for the DeltaNet gating projections of checkpoints
+// that keep them dense; they are a few dozen rows, so this is not a hot kernel.
+extern "C" __global__ void q35_dense_gemv_rows(const float* weight,
+                                               const float* input,
+                                               float* output,
+                                               int rows,
+                                               int k) {
+  __shared__ float partial[32];
+  const int row = static_cast<int>(blockIdx.x);
+  const int token = static_cast<int>(blockIdx.y);
+  const float* w = weight + static_cast<int64_t>(row) * k;
+  const float* x = input + static_cast<int64_t>(token) * k;
+  float sum = 0.0f;
+  for (int index = static_cast<int>(threadIdx.x); index < k; index += static_cast<int>(blockDim.x)) {
+    sum += w[index] * x[index];
+  }
+  sum = warp_sum(sum);
+  if ((threadIdx.x & 31U) == 0U) partial[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  if (threadIdx.x < 32U) {
+    float total = threadIdx.x < (blockDim.x >> 5) ? partial[threadIdx.x] : 0.0f;
+    total = warp_sum(total);
+    if (threadIdx.x == 0U) output[static_cast<int64_t>(token) * rows + row] = total;
+  }
+}
+
 // Greedy argmax, stage two: one thread folds the block partials and writes the
 // chosen token id, which is also the next step's embedding row.
 extern "C" __global__ void q35_argmax_final(const float* partial_value,

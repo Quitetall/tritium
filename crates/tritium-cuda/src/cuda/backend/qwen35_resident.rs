@@ -37,6 +37,34 @@ pub use dflash::{DFlashConfig, DFlashFetch};
 /// need a split-context attention kernel, which is later work.
 pub const QWEN35_RESIDENT_MAX_CONTEXT: usize = 8192;
 
+/// A DeltaNet gating projection (`b` or `a`), `[value_heads, hidden]`.
+///
+/// These are two of the smallest tensors in the model and some checkpoints keep
+/// them dense; a dense one is not folded into the model's basis and reads the
+/// un-rotated normalized input.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Qwen35ResidentGate<'a> {
+    /// A resident SALT V2 tensor, like every other projection.
+    Salt(Arc<SaltV2ResidentTensor>),
+    /// Row-major fp32 weights.
+    Dense(&'a [f32]),
+}
+
+/// The signed block Walsh-Hadamard basis a folded checkpoint was fitted under.
+///
+/// With a basis, every SALT V2 projection is fed `H·(D·x)` instead of `x`, with
+/// `D` the sign vector of its input width and `H` the normalized transform over
+/// each `block`-wide slice, and gathered embedding rows are un-rotated
+/// (`D·(H·w)`) before they enter the residual stream. Dense gates are untouched.
+#[derive(Debug)]
+pub struct Qwen35ResidentBasis<'a> {
+    /// Transform width; a power of two no larger than 1024.
+    pub block: usize,
+    /// One `+/-1` vector per distinct projection input width.
+    pub signs: Vec<&'a [f32]>,
+}
+
 /// One token mixer's weights, borrowed from the host model for the build.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -48,9 +76,9 @@ pub enum Qwen35ResidentMixerSpec<'a> {
         /// `[value_width, hidden]`: the output gate `z`.
         z: Arc<SaltV2ResidentTensor>,
         /// `[value_heads, hidden]`: beta logits.
-        b: Arc<SaltV2ResidentTensor>,
+        b: Qwen35ResidentGate<'a>,
         /// `[value_heads, hidden]`: decay logits.
-        a: Arc<SaltV2ResidentTensor>,
+        a: Qwen35ResidentGate<'a>,
         /// `[hidden, value_width]`: output projection.
         out: Arc<SaltV2ResidentTensor>,
         /// `[conv_width, conv_kernel]` depthwise taps.
@@ -99,8 +127,11 @@ pub struct Qwen35ResidentLayerSpec<'a> {
 /// Everything the executor needs, borrowed from a loaded host model.
 #[derive(Debug)]
 pub struct Qwen35ResidentSpec<'a> {
-    /// `[vocab, hidden]` token table (must carry no rotation).
+    /// `[vocab, hidden]` token table. Its rows are stored rotated exactly when
+    /// [`Self::basis`] is set.
     pub embedding: Arc<SaltV2ResidentTensor>,
+    /// The basis the projections and the token table are folded into, if any.
+    pub basis: Option<Qwen35ResidentBasis<'a>>,
     /// Decoder layers in order.
     pub layers: Vec<Qwen35ResidentLayerSpec<'a>>,
     /// `[hidden]` zero-centered final norm.
@@ -133,11 +164,28 @@ pub struct Qwen35ResidentSpec<'a> {
     pub max_context: usize,
 }
 
+enum Gate {
+    Salt(Arc<SaltV2ResidentTensor>),
+    /// `[value_heads, hidden]` row-major.
+    Dense(CudaSlice<f32>),
+}
+
+/// The model's folded basis on the device.
+struct Basis {
+    block: usize,
+    /// `1/sqrt(block)`, exactly as the host transform scales.
+    scale: f32,
+    /// One sign vector per folded input width.
+    signs: Vec<(usize, CudaSlice<f32>)>,
+    /// `[PREFILL_CHUNK, widest]`: the rotated input of the projection about to run.
+    rotated: CudaSlice<f32>,
+}
+
 struct DeltaNetLayer {
     qkv: Arc<SaltV2ResidentTensor>,
     z: Arc<SaltV2ResidentTensor>,
-    b: Arc<SaltV2ResidentTensor>,
-    a: Arc<SaltV2ResidentTensor>,
+    b: Gate,
+    a: Gate,
     out: Arc<SaltV2ResidentTensor>,
     conv_weight: CudaSlice<f32>,
     norm_weight: CudaSlice<f32>,
@@ -290,6 +338,8 @@ struct Kernels {
     gated_rmsnorm_rows: CudaFunction,
     argmax_partial: CudaFunction,
     argmax_final: CudaFunction,
+    signed_fwht: CudaFunction,
+    dense_gemv: CudaFunction,
 }
 
 /// Scratch activations, sized once at build.
@@ -419,6 +469,7 @@ pub struct Qwen35Resident {
     stream: Arc<CudaStream>,
     kernels: Kernels,
     embedding: Arc<SaltV2ResidentTensor>,
+    basis: Option<Basis>,
     layers: Vec<Layer>,
     final_norm: CudaSlice<f32>,
     lm_head: Arc<SaltV2ResidentTensor>,
@@ -573,14 +624,23 @@ impl CudaBackend {
                 } => {
                     check(qkv, conv_width, hidden, "DeltaNet qkv")?;
                     check(z, value_width, hidden, "DeltaNet z")?;
-                    check(b, spec.deltanet_value_heads, hidden, "DeltaNet b")?;
-                    check(a, spec.deltanet_value_heads, hidden, "DeltaNet a")?;
                     check(out, hidden, value_width, "DeltaNet out")?;
+                    let gate = |gate: &Qwen35ResidentGate<'_>, name: &str| match gate {
+                        Qwen35ResidentGate::Salt(tensor) => {
+                            check(tensor, spec.deltanet_value_heads, hidden, name)?;
+                            Ok::<_, BackendError>(Gate::Salt(Arc::clone(tensor)))
+                        }
+                        Qwen35ResidentGate::Dense(weights) => Ok(Gate::Dense(upload(
+                            weights,
+                            spec.deltanet_value_heads * hidden,
+                            name,
+                        )?)),
+                    };
                     Mixer::DeltaNet(Box::new(DeltaNetLayer {
                         qkv: Arc::clone(qkv),
                         z: Arc::clone(z),
-                        b: Arc::clone(b),
-                        a: Arc::clone(a),
+                        b: gate(b, "DeltaNet b")?,
+                        a: gate(a, "DeltaNet a")?,
                         out: Arc::clone(out),
                         conv_weight: upload(
                             conv_weight,
@@ -686,6 +746,55 @@ impl CudaBackend {
             gated_rmsnorm_rows: function("q35_gated_rmsnorm_rows")?,
             argmax_partial: function("q35_argmax_partial")?,
             argmax_final: function("q35_argmax_final")?,
+            signed_fwht: function("q35_signed_fwht_rows")?,
+            dense_gemv: function("q35_dense_gemv_rows")?,
+        };
+
+        let basis = match &spec.basis {
+            None => None,
+            Some(basis) => {
+                if !basis.block.is_power_of_two() || basis.block < 2 || basis.block > 1024 {
+                    return Err(invalid(format!(
+                        "resident Qwen basis block {} must be a power of two in 2..=1024",
+                        basis.block
+                    )));
+                }
+                let mut signs = Vec::with_capacity(basis.signs.len());
+                for vector in &basis.signs {
+                    let width = vector.len();
+                    if width == 0
+                        || !width.is_multiple_of(basis.block)
+                        || vector.iter().any(|sign| *sign != 1.0 && *sign != -1.0)
+                        || signs.iter().any(|(known, _)| *known == width)
+                    {
+                        return Err(invalid(format!(
+                            "resident Qwen basis signs for width {width} are malformed"
+                        )));
+                    }
+                    signs.push((width, upload(vector, width, "basis signs")?));
+                }
+                for width in [hidden, value_width, query_width, intermediate] {
+                    if !signs.iter().any(|(known, _)| *known == width) {
+                        return Err(invalid(format!(
+                            "resident Qwen basis has no signs for input width {width}"
+                        )));
+                    }
+                }
+                let widest = signs
+                    .iter()
+                    .map(|(width, _)| *width)
+                    .max()
+                    .unwrap_or(hidden);
+                let mut unit = vec![0.0f32; basis.block];
+                unit[0] = 1.0;
+                tritium_core::fwht_normalized(&mut unit);
+                Some(Basis {
+                    block: basis.block,
+                    scale: unit[0],
+                    signs,
+                    rotated: zeros(PREFILL_CHUNK * widest, "allocate rotated input")?,
+                })
+            }
         };
 
         let scratch = Scratch {
@@ -776,12 +885,17 @@ impl CudaBackend {
                 (&layer.up, &scratch.mlp_up),
             ])?);
             layer.fused_in = Some(match &layer.mixer {
-                Mixer::DeltaNet(mixer) => fuse(&[
-                    (&mixer.qkv, &scratch.qkv),
-                    (&mixer.z, &scratch.z),
-                    (&mixer.b, &scratch.b),
-                    (&mixer.a, &scratch.a),
-                ])?,
+                Mixer::DeltaNet(mixer) => {
+                    let mut members: Vec<(&SaltV2ResidentTensor, &CudaSlice<f32>)> =
+                        vec![(&mixer.qkv, &scratch.qkv), (&mixer.z, &scratch.z)];
+                    if let Gate::Salt(b) = &mixer.b {
+                        members.push((b, &scratch.b));
+                    }
+                    if let Gate::Salt(a) = &mixer.a {
+                        members.push((a, &scratch.a));
+                    }
+                    fuse(&members)?
+                }
                 Mixer::Attention(mixer) => fuse(&[
                     (&mixer.q, &scratch.fused_query),
                     (&mixer.k, &scratch.key),
@@ -878,15 +992,20 @@ impl CudaBackend {
         };
         for layer in &layers {
             let (input, out) = match &layer.mixer {
-                Mixer::DeltaNet(mixer) => (
-                    prefill_group(&[
-                        (&mixer.qkv, &prefill.qkv),
-                        (&mixer.z, &prefill.z),
-                        (&mixer.b, &prefill.b),
-                        (&mixer.a, &prefill.a),
-                    ])?,
-                    prefill_group(&[(&mixer.out, &prefill.branch)])?,
-                ),
+                Mixer::DeltaNet(mixer) => {
+                    let mut members: Vec<(&SaltV2ResidentTensor, &CudaSlice<f32>)> =
+                        vec![(&mixer.qkv, &prefill.qkv), (&mixer.z, &prefill.z)];
+                    if let Gate::Salt(b) = &mixer.b {
+                        members.push((b, &prefill.b));
+                    }
+                    if let Gate::Salt(a) = &mixer.a {
+                        members.push((a, &prefill.a));
+                    }
+                    (
+                        prefill_group(&members)?,
+                        prefill_group(&[(&mixer.out, &prefill.branch)])?,
+                    )
+                }
                 Mixer::Attention(mixer) => (
                     prefill_group(&[
                         (&mixer.q, &prefill.fused_query),
@@ -951,6 +1070,7 @@ impl CudaBackend {
             stream: Arc::clone(&self.stream),
             kernels,
             embedding: Arc::clone(&spec.embedding),
+            basis,
             layers,
             final_norm: upload(spec.final_norm, hidden, "final norm")?,
             lm_head: Arc::clone(&spec.lm_head),
@@ -975,6 +1095,122 @@ impl CudaBackend {
             max_context: spec.max_context,
             position: 0,
         })
+    }
+}
+
+impl CudaBackend {
+    /// The resident executor's signed block Walsh-Hadamard kernel over
+    /// `values.len() / signs.len()` rows, for gating it against the host transform.
+    ///
+    /// # Errors
+    /// Rejects a malformed block or width, or returns a driver failure.
+    #[doc(hidden)]
+    pub fn qwen35_signed_fwht_rows(
+        &self,
+        values: &[f32],
+        signs: &[f32],
+        block: usize,
+        inverse: bool,
+    ) -> Result<Vec<f32>, BackendError> {
+        let width = signs.len();
+        if !block.is_power_of_two()
+            || !(2..=1024).contains(&block)
+            || width == 0
+            || !width.is_multiple_of(block)
+            || values.is_empty()
+            || !values.len().is_multiple_of(width)
+        {
+            return Err(invalid("malformed signed Hadamard test input"));
+        }
+        let kernel = self
+            .qwen35_decode_module
+            .load_function("q35_signed_fwht_rows")
+            .map_err(|error| driver_err("resolve resident Qwen kernel", &error))?;
+        let upload = |host: &[f32]| {
+            self.stream
+                .clone_htod(host)
+                .map_err(|error| driver_err("upload signed Hadamard test input", &error))
+        };
+        let input = upload(values)?;
+        let signs = upload(signs)?;
+        let mut output = self
+            .stream
+            .alloc_zeros::<f32>(values.len())
+            .map_err(|error| alloc_or_backend("allocate test output", &error, values.len() * 4))?;
+        let mut unit = vec![0.0f32; block];
+        unit[0] = 1.0;
+        tritium_core::fwht_normalized(&mut unit);
+        signed_fwht_rows(
+            &self.stream,
+            &kernel,
+            &input,
+            &mut output,
+            &signs,
+            width,
+            block,
+            unit[0],
+            inverse,
+            to_u32(values.len() / width, "rows")?,
+        )?;
+        let mut host = vec![0.0f32; values.len()];
+        self.stream
+            .memcpy_dtoh(&output, &mut host)
+            .map_err(|error| driver_err("read signed Hadamard test output", &error))?;
+        Ok(host)
+    }
+
+    /// The resident executor's dense gate kernel: `[rows, k]` `weight` against
+    /// `input.len() / k` input rows, `[m, rows]` out.
+    ///
+    /// # Errors
+    /// Rejects inconsistent lengths, or returns a driver failure.
+    #[doc(hidden)]
+    pub fn qwen35_dense_gemv_rows(
+        &self,
+        weight: &[f32],
+        input: &[f32],
+        rows: usize,
+        k: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        if rows == 0
+            || k == 0
+            || weight.len() != rows * k
+            || input.is_empty()
+            || !input.len().is_multiple_of(k)
+        {
+            return Err(invalid("malformed dense gate test input"));
+        }
+        let m = input.len() / k;
+        let kernel = self
+            .qwen35_decode_module
+            .load_function("q35_dense_gemv_rows")
+            .map_err(|error| driver_err("resolve resident Qwen kernel", &error))?;
+        let upload = |host: &[f32]| {
+            self.stream
+                .clone_htod(host)
+                .map_err(|error| driver_err("upload dense gate test input", &error))
+        };
+        let weight = upload(weight)?;
+        let input = upload(input)?;
+        let mut output = self
+            .stream
+            .alloc_zeros::<f32>(m * rows)
+            .map_err(|error| alloc_or_backend("allocate test output", &error, m * rows * 4))?;
+        dense_gemv_rows(
+            &self.stream,
+            &kernel,
+            &weight,
+            &input,
+            &mut output,
+            rows,
+            k,
+            to_u32(m, "rows")?,
+        )?;
+        let mut host = vec![0.0f32; m * rows];
+        self.stream
+            .memcpy_dtoh(&output, &mut host)
+            .map_err(|error| driver_err("read dense gate test output", &error))?;
+        Ok(host)
     }
 }
 
@@ -1087,6 +1323,166 @@ fn project_fused(
             input,
         )
     }
+}
+
+/// The signed block Walsh-Hadamard transform of `rows` rows of `width` floats,
+/// `input` to `output`: `H·(D·x)` for a projection input, or with `inverse` the
+/// `D·(H·w)` that restores a gathered row. Additions and one power-of-two (or
+/// `1/sqrt(2)`) scale in the host's order, so it equals the host transform bit
+/// for bit.
+#[allow(clippy::too_many_arguments)]
+fn signed_fwht_rows(
+    stream: &CudaStream,
+    kernel: &CudaFunction,
+    input: &CudaSlice<f32>,
+    output: &mut CudaSlice<f32>,
+    signs: &CudaSlice<f32>,
+    width: usize,
+    block: usize,
+    scale: f32,
+    inverse: bool,
+    rows: u32,
+) -> Result<(), BackendError> {
+    let width_i = to_i32(width, "basis width")?;
+    let block_i = to_i32(block, "basis block")?;
+    let inverse = i32::from(inverse);
+    let mut builder = stream.launch_builder(kernel);
+    builder
+        .arg(input)
+        .arg(output)
+        .arg(signs)
+        .arg(&width_i)
+        .arg(&block_i)
+        .arg(&scale)
+        .arg(&inverse);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (to_u32(width / block, "basis blocks")?, rows, 1),
+            block_dim: (to_u32((block / 2).min(512), "basis threads")?, 1, 1),
+            shared_mem_bytes: to_u32(block * core::mem::size_of::<f32>(), "basis lanes")?,
+        },
+        "launch q35_signed_fwht_rows",
+    )
+}
+
+impl Basis {
+    fn signs(&self, width: usize) -> Result<&CudaSlice<f32>, BackendError> {
+        self.signs
+            .iter()
+            .find(|(known, _)| *known == width)
+            .map(|(_, signs)| signs)
+            .ok_or_else(|| invalid(format!("no basis signs for input width {width}")))
+    }
+}
+
+/// What a SALT V2 projection of `rows` rows of `width`-wide `input` reads: the
+/// rows themselves, or under a folded basis their rotation.
+fn projection_input<'a>(
+    stream: &CudaStream,
+    kernels: &Kernels,
+    basis: &'a mut Option<Basis>,
+    input: &'a CudaSlice<f32>,
+    width: usize,
+    rows: u32,
+) -> Result<&'a CudaSlice<f32>, BackendError> {
+    let Some(basis) = basis.as_mut() else {
+        return Ok(input);
+    };
+    let Basis {
+        block,
+        scale,
+        signs,
+        rotated,
+    } = basis;
+    let signs = signs
+        .iter()
+        .find(|(known, _)| *known == width)
+        .map(|(_, signs)| signs)
+        .ok_or_else(|| invalid(format!("no basis signs for input width {width}")))?;
+    signed_fwht_rows(
+        stream,
+        &kernels.signed_fwht,
+        input,
+        rotated,
+        signs,
+        width,
+        *block,
+        *scale,
+        false,
+        rows,
+    )?;
+    Ok(rotated)
+}
+
+/// Gather `selected` embedding rows into `[selected, hidden]` `output`,
+/// un-rotating them when the table is stored in a folded basis.
+fn gather_embedding(
+    stream: &CudaStream,
+    kernels: &Kernels,
+    basis: &mut Option<Basis>,
+    embedding: &SaltV2ResidentTensor,
+    tokens: &CudaSlice<u32>,
+    output: &mut CudaSlice<f32>,
+    selected: u32,
+) -> Result<(), BackendError> {
+    let Some(basis) = basis.as_mut() else {
+        return gather_rows(stream, &kernels.gather, embedding, tokens, output, selected);
+    };
+    let width = embedding.columns;
+    gather_rows(
+        stream,
+        &kernels.gather,
+        embedding,
+        tokens,
+        &mut basis.rotated,
+        selected,
+    )?;
+    let signs = basis.signs(width)?;
+    signed_fwht_rows(
+        stream,
+        &kernels.signed_fwht,
+        &basis.rotated,
+        output,
+        signs,
+        width,
+        basis.block,
+        basis.scale,
+        true,
+        selected,
+    )
+}
+
+/// A dense `[rows, k]` projection of `m` rows of `input` into `[m, rows]` `output`.
+#[allow(clippy::too_many_arguments)]
+fn dense_gemv_rows(
+    stream: &CudaStream,
+    kernel: &CudaFunction,
+    weight: &CudaSlice<f32>,
+    input: &CudaSlice<f32>,
+    output: &mut CudaSlice<f32>,
+    rows: usize,
+    k: usize,
+    m: u32,
+) -> Result<(), BackendError> {
+    let rows_i = to_i32(rows, "dense rows")?;
+    let k_i = to_i32(k, "dense width")?;
+    let mut builder = stream.launch_builder(kernel);
+    builder
+        .arg(weight)
+        .arg(input)
+        .arg(output)
+        .arg(&rows_i)
+        .arg(&k_i);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (to_u32(rows, "dense rows")?, m, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        "launch q35_dense_gemv_rows",
+    )
 }
 
 fn elementwise(n: usize) -> LaunchConfig {
@@ -1840,10 +2236,12 @@ impl Qwen35Resident {
         let mut tc_probe = self.tc_probe;
 
         let hidden = self.hidden;
+        let value_width = self.value_heads * self.value_head_dim;
         let Self {
             stream,
             kernels,
             embedding,
+            basis,
             layers,
             prefill,
             inv_freq,
@@ -1859,9 +2257,10 @@ impl Qwen35Resident {
         stream
             .memcpy_htod(tokens, &mut prefill.tokens)
             .map_err(|error| driver_err("upload prefill tokens", &error))?;
-        gather_rows(
+        gather_embedding(
             stream,
-            &kernels.gather,
+            kernels,
+            basis,
             embedding,
             &prefill.tokens,
             &mut prefill.residual,
@@ -1888,13 +2287,38 @@ impl Qwen35Resident {
                 kernels,
                 stream,
                 &rows.input,
-                &prefill.normalized,
+                projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
                 tc_probe.as_mut(),
             )?;
             match &mut layer.mixer {
                 Mixer::DeltaNet(mixer) => {
+                    // Dense gates are not folded: they read the un-rotated input.
+                    if let Gate::Dense(weight) = &mixer.b {
+                        dense_gemv_rows(
+                            stream,
+                            &kernels.dense_gemv,
+                            weight,
+                            &prefill.normalized,
+                            &mut prefill.b,
+                            dims.value_heads,
+                            hidden,
+                            m,
+                        )?;
+                    }
+                    if let Gate::Dense(weight) = &mixer.a {
+                        dense_gemv_rows(
+                            stream,
+                            &kernels.dense_gemv,
+                            weight,
+                            &prefill.normalized,
+                            &mut prefill.a,
+                            dims.value_heads,
+                            hidden,
+                            m,
+                        )?;
+                    }
                     if verify {
                         let (raw, b, a) = verify_state
                             .saved
@@ -1944,7 +2368,7 @@ impl Qwen35Resident {
                         kernels,
                         stream,
                         &rows.out,
-                        &prefill.gated,
+                        projection_input(stream, kernels, basis, &prefill.gated, value_width, m)?,
                         m,
                         tc.then_some(&mut prefill.mma),
                         tc_probe.as_mut(),
@@ -2015,7 +2439,14 @@ impl Qwen35Resident {
                         kernels,
                         stream,
                         &rows.out,
-                        &prefill.attended,
+                        projection_input(
+                            stream,
+                            kernels,
+                            basis,
+                            &prefill.attended,
+                            query_width,
+                            m,
+                        )?,
                         m,
                         tc.then_some(&mut prefill.mma),
                         tc_probe.as_mut(),
@@ -2038,7 +2469,7 @@ impl Qwen35Resident {
                 kernels,
                 stream,
                 &rows.mlp,
-                &prefill.normalized,
+                projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
                 tc_probe.as_mut(),
@@ -2060,7 +2491,7 @@ impl Qwen35Resident {
                 kernels,
                 stream,
                 &rows.down,
-                &prefill.mlp_act,
+                projection_input(stream, kernels, basis, &prefill.mlp_act, intermediate, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
                 tc_probe.as_mut(),
@@ -2091,7 +2522,7 @@ impl Qwen35Resident {
                 kernels,
                 stream,
                 &verify_state.head,
-                &prefill.normalized,
+                projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
                 None,
@@ -2161,10 +2592,12 @@ impl Qwen35Resident {
     /// returns a driver failure.
     pub fn draft(&mut self, anchor: u32) -> Result<Vec<u32>, BackendError> {
         let tc = tensor_core_prefill_enabled();
+        let hidden = self.hidden;
         let Self {
             stream,
             kernels,
             embedding,
+            basis,
             drafter,
             verify,
             prefill,
@@ -2177,8 +2610,9 @@ impl Qwen35Resident {
         drafter.draft_hidden(
             stream,
             &kernels.add_rmsnorm,
-            &kernels.gather,
-            embedding,
+            &mut |tokens: &CudaSlice<u32>, output: &mut CudaSlice<f32>, selected: u32| {
+                gather_embedding(stream, kernels, basis, embedding, tokens, output, selected)
+            },
             anchor,
             *position,
         )?;
@@ -2188,7 +2622,7 @@ impl Qwen35Resident {
             kernels,
             stream,
             &verify.head,
-            drafter.hidden(),
+            projection_input(stream, kernels, basis, drafter.hidden(), hidden, m)?,
             m,
             tc.then_some(&mut prefill.mma),
             None,
@@ -2406,7 +2840,14 @@ impl Qwen35Resident {
                 &self.stream,
                 a8,
                 &self.lm_head,
-                &self.scratch.normalized,
+                projection_input(
+                    &self.stream,
+                    &self.kernels,
+                    &mut self.basis,
+                    &self.scratch.normalized,
+                    self.hidden,
+                    1,
+                )?,
                 &mut self.scratch.logits,
                 &mut self.scratch.act_quantized,
                 &mut self.scratch.act_scale,
@@ -2417,9 +2858,10 @@ impl Qwen35Resident {
     }
 
     fn gather(&mut self) -> Result<(), BackendError> {
-        gather_rows(
+        gather_embedding(
             &self.stream,
-            &self.kernels.gather,
+            &self.kernels,
+            &mut self.basis,
             &self.embedding,
             &self.scratch.token,
             &mut self.scratch.residual,
@@ -2445,7 +2887,15 @@ impl Qwen35Resident {
         let eps = self.eps;
         let hidden_u32 = to_u32(self.hidden, "hidden")?;
         let fused_table_bytes = self.fused_table_bytes;
-        let (stream, kernels, scratch) = (&self.stream, &self.kernels, &mut self.scratch);
+        let hidden = self.hidden;
+        let value_width = self.value_heads * self.value_head_dim;
+        let gate_rows = self.value_heads;
+        let (stream, kernels, scratch, basis) = (
+            &self.stream,
+            &self.kernels,
+            &mut self.scratch,
+            &mut self.basis,
+        );
         let entry = &mut self.layers[index];
         let fused = if self.fused_on {
             entry.fused_in.as_ref()
@@ -2455,6 +2905,7 @@ impl Qwen35Resident {
         let Mixer::DeltaNet(layer) = &mut entry.mixer else {
             return Err(invalid("resident Qwen layer is not a DeltaNet layer"));
         };
+        let input = projection_input(stream, kernels, basis, &scratch.normalized, hidden, 1)?;
         match fused {
             Some(group) => project_fused(
                 kernels,
@@ -2463,7 +2914,7 @@ impl Qwen35Resident {
                 group,
                 hidden_u32,
                 fused_table_bytes,
-                &scratch.normalized,
+                input,
                 &mut scratch.act_quantized,
                 &mut scratch.act_scale,
             )?,
@@ -2473,7 +2924,7 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.qkv,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.qkv,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
@@ -2483,32 +2934,61 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.z,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.z,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
                 )?;
-                project(
-                    kernels,
-                    stream,
-                    a8,
-                    &layer.b,
-                    &scratch.normalized,
-                    &mut scratch.b,
-                    &mut scratch.act_quantized,
-                    &mut scratch.act_scale,
-                )?;
-                project(
-                    kernels,
-                    stream,
-                    a8,
-                    &layer.a,
-                    &scratch.normalized,
-                    &mut scratch.a,
-                    &mut scratch.act_quantized,
-                    &mut scratch.act_scale,
-                )?;
+                if let Gate::Salt(b) = &layer.b {
+                    project(
+                        kernels,
+                        stream,
+                        a8,
+                        b,
+                        input,
+                        &mut scratch.b,
+                        &mut scratch.act_quantized,
+                        &mut scratch.act_scale,
+                    )?;
+                }
+                if let Gate::Salt(a) = &layer.a {
+                    project(
+                        kernels,
+                        stream,
+                        a8,
+                        a,
+                        input,
+                        &mut scratch.a,
+                        &mut scratch.act_quantized,
+                        &mut scratch.act_scale,
+                    )?;
+                }
             }
+        }
+        // Dense gates are not folded: they read the un-rotated input.
+        if let Gate::Dense(weight) = &layer.b {
+            dense_gemv_rows(
+                stream,
+                &kernels.dense_gemv,
+                weight,
+                &scratch.normalized,
+                &mut scratch.b,
+                gate_rows,
+                hidden,
+                1,
+            )?;
+        }
+        if let Gate::Dense(weight) = &layer.a {
+            dense_gemv_rows(
+                stream,
+                &kernels.dense_gemv,
+                weight,
+                &scratch.normalized,
+                &mut scratch.a,
+                gate_rows,
+                hidden,
+                1,
+            )?;
         }
 
         let conv_width = layer.qkv.rows;
@@ -2609,7 +3089,7 @@ impl Qwen35Resident {
             stream,
             a8,
             &layer.out,
-            &scratch.gated,
+            projection_input(stream, kernels, basis, &scratch.gated, value_width, 1)?,
             &mut scratch.branch,
             &mut scratch.act_quantized,
             &mut scratch.act_scale,
@@ -2634,11 +3114,13 @@ impl Qwen35Resident {
         let eps = self.eps;
         let hidden_u32 = to_u32(self.hidden, "hidden")?;
         let fused_table_bytes = self.fused_table_bytes;
-        let (stream, kernels, scratch, inv_freq) = (
+        let hidden = self.hidden;
+        let (stream, kernels, scratch, inv_freq, basis) = (
             &self.stream,
             &self.kernels,
             &mut self.scratch,
             &self.inv_freq,
+            &mut self.basis,
         );
         let entry = &mut self.layers[index];
         let fused = if self.fused_on {
@@ -2649,6 +3131,7 @@ impl Qwen35Resident {
         let Mixer::Attention(layer) = &mut entry.mixer else {
             return Err(invalid("resident Qwen layer is not an attention layer"));
         };
+        let input = projection_input(stream, kernels, basis, &scratch.normalized, hidden, 1)?;
         match fused {
             Some(group) => project_fused(
                 kernels,
@@ -2657,7 +3140,7 @@ impl Qwen35Resident {
                 group,
                 hidden_u32,
                 fused_table_bytes,
-                &scratch.normalized,
+                input,
                 &mut scratch.act_quantized,
                 &mut scratch.act_scale,
             )?,
@@ -2667,7 +3150,7 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.q,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.fused_query,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
@@ -2677,7 +3160,7 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.k,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.key,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
@@ -2687,7 +3170,7 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.v,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.value,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
@@ -2764,7 +3247,7 @@ impl Qwen35Resident {
             stream,
             a8,
             &layer.o,
-            &scratch.attended,
+            projection_input(stream, kernels, basis, &scratch.attended, query_width, 1)?,
             &mut scratch.branch,
             &mut scratch.act_quantized,
             &mut scratch.act_scale,
@@ -2774,13 +3257,20 @@ impl Qwen35Resident {
     fn mlp(&mut self, index: usize, a8: bool) -> Result<(), BackendError> {
         let hidden_u32 = to_u32(self.hidden, "hidden")?;
         let fused_table_bytes = self.fused_table_bytes;
-        let (stream, kernels, scratch) = (&self.stream, &self.kernels, &mut self.scratch);
+        let hidden = self.hidden;
+        let (stream, kernels, scratch, basis) = (
+            &self.stream,
+            &self.kernels,
+            &mut self.scratch,
+            &mut self.basis,
+        );
         let layer = &self.layers[index];
         let fused = if self.fused_on {
             layer.fused_mlp.as_ref()
         } else {
             None
         };
+        let input = projection_input(stream, kernels, basis, &scratch.normalized, hidden, 1)?;
         match fused {
             Some(group) => project_fused(
                 kernels,
@@ -2789,7 +3279,7 @@ impl Qwen35Resident {
                 group,
                 hidden_u32,
                 fused_table_bytes,
-                &scratch.normalized,
+                input,
                 &mut scratch.act_quantized,
                 &mut scratch.act_scale,
             )?,
@@ -2799,7 +3289,7 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.gate,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.mlp_gate,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
@@ -2809,7 +3299,7 @@ impl Qwen35Resident {
                     stream,
                     a8,
                     &layer.up,
-                    &scratch.normalized,
+                    input,
                     &mut scratch.mlp_up,
                     &mut scratch.act_quantized,
                     &mut scratch.act_scale,
@@ -2830,7 +3320,7 @@ impl Qwen35Resident {
             stream,
             a8,
             &layer.down,
-            &scratch.mlp_act,
+            projection_input(stream, kernels, basis, &scratch.mlp_act, n, 1)?,
             &mut scratch.branch,
             &mut scratch.act_quantized,
             &mut scratch.act_scale,

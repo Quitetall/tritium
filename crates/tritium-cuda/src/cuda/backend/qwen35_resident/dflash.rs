@@ -132,6 +132,11 @@ fn gemm_splits(rows: usize, columns: usize, resident: u32) -> u32 {
         .unwrap_or(1)
 }
 
+/// The target's embedding gather: `selected` token rows into `[selected, hidden]`,
+/// already in the model's basis.
+pub(super) type EmbeddingGather<'a> =
+    dyn FnMut(&CudaSlice<u32>, &mut CudaSlice<f32>, u32) -> Result<(), BackendError> + 'a;
+
 /// The drafter's weights, caches and scratch.
 pub(super) struct Drafter {
     config: DFlashConfig,
@@ -697,8 +702,7 @@ impl Drafter {
         &mut self,
         stream: &Arc<CudaStream>,
         add_rmsnorm_fn: &CudaFunction,
-        gather_fn: &CudaFunction,
-        embedding: &SaltV2ResidentTensor,
+        gather: &mut EmbeddingGather<'_>,
         anchor: u32,
         position: usize,
     ) -> Result<(), BackendError> {
@@ -722,14 +726,8 @@ impl Drafter {
             .memcpy_htod(&ids, &mut self.tokens)
             .map_err(|error| driver_err("upload drafter block", &error))?;
         let block_u32 = to_u32(block, "block")?;
-        gather_rows(
-            stream,
-            gather_fn,
-            embedding,
-            &self.tokens,
-            &mut self.h,
-            block_u32,
-        )?;
+        // The target's own embedding gather, in the model's basis.
+        gather(&self.tokens, &mut self.h, block_u32)?;
 
         let position0 = to_i32(position, "drafter position")?;
         let q_stride = to_u32(q_width, "q width")?;
