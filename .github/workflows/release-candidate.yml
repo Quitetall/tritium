@@ -131,16 +131,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.revision }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v6.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v6.0.0
         with:
           pattern: wheel-{linux-x86_64,macos-aarch64,windows-x64}
           path: ${{ runner.temp }}/tritium-candidate-${{ github.run_id }}/downloads/wheels
           merge-multiple: true
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v6.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v6.0.0
         with:
           name: candidate-package-evidence
           path: ${{ runner.temp }}/tritium-candidate-${{ github.run_id }}/downloads/package-evidence
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v6.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v6.0.0
         with:
           name: abi3-compatibility-receipt
           path: ${{ runner.temp }}/tritium-candidate-${{ github.run_id }}/downloads/compatibility-evidence
