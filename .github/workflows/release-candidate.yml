@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           npm ci
           npm run check
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-package-evidence
           path: release-artifacts/
@@ -212,12 +212,12 @@ jobs:
           scripts/release-status \
             --candidate "$STAGING_ROOT/candidate/manifest.json" \
             --digest-tool "$tritium_bin"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tritium-candidate-${{ needs.resolve.outputs.revision }}
           path: ${{ steps.staging.outputs.root }}/candidate/
           if-no-files-found: error
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tritium-candidate-evidence-${{ needs.resolve.outputs.revision }}
           path: |
