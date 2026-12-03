@@ -54,7 +54,7 @@ jobs:
       # exercised via maturin + pytest, not `cargo test`. Excluded here so its
       # cdylib doesn't link libpython into a cargo-test binary, which fails to link
       # on the hosted macOS/Windows runners.
-      - run: cargo test --locked --workspace --exclude tritium-py # unit, integration, and doc tests
+      - run: cargo test --locked --workspace --exclude tritium-py --no-fail-fast # unit, integration, and doc tests
 
   # Guards the class of break from issue #1: Rust code behind GPU-toolkit
   # features (cuda / nccl / rocm / wgpu) that only the manual self-hosted lanes
