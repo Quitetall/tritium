@@ -293,9 +293,11 @@ fn speculative_verification_reproduces_greedy_decode() {
     }
 }
 
-/// The Qwen3.6 DFlash drafter conditioned on Bonsai's hidden states: speculative
-/// output must equal greedy decode, and the run reports how many drafted tokens
-/// a Qwen3.6-trained drafter gets accepted on this Qwen3.8 target.
+/// A DFlash drafter conditioned on Bonsai's hidden states: speculative output
+/// must equal greedy decode, and the run reports how many drafted tokens are
+/// accepted (tau), plain and speculative throughput, and the draft and
+/// verify cost per cycle. Either `z-lab/Qwen3.8-27B-DFlash2` (trained on
+/// Bonsai's base model, Qwen3.8-27B) or the Qwen3.6 DFlash v1 drafter.
 ///
 /// `TRITIUM_DFLASH_DIR` is the drafter directory; `TRITIUM_DFLASH_TOKENS`
 /// (default 256) and `TRITIUM_DFLASH_BLOCK` (default: the drafter's) as in
@@ -336,6 +338,8 @@ fn dflash_speculative_decode_matches_greedy() {
     resident.reset().unwrap();
     let mut produced = vec![resident.prefill(&CHAT).unwrap()];
     let (mut cycles, mut draft_ms, mut verify_ms) = (0usize, 0.0f64, 0.0f64);
+    let mut commit_ms = 0.0f64;
+    let mut histogram: Vec<usize> = Vec::new();
     let started = Instant::now();
     while produced.len() < tokens {
         let anchor = *produced.last().unwrap();
@@ -350,18 +354,25 @@ fn dflash_speculative_decode_matches_greedy() {
         while accepted + 1 < rows.len() && rows[accepted + 1] == greedy[accepted] {
             accepted += 1;
         }
-        resident.commit(accepted + 1).unwrap();
         verify_ms += clock.elapsed().as_secs_f64() * 1000.0;
+        let clock = Instant::now();
+        resident.commit(accepted + 1).unwrap();
+        commit_ms += clock.elapsed().as_secs_f64() * 1000.0;
         produced.extend_from_slice(&greedy[..=accepted]);
+        if histogram.len() <= accepted {
+            histogram.resize(accepted + 1, 0);
+        }
+        histogram[accepted] += 1;
         cycles += 1;
     }
+    println!("cycles by drafted tokens accepted (0..): {histogram:?}");
     let spec = started.elapsed().as_secs_f64() * 1000.0;
     produced.truncate(tokens);
     let generated = (tokens - 1) as f64;
     let divergence = produced.iter().zip(&reference).position(|(a, b)| a != b);
     println!(
         "tau {:.2}  plain {:.2} ms/tok ({:.1} tok/s)  spec {:.2} ms/tok ({:.1} tok/s, {:.2}x)  \
-         draft {:.2} ms  verify+commit {:.2} ms per cycle",
+         draft {:.2} ms  verify {:.2} ms  commit {:.2} ms per cycle",
         generated / cycles as f64,
         plain / generated,
         1000.0 * generated / plain,
@@ -370,6 +381,7 @@ fn dflash_speculative_decode_matches_greedy() {
         plain / spec,
         draft_ms / cycles as f64,
         verify_ms / cycles as f64,
+        commit_ms / cycles as f64,
     );
     assert!(
         divergence.is_none(),

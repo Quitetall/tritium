@@ -392,8 +392,10 @@ extern "C" __global__ void dflash_norm_rope(const float* __restrict__ in,
 }
 
 // Drafter attention: query row `r` (block (head, r)) over cached keys
-// [first(r), last(r)). Sliding causal layers see keys up to their own position
-// within `window`; the full layer sees every cached key and the whole block.
+// [first(r), last(r)). A causal layer sees keys up to its own position, a
+// non-causal one the whole block; with `window` > 0 (a sliding layer) only keys
+// fewer than `window` positions behind its own. (Keys ahead of it are all in the
+// block, which is never wider than a window.)
 extern "C" __global__ void dflash_attention(const float* __restrict__ query,
                                             const float* __restrict__ key_cache,
                                             const float* __restrict__ value_cache,
@@ -413,7 +415,7 @@ extern "C" __global__ void dflash_attention(const float* __restrict__ query,
   const int kv_width = kv_heads * 128;
   const int own = position0 + row;
   const int last = causal ? own + 1 : position0 + block_rows;
-  const int first = causal && window > 0 ? max(0, own + 1 - window) : 0;
+  const int first = window > 0 ? max(0, own + 1 - window) : 0;
   const int span = last - first;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -503,4 +505,204 @@ extern "C" __global__ void dflash_reduce(const float* __restrict__ partial,
   float sum = 0.0f;
   for (uint32_t s = 0; s < splits; ++s) sum += partial[(static_cast<size_t>(s) * m + token) * n + row];
   out[static_cast<size_t>(token) * out_stride + row] = sum;
+}
+
+// ---------------------------------------------------------------------------
+// DFlash2 additions (`DFlash2DraftModel` in z-lab's dflash/model.py).
+// ---------------------------------------------------------------------------
+
+// `GroupedDynamicCausalConv` over the block: for row t and column c of group
+// g = c / group_size,
+//   out[t][c] = sum_{o < min(kernel, rows), o <= t}
+//               (base[o][c] + dynamic[t][o][g]) * x[t - o][c]
+// with `dynamic[t][o][g]` at `dynamic[t * dynamic_stride + dynamic_offset +
+// o * groups + g]` (the kernel projection's `[2, kernel, groups]` row, one half
+// selected by `dynamic_offset`) and `base` the `[kernel, hidden]` half of
+// `base_kernel`. The reference's order: per offset, add base * x then dynamic * x.
+extern "C" __global__ void dflash_grouped_conv(const float* __restrict__ x,
+                                               const float* __restrict__ dynamic,
+                                               uint32_t dynamic_stride,
+                                               uint32_t dynamic_offset,
+                                               const float* __restrict__ base,
+                                               float* __restrict__ out,
+                                               uint32_t rows,
+                                               uint32_t hidden,
+                                               uint32_t group_size,
+                                               uint32_t kernel) {
+  const uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= static_cast<uint64_t>(rows) * hidden) return;
+  const uint32_t t = static_cast<uint32_t>(index / hidden);
+  const uint32_t c = static_cast<uint32_t>(index % hidden);
+  const uint32_t g = c / group_size;
+  const uint32_t groups = hidden / group_size;
+  const float* dyn = dynamic + static_cast<size_t>(t) * dynamic_stride + dynamic_offset;
+  float total = 0.0f;
+  for (uint32_t o = 0; o < kernel && o <= t; ++o) {
+    const float value = x[static_cast<size_t>(t - o) * hidden + c];
+    total = total + base[static_cast<size_t>(o) * hidden + c] * value;
+    total = total + dyn[o * groups + g] * value;
+  }
+  out[index] = total;
+}
+
+namespace dflash {
+
+// (value, index) a ranks strictly before b: larger value, then smaller index.
+__device__ __forceinline__ bool ranks_before(float a, uint32_t ai, float b, uint32_t bi) {
+  return a > b || (a == b && ai < bi);
+}
+
+}  // namespace dflash
+
+// Top-`k` (k <= 32) of each row's chunks, best first. Block (chunk, row) takes
+// `values[row * row_stride + chunk * chunk_len ..]` (at most `len - chunk *
+// chunk_len` entries), whose indices are `indices[same]` or, when `indices` is
+// null, the column within the row. Writes `out_value/out_index[(row * chunks +
+// chunk) * k + j]`; slots past the chunk's entries get -inf and 0xFFFFFFFF.
+// NaNs never rank. Ties go to the smaller index.
+//
+// k rounds of a block-wide arg-best over every entry ranking after the
+// previous round's winner: no per-thread lists, and each round re-reads only
+// this thread's few entries.
+extern "C" __global__ void __launch_bounds__(256) dflash_topk(const float* __restrict__ values,
+                                                              const uint32_t* __restrict__ indices,
+                                                              uint32_t len,
+                                                              uint32_t row_stride,
+                                                              uint32_t chunk_len,
+                                                              uint32_t k,
+                                                              float* __restrict__ out_value,
+                                                              uint32_t* __restrict__ out_index) {
+  __shared__ float best_value[32];
+  __shared__ uint32_t best_index[32];
+  __shared__ float last_value;
+  __shared__ uint32_t last_index;
+  const uint32_t chunk = blockIdx.x;
+  const uint32_t row = blockIdx.y;
+  const uint32_t chunks = gridDim.x;
+  const uint32_t begin = chunk * chunk_len;
+  const uint32_t end = min(len, begin + chunk_len);
+  const float* row_values = values + static_cast<size_t>(row) * row_stride;
+  const uint32_t* row_indices = indices == nullptr ? nullptr : indices + static_cast<size_t>(row) * row_stride;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = blockDim.x >> 5;
+  if (threadIdx.x == 0) {
+    last_value = INFINITY;
+    last_index = 0U;
+  }
+  __syncthreads();
+  bool first_round = true;
+  for (uint32_t j = 0; j < k; ++j) {
+    const float bound = last_value;
+    const uint32_t bound_index = last_index;
+    float mine = -INFINITY;
+    uint32_t mine_index = 0xFFFFFFFFU;
+    for (uint32_t at = begin + threadIdx.x; at < end; at += blockDim.x) {
+      const float value = row_values[at];
+      const uint32_t id = row_indices == nullptr ? at : row_indices[at];
+      if (!(value == value) || id == 0xFFFFFFFFU) continue;
+      if (!first_round && !dflash::ranks_before(bound, bound_index, value, id)) continue;
+      if (mine_index == 0xFFFFFFFFU || dflash::ranks_before(value, id, mine, mine_index)) {
+        mine = value;
+        mine_index = id;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other = __shfl_xor_sync(0xFFFFFFFFU, mine, offset);
+      const uint32_t other_index = __shfl_xor_sync(0xFFFFFFFFU, mine_index, offset);
+      if (other_index != 0xFFFFFFFFU &&
+          (mine_index == 0xFFFFFFFFU || dflash::ranks_before(other, other_index, mine, mine_index))) {
+        mine = other;
+        mine_index = other_index;
+      }
+    }
+    if (lane == 0) {
+      best_value[warp] = mine;
+      best_index[warp] = mine_index;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float top = -INFINITY;
+      uint32_t top_index = 0xFFFFFFFFU;
+      for (int w = 0; w < warps; ++w) {
+        if (best_index[w] != 0xFFFFFFFFU &&
+            (top_index == 0xFFFFFFFFU || dflash::ranks_before(best_value[w], best_index[w], top, top_index))) {
+          top = best_value[w];
+          top_index = best_index[w];
+        }
+      }
+      const size_t slot = (static_cast<size_t>(row) * chunks + chunk) * k + j;
+      out_value[slot] = top_index == 0xFFFFFFFFU ? -INFINITY : top;
+      out_index[slot] = top_index;
+      if (top_index != 0xFFFFFFFFU) {
+        last_value = top;
+        last_index = top_index;
+      } else {
+        // Nothing left: later rounds find nothing either.
+        last_value = -INFINITY;
+        last_index = 0U;
+      }
+    }
+    __syncthreads();
+    first_round = false;
+  }
+}
+
+// `CandidateSelector.select` at temperature 0 over `rows` drafted positions: per
+// position p, with predecessor token `prev` (`anchor` for p = 0),
+//   score[i] = unary[p][i] + sum_r pred[prev][r] * hidden[p][r] * succ[cand[p][i]][r]
+// over the `k` candidates (`unary`/`cand`, `[rows, k]`), then `prev =
+// cand[p][argmax score]` (first best in candidate order) written to
+// `tokens[p]`. `hidden` rows (stride `hidden_stride`) are the drafter's
+// hidden projection; the codebooks are bf16 `[vocab, rank]`.
+//
+// One block, one warp per candidate: the chain is sequential in p.
+extern "C" __global__ void dflash_select_path(const float* __restrict__ unary,
+                                              const uint32_t* __restrict__ candidates,
+                                              const float* __restrict__ hidden,
+                                              uint32_t hidden_stride,
+                                              const uint16_t* __restrict__ predecessor_codebook,
+                                              const uint16_t* __restrict__ successor_codebook,
+                                              uint32_t anchor,
+                                              uint32_t* __restrict__ tokens,
+                                              uint32_t rows,
+                                              uint32_t k,
+                                              uint32_t rank) {
+  __shared__ float scores[32];
+  __shared__ uint32_t previous;
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t warp = threadIdx.x >> 5;
+  if (threadIdx.x == 0) previous = anchor;
+  __syncthreads();
+  for (uint32_t p = 0; p < rows; ++p) {
+    if (warp < k) {
+      const uint32_t candidate = candidates[p * k + warp];
+      float dot = 0.0f;
+      if (candidate != 0xFFFFFFFFU) {
+        const uint16_t* pred = predecessor_codebook + static_cast<size_t>(previous) * rank;
+        const uint16_t* succ = successor_codebook + static_cast<size_t>(candidate) * rank;
+        const float* h = hidden + static_cast<size_t>(p) * hidden_stride;
+        for (uint32_t r = lane; r < rank; r += 32U) {
+          const float a = __uint_as_float(static_cast<uint32_t>(pred[r]) << 16);
+          const float b = __uint_as_float(static_cast<uint32_t>(succ[r]) << 16);
+          dot += a * h[r] * b;
+        }
+      }
+      dot = dflash::warp_sum(dot);
+      if (lane == 0) {
+        scores[warp] = candidate == 0xFFFFFFFFU ? -INFINITY : unary[p * k + warp] + dot;
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t best = 0;
+      for (uint32_t i = 1; i < k; ++i) {
+        if (scores[i] > scores[best]) best = i;
+      }
+      previous = candidates[p * k + best];
+      tokens[p] = previous;
+    }
+    __syncthreads();
+  }
 }
