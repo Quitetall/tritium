@@ -801,8 +801,8 @@ impl Qwen35DeltaNet {
         Some(tritium_cuda::Qwen35ResidentMixerSpec::DeltaNet {
             qkv: resident(&weights.qkv_proj)?,
             z: resident(&weights.z_proj)?,
-            b: resident(&weights.b_proj)?,
-            a: resident(&weights.a_proj)?,
+            b: tritium_cuda::Qwen35ResidentGate::Salt(resident(&weights.b_proj)?),
+            a: tritium_cuda::Qwen35ResidentGate::Salt(resident(&weights.a_proj)?),
             out: resident(&weights.out_proj)?,
             conv_weight: &weights.conv_weight,
             norm_weight: &weights.norm_weight,
