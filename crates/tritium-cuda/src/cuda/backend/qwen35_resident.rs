@@ -29,7 +29,7 @@ use super::salt_v2_runtime::{
 use super::*;
 
 mod dflash;
-pub use dflash::{DFlashConfig, DFlashFetch};
+pub use dflash::{DFlash2Config, DFlashConfig, DFlashFetch};
 
 /// Largest context the executor's attention kernel keeps scores for in shared memory.
 ///
@@ -2584,7 +2584,8 @@ impl Qwen35Resident {
 
     /// Draft the tokens after `anchor`, the next token to feed at the current
     /// position: `block_size - 1` greedy tokens from the drafter, through the
-    /// target's own language head. Every consumed position must have reached the
+    /// target's own language head (per row for DFlash v1; DFlash2's candidate
+    /// selector picks a path through each row's top-k). Every consumed position must have reached the
     /// drafter (it follows prefill, steps and commits automatically).
     ///
     /// # Errors
@@ -2627,7 +2628,20 @@ impl Qwen35Resident {
             tc.then_some(&mut prefill.mma),
             None,
         )?;
-        argmax_rows(stream, kernels, verify, 1, block - 1)?;
+        if drafter.has_selector() {
+            // DFlash2: the candidate selector picks one path through each row's
+            // top-k instead of each row's argmax.
+            let vocab = verify.logits.len() / QWEN35_VERIFY_MAX;
+            drafter.select(
+                stream,
+                &verify.logits.slice(vocab..block * vocab),
+                vocab,
+                anchor,
+                &mut verify.tokens.slice_mut(1..block),
+            )?;
+        } else {
+            argmax_rows(stream, kernels, verify, 1, block - 1)?;
+        }
         let mut out = vec![0u32; block - 1];
         stream
             .memcpy_dtoh(&verify.tokens.slice(1..block), &mut out)

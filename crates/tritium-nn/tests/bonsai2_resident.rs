@@ -293,9 +293,11 @@ fn speculative_verification_reproduces_greedy_decode() {
     }
 }
 
-/// The Qwen3.6 DFlash drafter conditioned on Bonsai's hidden states: speculative
-/// output must equal greedy decode, and the run reports how many drafted tokens
-/// a Qwen3.6-trained drafter gets accepted on this Qwen3.8 target.
+/// A DFlash drafter conditioned on Bonsai's hidden states: speculative output
+/// must equal greedy decode, and the run reports how many drafted tokens are
+/// accepted (tau), plain and speculative throughput, and the draft and
+/// verify cost per cycle. Either `z-lab/Qwen3.8-27B-DFlash2` (trained on
+/// Bonsai's base model, Qwen3.8-27B) or the Qwen3.6 DFlash v1 drafter.
 ///
 /// `TRITIUM_DFLASH_DIR` is the drafter directory; `TRITIUM_DFLASH_TOKENS`
 /// (default 256) and `TRITIUM_DFLASH_BLOCK` (default: the drafter's) as in
