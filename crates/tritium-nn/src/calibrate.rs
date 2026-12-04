@@ -78,7 +78,8 @@ pub fn dense(p: &Projection) -> (Vec<f32>, usize, usize) {
         | Projection::Tensor(_)
         | Projection::HostSaltV2(_)
         | Projection::Ternary(_)
-        | Projection::Q2(_) => {
+        | Projection::Q2(_)
+        | Projection::HostQ8(_) => {
             panic!("from_hf builds Dense projections")
         }
         #[cfg(feature = "cuda")]

@@ -17,7 +17,9 @@ use tritium_spec::TernaryBackend;
 use crate::error::NnError;
 #[cfg(feature = "host-qtea")]
 use crate::layers::HostQteaLinear;
-use crate::layers::{DenseLinear, HostSaltV2Linear, Linear, Q2Linear, SaltLinear, TernaryLinear};
+use crate::layers::{
+    DenseLinear, HostQ8Linear, HostSaltV2Linear, Linear, Q2Linear, SaltLinear, TernaryLinear,
+};
 
 /// Activation arithmetic performed before a projection's weight contraction.
 ///
@@ -60,6 +62,8 @@ pub enum Projection {
     SaltV2(Arc<tritium_cuda::SaltV2ResidentTensor>),
     /// A dense fp32 weight (normally the fp master/reference path).
     Dense(DenseLinear),
+    /// A GGUF Q8_0 matrix kept in its blocks, contracted against fp32 activations.
+    HostQ8(HostQ8Linear),
     /// Unified checked tensor, executed only through the shared backend contract.
     Tensor(Linear),
 }
@@ -146,7 +150,9 @@ impl Projection {
             Projection::Ternary(_) | Projection::Q2(_) | Projection::Salt(_) => {
                 ProjectionActivationMode::A8
             }
-            Projection::HostSaltV2(_) | Projection::Tensor(_) => ProjectionActivationMode::F32,
+            Projection::HostSaltV2(_) | Projection::Tensor(_) | Projection::HostQ8(_) => {
+                ProjectionActivationMode::F32
+            }
             #[cfg(feature = "host-qtea")]
             Projection::HostQtea(_) => ProjectionActivationMode::F32,
             #[cfg(feature = "cuda")]
@@ -169,7 +175,10 @@ impl Projection {
             Projection::Ternary(linear) => linear.validate_retained_geometry(),
             Projection::Q2(linear) => linear.validate_retained_geometry(),
             Projection::Dense(linear) => linear.validate_retained_geometry(),
-            Projection::Salt(_) | Projection::HostSaltV2(_) | Projection::Tensor(_) => Ok(()),
+            Projection::Salt(_)
+            | Projection::HostSaltV2(_)
+            | Projection::Tensor(_)
+            | Projection::HostQ8(_) => Ok(()),
             #[cfg(feature = "host-qtea")]
             Projection::HostQtea(_) => Ok(()),
             #[cfg(feature = "cuda")]
@@ -210,6 +219,9 @@ impl Projection {
             }
             Projection::HostSaltV2(_) => {
                 // Strict package decode validates payload and scales before construction.
+            }
+            Projection::HostQ8(_) => {
+                // The constructor validates geometry and every block scale.
             }
             #[cfg(feature = "host-qtea")]
             Projection::HostQtea(_) => {
@@ -255,6 +267,7 @@ impl Projection {
             #[cfg(feature = "cuda")]
             Projection::SaltV2(tensor) => salt_v2_forward_exact(backend, tensor, act, m, out),
             Projection::Dense(l) => l.forward(act, m, out),
+            Projection::HostQ8(l) => l.forward(act, m, out),
             Projection::Tensor(l) => l.forward(backend, act, m, out),
         }
     }
@@ -273,6 +286,7 @@ impl Projection {
             #[cfg(feature = "cuda")]
             Projection::SaltV2(tensor) => tensor.rows(),
             Projection::Dense(l) => l.n_out,
+            Projection::HostQ8(l) => l.n_out(),
             Projection::Tensor(l) => l.n_out(),
         }
     }
@@ -291,6 +305,7 @@ impl Projection {
             #[cfg(feature = "cuda")]
             Projection::SaltV2(tensor) => tensor.columns(),
             Projection::Dense(l) => l.k_in,
+            Projection::HostQ8(l) => l.k_in(),
             Projection::Tensor(l) => l.k_in(),
         }
     }
@@ -304,7 +319,8 @@ impl Projection {
             | Projection::Salt(_)
             | Projection::HostSaltV2(_)
             | Projection::Dense(_)
-            | Projection::Tensor(_) => None,
+            | Projection::Tensor(_)
+            | Projection::HostQ8(_) => None,
             #[cfg(feature = "host-qtea")]
             Projection::HostQtea(_) => None,
             #[cfg(feature = "cuda")]
@@ -323,7 +339,8 @@ impl Projection {
             | Projection::Salt(_)
             | Projection::HostSaltV2(_)
             | Projection::Dense(_)
-            | Projection::Tensor(_) => None,
+            | Projection::Tensor(_)
+            | Projection::HostQ8(_) => None,
             #[cfg(feature = "host-qtea")]
             Projection::HostQtea(_) => None,
             #[cfg(feature = "cuda")]

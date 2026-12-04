@@ -17,6 +17,7 @@ mod decoder_plan;
 mod delta_mixer;
 pub(super) mod deltanet;
 mod qtea;
+mod qwen4_moe;
 pub use qtea::{
     QTEA_DEVICE_SWIGLU_NUMERICAL_ID, QteaCudaAllocationLedger, QteaCudaLimits, QteaResidentTensor,
     QteaSwiGluAllocationLedger,
@@ -827,6 +828,9 @@ pub struct CudaBackend {
     /// Qwen3.5/3.6 resident decode kernels; the executor resolves functions from
     /// it when it is built, so backends that never serve Qwen pay nothing more.
     pub(super) qwen35_decode_module: Arc<CudaModule>,
+    /// Qwen4 MoE routing, expert SwiGLU and combine kernels (`qwen4_moe.cu`),
+    /// resolved by whoever drives a Qwen4 MoE layer.
+    pub(super) qwen4_moe_module: Arc<CudaModule>,
     pub(super) func_semantic_additive_matmul: CudaFunction,
     pub(super) func_semantic_additive_matmul_ordered_warp: CudaFunction,
     pub(super) func_semantic_additive_matmul_b3_rows_32: CudaFunction,
@@ -861,6 +865,8 @@ pub struct CudaBackend {
     pub(super) func_salt_v2_stream: CudaFunction,
     /// Fused multi-tensor row-stream GEMV (`KERNEL_NAME_SALT_V2_STREAM_MULTI`).
     pub(super) func_salt_v2_stream_multi: CudaFunction,
+    /// Grouped expert row-stream GEMV (`KERNEL_NAME_SALT_V2_STREAM_EXPERTS`).
+    pub(super) func_salt_v2_stream_experts: CudaFunction,
     /// Multi-row prefill row-stream GEMV (`KERNEL_NAME_SALT_V2_STREAM_ROWS`).
     pub(super) func_salt_v2_stream_rows: CudaFunction,
     /// Per-128-group int8 activation quantizer (`KERNEL_NAME_SALT_V2_QUANT_ACT`).
@@ -1530,6 +1536,9 @@ impl CudaBackend {
         let func_salt_v2_stream_multi = salt_v2_module
             .load_function(KERNEL_NAME_SALT_V2_STREAM_MULTI)
             .map_err(|error| driver_err("load SALT V2 fused row-stream kernel", &error))?;
+        let func_salt_v2_stream_experts = salt_v2_module
+            .load_function(KERNEL_NAME_SALT_V2_STREAM_EXPERTS)
+            .map_err(|error| driver_err("load SALT V2 grouped expert row-stream kernel", &error))?;
         let func_salt_v2_stream_rows = salt_v2_module
             .load_function(KERNEL_NAME_SALT_V2_STREAM_ROWS)
             .map_err(|error| driver_err("load SALT V2 multi-row row-stream kernel", &error))?;
@@ -1626,6 +1635,9 @@ impl CudaBackend {
         let qwen35_decode_module = ctx
             .load_module(Ptx::from_src(QWEN35_DECODE_PTX))
             .map_err(|e| driver_err("load qwen35_decode ptx", &e))?;
+        let qwen4_moe_module = ctx
+            .load_module(Ptx::from_src(QWEN4_MOE_PTX))
+            .map_err(|e| driver_err("load qwen4_moe ptx", &e))?;
 
         let device_name = ctx
             .name()
@@ -1657,6 +1669,7 @@ impl CudaBackend {
             func_deltanet_step,
             func_deltanet_rows128,
             qwen35_decode_module,
+            qwen4_moe_module,
             func_semantic_additive_matmul,
             func_semantic_additive_matmul_ordered_warp,
             func_semantic_additive_matmul_b3_rows_32,
@@ -1685,6 +1698,7 @@ impl CudaBackend {
             func_salt_v2_warp_fast,
             func_salt_v2_stream,
             func_salt_v2_stream_multi,
+            func_salt_v2_stream_experts,
             func_salt_v2_stream_rows,
             func_salt_v2_quant_act,
             func_salt_v2_stream_i8,
