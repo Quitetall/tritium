@@ -101,7 +101,7 @@ pub use model::{QteaModelInventory, QteaModelProfile};
 pub use model::{
     Qwen4ExpertStore, Qwen4F32Embedding, Qwen4MoeCache, Qwen4MoeGgufLanguageModel,
     Qwen4MoeGgufLoadReceipt, Qwen4MoeLayer, Qwen4MoeMixer, Qwen4MoeTextRunner, Qwen4MoeWeights,
-    Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_mixer_config,
+    Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_gguf_ple_table_in_memory, qwen4_mixer_config,
 };
 #[cfg(feature = "cuda")]
 pub use model::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};

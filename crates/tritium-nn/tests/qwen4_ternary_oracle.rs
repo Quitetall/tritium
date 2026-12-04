@@ -9,13 +9,19 @@
 //!   cargo test -p tritium-nn --release --features cuda --test qwen4_ternary_oracle -- \
 //!   --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! `TRITIUM_QWEN4_PLE_GGUF` (the Q8_0 GGUF's splits, `:`-separated) adds a
+//! second pass with the GGUF's IQ4_NL PLE table held in memory.
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use serde_json::Value;
-use tritium_nn::{Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint, Qwen4TernaryResident};
+use tritium_nn::{
+    Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
+    qwen4_gguf_ple_table_in_memory,
+};
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from)
@@ -130,9 +136,136 @@ fn dequantization_reproduces_the_oracle_checksums() {
     assert!(checked >= 15, "too few tensors checked: {checked}");
 }
 
+/// Gate (b) over every oracle prompt: teacher-forced top-20 log-probability
+/// gaps and top-1 agreement, then free-running greedy agreement. Returns the
+/// free-running `(agreeing prefix, length)` per prompt.
+fn oracle_agreement(
+    model: &mut Qwen4TernaryResident,
+    oracle: &Value,
+    label: &str,
+) -> Vec<(usize, usize)> {
+    let mut worst_gap = 0.0f64;
+    let mut positions = 0usize;
+    let mut top1_agree = 0usize;
+    let mut greedy_report = Vec::new();
+    for (index, result) in oracle["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .enumerate()
+    {
+        let prompt = ids(&result["prompt_ids"]);
+        let generated = ids(&result["generated_ids"]);
+        model.reset().expect("reset");
+        let prefill_ids = result["prefill"]["ids"].as_array().expect("prefill ids");
+        let prefill_logprobs = result["prefill"]["logprobs"]
+            .as_array()
+            .expect("prefill lp");
+        // (oracle top-20 ids, logprobs) per position: the prompt, then steps 1..
+        // (each after appending generated[k - 1]).
+        let mut targets: Vec<(u32, Vec<u32>, Vec<f64>)> = prompt
+            .iter()
+            .enumerate()
+            .map(|(position, &token)| {
+                (
+                    token,
+                    ids(&prefill_ids[position]),
+                    floats(&prefill_logprobs[position]),
+                )
+            })
+            .collect();
+        for (step, value) in result["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            targets.push((
+                generated[step - 1],
+                ids(&value["top"]["ids"][0]),
+                floats(&value["top"]["logprobs"][0]),
+            ));
+        }
+        let mut gaps = Vec::new();
+        let mut first_disagreement = None;
+        for (position, (token, top_ids, top_logprobs)) in targets.iter().enumerate() {
+            let logits = model.step_logits(*token).expect("step");
+            gaps.push(top_gap(&log_softmax(&logits), top_ids, top_logprobs));
+            if argmax_first(&logits) == top_ids[0] {
+                top1_agree += 1;
+            } else if first_disagreement.is_none() {
+                first_disagreement = Some(position);
+            }
+        }
+        positions += gaps.len();
+        let max_gap = gaps.iter().copied().fold(0.0, f64::max);
+        let mean_gap = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        worst_gap = worst_gap.max(max_gap);
+        let ours = model.generate(&prompt, generated.len()).expect("generate");
+        let agree = ours
+            .iter()
+            .zip(&generated)
+            .take_while(|(a, b)| a == b)
+            .count();
+        eprintln!(
+            "[{label}] prompt {index}: top-20 logprob gap max {max_gap:.3e} mean {mean_gap:.3e}; \
+             teacher-forced top-1 first disagreement at position {:?} (prompt has {}); \
+             free-running greedy prefix {agree}/{}",
+            first_disagreement,
+            prompt.len(),
+            generated.len()
+        );
+        if agree < generated.len() {
+            eprintln!("[{label}]   ours   {ours:?}\n[{label}]   oracle {generated:?}");
+        }
+        greedy_report.push((agree, generated.len()));
+    }
+    eprintln!(
+        "[{label}] gate (b): worst top-20 logprob gap {worst_gap:.3e} over {positions} positions; \
+         teacher-forced top-1 agreement {top1_agree}/{positions}"
+    );
+    greedy_report
+}
+
+/// Gate (c): prefill and decode rates from `prompt`, run twice (the second run
+/// finds the PLE rows it reads in the page cache), then the per-phase device
+/// breakdown of one step.
+fn rates(model: &mut Qwen4TernaryResident, prompt: &[u32], label: &str) {
+    let decode_tokens = 128;
+    model.generate(prompt, 4).expect("warm-up");
+    for pass in ["first", "second"] {
+        model.reset().expect("reset");
+        let started = Instant::now();
+        let mut next = model.prefill(prompt).expect("prefill");
+        let prefill_seconds = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        for _ in 0..decode_tokens {
+            next = model.step(next).expect("step");
+        }
+        let decode_seconds = started.elapsed().as_secs_f64();
+        eprintln!(
+            "[{label}] gate (c) {pass} pass: prefill {} tokens {:.1} tok/s (token by token); \
+             decode {decode_tokens} tokens {:.1} tok/s ({:.3} ms/token)",
+            prompt.len(),
+            prompt.len() as f64 / prefill_seconds,
+            decode_tokens as f64 / decode_seconds,
+            decode_seconds * 1e3 / decode_tokens as f64,
+        );
+    }
+    let (phases, total) = model.profile_step(prompt[0]).expect("profile");
+    eprintln!("[{label}] one step, eager launches event-timed: {total:.3} ms");
+    for (phase, ms, launches) in &phases {
+        eprintln!("[{label}]   {phase:?}: {ms:.3} ms over {launches} launches");
+    }
+    eprintln!(
+        "[{label}] launches per step: {}",
+        model.executor().launches_per_step()
+    );
+}
+
 #[test]
 #[ignore = "needs the Qwen4 ternary checkpoint, the oracle and a CUDA device with ~17 GB free"]
-#[allow(clippy::too_many_lines)]
 fn resident_matches_the_oracle_and_reports_rates() {
     let (Some(checkpoint), Some(oracle)) = (checkpoint(), oracle()) else {
         eprintln!("skipping: TRITIUM_QWEN4_TERNARY / TRITIUM_QWEN4_ORACLE not set");
@@ -153,146 +286,27 @@ fn resident_matches_the_oracle_and_reports_rates() {
     .expect("load");
     eprintln!("load: {:.1} s", started.elapsed().as_secs_f64());
 
-    // Gate (b): teacher-forced top-20 log-probabilities over the prompt and the
-    // oracle's continuation, then free-running greedy agreement.
-    let mut worst_gap = 0.0f64;
-    let mut gaps = Vec::new();
-    let mut top1_agree = 0usize;
-    let mut top1_total = 0usize;
-    let mut greedy_report = Vec::new();
-    for (index, result) in oracle["results"]
-        .as_array()
-        .expect("results")
-        .iter()
-        .enumerate()
-    {
-        let prompt = ids(&result["prompt_ids"]);
-        let generated = ids(&result["generated_ids"]);
-        model.reset().expect("reset");
-        let prefill_ids = result["prefill"]["ids"].as_array().expect("prefill ids");
-        let prefill_logprobs = result["prefill"]["logprobs"]
-            .as_array()
-            .expect("prefill lp");
-        let mut sequence_gaps = Vec::new();
-        let mut first_disagreement = None;
-        for (position, &token) in prompt.iter().enumerate() {
-            let logits = model.step_logits(token).expect("step");
-            let ours = log_softmax(&logits);
-            let top_ids = ids(&prefill_ids[position]);
-            let gap = top_gap(&ours, &top_ids, &floats(&prefill_logprobs[position]));
-            sequence_gaps.push(gap);
-            top1_total += 1;
-            if argmax_first(&logits) == top_ids[0] {
-                top1_agree += 1;
-            } else if first_disagreement.is_none() {
-                first_disagreement = Some(format!("prompt position {position}"));
-            }
-        }
-        // Steps 1..15 are after appending generated[k-1].
-        let steps = result["steps"].as_array().expect("steps");
-        for (step, value) in steps.iter().enumerate().skip(1) {
-            let logits = model.step_logits(generated[step - 1]).expect("step");
-            let ours = log_softmax(&logits);
-            let top_ids = ids(&value["top"]["ids"][0]);
-            let gap = top_gap(&ours, &top_ids, &floats(&value["top"]["logprobs"][0]));
-            sequence_gaps.push(gap);
-            top1_total += 1;
-            if argmax_first(&logits) == top_ids[0] {
-                top1_agree += 1;
-            } else if first_disagreement.is_none() {
-                first_disagreement = Some(format!("step {step}"));
-            }
-        }
-        let max_gap = sequence_gaps.iter().copied().fold(0.0, f64::max);
-        let mean_gap = sequence_gaps.iter().sum::<f64>() / sequence_gaps.len() as f64;
-        worst_gap = worst_gap.max(max_gap);
-        gaps.extend(sequence_gaps);
-
-        // Free-running greedy from the prompt.
-        let ours = model.generate(&prompt, generated.len()).expect("generate");
-        let agree = ours
-            .iter()
-            .zip(&generated)
-            .take_while(|(a, b)| a == b)
-            .count();
-        eprintln!(
-            "prompt {index}: top-20 logprob gap max {max_gap:.3e} mean {mean_gap:.3e}; \
-             teacher-forced top-1 first disagreement: {}; free-running greedy prefix \
-             {agree}/{} (ours {ours:?})",
-            first_disagreement.as_deref().unwrap_or("none"),
-            generated.len()
-        );
-        greedy_report.push((agree, generated.len()));
-    }
-    eprintln!(
-        "gate (b): worst top-20 logprob gap {worst_gap:.3e} over {} positions; teacher-forced \
-         top-1 agreement {top1_agree}/{top1_total}",
-        gaps.len()
-    );
-
-    // Gate (c): rates. Decode from the first prompt with graphs on, after warm-up.
+    let exact = oracle_agreement(&mut model, &oracle, "bf16 PLE table");
     let prompt = ids(&oracle["results"][0]["prompt_ids"]);
-    let decode_tokens = 128;
-    model.generate(&prompt, 8).expect("warm-up");
-    model.reset().expect("reset");
-    let started = Instant::now();
-    let mut next = model.prefill(&prompt).expect("prefill");
-    let prefill_seconds = started.elapsed().as_secs_f64();
-    let started = Instant::now();
-    for _ in 0..decode_tokens {
-        next = model.step(next).expect("step");
-    }
-    let decode_seconds = started.elapsed().as_secs_f64();
-    // The same tokens again: the PLE rows are now in the page cache.
-    let tokens_run = model.position();
-    model.reset().expect("reset");
-    let replay: Vec<u32> = {
-        let mut out = model
-            .generate(&prompt, decode_tokens + 1)
-            .expect("generate");
-        out.truncate(decode_tokens + 1);
-        out
-    };
-    model.reset().expect("reset");
-    for &token in &prompt {
-        model.feed(token).expect("feed");
-    }
-    let started = Instant::now();
-    for &token in &replay[..decode_tokens] {
-        model.step(token).expect("step");
-    }
-    let warm_seconds = started.elapsed().as_secs_f64();
-    eprintln!(
-        "gate (c): prefill {} tokens in {:.1} ms ({:.1} tok/s, token by token); decode \
-         {decode_tokens} tokens {:.1} tok/s cold PLE rows, {:.1} tok/s warm ({} positions)",
-        prompt.len(),
-        prefill_seconds * 1e3,
-        prompt.len() as f64 / prefill_seconds,
-        decode_tokens as f64 / decode_seconds,
-        decode_tokens as f64 / warm_seconds,
-        tokens_run
-    );
+    rates(&mut model, &prompt, "bf16 PLE table");
 
-    // Per-phase device time for one decode step (eager, event-timed).
-    let (phases, total) = model.profile_step(replay[decode_tokens]).expect("profile");
-    eprintln!("per-step device breakdown (eager launches, {total:.3} ms total):");
-    for (phase, ms, launches) in &phases {
-        eprintln!("  {phase:?}: {ms:.3} ms over {launches} launches");
-    }
-    let host_gather = {
+    // Optional: the GGUF's IQ4_NL table held in memory (lossy; for speed).
+    if let Some(splits) = std::env::var_os("TRITIUM_QWEN4_PLE_GGUF") {
+        let splits: Vec<PathBuf> = std::env::split_paths(&splits).collect();
+        let config =
+            std::fs::read_to_string(checkpoint.source().join("config.json")).expect("config");
         let started = Instant::now();
-        let iterations = 32;
-        model.reset().expect("reset");
-        for &token in &replay[..iterations] {
-            model.feed(token).expect("feed");
-        }
-        started.elapsed().as_secs_f64() / iterations as f64
-    };
-    eprintln!(
-        "feed (no head) incl. host gathers: {:.3} ms/token",
-        host_gather * 1e3
-    );
-    for (agree, total) in greedy_report {
+        let table = qwen4_gguf_ple_table_in_memory(&splits, &config).expect("IQ4_NL table");
+        eprintln!(
+            "IQ4_NL PLE table read in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        model.set_ple_table(table).expect("swap table");
+        oracle_agreement(&mut model, &oracle, "IQ4_NL PLE table in RAM");
+        rates(&mut model, &prompt, "IQ4_NL PLE table in RAM");
+    }
+
+    for (agree, total) in exact {
         assert!(
             agree > 0,
             "greedy continuation diverges at once ({agree}/{total})"

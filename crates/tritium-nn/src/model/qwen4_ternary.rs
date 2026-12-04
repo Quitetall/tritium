@@ -1156,6 +1156,28 @@ mod resident {
             })
         }
 
+        /// Replace the PLE n-gram table (for example with an in-memory one).
+        ///
+        /// # Errors
+        /// The model has no PLE block, or the table's geometry differs.
+        pub fn set_ple_table(
+            &mut self,
+            table: Box<dyn Qwen4PleEmbeddingTable>,
+        ) -> Result<(), NnError> {
+            let ple = self
+                .ple
+                .as_mut()
+                .ok_or_else(|| NnError::MissingConfig("the model has no PLE block".into()))?;
+            if table.rows() != ple.table.rows() || table.row_dim() != ple.table.row_dim() {
+                return Err(NnError::Shape {
+                    expected: ple.table.rows() as usize,
+                    got: table.rows() as usize,
+                });
+            }
+            ple.table = table;
+            Ok(())
+        }
+
         /// The device executor (graph toggle, profiling, layer capture).
         pub fn executor_mut(&mut self) -> &mut Qwen4Resident {
             &mut self.executor

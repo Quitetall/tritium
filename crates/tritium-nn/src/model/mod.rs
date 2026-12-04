@@ -89,7 +89,9 @@ pub use qwen4_moe::{
     Qwen4ExpertStore, Qwen4F32Embedding, Qwen4MoeCache, Qwen4MoeLayer, Qwen4MoeMixer,
     Qwen4MoeTextRunner, Qwen4MoeWeights, Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_mixer_config,
 };
-pub use qwen4_moe_gguf::{Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt};
+pub use qwen4_moe_gguf::{
+    Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt, qwen4_gguf_ple_table_in_memory,
+};
 pub use qwen4_ternary::{
     QWEN4_TERNARY_FORMAT, Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
 };
