@@ -1,0 +1,35 @@
+schema: "oh.war/milestones/v1"
+
+milestones:
+  - id: "M1"
+    title: "Tritium SAS and bounded Warrants compile from authored sources"
+    stage_refs: ["STAGE-001"]
+    obligation_refs: ["OBL-001"]
+
+  - id: "M2"
+    title: "Generated projections are reproducible and drift-free"
+    depends_on: ["M1"]
+    stage_refs: ["STAGE-002"]
+    obligation_refs: ["OBL-002"]
+
+  - id: "M3"
+    title: "Independent reviewer evaluates the exact committed record"
+    depends_on: ["M2"]
+    stage_refs: ["STAGE-003"]
+    obligation_refs: ["OBL-003"]
+
+stages:
+  - id: "STAGE-001"
+    title: "Author SAS, Warrants, and repository configuration"
+    executor_kind: "katana"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-002"
+    title: "Compile and drift-check every generated projection"
+    executor_kind: "service"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-003"
+    title: "Review committed governance record independently"
+    executor_kind: "human"
+    responsibility_tier: "T1"

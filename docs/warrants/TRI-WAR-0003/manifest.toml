@@ -1,0 +1,58 @@
+# A Warrant is the contract for ONE bounded intervention inside a program,
+# and it traces to that program's SAS through [[implements]] and [[roadmap]].
+# Starting a program? Write its SAS instead (SAS §6.10; docs/DEFINITIONS.md).
+schema = "oh.war/manifest/v1"
+uuid = "01a069ab-b607-78e0-a19e-7d08cba05136"
+local_alias = "TRI-WAR-0003"
+
+# Allocated only by Knowledge Fabric (SAS §12.4). Leave empty.
+enterprise_id = ""
+
+title = "Establish Tritium controlled program records"
+profile = "delivery"
+assurance_level = "controlled"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-070"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-071"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-072"
+contribution = "complete"
+
+[[roadmap]]
+ref = "roadmap://TRI-PHASE-0/exit"
+
+[[atoms]]
+ordinal = 10
+role = "intent"
+path = "atoms/10-intent.md"
+required = true
+
+[[atoms]]
+ordinal = 20
+role = "basis"
+path = "atoms/20-basis.md"
+required = true
+
+[[atoms]]
+ordinal = 40
+role = "work_order"
+path = "atoms/40-work-order.md"
+required = true
+
+[[atoms]]
+ordinal = 45
+role = "milestones"
+path = "atoms/45-milestones.yaml"
+required = true
+
+[[atoms]]
+ordinal = 60
+role = "assurance"
+path = "atoms/60-assurance.md"
+required = true
