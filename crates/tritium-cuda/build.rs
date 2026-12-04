@@ -62,6 +62,8 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/dflash.cu");
     println!("cargo:rerun-if-changed=kernels/semantic_additive.cu");
     println!("cargo:rerun-if-changed=kernels/qtea.cu");
+    // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
+    println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -94,6 +96,7 @@ fn main() {
             "dflash.ptx",
             "semantic_additive.ptx",
             "qtea.ptx",
+            "qwen4_moe.ptx",
         ] {
             std::fs::write(out_dir.join(ptx), "")
                 .expect("tritium-cuda: failed to write check-only placeholder PTX");
@@ -233,6 +236,15 @@ fn main() {
         &out_dir.join("qtea.ptx"),
         add_min_arch,
         &["--fmad=false", "--ftz=false", "--prec-div=true"],
+    );
+    // Qwen4 MoE kernels: fast tier (CUDA `expf`, tree sums), but `--fmad=false`
+    // so the combine's multiply-adds round as the host's do.
+    compile_ptx(
+        &nvcc,
+        Path::new("kernels/qwen4_moe.cu"),
+        &out_dir.join("qwen4_moe.ptx"),
+        add_min_arch,
+        &["--fmad=false"],
     );
 }
 

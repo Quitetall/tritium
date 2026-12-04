@@ -422,6 +422,8 @@ pub(super) const KERNEL_NAME_SALT_V2_WARP_FAST: &str = "salt_v2_forward_warp_fas
 pub(super) const KERNEL_NAME_SALT_V2_STREAM: &str = "salt_v2_stream_f32";
 /// Several row-stream projections of one input in one launch.
 pub(super) const KERNEL_NAME_SALT_V2_STREAM_MULTI: &str = "salt_v2_stream_f32_multi";
+/// Grouped expert row-stream GEMV over one stacked MoE tensor.
+pub(super) const KERNEL_NAME_SALT_V2_STREAM_EXPERTS: &str = "salt_v2_stream_f32_experts";
 /// Multi-row (prefill) twin of the fused row-stream GEMV.
 pub(super) const KERNEL_NAME_SALT_V2_STREAM_ROWS: &str = "salt_v2_stream_rows_f32";
 /// Activation rows one `salt_v2_stream_rows_f32` block applies a weight word to
@@ -519,6 +521,8 @@ pub(super) const QWEN35_DELTANET_PTX: &str =
 /// Qwen3.5/3.6 resident decode kernels PTX.
 pub(super) const QWEN35_DECODE_PTX: &str =
     include_str!(concat!(env!("OUT_DIR"), "/qwen35_decode.ptx"));
+/// Qwen4 MoE routing, expert SwiGLU and combine kernels PTX.
+pub(super) const QWEN4_MOE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/qwen4_moe.ptx"));
 
 /// Boolean env knob: unset/`0` = off, `1` = on; anything else warns loudly
 /// (once per read site invocation) and reads as OFF — presence-detection is
