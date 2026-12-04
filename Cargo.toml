@@ -96,7 +96,7 @@ half = "2"
 libc = "0.2.189"
 linkme = "0.3"
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "=0.33.0", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-futures = { version = "=0.2.5", default-features = false, features = ["futures-03", "std", "std-future"] }

@@ -10,6 +10,16 @@ updates:
       cargo:
         patterns:
           - "*"
+    # Each of these bumps is a breaking API change that needs its own port
+    # (wgpu 23 -> 29, dlpark 0.8 -> 0.9, ort rc.12 -> rc.15, burn 0.21 -> 0.22).
+    # Left in the weekly group they fail it every week and block the safe bumps.
+    # Remove an entry when its port lands.
+    ignore:
+      - dependency-name: "wgpu"
+      - dependency-name: "dlpark"
+      - dependency-name: "ort"
+      - dependency-name: "burn-tensor"
+      - dependency-name: "burn-ndarray"
 
   - package-ecosystem: npm
     directory: "/packages/tritium-web"
