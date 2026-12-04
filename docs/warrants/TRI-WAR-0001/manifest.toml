@@ -1,0 +1,70 @@
+# A Warrant is the contract for ONE bounded intervention inside a program,
+# and it traces to that program's SAS through [[implements]] and [[roadmap]].
+# Starting a program? Write its SAS instead (SAS §6.10; docs/DEFINITIONS.md).
+schema = "oh.war/manifest/v1"
+uuid = "01a069a5-130f-7dc3-871d-66123b48dad8"
+local_alias = "TRI-WAR-0001"
+
+# Allocated only by Knowledge Fabric (SAS §12.4). Leave empty.
+enterprise_id = ""
+
+title = "Implement Tritium frontier architecture"
+profile = "delivery"
+assurance_level = "controlled"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-004"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-010"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-020"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-031"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-040"
+contribution = "complete"
+
+[[implements]]
+ref = "sas://TRI-SAS-RQ-060"
+contribution = "complete"
+
+[[roadmap]]
+ref = "roadmap://TRI-PHASE-1/frontier-architecture"
+
+[[atoms]]
+ordinal = 10
+role = "intent"
+path = "atoms/10-intent.md"
+required = true
+
+[[atoms]]
+ordinal = 20
+role = "basis"
+path = "atoms/20-basis.md"
+required = true
+
+[[atoms]]
+ordinal = 40
+role = "work_order"
+path = "atoms/40-work-order.md"
+required = true
+
+[[atoms]]
+ordinal = 45
+role = "milestones"
+path = "atoms/45-milestones.yaml"
+required = true
+
+[[atoms]]
+ordinal = 60
+role = "assurance"
+path = "atoms/60-assurance.md"
+required = true

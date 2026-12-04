@@ -1,0 +1,90 @@
+schema: "oh.war/milestones/v1"
+
+milestones:
+  - id: "M1"
+    title: "V3 contracts are frozen and testable"
+    stage_refs: ["STAGE-001"]
+    obligation_refs: ["OBL-001"]
+
+  - id: "M2"
+    title: "BLUT executes bounded resumable solver stages"
+    depends_on: ["M1"]
+    stage_refs: ["STAGE-002"]
+    obligation_refs: ["OBL-002"]
+
+  - id: "M3"
+    title: "Frontier solver families are independently checked"
+    depends_on: ["M2"]
+    stage_refs: ["STAGE-003"]
+    obligation_refs: ["OBL-003"]
+
+  - id: "M4"
+    title: "GPU and out-of-core fitting obey hard envelopes"
+    depends_on: ["M3"]
+    stage_refs: ["STAGE-004"]
+    obligation_refs: ["OBL-004"]
+
+  - id: "M5"
+    title: "V3 artifacts execute directly through compiled buckets"
+    depends_on: ["M4"]
+    stage_refs: ["STAGE-005"]
+    obligation_refs: ["OBL-005"]
+
+  - id: "M6"
+    title: "PyTorch facade covers PTQ and optional refinement"
+    depends_on: ["M5"]
+    stage_refs: ["STAGE-006"]
+    obligation_refs: ["OBL-006"]
+
+  - id: "M7"
+    title: "Serving adapters negotiate capabilities and refuse unsupported paths"
+    depends_on: ["M5"]
+    stage_refs: ["STAGE-007"]
+    obligation_refs: ["OBL-007"]
+
+  - id: "M8"
+    title: "Cheap model and hardware ladder is qualified"
+    depends_on: ["M6", "M7"]
+    stage_refs: ["STAGE-008"]
+    obligation_refs: ["OBL-008"]
+
+stages:
+  - id: "STAGE-001"
+    title: "Implement V3 contracts and public planning seams"
+    executor_kind: "katana"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-002"
+    title: "Integrate typed Tritium stages with BLUT"
+    executor_kind: "blut"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-003"
+    title: "Implement and validate frontier solver families"
+    executor_kind: "blut"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-004"
+    title: "Implement accelerated and out-of-core fitting"
+    executor_kind: "blut"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-005"
+    title: "Implement V3 packing, transport, bucket compilation, and kernels"
+    executor_kind: "katana"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-006"
+    title: "Implement PyTorch facade and refinement modes"
+    executor_kind: "katana"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-007"
+    title: "Implement serving adapter contract and first adapters"
+    executor_kind: "katana"
+    responsibility_tier: "T2"
+
+  - id: "STAGE-008"
+    title: "Run cheap model and physical hardware ladder"
+    executor_kind: "blut"
+    responsibility_tier: "T2"
