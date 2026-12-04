@@ -164,9 +164,12 @@ fn qwen4_matches_the_llama_cpp_reference() {
         want_tokens.len() - agree,
         want_tokens.len()
     );
-    // Thresholds from the recorded run (fp32 activations: mean 0.29, worst 1.41 nats, on a
-    // rank-2..5 tail token). The reference quantises activations and runs BF16 GPU matmuls, so
-    // near-tie experts can route differently; a structural error moves every step by far more.
+    // These thresholds (at most 2 disagreements, mean gap < 0.35, worst gap < 2.0 nats) were
+    // set after seeing the result, from one oracle: a single 5-token prompt and 16 greedy steps.
+    // That run measured 14/16 agreement, a mean gap of 0.29 and a worst of 1.41 nats (on a rank
+    // 2..5 token). An earlier bound of worst < 0.25 failed on it. They are not a calibrated
+    // tolerance: the reference quantises activations and runs BF16 GPU matmuls, so near-tie
+    // experts can route differently, and more prompts are needed to set a principled bound.
     assert!(
         mean_gap < 0.35,
         "top-5 log-probabilities differ by {mean_gap:.3} nats on average from the reference"

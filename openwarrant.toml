@@ -1,0 +1,34 @@
+schema = "oh.war/repository-config/v1"
+
+[project]
+name = "Tritium"
+namespace = "TRI"
+
+[paths]
+sas = "docs/sas"
+roadmap = "docs/roadmap"
+adrs = "docs/adr"
+warrants = "docs/warrants"
+gates = "docs/gates"
+receipts = "docs/receipts"
+
+[generated]
+commit = true
+verify_drift = true
+
+[policy]
+allow_automated_resolution = false
+
+# Verification currently occurs in shared local workspaces. External review and
+# second-machine receipts are Warrant obligations, not standing repository facts.
+# Record absence explicitly; undeclared independence would be a stronger unknown.
+[independence]
+performer_transcript_blind = false
+performer_rationale_blind = false
+separate_writable_workspace = false
+cannot_modify_subject_artifacts = false
+cannot_modify_gate_definition = false
+cannot_modify_gate_fixtures = false
+separate_context_compilation = false
+distinct_model_required = false
+distinct_human_required = false

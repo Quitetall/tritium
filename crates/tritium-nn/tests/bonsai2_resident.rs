@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use tritium_cuda::{CudaBackend, QWEN35_VERIFY_MAX, Qwen35Resident};
-use tritium_nn::Qwen35GgufLanguageModel;
+use tritium_nn::{Qwen35GgufLanguageModel, attach_dflash_drafter};
 
 fn log_softmax_at(logits: &[f32], index: usize) -> f64 {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -291,4 +291,88 @@ fn speculative_verification_reproduces_greedy_decode() {
             );
         }
     }
+}
+
+/// The Qwen3.6 DFlash drafter conditioned on Bonsai's hidden states: speculative
+/// output must equal greedy decode, and the run reports how many drafted tokens
+/// a Qwen3.6-trained drafter gets accepted on this Qwen3.8 target.
+///
+/// `TRITIUM_DFLASH_DIR` is the drafter directory; `TRITIUM_DFLASH_TOKENS`
+/// (default 256) and `TRITIUM_DFLASH_BLOCK` (default: the drafter's) as in
+/// `qwen36_dflash`.
+#[test]
+#[ignore = "needs the Ternary Bonsai 2 27B GGUF, a DFlash drafter and a CUDA device"]
+fn dflash_speculative_decode_matches_greedy() {
+    let Ok(drafter) = std::env::var("TRITIUM_DFLASH_DIR") else {
+        eprintln!("skipping: set TRITIUM_DFLASH_DIR");
+        return;
+    };
+    // The same chat-formatted prompt the Qwen3.6 DFlash test uses.
+    const CHAT: [u32; 26] = [
+        248045, 846, 198, 7734, 264, 2716, 13901, 24228, 1204, 264, 41163, 3992, 1558, 26023, 1414,
+        799, 3817, 506, 264, 854, 13, 248046, 198, 248045, 74455, 198,
+    ];
+    let tokens: usize = std::env::var("TRITIUM_DFLASH_TOKENS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(256);
+    let block: Option<usize> = std::env::var("TRITIUM_DFLASH_BLOCK")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    let Some(mut resident) = load(CHAT.len() + tokens + 2 * QWEN35_VERIFY_MAX) else {
+        return;
+    };
+    attach_dflash_drafter(&mut resident, &PathBuf::from(drafter), block).expect("attach drafter");
+
+    resident.reset().unwrap();
+    let mut reference = vec![resident.prefill(&CHAT).unwrap()];
+    let started = Instant::now();
+    while reference.len() < tokens {
+        let next = resident.step(*reference.last().unwrap()).unwrap();
+        reference.push(next);
+    }
+    let plain = started.elapsed().as_secs_f64() * 1000.0;
+
+    resident.reset().unwrap();
+    let mut produced = vec![resident.prefill(&CHAT).unwrap()];
+    let (mut cycles, mut draft_ms, mut verify_ms) = (0usize, 0.0f64, 0.0f64);
+    let started = Instant::now();
+    while produced.len() < tokens {
+        let anchor = *produced.last().unwrap();
+        let clock = Instant::now();
+        let drafts = resident.draft(anchor).unwrap();
+        draft_ms += clock.elapsed().as_secs_f64() * 1000.0;
+        let mut rows = vec![anchor];
+        rows.extend_from_slice(&drafts);
+        let clock = Instant::now();
+        let greedy = resident.verify(&rows).unwrap();
+        let mut accepted = 0;
+        while accepted + 1 < rows.len() && rows[accepted + 1] == greedy[accepted] {
+            accepted += 1;
+        }
+        resident.commit(accepted + 1).unwrap();
+        verify_ms += clock.elapsed().as_secs_f64() * 1000.0;
+        produced.extend_from_slice(&greedy[..=accepted]);
+        cycles += 1;
+    }
+    let spec = started.elapsed().as_secs_f64() * 1000.0;
+    produced.truncate(tokens);
+    let generated = (tokens - 1) as f64;
+    let divergence = produced.iter().zip(&reference).position(|(a, b)| a != b);
+    println!(
+        "tau {:.2}  plain {:.2} ms/tok ({:.1} tok/s)  spec {:.2} ms/tok ({:.1} tok/s, {:.2}x)  \
+         draft {:.2} ms  verify+commit {:.2} ms per cycle",
+        generated / cycles as f64,
+        plain / generated,
+        1000.0 * generated / plain,
+        spec / generated,
+        1000.0 * generated / spec,
+        plain / spec,
+        draft_ms / cycles as f64,
+        verify_ms / cycles as f64,
+    );
+    assert!(
+        divergence.is_none(),
+        "speculative output diverged from greedy at {divergence:?}"
+    );
 }
