@@ -47,7 +47,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -204,7 +203,7 @@ fn read_header(path: &Path) -> Result<GgufFile, NnError> {
                 NnError::Backend("GGUF header prefix does not fit in memory".into())
             })?
         ];
-        file.read_exact_at(&mut prefix, 0).map_err(io)?;
+        read_exact_at(&file, &mut prefix, 0).map_err(io)?;
         match read_gguf_prefix(&prefix, file_len) {
             Ok(header) => return Ok(header),
             Err(GgufError::Truncated) if len < file_len => prefix_len *= 4,
@@ -218,6 +217,32 @@ fn read_header(path: &Path) -> Result<GgufFile, NnError> {
     }
 }
 
+/// Fills `buf` from `file` at `offset` without moving a shared cursor, so
+/// concurrent expert reads through one handle never race.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// Windows has no `read_exact_at`; `seek_read` is the positioned read, and it may
+/// return short, so loop until `buf` is full.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                buf = &mut std::mem::take(&mut buf)[read..];
+                offset += read as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// One tensor's location: its file and absolute byte offset.
 #[derive(Clone)]
 struct Located {
@@ -229,8 +254,7 @@ struct Located {
 impl Located {
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, NnError> {
         let mut out = vec![0u8; len];
-        self.file
-            .read_exact_at(&mut out, self.start + offset)
+        read_exact_at(&self.file, &mut out, self.start + offset)
             .map_err(|error| NnError::Backend(format!("read {}: {error}", self.info.name)))?;
         Ok(out)
     }

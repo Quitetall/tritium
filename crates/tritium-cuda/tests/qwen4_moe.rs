@@ -74,10 +74,10 @@ fn stacked(
     .unwrap()
 }
 
-fn activation(len: usize, salt: usize) -> Vec<f32> {
+fn activation(len: usize, phase: usize) -> Vec<f32> {
     (0..len)
         .map(|index| {
-            let x = (index + salt * 977) as f32;
+            let x = (index + phase * 977) as f32;
             (x * 0.37).sin() * 0.8 + ((index % 13) as f32 - 6.0) / 50.0
         })
         .collect()
