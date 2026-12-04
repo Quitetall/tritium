@@ -94,6 +94,13 @@ pub use cuda::{
     Qwen35Resident, Qwen35ResidentBasis, Qwen35ResidentGate, Qwen35ResidentLayerSpec,
     Qwen35ResidentMixerSpec, Qwen35ResidentSnapshot, Qwen35ResidentSpec,
 };
+// The device-resident Qwen4-MoE (Qwen4-35B-A3B) decode executor.
+#[cfg(feature = "cuda")]
+pub use cuda::{
+    QWEN4_RESIDENT_MAX_CONTEXT, Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec,
+    Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
+    Qwen4ResidentSpec,
+};
 
 // plan 0043 Stage 6: direct encoded D2/B3/S34 execution with explicit allocation
 // evidence. `FastAliasesExact` remains visible so callers cannot mistake the

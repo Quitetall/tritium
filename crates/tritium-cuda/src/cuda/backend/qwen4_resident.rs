@@ -1,0 +1,1758 @@
+//! Device-resident Qwen4-MoE (Qwen4-35B-A3B) decode executor.
+//!
+//! One decode step runs the whole model on the device: the 4-stream
+//! hyper-connection state, the per-layer n-gram embedding (PLE), Gated DeltaNet
+//! and gated-attention mixers, the routed and shared experts, the final mixer, the
+//! language head and the greedy argmax. The host supplies only what lives on the
+//! host -- the token's embedding row and its gathered PLE table rows -- and reads
+//! back the four bytes of the next token.
+//!
+//! **Plan, then replay.** The executor builds its step once, at build time, as a
+//! flat list of raw kernel launches over device addresses that never change (every
+//! buffer is allocated once; the decode position is read on the device from
+//! `ctrl[0]`). The same list runs eagerly or, by default, captured into a CUDA graph
+//! and replayed, which removes the per-launch host cost of ~750 launches a token.
+//!
+//! **Weights.** Ternary projections are resident SALT V2 B3 tensors served by the
+//! row-stream GEMV (`salt_v2_stream_f32_multi`); each layer's 256 routed experts
+//! plus its shared expert are ONE stacked tensor per projection (the shared expert
+//! is expert `num_experts`), run by `salt_v2_stream_f32_experts` over the top-k ids
+//! the router leaves on the device and the fixed shared id. Everything the
+//! checkpoint keeps in bf16 (hyper-connection mixers, router, DeltaNet `a`/`b`, the
+//! PLE projections, `lm_head`) stays bf16 on the device and runs on a bf16 GEMV.
+//!
+//! **Numerics.** Fast tier, like the Qwen3.5 executor: tree reductions, CUDA
+//! transcendentals, f32 accumulation. Gated on relative error and greedy agreement
+//! against the host `Qwen4MoeTextRunner`, not on equality.
+//!
+//! **Attention.** The checkpoint's indexed (QSA) attention selects every token
+//! while the context fits its budget, so dense attention is exact there; the
+//! executor allocates at most [`QWEN4_RESIDENT_MAX_CONTEXT`] positions and the
+//! caller is expected to cap the context at the indexer budget.
+
+use std::sync::Arc;
+
+use super::salt_v2_runtime::{
+    SALT_STREAM_DESCRIPTOR_WORDS, salt_stream_descriptor, salt_v2_stream_dispatch,
+};
+use super::*;
+
+/// Largest context the executor allocates KV for: the checkpoint's QSA indexer
+/// budget, past which dense attention is no longer the model's attention.
+pub const QWEN4_RESIDENT_MAX_CONTEXT: usize = 2048;
+
+/// Hyper-connection weights of one sublayer (or the final mixer).
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen4ResidentHyperSpec<'a> {
+    /// `hc_norm.weight`, `[C * H]`, zero-centred (`1 + w`).
+    pub norm: &'a [f32],
+    /// `input_mix_weight_down`, bf16 bits `[r, C * H]`.
+    pub down: &'a [u16],
+    /// `input_mix_weight_up`, bf16 bits `[C * H, r]`.
+    pub up: &'a [u16],
+    /// `block_inject_weight`, bf16 bits `[C, C * H]`; `None` for the final mixer.
+    pub inject: Option<&'a [u16]>,
+}
+
+/// One token mixer's weights.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Qwen4ResidentMixerSpec<'a> {
+    /// Gated DeltaNet (`linear_attention`), sigmoid output gate.
+    DeltaNet {
+        /// `[conv_width, H]`: query, key and value.
+        qkv: Arc<SaltV2ResidentTensor>,
+        /// `[value_width, H]`: the output gate `z`.
+        z: Arc<SaltV2ResidentTensor>,
+        /// bf16 bits `[2 * value_heads, H]`: the `b` rows, then the `a` rows.
+        ba: &'a [u16],
+        /// `[H, value_width]`.
+        out: Arc<SaltV2ResidentTensor>,
+        /// `[conv_width, conv_kernel]` depthwise taps.
+        conv_weight: &'a [f32],
+        /// `[value_head_dim]` gated-norm weight, applied directly.
+        norm_weight: &'a [f32],
+        /// `[value_heads]`.
+        dt_bias: &'a [f32],
+        /// `[value_heads]`.
+        a_log: &'a [f32],
+    },
+    /// Gated GQA attention, computed densely.
+    Attention {
+        /// `[2 * heads * head_dim, H]`: query and gate interleaved per head.
+        q: Arc<SaltV2ResidentTensor>,
+        /// `[kv_heads * head_dim, H]`.
+        k: Arc<SaltV2ResidentTensor>,
+        /// `[kv_heads * head_dim, H]`.
+        v: Arc<SaltV2ResidentTensor>,
+        /// `[H, heads * head_dim]`.
+        o: Arc<SaltV2ResidentTensor>,
+        /// `[head_dim]` zero-centred query head norm.
+        q_norm: &'a [f32],
+        /// `[head_dim]` zero-centred key head norm.
+        k_norm: &'a [f32],
+    },
+}
+
+/// One decoder layer.
+#[derive(Debug)]
+pub struct Qwen4ResidentLayerSpec<'a> {
+    /// Hyper-connection around the mixer (with inject weights).
+    pub attn_hc: Qwen4ResidentHyperSpec<'a>,
+    /// The token mixer.
+    pub mixer: Qwen4ResidentMixerSpec<'a>,
+    /// Hyper-connection around the MoE block (with inject weights).
+    pub mlp_hc: Qwen4ResidentHyperSpec<'a>,
+    /// bf16 bits `[experts + 1, H]`: the router rows, then `shared_expert_gate`.
+    pub router: &'a [u16],
+    /// `[(experts + 1) * 2 * I, H]`: every expert's gate rows then up rows, the
+    /// shared expert last.
+    pub experts_gate_up: Arc<SaltV2ResidentTensor>,
+    /// `[(experts + 1) * H, I]`: every expert's down projection, shared last.
+    pub experts_down: Arc<SaltV2ResidentTensor>,
+}
+
+/// The per-layer n-gram embedding block (dense parameters; the table stays on
+/// the host and the caller supplies each token's gathered rows).
+#[derive(Debug)]
+pub struct Qwen4ResidentPleSpec<'a> {
+    /// Zero-based decoder layer the block runs before.
+    pub layer: usize,
+    /// Width `E` of the gathered embedding (`ngram heads * head dim`).
+    pub embed_dim: usize,
+    /// bf16 bits `[C * H + H, E]`: `key_proj` rows, then `value_proj` rows.
+    pub kv_proj: &'a [u16],
+    /// `[C * H]` zero-centred norms.
+    pub norm_key: &'a [f32],
+    /// `[C * H]`.
+    pub norm_query: &'a [f32],
+    /// `[C * H]`.
+    pub norm_conv: &'a [f32],
+    /// `[C * H, kernel]` depthwise taps; tap `kernel - 1` is the current token.
+    pub conv_weight: &'a [f32],
+    /// Conv taps.
+    pub kernel: usize,
+    /// Conv dilation (`ngram_size`).
+    pub dilation: usize,
+}
+
+/// Everything the executor needs, borrowed for the build.
+#[derive(Debug)]
+pub struct Qwen4ResidentSpec<'a> {
+    /// Hidden width `H`.
+    pub hidden: usize,
+    /// Hyper-connection streams `C`.
+    pub hc_count: usize,
+    /// Hyper-connection low rank `r` (a multiple of 256).
+    pub lowrank: usize,
+    /// Vocabulary.
+    pub vocab: usize,
+    /// RMSNorm epsilon shared by every norm.
+    pub rms_norm_eps: f32,
+    /// Decoder layers, in order.
+    pub layers: Vec<Qwen4ResidentLayerSpec<'a>>,
+    /// `hyper_connection_mixer` (no inject).
+    pub final_mixer: Qwen4ResidentHyperSpec<'a>,
+    /// bf16 bits `[vocab, H]`.
+    pub lm_head: &'a [u16],
+    /// The PLE block, if the model has one.
+    pub ple: Option<Qwen4ResidentPleSpec<'a>>,
+    /// DeltaNet query/key heads.
+    pub deltanet_key_heads: usize,
+    /// DeltaNet value heads.
+    pub deltanet_value_heads: usize,
+    /// DeltaNet query/key head width.
+    pub deltanet_key_head_dim: usize,
+    /// DeltaNet value head width.
+    pub deltanet_value_head_dim: usize,
+    /// DeltaNet conv taps.
+    pub deltanet_conv_kernel: usize,
+    /// Attention query heads.
+    pub attention_heads: usize,
+    /// Attention key/value heads.
+    pub attention_kv_heads: usize,
+    /// Attention head width.
+    pub attention_head_dim: usize,
+    /// Rotated prefix of each head (NeoX half rotation).
+    pub attention_rotary_dim: usize,
+    /// RoPE base.
+    pub rope_theta: f32,
+    /// Routed experts.
+    pub experts: usize,
+    /// Experts per token.
+    pub top_k: usize,
+    /// Expert (and shared expert) intermediate width `I`.
+    pub expert_intermediate: usize,
+    /// Context to allocate, at most [`QWEN4_RESIDENT_MAX_CONTEXT`].
+    pub max_context: usize,
+    /// Record the hyper-connection state after every layer (a parity aid; adds
+    /// one copy per layer and turns the fused residual updates into separate
+    /// launches).
+    pub capture_layers: bool,
+}
+
+/// One kernel argument, held by value so a launch can point at it.
+#[derive(Clone, Copy, Debug)]
+enum Arg {
+    Ptr(sys::CUdeviceptr),
+    I32(i32),
+    U32(u32),
+    F32(f32),
+}
+
+/// A per-token time breakdown: `(phase, milliseconds, launches)` per phase, and
+/// the total milliseconds.
+pub type Qwen4ResidentProfile = (Vec<(Qwen4ResidentPhase, f64, usize)>, f64);
+
+/// What a launch belongs to, for the per-token time breakdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Qwen4ResidentPhase {
+    /// Stream init, inject, hyper-connection norms and mixers.
+    HyperConnection,
+    /// The PLE block.
+    Ple,
+    /// DeltaNet ternary projections.
+    DeltaNetProjection,
+    /// DeltaNet conv, gating, recurrence and gated norm.
+    DeltaNetCore,
+    /// Attention ternary projections.
+    AttentionProjection,
+    /// Attention prep, scores and output gate.
+    AttentionCore,
+    /// Router GEMV and top-k.
+    Router,
+    /// Routed + shared expert GEMVs.
+    Experts,
+    /// Expert SwiGLU and the MoE combine.
+    MoeGlue,
+    /// `lm_head`.
+    Head,
+    /// Greedy argmax.
+    Argmax,
+    /// Per-layer state copies.
+    Capture,
+}
+
+enum Op {
+    Launch {
+        function: sys::CUfunction,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared: u32,
+        args: Vec<Arg>,
+        phase: Qwen4ResidentPhase,
+    },
+    Copy {
+        dst: sys::CUdeviceptr,
+        src: sys::CUdeviceptr,
+        bytes: usize,
+    },
+}
+
+impl Op {
+    fn phase(&self) -> Qwen4ResidentPhase {
+        match self {
+            Self::Launch { phase, .. } => *phase,
+            Self::Copy { .. } => Qwen4ResidentPhase::Capture,
+        }
+    }
+
+    fn run(&self, stream: sys::CUstream) -> Result<(), BackendError> {
+        match self {
+            Self::Launch {
+                function,
+                grid,
+                block,
+                shared,
+                args,
+                ..
+            } => {
+                let mut params: Vec<*mut c_void> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        Arg::Ptr(value) => pp(value),
+                        Arg::I32(value) => pp(value),
+                        Arg::U32(value) => pp(value),
+                        Arg::F32(value) => pp(value),
+                    })
+                    .collect();
+                raw_launch(*function, *grid, *block, *shared, stream, &mut params)
+            }
+            Self::Copy { dst, src, bytes } => {
+                // SAFETY: both addresses are executor-owned device buffers of at
+                // least `bytes` bytes that outlive every replay of this op.
+                #[allow(unsafe_code)]
+                unsafe { result::memcpy_dtod_async(*dst, *src, *bytes, stream) }
+                    .map_err(|error| driver_err("Qwen4 resident capture copy", &error))
+            }
+        }
+    }
+}
+
+/// Owned device state that the ops point into. Never reallocated.
+struct Buffers {
+    ctrl: CudaSlice<i32>,
+    /// `[H + E]`: the token's embedding row, then its gathered PLE rows.
+    input: CudaSlice<f32>,
+    state: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    /// `[r + C]`: the low-rank mix, then the inject weights.
+    low_inject: CudaSlice<f32>,
+    mixed: CudaSlice<f32>,
+    branch: CudaSlice<f32>,
+    qkv: CudaSlice<f32>,
+    z: CudaSlice<f32>,
+    ba: CudaSlice<f32>,
+    convolved: CudaSlice<f32>,
+    kk: CudaSlice<f32>,
+    qq: CudaSlice<f32>,
+    beta: CudaSlice<f32>,
+    decay: CudaSlice<f32>,
+    core: CudaSlice<f32>,
+    gated: CudaSlice<f32>,
+    fused_query: CudaSlice<f32>,
+    key: CudaSlice<f32>,
+    value: CudaSlice<f32>,
+    query: CudaSlice<f32>,
+    attention_gate: CudaSlice<f32>,
+    attended: CudaSlice<f32>,
+    router_logits: CudaSlice<f32>,
+    expert_ids: CudaSlice<u32>,
+    expert_weights: CudaSlice<f32>,
+    expert_gate_up: CudaSlice<f32>,
+    expert_act: CudaSlice<f32>,
+    expert_out: CudaSlice<f32>,
+    ple_kv: CudaSlice<f32>,
+    ple_gated: CudaSlice<f32>,
+    ple_normed: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    argmax_value: CudaSlice<f32>,
+    argmax_index: CudaSlice<i32>,
+    token: CudaSlice<u32>,
+    inv_freq: CudaSlice<f32>,
+    capture: Option<CudaSlice<f32>>,
+}
+
+/// Per-layer device weights and state the ops point into.
+struct LayerState {
+    _gemvs: Vec<CudaSlice<u16>>,
+    _params: Vec<CudaSlice<f32>>,
+    _descriptors: Vec<CudaSlice<u64>>,
+    _tensors: Vec<Arc<SaltV2ResidentTensor>>,
+    /// DeltaNet conv state, recurrent state; attention KV caches; PLE conv state.
+    _states: Vec<CudaSlice<f32>>,
+}
+
+const ARGMAX_BLOCKS: u32 = 128;
+const ARGMAX_THREADS: u32 = 1024;
+const ELEMENTWISE_THREADS: u32 = 256;
+
+fn invalid(message: impl Into<String>) -> BackendError {
+    BackendError::InvalidInput(message.into())
+}
+
+fn to_i32(value: usize, name: &str) -> Result<i32, BackendError> {
+    i32::try_from(value).map_err(|_| invalid(format!("{name} exceeds the i32 kernel ABI")))
+}
+
+fn to_u32(value: usize, name: &str) -> Result<u32, BackendError> {
+    u32::try_from(value).map_err(|_| invalid(format!("{name} exceeds the u32 kernel ABI")))
+}
+
+fn blocks(n: usize, threads: u32) -> Result<u32, BackendError> {
+    Ok(to_u32(n, "launch size")?.div_ceil(threads).max(1))
+}
+
+/// The kernels the plan launches, held so their modules stay loaded.
+struct Kernels {
+    _module: Arc<CudaModule>,
+    functions: Vec<CudaFunction>,
+}
+
+impl Kernels {
+    fn raw(&mut self, function: CudaFunction) -> sys::CUfunction {
+        let raw = function.cu_function();
+        self.functions.push(function);
+        raw
+    }
+}
+
+/// A Qwen4-MoE decoder resident on one CUDA device.
+///
+/// Built by [`CudaBackend::build_qwen4_resident`]. Holds its own KV cache and
+/// recurrent state; [`Self::reset`] starts a new sequence.
+pub struct Qwen4Resident {
+    stream: Arc<CudaStream>,
+    _kernels: Kernels,
+    _layers: Vec<LayerState>,
+    _final: Vec<CudaSlice<u16>>,
+    _final_params: Vec<CudaSlice<f32>>,
+    _ple: Vec<CudaSlice<u16>>,
+    _ple_params: Vec<CudaSlice<f32>>,
+    buffers: Buffers,
+    /// Every state buffer `reset` zeroes.
+    resettable: Vec<(sys::CUdeviceptr, usize)>,
+    body: Vec<Op>,
+    head: Vec<Op>,
+    body_graph: Option<SendGraph>,
+    head_graph: Option<SendGraph>,
+    use_graph: bool,
+    hidden: usize,
+    hc_count: usize,
+    vocab: usize,
+    layers: usize,
+    ple_dim: usize,
+    max_context: usize,
+    position: usize,
+}
+
+impl core::fmt::Debug for Qwen4Resident {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Qwen4Resident")
+            .field("layers", &self.layers)
+            .field("hidden", &self.hidden)
+            .field("vocab", &self.vocab)
+            .field("position", &self.position)
+            .field("max_context", &self.max_context)
+            .field("ops", &(self.body.len() + self.head.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Plan builder state.
+struct Planner<'b> {
+    stream: &'b Arc<CudaStream>,
+    ops: Vec<Op>,
+}
+
+impl Planner<'_> {
+    fn launch(
+        &mut self,
+        function: sys::CUfunction,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared: u32,
+        args: Vec<Arg>,
+        phase: Qwen4ResidentPhase,
+    ) {
+        self.ops.push(Op::Launch {
+            function,
+            grid,
+            block,
+            shared,
+            args,
+            phase,
+        });
+    }
+
+    fn ptr<T>(&self, buffer: &CudaSlice<T>) -> Arg {
+        Arg::Ptr(dptr(buffer, self.stream))
+    }
+}
+
+impl CudaBackend {
+    /// Build a device-resident Qwen4-MoE decoder.
+    ///
+    /// Every ternary projection must be a row-stream-servable resident SALT V2 B3
+    /// tensor of this backend's context; every bf16 width must be a multiple of
+    /// 256.
+    ///
+    /// # Errors
+    /// Rejects inconsistent geometry, a tensor the executor cannot run, a context
+    /// above [`QWEN4_RESIDENT_MAX_CONTEXT`], or a device allocation failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_qwen4_resident(
+        &self,
+        spec: &Qwen4ResidentSpec<'_>,
+    ) -> Result<Qwen4Resident, BackendError> {
+        let h = spec.hidden;
+        let c = spec.hc_count;
+        let r = spec.lowrank;
+        let ch = c * h;
+        let experts = spec.experts;
+        let top_k = spec.top_k;
+        let inter = spec.expert_intermediate;
+        let key_width = spec.deltanet_key_heads * spec.deltanet_key_head_dim;
+        let value_heads = spec.deltanet_value_heads;
+        let value_width = value_heads * spec.deltanet_value_head_dim;
+        let conv_width = 2 * key_width + value_width;
+        let query_width = spec.attention_heads * spec.attention_head_dim;
+        let kv_width = spec.attention_kv_heads * spec.attention_head_dim;
+        let ple_dim = spec.ple.as_ref().map_or(0, |ple| ple.embed_dim);
+        if spec.max_context == 0 || spec.max_context > QWEN4_RESIDENT_MAX_CONTEXT {
+            return Err(invalid(format!(
+                "resident Qwen4 context {} must be in 1..={QWEN4_RESIDENT_MAX_CONTEXT}",
+                spec.max_context
+            )));
+        }
+        if h == 0
+            || !h.is_multiple_of(256)
+            || c < 2
+            || r == 0
+            || !r.is_multiple_of(256)
+            || spec.vocab == 0
+            || spec.layers.is_empty()
+            || experts == 0
+            || top_k == 0
+            || top_k > 32
+            || experts > 512
+            || top_k > experts
+            || inter == 0
+            || spec.deltanet_key_heads == 0
+            || !value_heads.is_multiple_of(spec.deltanet_key_heads)
+            || spec.deltanet_key_head_dim > 1024
+            || spec.deltanet_value_head_dim > 1024
+            || spec.attention_kv_heads == 0
+            || !spec.attention_heads.is_multiple_of(spec.attention_kv_heads)
+            || spec.attention_head_dim > 1024
+            || !spec.attention_rotary_dim.is_multiple_of(2)
+            || spec.attention_rotary_dim > spec.attention_head_dim
+        {
+            return Err(invalid("resident Qwen4 geometry is inconsistent"));
+        }
+        if let Some(ple) = &spec.ple
+            && (ple.layer >= spec.layers.len()
+                || ple.embed_dim == 0
+                || !ple.embed_dim.is_multiple_of(256)
+                || ple.kernel == 0
+                || ple.dilation == 0)
+        {
+            return Err(invalid("resident Qwen4 PLE geometry is inconsistent"));
+        }
+
+        let stream = &self.stream;
+        let zeros = |len: usize, name: &str| {
+            stream
+                .alloc_zeros::<f32>(len.max(1))
+                .map_err(|error| alloc_or_backend(name, &error, len * 4))
+        };
+        let upload_f32 = |values: &[f32], expected: usize, name: &str| {
+            if values.len() != expected {
+                return Err(invalid(format!(
+                    "resident Qwen4 {name} has {} values, expected {expected}",
+                    values.len()
+                )));
+            }
+            stream
+                .clone_htod(values)
+                .map_err(|error| alloc_or_backend(name, &error, expected * 4))
+        };
+        let upload_bf16 = |parts: &[(&[u16], usize)], name: &str| {
+            let total: usize = parts.iter().map(|(_, len)| len).sum();
+            let mut joined = Vec::with_capacity(total);
+            for (values, expected) in parts {
+                if values.len() != *expected {
+                    return Err(invalid(format!(
+                        "resident Qwen4 {name} has {} values, expected {expected}",
+                        values.len()
+                    )));
+                }
+                joined.extend_from_slice(values);
+            }
+            stream
+                .clone_htod(&joined)
+                .map_err(|error| alloc_or_backend(name, &error, total * 2))
+        };
+        let check = |tensor: &SaltV2ResidentTensor, rows: usize, columns: usize, name: &str| {
+            self.validate_salt_v2_resident_context(tensor)?;
+            if tensor.rows != rows || tensor.columns != columns {
+                return Err(invalid(format!(
+                    "resident Qwen4 {name} is {}x{}, expected {rows}x{columns}",
+                    tensor.rows, tensor.columns
+                )));
+            }
+            salt_v2_stream_dispatch(tensor.columns, tensor.scale_group_size, tensor.codec_tag)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "resident Qwen4 {name} is not a shape the row-stream GEMV serves"
+                    ))
+                })
+        };
+
+        // Kernels.
+        let module = stream
+            .context()
+            .load_module(Ptx::from_src(QWEN4_RESIDENT_PTX))
+            .map_err(|error| driver_err("load qwen4_resident ptx", &error))?;
+        let mut kernels = Kernels {
+            _module: Arc::clone(&module),
+            functions: Vec::new(),
+        };
+        let resolve = |module: &Arc<CudaModule>, name: &str| {
+            module
+                .load_function(name)
+                .map_err(|error| driver_err("resolve resident Qwen4 kernel", &error))
+        };
+        let k_init = kernels.raw(resolve(&module, "q4r_init_streams")?);
+        let k_inject = kernels.raw(resolve(&module, "q4r_inject")?);
+        let k_hc_norm = kernels.raw(resolve(&module, "q4r_hc_norm")?);
+        let k_gemv_warp = kernels.raw(resolve(&module, "q4r_gemv_bf16_warp")?);
+        let k_gemv_block = kernels.raw(resolve(&module, "q4r_gemv_bf16_block")?);
+        let k_up_combine = kernels.raw(resolve(&module, "q4r_hc_up_combine")?);
+        let k_gated_norm = kernels.raw(resolve(&module, "q4r_gated_rmsnorm_sigmoid")?);
+        let k_moe_combine = kernels.raw(resolve(&module, "q4r_moe_combine")?);
+        let k_ple_gate = kernels.raw(resolve(&module, "q4r_ple_gate")?);
+        let k_ple_conv = kernels.raw(resolve(&module, "q4r_ple_conv")?);
+        let q35 = &self.qwen35_decode_module;
+        let k_conv = kernels.raw(resolve(q35, "q35_deltanet_conv")?);
+        let k_prep = kernels.raw(resolve(q35, "q35_deltanet_prep")?);
+        let k_attn_prep = kernels.raw(resolve(q35, "q35_attn_prep")?);
+        let k_attention = kernels.raw(resolve(q35, "q35_attention")?);
+        let k_sigmoid_mul = kernels.raw(resolve(q35, "q35_sigmoid_mul")?);
+        let k_argmax_partial = kernels.raw(resolve(q35, "q35_argmax_partial")?);
+        let k_argmax_final = kernels.raw(resolve(q35, "q35_argmax_final")?);
+        let moe = &self.qwen4_moe_module;
+        let k_router = kernels.raw(resolve(moe, "q4_router_topk")?);
+        let k_swiglu = kernels.raw(resolve(moe, "q4_expert_swiglu")?);
+        let k_recurrent = kernels.raw(self.func_deltanet_step.clone());
+        let k_stream_multi = kernels.raw(self.func_salt_v2_stream_multi.clone());
+        let k_experts = kernels.raw(self.func_salt_v2_stream_experts.clone());
+
+        // Activations.
+        let slots = top_k + 1;
+        let buffers = Buffers {
+            ctrl: stream
+                .alloc_zeros::<i32>(4)
+                .map_err(|error| alloc_or_backend("allocate Qwen4 ctrl", &error, 16))?,
+            input: zeros(h + ple_dim, "allocate Qwen4 input")?,
+            state: zeros(ch, "allocate Qwen4 state")?,
+            normed: zeros(ch, "allocate Qwen4 normed")?,
+            low_inject: zeros(r + c, "allocate Qwen4 low-rank mix")?,
+            mixed: zeros(h, "allocate Qwen4 sublayer input")?,
+            branch: zeros(h, "allocate Qwen4 sublayer output")?,
+            qkv: zeros(conv_width, "allocate Qwen4 qkv")?,
+            z: zeros(value_width, "allocate Qwen4 z")?,
+            ba: zeros(2 * value_heads, "allocate Qwen4 b|a")?,
+            convolved: zeros(conv_width, "allocate Qwen4 convolved")?,
+            kk: zeros(key_width, "allocate Qwen4 kk")?,
+            qq: zeros(key_width, "allocate Qwen4 qq")?,
+            beta: zeros(value_heads, "allocate Qwen4 beta")?,
+            decay: zeros(value_heads, "allocate Qwen4 decay")?,
+            core: zeros(value_width, "allocate Qwen4 core")?,
+            gated: zeros(value_width, "allocate Qwen4 gated")?,
+            fused_query: zeros(2 * query_width, "allocate Qwen4 fused query")?,
+            key: zeros(kv_width, "allocate Qwen4 key")?,
+            value: zeros(kv_width, "allocate Qwen4 value")?,
+            query: zeros(query_width, "allocate Qwen4 query")?,
+            attention_gate: zeros(query_width, "allocate Qwen4 attention gate")?,
+            attended: zeros(query_width, "allocate Qwen4 attended")?,
+            router_logits: zeros(experts + 1, "allocate Qwen4 router logits")?,
+            expert_ids: {
+                // Slots 0..top_k come from the router each step; the last slot is
+                // the shared expert, stacked as expert `experts`, fixed for life.
+                let mut ids = vec![0u32; slots];
+                ids[top_k] = to_u32(experts, "experts")?;
+                stream.clone_htod(&ids).map_err(|error| {
+                    alloc_or_backend("allocate Qwen4 expert ids", &error, 4 * slots)
+                })?
+            },
+            expert_weights: zeros(top_k, "allocate Qwen4 expert weights")?,
+            expert_gate_up: zeros(slots * 2 * inter, "allocate Qwen4 expert gate_up")?,
+            expert_act: zeros(slots * inter, "allocate Qwen4 expert activations")?,
+            expert_out: zeros(slots * h, "allocate Qwen4 expert outputs")?,
+            ple_kv: zeros(ch + h, "allocate Qwen4 PLE key|value")?,
+            ple_gated: zeros(ch, "allocate Qwen4 PLE gated")?,
+            ple_normed: zeros(ch, "allocate Qwen4 PLE normed")?,
+            logits: zeros(spec.vocab, "allocate Qwen4 logits")?,
+            argmax_value: zeros(ARGMAX_BLOCKS as usize, "allocate Qwen4 argmax")?,
+            argmax_index: stream
+                .alloc_zeros::<i32>(ARGMAX_BLOCKS as usize)
+                .map_err(|error| alloc_or_backend("allocate Qwen4 argmax", &error, 512))?,
+            token: stream
+                .alloc_zeros::<u32>(1)
+                .map_err(|error| alloc_or_backend("allocate Qwen4 token", &error, 4))?,
+            inv_freq: {
+                let half = spec.attention_rotary_dim / 2;
+                let inv_freq: Vec<f32> = (0..half.max(1))
+                    .map(|lane| {
+                        1.0 / spec
+                            .rope_theta
+                            .powf((2 * lane) as f32 / spec.attention_rotary_dim.max(1) as f32)
+                    })
+                    .collect();
+                stream
+                    .clone_htod(&inv_freq)
+                    .map_err(|error| driver_err("upload Qwen4 RoPE frequencies", &error))?
+            },
+            capture: if spec.capture_layers {
+                Some(zeros(
+                    spec.layers.len() * ch,
+                    "allocate Qwen4 layer capture",
+                )?)
+            } else {
+                None
+            },
+        };
+
+        let fused_inject = !spec.capture_layers;
+        let eps = spec.rms_norm_eps;
+        let inv_c = 1.0f32 / c as f32;
+        let h_i = to_i32(h, "hidden")?;
+        let c_i = to_i32(c, "hc_count")?;
+        let mut planner = Planner {
+            stream,
+            ops: Vec::new(),
+        };
+        let mut resettable: Vec<(sys::CUdeviceptr, usize)> = Vec::new();
+
+        // A dense bf16 GEMV: block-per-row for few long rows, else warp-per-row.
+        let gemv = |planner: &mut Planner<'_>,
+                    weight: &CudaSlice<u16>,
+                    input: sys::CUdeviceptr,
+                    output: sys::CUdeviceptr,
+                    rows: usize,
+                    k: usize,
+                    mode: i32,
+                    split: usize,
+                    phase: Qwen4ResidentPhase|
+         -> Result<(), BackendError> {
+            if !k.is_multiple_of(256) || weight.len() != rows * k {
+                return Err(invalid("resident Qwen4 bf16 GEMV shape is inconsistent"));
+            }
+            let args = vec![
+                planner.ptr(weight),
+                Arg::Ptr(input),
+                Arg::Ptr(output),
+                Arg::I32(to_i32(rows, "GEMV rows")?),
+                Arg::I32(to_i32(k, "GEMV width")?),
+                Arg::I32(mode),
+                Arg::I32(to_i32(split, "GEMV split")?),
+                Arg::F32(inv_c),
+            ];
+            if rows < 1024 && k >= 4096 {
+                planner.launch(
+                    k_gemv_block,
+                    (to_u32(rows, "GEMV rows")?, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    args,
+                    phase,
+                );
+            } else {
+                planner.launch(
+                    k_gemv_warp,
+                    (blocks(rows, 8)?, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    args,
+                    phase,
+                );
+            }
+            Ok(())
+        };
+        // A fused row-stream SALT GEMV over `members`, each writing its own output.
+        let salt = |planner: &mut Planner<'_>,
+                    members: &[(&SaltV2ResidentTensor, sys::CUdeviceptr)],
+                    input: sys::CUdeviceptr,
+                    phase: Qwen4ResidentPhase|
+         -> Result<CudaSlice<u64>, BackendError> {
+            let k = members
+                .first()
+                .map(|(tensor, _)| tensor.columns)
+                .ok_or_else(|| invalid("empty fused group"))?;
+            let mut words = Vec::with_capacity(members.len() * SALT_STREAM_DESCRIPTOR_WORDS);
+            let mut first_row = 0u32;
+            for (tensor, output) in members {
+                if tensor.columns != k {
+                    return Err(invalid("fused group members disagree on width"));
+                }
+                words.extend(salt_stream_descriptor(tensor, stream, *output, first_row)?);
+                first_row = first_row
+                    .checked_add(to_u32(tensor.rows, "fused rows")?)
+                    .ok_or_else(|| invalid("fused rows overflow"))?;
+            }
+            let descriptors = stream
+                .clone_htod(&words)
+                .map_err(|error| driver_err("upload Qwen4 fused descriptors", &error))?;
+            let table = salt_v2_stream_dispatch(k, 128, 1)
+                .ok_or_else(|| invalid("fused group width is not row-stream"))?;
+            planner.launch(
+                k_stream_multi,
+                (first_row.div_ceil(SALT_V2_STREAM_WARPS), 1, 1),
+                (SALT_V2_STREAM_WARPS * 32, 1, 1),
+                SALT_V2_B3_TABLE_BYTES + table * SALT_V2_STREAM_WARPS,
+                vec![
+                    Arg::Ptr(input),
+                    planner.ptr(&descriptors),
+                    Arg::U32(to_u32(members.len(), "fused members")?),
+                    Arg::U32(first_row),
+                    Arg::U32(to_u32(k, "fused width")?),
+                    Arg::U32(table),
+                ],
+                phase,
+            );
+            Ok(descriptors)
+        };
+        let hc_norm =
+            |planner: &mut Planner<'_>, buffers: &Buffers, norm: &CudaSlice<f32>, add: bool| {
+                let args = vec![
+                    planner.ptr(&buffers.state),
+                    planner.ptr(&buffers.branch),
+                    Arg::Ptr(dptr(&buffers.low_inject, stream) + (r * 4) as u64),
+                    Arg::I32(i32::from(add)),
+                    planner.ptr(norm),
+                    planner.ptr(&buffers.normed),
+                    Arg::I32(h_i),
+                    Arg::F32(eps),
+                ];
+                planner.launch(
+                    k_hc_norm,
+                    (c as u32, 1, 1),
+                    (1024, 1, 1),
+                    0,
+                    args,
+                    Qwen4ResidentPhase::HyperConnection,
+                );
+            };
+        let inject = |planner: &mut Planner<'_>, buffers: &Buffers| -> Result<(), BackendError> {
+            let args = vec![
+                planner.ptr(&buffers.state),
+                planner.ptr(&buffers.branch),
+                Arg::Ptr(dptr(&buffers.low_inject, stream) + (r * 4) as u64),
+                Arg::I32(h_i),
+                Arg::I32(c_i),
+            ];
+            planner.launch(
+                k_inject,
+                (blocks(ch, ELEMENTWISE_THREADS)?, 1, 1),
+                (ELEMENTWISE_THREADS, 1, 1),
+                0,
+                args,
+                Qwen4ResidentPhase::HyperConnection,
+            );
+            Ok(())
+        };
+        // A hyper-connection's mixer after its norm: low|inject, then u.
+        let hyper_mix = |planner: &mut Planner<'_>,
+                         buffers: &Buffers,
+                         down_inject: &CudaSlice<u16>,
+                         up: &CudaSlice<u16>,
+                         rows: usize|
+         -> Result<(), BackendError> {
+            gemv(
+                planner,
+                down_inject,
+                dptr(&buffers.normed, stream),
+                dptr(&buffers.low_inject, stream),
+                rows,
+                ch,
+                1,
+                r,
+                Qwen4ResidentPhase::HyperConnection,
+            )?;
+            let args = vec![
+                planner.ptr(up),
+                planner.ptr(&buffers.low_inject),
+                planner.ptr(&buffers.normed),
+                planner.ptr(&buffers.mixed),
+                Arg::I32(h_i),
+                Arg::I32(c_i),
+                Arg::I32(to_i32(r, "lowrank")?),
+            ];
+            planner.launch(
+                k_up_combine,
+                (blocks(h, 8)?, 1, 1),
+                (256, 1, 1),
+                0,
+                args,
+                Qwen4ResidentPhase::HyperConnection,
+            );
+            Ok(())
+        };
+        let hyper_weights = |hyper: &Qwen4ResidentHyperSpec<'_>, name: &str| {
+            let mut parts: Vec<(&[u16], usize)> = vec![(hyper.down, r * ch)];
+            if let Some(inject) = hyper.inject {
+                parts.push((inject, c * ch));
+            }
+            Ok::<_, BackendError>((
+                upload_bf16(&parts, name)?,
+                upload_bf16(&[(hyper.up, ch * r)], name)?,
+                upload_f32(hyper.norm, ch, name)?,
+            ))
+        };
+
+        // Stream init.
+        planner.launch(
+            k_init,
+            (blocks(ch, ELEMENTWISE_THREADS)?, 1, 1),
+            (ELEMENTWISE_THREADS, 1, 1),
+            0,
+            vec![
+                planner.ptr(&buffers.input),
+                planner.ptr(&buffers.state),
+                Arg::I32(h_i),
+                Arg::I32(c_i),
+            ],
+            Qwen4ResidentPhase::HyperConnection,
+        );
+
+        // PLE parameters.
+        let mut ple_gemvs = Vec::new();
+        let mut ple_params = Vec::new();
+        let ple_conv_state = match &spec.ple {
+            Some(ple) => {
+                ple_gemvs.push(upload_bf16(
+                    &[(ple.kv_proj, (ch + h) * ple.embed_dim)],
+                    "PLE kv_proj",
+                )?);
+                ple_params.push(upload_f32(ple.norm_key, ch, "PLE norm_key")?);
+                ple_params.push(upload_f32(ple.norm_query, ch, "PLE norm_query")?);
+                ple_params.push(upload_f32(ple.norm_conv, ch, "PLE norm_conv")?);
+                ple_params.push(upload_f32(ple.conv_weight, ch * ple.kernel, "PLE conv")?);
+                let history = (ple.kernel - 1) * ple.dilation;
+                let state = zeros(history * ch, "allocate Qwen4 PLE conv state")?;
+                resettable.push((dptr(&state, stream), history * ch * 4));
+                Some(state)
+            }
+            None => None,
+        };
+
+        let mut layer_states = Vec::with_capacity(spec.layers.len());
+        for (index, layer) in spec.layers.iter().enumerate() {
+            let mut gemvs = Vec::new();
+            let mut params = Vec::new();
+            let mut descriptors = Vec::new();
+            let mut tensors = Vec::new();
+            let mut states = Vec::new();
+            if layer.attn_hc.inject.is_none() || layer.mlp_hc.inject.is_none() {
+                return Err(invalid(format!(
+                    "resident Qwen4 layer {index} hyper-connection has no inject weights"
+                )));
+            }
+
+            // Pending residual update from the previous layer's MoE, then PLE.
+            // (With layer capture the previous layer applied its update already.)
+            let ple_here = spec.ple.as_ref().filter(|ple| ple.layer == index);
+            let pending = index != 0 && fused_inject;
+            let attn_add = pending && ple_here.is_none();
+            if pending && ple_here.is_some() {
+                inject(&mut planner, &buffers)?;
+            }
+            if let (Some(ple), Some(conv_state)) = (ple_here, ple_conv_state.as_ref()) {
+                gemv(
+                    &mut planner,
+                    &ple_gemvs[0],
+                    dptr(&buffers.input, stream) + (h * 4) as u64,
+                    dptr(&buffers.ple_kv, stream),
+                    ch + h,
+                    ple.embed_dim,
+                    0,
+                    0,
+                    Qwen4ResidentPhase::Ple,
+                )?;
+                planner.launch(
+                    k_ple_gate,
+                    (c as u32, 1, 1),
+                    (1024, 1, 1),
+                    0,
+                    vec![
+                        planner.ptr(&buffers.ple_kv),
+                        planner.ptr(&buffers.state),
+                        planner.ptr(&ple_params[0]),
+                        planner.ptr(&ple_params[1]),
+                        planner.ptr(&ple_params[2]),
+                        planner.ptr(&buffers.ple_gated),
+                        planner.ptr(&buffers.ple_normed),
+                        Arg::I32(h_i),
+                        Arg::I32(c_i),
+                        Arg::F32(eps),
+                    ],
+                    Qwen4ResidentPhase::Ple,
+                );
+                planner.launch(
+                    k_ple_conv,
+                    (blocks(ch, ELEMENTWISE_THREADS)?, 1, 1),
+                    (ELEMENTWISE_THREADS, 1, 1),
+                    0,
+                    vec![
+                        planner.ptr(&buffers.state),
+                        planner.ptr(&buffers.ple_gated),
+                        planner.ptr(&buffers.ple_normed),
+                        planner.ptr(conv_state),
+                        planner.ptr(&ple_params[3]),
+                        Arg::I32(to_i32(ch, "PLE width")?),
+                        Arg::I32(to_i32(ple.kernel, "PLE kernel")?),
+                        Arg::I32(to_i32(ple.dilation, "PLE dilation")?),
+                    ],
+                    Qwen4ResidentPhase::Ple,
+                );
+            }
+
+            // Attention hyper-connection.
+            let (down, up, norm) = hyper_weights(&layer.attn_hc, "attention hyper-connection")?;
+            hc_norm(&mut planner, &buffers, &norm, attn_add);
+            hyper_mix(&mut planner, &buffers, &down, &up, r + c)?;
+            gemvs.extend([down, up]);
+            params.push(norm);
+
+            // Mixer: u (buffers.mixed) -> branch.
+            let mixed = dptr(&buffers.mixed, stream);
+            match &layer.mixer {
+                Qwen4ResidentMixerSpec::DeltaNet {
+                    qkv,
+                    z,
+                    ba,
+                    out,
+                    conv_weight,
+                    norm_weight,
+                    dt_bias,
+                    a_log,
+                } => {
+                    check(qkv, conv_width, h, "DeltaNet qkv")?;
+                    check(z, value_width, h, "DeltaNet z")?;
+                    check(out, h, value_width, "DeltaNet out")?;
+                    descriptors.push(salt(
+                        &mut planner,
+                        &[
+                            (qkv, dptr(&buffers.qkv, stream)),
+                            (z, dptr(&buffers.z, stream)),
+                        ],
+                        mixed,
+                        Qwen4ResidentPhase::DeltaNetProjection,
+                    )?);
+                    let ba_weight = upload_bf16(&[(ba, 2 * value_heads * h)], "DeltaNet b|a")?;
+                    gemv(
+                        &mut planner,
+                        &ba_weight,
+                        mixed,
+                        dptr(&buffers.ba, stream),
+                        2 * value_heads,
+                        h,
+                        0,
+                        0,
+                        Qwen4ResidentPhase::DeltaNetProjection,
+                    )?;
+                    gemvs.push(ba_weight);
+                    let kernel = spec.deltanet_conv_kernel;
+                    let conv_w = upload_f32(conv_weight, conv_width * kernel, "DeltaNet conv")?;
+                    let norm_w =
+                        upload_f32(norm_weight, spec.deltanet_value_head_dim, "DeltaNet norm")?;
+                    let dt = upload_f32(dt_bias, value_heads, "DeltaNet dt_bias")?;
+                    let alog = upload_f32(a_log, value_heads, "DeltaNet A_log")?;
+                    let conv_state = zeros(conv_width * kernel, "allocate DeltaNet conv state")?;
+                    let dk = spec.deltanet_key_head_dim;
+                    let dv = spec.deltanet_value_head_dim;
+                    let recurrent = zeros(value_heads * dk * dv, "allocate DeltaNet state")?;
+                    resettable.push((dptr(&conv_state, stream), conv_width * kernel * 4));
+                    resettable.push((dptr(&recurrent, stream), value_heads * dk * dv * 4));
+                    planner.launch(
+                        k_conv,
+                        (blocks(conv_width, ELEMENTWISE_THREADS)?, 1, 1),
+                        (ELEMENTWISE_THREADS, 1, 1),
+                        0,
+                        vec![
+                            planner.ptr(&buffers.qkv),
+                            planner.ptr(&conv_state),
+                            planner.ptr(&conv_w),
+                            planner.ptr(&buffers.convolved),
+                            Arg::I32(to_i32(conv_width, "conv width")?),
+                            Arg::I32(to_i32(kernel, "conv kernel")?),
+                        ],
+                        Qwen4ResidentPhase::DeltaNetCore,
+                    );
+                    let ba_ptr = dptr(&buffers.ba, stream);
+                    planner.launch(
+                        k_prep,
+                        (to_u32(spec.deltanet_key_heads + 1, "prep blocks")?, 1, 1),
+                        (to_u32(dk.max(64), "key head dim")?, 1, 1),
+                        0,
+                        vec![
+                            planner.ptr(&buffers.convolved),
+                            Arg::Ptr(ba_ptr),
+                            Arg::Ptr(ba_ptr + (value_heads * 4) as u64),
+                            planner.ptr(&alog),
+                            planner.ptr(&dt),
+                            planner.ptr(&buffers.kk),
+                            planner.ptr(&buffers.qq),
+                            planner.ptr(&buffers.beta),
+                            planner.ptr(&buffers.decay),
+                            Arg::I32(to_i32(spec.deltanet_key_heads, "key heads")?),
+                            Arg::I32(to_i32(value_heads, "value heads")?),
+                            Arg::I32(to_i32(dk, "key head dim")?),
+                            Arg::F32(1.0 / (dk as f32).sqrt()),
+                            Arg::F32(1e-6),
+                        ],
+                        Qwen4ResidentPhase::DeltaNetCore,
+                    );
+                    let (lane_blocks, lane_threads) = if dv.is_multiple_of(32) {
+                        (dv / 32, 32)
+                    } else {
+                        (1, dv)
+                    };
+                    planner.launch(
+                        k_recurrent,
+                        (
+                            to_u32(value_heads, "value heads")?,
+                            to_u32(lane_blocks, "lane blocks")?,
+                            1,
+                        ),
+                        (to_u32(lane_threads, "lane threads")?, 1, 1),
+                        to_u32(2 * dk * 4, "recurrent shared")?,
+                        vec![
+                            planner.ptr(&recurrent),
+                            planner.ptr(&buffers.kk),
+                            planner.ptr(&buffers.qq),
+                            Arg::Ptr(dptr(&buffers.convolved, stream) + (2 * key_width * 4) as u64),
+                            planner.ptr(&buffers.beta),
+                            planner.ptr(&buffers.decay),
+                            planner.ptr(&buffers.core),
+                            Arg::U32(to_u32(dk, "key head dim")?),
+                            Arg::U32(to_u32(dv, "value head dim")?),
+                            Arg::U32(to_u32(value_heads / spec.deltanet_key_heads, "group")?),
+                        ],
+                        Qwen4ResidentPhase::DeltaNetCore,
+                    );
+                    planner.launch(
+                        k_gated_norm,
+                        (to_u32(value_heads, "value heads")?, 1, 1),
+                        (to_u32(dv.max(64), "value head dim")?, 1, 1),
+                        0,
+                        vec![
+                            planner.ptr(&buffers.core),
+                            planner.ptr(&buffers.z),
+                            planner.ptr(&norm_w),
+                            planner.ptr(&buffers.gated),
+                            Arg::I32(to_i32(dv, "value head dim")?),
+                            Arg::F32(eps),
+                        ],
+                        Qwen4ResidentPhase::DeltaNetCore,
+                    );
+                    descriptors.push(salt(
+                        &mut planner,
+                        &[(out, dptr(&buffers.branch, stream))],
+                        dptr(&buffers.gated, stream),
+                        Qwen4ResidentPhase::DeltaNetProjection,
+                    )?);
+                    params.extend([conv_w, norm_w, dt, alog]);
+                    states.extend([conv_state, recurrent]);
+                    tensors.extend([Arc::clone(qkv), Arc::clone(z), Arc::clone(out)]);
+                }
+                Qwen4ResidentMixerSpec::Attention {
+                    q,
+                    k,
+                    v,
+                    o,
+                    q_norm,
+                    k_norm,
+                } => {
+                    check(q, 2 * query_width, h, "attention q")?;
+                    check(k, kv_width, h, "attention k")?;
+                    check(v, kv_width, h, "attention v")?;
+                    check(o, h, query_width, "attention o")?;
+                    descriptors.push(salt(
+                        &mut planner,
+                        &[
+                            (q, dptr(&buffers.fused_query, stream)),
+                            (k, dptr(&buffers.key, stream)),
+                            (v, dptr(&buffers.value, stream)),
+                        ],
+                        mixed,
+                        Qwen4ResidentPhase::AttentionProjection,
+                    )?);
+                    let head_dim = spec.attention_head_dim;
+                    let qn = upload_f32(q_norm, head_dim, "attention q_norm")?;
+                    let kn = upload_f32(k_norm, head_dim, "attention k_norm")?;
+                    let key_cache = zeros(spec.max_context * kv_width, "allocate Qwen4 key cache")?;
+                    let value_cache =
+                        zeros(spec.max_context * kv_width, "allocate Qwen4 value cache")?;
+                    let threads = to_u32(head_dim, "head dim")?;
+                    planner.launch(
+                        k_attn_prep,
+                        (
+                            to_u32(
+                                spec.attention_heads + spec.attention_kv_heads,
+                                "prep blocks",
+                            )?,
+                            1,
+                            1,
+                        ),
+                        (threads, 1, 1),
+                        threads * 4,
+                        vec![
+                            planner.ptr(&buffers.fused_query),
+                            planner.ptr(&buffers.key),
+                            planner.ptr(&buffers.value),
+                            planner.ptr(&qn),
+                            planner.ptr(&kn),
+                            planner.ptr(&buffers.inv_freq),
+                            planner.ptr(&buffers.query),
+                            planner.ptr(&buffers.attention_gate),
+                            planner.ptr(&key_cache),
+                            planner.ptr(&value_cache),
+                            planner.ptr(&buffers.ctrl),
+                            Arg::I32(to_i32(spec.attention_heads, "heads")?),
+                            Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?),
+                            Arg::I32(to_i32(head_dim, "head dim")?),
+                            Arg::I32(to_i32(spec.attention_rotary_dim, "rotary dim")?),
+                            Arg::F32(eps),
+                        ],
+                        Qwen4ResidentPhase::AttentionCore,
+                    );
+                    planner.launch(
+                        k_attention,
+                        (to_u32(spec.attention_heads, "heads")?, 1, 1),
+                        (threads, 1, 1),
+                        to_u32(spec.max_context * 4, "attention scores")?,
+                        vec![
+                            planner.ptr(&buffers.query),
+                            planner.ptr(&key_cache),
+                            planner.ptr(&value_cache),
+                            planner.ptr(&buffers.attended),
+                            planner.ptr(&buffers.ctrl),
+                            Arg::I32(to_i32(spec.attention_heads, "heads")?),
+                            Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?),
+                            Arg::I32(to_i32(head_dim, "head dim")?),
+                            Arg::F32(1.0 / (head_dim as f32).sqrt()),
+                        ],
+                        Qwen4ResidentPhase::AttentionCore,
+                    );
+                    planner.launch(
+                        k_sigmoid_mul,
+                        (blocks(query_width, ELEMENTWISE_THREADS)?, 1, 1),
+                        (ELEMENTWISE_THREADS, 1, 1),
+                        0,
+                        vec![
+                            planner.ptr(&buffers.attended),
+                            planner.ptr(&buffers.attention_gate),
+                            Arg::I32(to_i32(query_width, "query width")?),
+                        ],
+                        Qwen4ResidentPhase::AttentionCore,
+                    );
+                    descriptors.push(salt(
+                        &mut planner,
+                        &[(o, dptr(&buffers.branch, stream))],
+                        dptr(&buffers.attended, stream),
+                        Qwen4ResidentPhase::AttentionProjection,
+                    )?);
+                    params.extend([qn, kn]);
+                    states.extend([key_cache, value_cache]);
+                    tensors.extend([Arc::clone(q), Arc::clone(k), Arc::clone(v), Arc::clone(o)]);
+                }
+            }
+
+            // MoE hyper-connection: apply the mixer's update, norm, mix.
+            let (down, up, norm) = hyper_weights(&layer.mlp_hc, "MoE hyper-connection")?;
+            if !fused_inject {
+                inject(&mut planner, &buffers)?;
+            }
+            hc_norm(&mut planner, &buffers, &norm, fused_inject);
+            hyper_mix(&mut planner, &buffers, &down, &up, r + c)?;
+            gemvs.extend([down, up]);
+            params.push(norm);
+
+            // MoE: router (+ shared gate) -> top-k -> experts (+ shared) -> combine.
+            let gate_up_table = check(
+                &layer.experts_gate_up,
+                (experts + 1) * 2 * inter,
+                h,
+                "expert gate_up",
+            )?;
+            let down_table = check(&layer.experts_down, (experts + 1) * h, inter, "expert down")?;
+            let router = upload_bf16(&[(layer.router, (experts + 1) * h)], "router")?;
+            gemv(
+                &mut planner,
+                &router,
+                mixed,
+                dptr(&buffers.router_logits, stream),
+                experts + 1,
+                h,
+                0,
+                0,
+                Qwen4ResidentPhase::Router,
+            )?;
+            planner.launch(
+                k_router,
+                (1, 1, 1),
+                (128, 1, 1),
+                0,
+                vec![
+                    planner.ptr(&buffers.router_logits),
+                    planner.ptr(&buffers.expert_ids),
+                    planner.ptr(&buffers.expert_weights),
+                    Arg::U32(1),
+                    Arg::U32(to_u32(experts, "experts")?),
+                    Arg::U32(to_u32(top_k, "top-k")?),
+                ],
+                Qwen4ResidentPhase::Router,
+            );
+            gemvs.push(router);
+            let gate_up_desc = stream
+                .clone_htod(&salt_stream_descriptor(
+                    &layer.experts_gate_up,
+                    stream,
+                    0,
+                    0,
+                )?)
+                .map_err(|error| driver_err("upload expert descriptor", &error))?;
+            let down_desc = stream
+                .clone_htod(&salt_stream_descriptor(&layer.experts_down, stream, 0, 0)?)
+                .map_err(|error| driver_err("upload expert descriptor", &error))?;
+            let expert_launch = |planner: &mut Planner<'_>,
+                                 descriptor: &CudaSlice<u64>,
+                                 input: &CudaSlice<f32>,
+                                 output: &CudaSlice<f32>,
+                                 rows_per_expert: usize,
+                                 stride: usize,
+                                 k: usize,
+                                 table: u32|
+             -> Result<(), BackendError> {
+                let total = to_u32(slots * rows_per_expert, "expert rows")?;
+                planner.launch(
+                    k_experts,
+                    (total.div_ceil(SALT_V2_STREAM_WARPS), 1, 1),
+                    (SALT_V2_STREAM_WARPS * 32, 1, 1),
+                    SALT_V2_B3_TABLE_BYTES + table * SALT_V2_STREAM_WARPS,
+                    vec![
+                        planner.ptr(input),
+                        planner.ptr(descriptor),
+                        planner.ptr(&buffers.expert_ids),
+                        planner.ptr(output),
+                        Arg::U32(to_u32(slots, "slots")?),
+                        Arg::U32(to_u32(rows_per_expert, "rows per expert")?),
+                        Arg::U32(to_u32(experts + 1, "experts")?),
+                        Arg::U32(1),
+                        Arg::U32(to_u32(stride, "expert stride")?),
+                        Arg::U32(to_u32(k, "expert width")?),
+                        Arg::U32(table),
+                    ],
+                    Qwen4ResidentPhase::Experts,
+                );
+                Ok(())
+            };
+            expert_launch(
+                &mut planner,
+                &gate_up_desc,
+                &buffers.mixed,
+                &buffers.expert_gate_up,
+                2 * inter,
+                0,
+                h,
+                gate_up_table,
+            )?;
+            planner.launch(
+                k_swiglu,
+                (blocks(slots * inter, ELEMENTWISE_THREADS)?, 1, 1),
+                (ELEMENTWISE_THREADS, 1, 1),
+                0,
+                vec![
+                    planner.ptr(&buffers.expert_gate_up),
+                    planner.ptr(&buffers.expert_act),
+                    Arg::U32(to_u32(slots, "slots")?),
+                    Arg::U32(to_u32(inter, "intermediate")?),
+                ],
+                Qwen4ResidentPhase::MoeGlue,
+            );
+            expert_launch(
+                &mut planner,
+                &down_desc,
+                &buffers.expert_act,
+                &buffers.expert_out,
+                h,
+                inter,
+                inter,
+                down_table,
+            )?;
+            planner.launch(
+                k_moe_combine,
+                (blocks(h, ELEMENTWISE_THREADS)?, 1, 1),
+                (ELEMENTWISE_THREADS, 1, 1),
+                0,
+                vec![
+                    planner.ptr(&buffers.expert_out),
+                    planner.ptr(&buffers.expert_weights),
+                    planner.ptr(&buffers.router_logits),
+                    planner.ptr(&buffers.branch),
+                    Arg::I32(h_i),
+                    Arg::I32(to_i32(top_k, "top-k")?),
+                    Arg::I32(to_i32(experts, "experts")?),
+                ],
+                Qwen4ResidentPhase::MoeGlue,
+            );
+            descriptors.extend([gate_up_desc, down_desc]);
+            tensors.extend([
+                Arc::clone(&layer.experts_gate_up),
+                Arc::clone(&layer.experts_down),
+            ]);
+
+            if let Some(capture) = &buffers.capture {
+                inject(&mut planner, &buffers)?;
+                planner.ops.push(Op::Copy {
+                    dst: dptr(capture, stream) + (index * ch * 4) as u64,
+                    src: dptr(&buffers.state, stream),
+                    bytes: ch * 4,
+                });
+            }
+            layer_states.push(LayerState {
+                _gemvs: gemvs,
+                _params: params,
+                _descriptors: descriptors,
+                _tensors: tensors,
+                _states: states,
+            });
+        }
+        let body = std::mem::take(&mut planner.ops);
+
+        // Head: the last MoE's update, the final mixer, lm_head, argmax.
+        let (down, up, norm) = hyper_weights(&spec.final_mixer, "final mixer")?;
+        if spec.final_mixer.inject.is_some() {
+            return Err(invalid("the final mixer must have no inject weights"));
+        }
+        // The capture plan already applied the last update.
+        hc_norm(&mut planner, &buffers, &norm, fused_inject);
+        hyper_mix(&mut planner, &buffers, &down, &up, r)?;
+        let lm_head = upload_bf16(&[(spec.lm_head, spec.vocab * h)], "lm_head")?;
+        gemv(
+            &mut planner,
+            &lm_head,
+            dptr(&buffers.mixed, stream),
+            dptr(&buffers.logits, stream),
+            spec.vocab,
+            h,
+            0,
+            0,
+            Qwen4ResidentPhase::Head,
+        )?;
+        planner.launch(
+            k_argmax_partial,
+            (ARGMAX_BLOCKS, 1, 1),
+            (ARGMAX_THREADS, 1, 1),
+            0,
+            vec![
+                planner.ptr(&buffers.logits),
+                Arg::I32(to_i32(spec.vocab, "vocab")?),
+                planner.ptr(&buffers.argmax_value),
+                planner.ptr(&buffers.argmax_index),
+            ],
+            Qwen4ResidentPhase::Argmax,
+        );
+        planner.launch(
+            k_argmax_final,
+            (1, 1, 1),
+            (32, 1, 1),
+            0,
+            vec![
+                planner.ptr(&buffers.argmax_value),
+                planner.ptr(&buffers.argmax_index),
+                Arg::I32(ARGMAX_BLOCKS as i32),
+                planner.ptr(&buffers.token),
+            ],
+            Qwen4ResidentPhase::Argmax,
+        );
+        let head = std::mem::take(&mut planner.ops);
+        // KV caches need no reset (positions overwrite them); DeltaNet and PLE
+        // states were registered above.
+
+        let mut resident = Qwen4Resident {
+            stream: Arc::clone(stream),
+            _kernels: kernels,
+            _layers: layer_states,
+            _final: vec![down, up, lm_head],
+            _final_params: vec![norm],
+            _ple: ple_gemvs,
+            _ple_params: {
+                let mut all = ple_params;
+                all.extend(ple_conv_state);
+                all
+            },
+            buffers,
+            resettable,
+            body,
+            head,
+            body_graph: None,
+            head_graph: None,
+            use_graph: true,
+            hidden: h,
+            hc_count: c,
+            vocab: spec.vocab,
+            layers: spec.layers.len(),
+            ple_dim,
+            max_context: spec.max_context,
+            position: 0,
+        };
+        resident.reset()?;
+        Ok(resident)
+    }
+}
+
+impl Qwen4Resident {
+    /// Tokens consumed since the last reset.
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Positions allocated.
+    #[must_use]
+    pub const fn max_context(&self) -> usize {
+        self.max_context
+    }
+
+    /// Vocabulary.
+    #[must_use]
+    pub const fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// Kernel launches (and copies) in one full step.
+    #[must_use]
+    pub fn launches_per_step(&self) -> usize {
+        self.body.len() + self.head.len()
+    }
+
+    /// Replay the step as captured CUDA graphs (the default) or launch it eagerly.
+    pub fn set_graphs(&mut self, enabled: bool) {
+        self.use_graph = enabled;
+    }
+
+    /// Start a new sequence: zero the DeltaNet and PLE states, rewind to 0.
+    ///
+    /// # Errors
+    /// A driver failure.
+    pub fn reset(&mut self) -> Result<(), BackendError> {
+        for &(pointer, bytes) in &self.resettable {
+            // SAFETY: each entry is an executor-owned device buffer of `bytes`.
+            #[allow(unsafe_code)]
+            unsafe { result::memset_d8_async(pointer, 0, bytes, self.stream.cu_stream()) }
+                .map_err(|error| driver_err("reset Qwen4 resident state", &error))?;
+        }
+        self.position = 0;
+        Ok(())
+    }
+
+    fn upload_inputs(
+        &mut self,
+        embedding: &[f32],
+        ple: Option<&[f32]>,
+    ) -> Result<(), BackendError> {
+        if embedding.len() != self.hidden {
+            return Err(invalid(format!(
+                "Qwen4 embedding row has {} values, expected {}",
+                embedding.len(),
+                self.hidden
+            )));
+        }
+        match (ple, self.ple_dim) {
+            (None, 0) => {}
+            (Some(rows), dim) if dim != 0 && rows.len() == dim => {}
+            _ => {
+                return Err(invalid(format!(
+                    "Qwen4 PLE rows must be given exactly when the model has a PLE block ({} wide)",
+                    self.ple_dim
+                )));
+            }
+        }
+        if self.position >= self.max_context {
+            return Err(invalid(format!(
+                "resident Qwen4 context of {} is full",
+                self.max_context
+            )));
+        }
+        let ctrl = [to_i32(self.position, "position")?, 0, 0, 0];
+        self.stream
+            .memcpy_htod(&ctrl, &mut self.buffers.ctrl)
+            .map_err(|error| driver_err("upload Qwen4 ctrl", &error))?;
+        let mut input = Vec::with_capacity(self.hidden + self.ple_dim);
+        input.extend_from_slice(embedding);
+        if let Some(rows) = ple {
+            input.extend_from_slice(rows);
+        }
+        self.stream
+            .memcpy_htod(&input, &mut self.buffers.input)
+            .map_err(|error| driver_err("upload Qwen4 step input", &error))
+    }
+
+    fn capture_graph(&self, ops: &[Op]) -> Result<SendGraph, BackendError> {
+        self.stream
+            .synchronize()
+            .map_err(|error| driver_err("Qwen4 pre-capture sync", &error))?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|error| driver_err("Qwen4 begin capture", &error))?;
+        let raw = self.stream.cu_stream();
+        capture_body(&self.stream, || {
+            for op in ops {
+                op.run(raw)?;
+            }
+            Ok(())
+        })?;
+        let graph = self
+            .stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .map_err(|error| driver_err("Qwen4 end capture", &error))?
+            .ok_or_else(|| BackendError::Backend("Qwen4 graph capture produced no graph".into()))?;
+        Ok(SendGraph(graph))
+    }
+
+    fn run_body(&mut self) -> Result<(), BackendError> {
+        if self.use_graph {
+            if self.body_graph.is_none() {
+                self.body_graph = Some(self.capture_graph(&self.body)?);
+            }
+            if let Some(graph) = &self.body_graph {
+                graph
+                    .launch()
+                    .map_err(|error| driver_err("Qwen4 body graph launch", &error))?;
+            }
+        } else {
+            let raw = self.stream.cu_stream();
+            for op in &self.body {
+                op.run(raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_head(&mut self) -> Result<(), BackendError> {
+        if self.use_graph {
+            if self.head_graph.is_none() {
+                self.head_graph = Some(self.capture_graph(&self.head)?);
+            }
+            if let Some(graph) = &self.head_graph {
+                graph
+                    .launch()
+                    .map_err(|error| driver_err("Qwen4 head graph launch", &error))?;
+            }
+        } else {
+            let raw = self.stream.cu_stream();
+            for op in &self.head {
+                op.run(raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Consume one token without the language head (a prompt token whose logits
+    /// are not needed).
+    ///
+    /// `embedding` is the token's `[H]` embedding row; `ple` its gathered `[E]`
+    /// PLE rows when the model has a PLE block.
+    ///
+    /// # Errors
+    /// Rejects malformed inputs or a full context; a driver failure.
+    pub fn feed(&mut self, embedding: &[f32], ple: Option<&[f32]>) -> Result<(), BackendError> {
+        self.upload_inputs(embedding, ple)?;
+        self.run_body()?;
+        self.position += 1;
+        Ok(())
+    }
+
+    /// Consume one token and return the greedy next token.
+    ///
+    /// # Errors
+    /// As [`Self::feed`].
+    pub fn step(&mut self, embedding: &[f32], ple: Option<&[f32]>) -> Result<u32, BackendError> {
+        self.upload_inputs(embedding, ple)?;
+        self.run_body()?;
+        self.run_head()?;
+        self.position += 1;
+        let mut token = [0u32; 1];
+        self.stream
+            .memcpy_dtoh(&self.buffers.token, &mut token)
+            .map_err(|error| driver_err("read Qwen4 token", &error))?;
+        Ok(token[0])
+    }
+
+    /// Consume one token and return its full logits row.
+    ///
+    /// # Errors
+    /// As [`Self::feed`].
+    pub fn step_logits(
+        &mut self,
+        embedding: &[f32],
+        ple: Option<&[f32]>,
+    ) -> Result<Vec<f32>, BackendError> {
+        self.upload_inputs(embedding, ple)?;
+        self.run_body()?;
+        self.run_head()?;
+        self.position += 1;
+        let mut logits = vec![0.0f32; self.vocab];
+        self.stream
+            .memcpy_dtoh(&self.buffers.logits, &mut logits)
+            .map_err(|error| driver_err("read Qwen4 logits", &error))?;
+        Ok(logits)
+    }
+
+    /// The hyper-connection state after every layer for the latest token,
+    /// `[layers, C * H]`, when built with `capture_layers`.
+    ///
+    /// # Errors
+    /// When capture is off; a driver failure.
+    pub fn captured_layers(&self) -> Result<Vec<f32>, BackendError> {
+        let capture = self
+            .buffers
+            .capture
+            .as_ref()
+            .ok_or_else(|| invalid("Qwen4 resident was built without layer capture"))?;
+        let mut out = vec![0.0f32; self.layers * self.hc_count * self.hidden];
+        self.stream
+            .memcpy_dtoh(capture, &mut out)
+            .map_err(|error| driver_err("read Qwen4 layer capture", &error))?;
+        Ok(out)
+    }
+
+    /// Run one full step eagerly with a timing event around every launch and
+    /// return the device time per phase in milliseconds, plus the total. The
+    /// step's state update is real: it consumes the token like [`Self::step`].
+    ///
+    /// # Errors
+    /// As [`Self::feed`].
+    pub fn profile_step(
+        &mut self,
+        embedding: &[f32],
+        ple: Option<&[f32]>,
+    ) -> Result<Qwen4ResidentProfile, BackendError> {
+        self.upload_inputs(embedding, ple)?;
+        let context = self.stream.context();
+        let timing = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let raw = self.stream.cu_stream();
+        let mut events = Vec::with_capacity(self.body.len() + self.head.len() + 1);
+        let first = context
+            .new_event(timing)
+            .map_err(|error| driver_err("Qwen4 profile event", &error))?;
+        first
+            .record(&self.stream)
+            .map_err(|error| driver_err("Qwen4 profile record", &error))?;
+        for op in self.body.iter().chain(&self.head) {
+            op.run(raw)?;
+            let event = context
+                .new_event(timing)
+                .map_err(|error| driver_err("Qwen4 profile event", &error))?;
+            event
+                .record(&self.stream)
+                .map_err(|error| driver_err("Qwen4 profile record", &error))?;
+            events.push((op.phase(), event));
+        }
+        self.stream
+            .synchronize()
+            .map_err(|error| driver_err("Qwen4 profile sync", &error))?;
+        self.position += 1;
+        let mut phases: Vec<(Qwen4ResidentPhase, f64, usize)> = Vec::new();
+        let mut previous = &first;
+        for (phase, event) in &events {
+            let ms = f64::from(
+                previous
+                    .elapsed_ms(event)
+                    .map_err(|error| driver_err("Qwen4 profile elapsed", &error))?,
+            );
+            match phases.iter_mut().find(|(known, _, _)| known == phase) {
+                Some(entry) => {
+                    entry.1 += ms;
+                    entry.2 += 1;
+                }
+                None => phases.push((*phase, ms, 1)),
+            }
+            previous = event;
+        }
+        let total = f64::from(
+            first
+                .elapsed_ms(previous)
+                .map_err(|error| driver_err("Qwen4 profile elapsed", &error))?,
+        );
+        phases.sort_by_key(|entry| entry.0);
+        Ok((phases, total))
+    }
+}

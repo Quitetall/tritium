@@ -523,6 +523,9 @@ pub(super) const QWEN35_DECODE_PTX: &str =
     include_str!(concat!(env!("OUT_DIR"), "/qwen35_decode.ptx"));
 /// Qwen4 MoE routing, expert SwiGLU and combine kernels PTX.
 pub(super) const QWEN4_MOE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/qwen4_moe.ptx"));
+/// Qwen4 resident decode kernels (`kernels/qwen4_resident.cu`).
+pub(super) const QWEN4_RESIDENT_PTX: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/qwen4_resident.ptx"));
 
 /// Boolean env knob: unset/`0` = off, `1` = on; anything else warns loudly
 /// (once per read site invocation) and reads as OFF — presence-detection is

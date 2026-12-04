@@ -38,6 +38,7 @@ pub use qtea_load_config::QteaLoadConfig;
 mod qwen35;
 mod qwen4_moe;
 mod qwen4_moe_gguf;
+mod qwen4_ternary;
 #[cfg(feature = "host-qtea")]
 pub use qtea::HostQteaModelLimits;
 mod qwen35_execution;
@@ -89,6 +90,11 @@ pub use qwen4_moe::{
     Qwen4MoeTextRunner, Qwen4MoeWeights, Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_mixer_config,
 };
 pub use qwen4_moe_gguf::{Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt};
+pub use qwen4_ternary::{
+    QWEN4_TERNARY_FORMAT, Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
+};
+#[cfg(feature = "cuda")]
+pub use qwen4_ternary::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
 pub use qwen35::{
     Qwen35TextCache, Qwen35TextLayerWeights, Qwen35TextMixerWeights, Qwen35TextOutput,
     Qwen35TextRunner, Qwen35TextWeights,

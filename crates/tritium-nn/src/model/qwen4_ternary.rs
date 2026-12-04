@@ -1,0 +1,1305 @@
+//! Qwen4-35B-A3B ternary PTQ checkpoint (format
+//! `tritium.qwen4-ternary-ptq-safetensors-v2`) and its device-resident executor.
+//!
+//! **Checkpoint.** A directory with `tritium-ternary.json` (the manifest), one
+//! `layer-NN.safetensors` per decoder layer and `preserved.safetensors`
+//! (`embed_tokens`, `lm_head`, `hyper_connection_mixer`). Every ternary linear
+//! `<name>.weight` is stored as `<name>.weight.trits_d2 [P, rows, cols/4]` and
+//! `<name>.weight.scales [P, rows, cols/128]` (the routed experts drop the
+//! `.weight`: `mlp.experts.gate_up_proj.trits_d2 [P, E, 2I, H]`); see
+//! [`tritium_format::multiplane_d2`] for the code and the dequantization
+//! (`w = sum_p scale_p * trit_p`, f32 in plane order). Every other tensor is bf16
+//! under its Hugging Face name. The PLE n-gram table is not in the checkpoint: it
+//! is read from the bf16 source checkpoint the manifest names
+//! (`ngram_embedding.shard_*.weight`), together with `config.json`.
+//!
+//! **Resident form** (`--features cuda`, [`Qwen4TernaryResident`]). Ternary
+//! linears become SALT V2 B3 tensors with all `P` planes per tile (3.5 bits per
+//! weight at P = 2). Each layer's routed experts and its shared expert are packed
+//! into one stacked tensor per projection, the shared expert last, so a single
+//! grouped GEMV runs all nine. bf16 tensors stay bf16 on the device. The token
+//! embedding and the PLE table stay on the host: per token the host gathers one
+//! embedding row and the 16 hashed PLE rows (4 KiB each way) and the device does
+//! the rest.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use half::bf16;
+use serde_json::Value;
+use tritium_format::multiplane_d2::{MultiplaneD2Shape, dequantize_d2_planes};
+
+use crate::error::NnError;
+use crate::layers::{Qwen4PleEmbeddingTable, Qwen4PleNgramHasher};
+use crate::qwen4_moe_config::{Qwen4MoeCheckpointConfig, Qwen4MoeTextConfig};
+
+/// The manifest `format` this loader reads.
+pub const QWEN4_TERNARY_FORMAT: &str = "tritium.qwen4-ternary-ptq-safetensors-v2";
+
+/// Fills `buf` from `file` at `offset` without moving a shared cursor.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// Windows has no `read_exact_at`; `seek_read` is the positioned read, and it may
+/// return short, so loop until `buf` is full.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                buf = &mut std::mem::take(&mut buf)[read..];
+                offset += read as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn io_error(path: &Path, error: impl std::fmt::Display) -> NnError {
+    NnError::Backend(format!("{}: {error}", path.display()))
+}
+
+fn missing(name: &str) -> NnError {
+    NnError::MissingTensor(name.to_owned())
+}
+
+/// One tensor in a safetensors file.
+#[derive(Clone, Debug)]
+struct Entry {
+    dtype: String,
+    shape: Vec<usize>,
+    start: u64,
+    len: u64,
+}
+
+/// A safetensors file's header, read once; tensors are read by position.
+#[derive(Debug)]
+struct SafetensorsFile {
+    path: PathBuf,
+    file: File,
+    entries: HashMap<String, Entry>,
+}
+
+impl SafetensorsFile {
+    fn open(path: &Path) -> Result<Self, NnError> {
+        let file = File::open(path).map_err(|error| io_error(path, error))?;
+        let mut size = [0u8; 8];
+        read_exact_at(&file, &mut size, 0).map_err(|error| io_error(path, error))?;
+        let header_len = u64::from_le_bytes(size);
+        if header_len > 256 << 20 {
+            return Err(io_error(path, "safetensors header is implausibly large"));
+        }
+        let mut header = vec![0u8; header_len as usize];
+        read_exact_at(&file, &mut header, 8).map_err(|error| io_error(path, error))?;
+        let header: Value =
+            serde_json::from_slice(&header).map_err(|error| io_error(path, error))?;
+        let object = header
+            .as_object()
+            .ok_or_else(|| io_error(path, "safetensors header is not an object"))?;
+        let data_start = 8 + header_len;
+        let mut entries = HashMap::with_capacity(object.len());
+        for (name, value) in object {
+            if name == "__metadata__" {
+                continue;
+            }
+            let bad = || io_error(path, format!("malformed header entry {name}"));
+            let dtype = value["dtype"].as_str().ok_or_else(bad)?.to_owned();
+            let shape = value["shape"]
+                .as_array()
+                .ok_or_else(bad)?
+                .iter()
+                .map(|dim| dim.as_u64().map(|dim| dim as usize).ok_or_else(bad))
+                .collect::<Result<Vec<_>, _>>()?;
+            let offsets = value["data_offsets"].as_array().ok_or_else(bad)?;
+            let (begin, end) = match offsets.as_slice() {
+                [begin, end] => (
+                    begin.as_u64().ok_or_else(bad)?,
+                    end.as_u64().ok_or_else(bad)?,
+                ),
+                _ => return Err(bad()),
+            };
+            if end < begin {
+                return Err(bad());
+            }
+            entries.insert(
+                name.clone(),
+                Entry {
+                    dtype,
+                    shape,
+                    start: data_start + begin,
+                    len: end - begin,
+                },
+            );
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            entries,
+        })
+    }
+
+    fn entry(&self, name: &str) -> Result<&Entry, NnError> {
+        self.entries.get(name).ok_or_else(|| missing(name))
+    }
+
+    fn read_range(&self, entry: &Entry, offset: u64, len: usize) -> Result<Vec<u8>, NnError> {
+        if offset + len as u64 > entry.len {
+            return Err(io_error(&self.path, "read past a tensor's end"));
+        }
+        let mut out = vec![0u8; len];
+        read_exact_at(&self.file, &mut out, entry.start + offset)
+            .map_err(|error| io_error(&self.path, error))?;
+        Ok(out)
+    }
+
+    /// The raw bytes of `name`, checking dtype and shape.
+    fn bytes(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, NnError> {
+        let entry = self.entry(name)?;
+        if entry.dtype != dtype || entry.shape != shape {
+            return Err(NnError::MissingTensor(format!(
+                "{name} is {} {:?}, expected {dtype} {shape:?}",
+                entry.dtype, entry.shape
+            )));
+        }
+        let len = usize::try_from(entry.len).map_err(|_| missing(name))?;
+        self.read_range(entry, 0, len)
+    }
+
+    fn u16s(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u16>, NnError> {
+        Ok(self
+            .bytes(name, dtype, shape)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect())
+    }
+
+    /// A bf16 tensor's bits.
+    fn bf16_bits(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>, NnError> {
+        self.u16s(name, "BF16", shape)
+    }
+
+    /// A bf16 tensor widened to f32.
+    fn bf16_f32(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, NnError> {
+        Ok(self
+            .bf16_bits(name, shape)?
+            .into_iter()
+            .map(|bits| bf16::from_bits(bits).to_f32())
+            .collect())
+    }
+
+    fn i64s(&self, name: &str, shape: &[usize]) -> Result<Vec<i64>, NnError> {
+        Ok(self
+            .bytes(name, "I64", shape)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| i64::from_le_bytes(*word))
+            .collect())
+    }
+}
+
+/// A multi-plane D2 ternary tensor read from the checkpoint.
+#[derive(Clone, Debug)]
+pub struct Qwen4TernaryTensor {
+    /// Planes and matrix geometry (`rows` counts every expert's rows for a
+    /// stacked expert tensor).
+    pub shape: MultiplaneD2Shape,
+    /// `[P, rows, cols / 4]` D2 codes.
+    pub trits_d2: Vec<u8>,
+    /// `[P, rows, cols / 128]` f16 scale bits.
+    pub scales: Vec<u16>,
+}
+
+impl Qwen4TernaryTensor {
+    /// Dense f32 weights `[rows, cols]`.
+    ///
+    /// # Errors
+    /// A malformed code.
+    pub fn dequantize(&self) -> Result<Vec<f32>, NnError> {
+        dequantize_d2_planes(self.shape, &self.trits_d2, &self.scales)
+            .map_err(|error| NnError::Backend(error.to_string()))
+    }
+}
+
+/// An opened ternary PTQ checkpoint.
+#[derive(Debug)]
+pub struct Qwen4TernaryCheckpoint {
+    dir: PathBuf,
+    source: PathBuf,
+    config: Qwen4MoeCheckpointConfig,
+    planes: usize,
+    layers: Vec<SafetensorsFile>,
+    preserved: SafetensorsFile,
+}
+
+impl Qwen4TernaryCheckpoint {
+    /// Open `dir`. The bf16 source checkpoint (for `config.json` and the PLE
+    /// table) is `source` if given, else the manifest's `source`.
+    ///
+    /// # Errors
+    /// A missing or malformed manifest, config or safetensors header, or a format
+    /// this loader does not read.
+    pub fn open(dir: &Path, source: Option<&Path>) -> Result<Self, NnError> {
+        let manifest_path = dir.join("tritium-ternary.json");
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read(&manifest_path).map_err(|error| io_error(&manifest_path, error))?,
+        )
+        .map_err(|error| io_error(&manifest_path, error))?;
+        if manifest["format"].as_str() != Some(QWEN4_TERNARY_FORMAT) {
+            return Err(NnError::MissingConfig(format!(
+                "{}: format {:?}, expected {QWEN4_TERNARY_FORMAT}",
+                manifest_path.display(),
+                manifest["format"]
+            )));
+        }
+        if manifest["group_size"].as_u64() != Some(128)
+            || manifest["scale_dtype"].as_str() != Some("float16")
+        {
+            return Err(NnError::MissingConfig(
+                "the ternary checkpoint must use f16 scales over 128-column groups".into(),
+            ));
+        }
+        let planes = manifest["planes"]
+            .as_u64()
+            .filter(|planes| (1..=3).contains(planes))
+            .ok_or_else(|| NnError::MissingConfig("manifest planes must be 1..=3".into()))?
+            as usize;
+        let source = match source {
+            Some(source) => source.to_owned(),
+            None => PathBuf::from(manifest["source"].as_str().ok_or_else(|| {
+                NnError::MissingConfig("manifest names no source checkpoint".into())
+            })?),
+        };
+        let config_path = source.join("config.json");
+        let config = Qwen4MoeCheckpointConfig::from_hf_config(
+            &std::fs::read_to_string(&config_path)
+                .map_err(|error| io_error(&config_path, error))?,
+        )?;
+        let layer_count = config.text.layer_types.len();
+        let layers = (0..layer_count)
+            .map(|index| SafetensorsFile::open(&dir.join(format!("layer-{index:02}.safetensors"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        let preserved = SafetensorsFile::open(&dir.join("preserved.safetensors"))?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            source,
+            config,
+            planes,
+            layers,
+            preserved,
+        })
+    }
+
+    /// The checkpoint directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The bf16 source checkpoint directory.
+    #[must_use]
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// The model config.
+    #[must_use]
+    pub const fn config(&self) -> &Qwen4MoeCheckpointConfig {
+        &self.config
+    }
+
+    /// The text config.
+    #[must_use]
+    pub const fn text(&self) -> &Qwen4MoeTextConfig {
+        &self.config.text
+    }
+
+    fn layer(&self, index: usize) -> Result<&SafetensorsFile, NnError> {
+        self.layers
+            .get(index)
+            .ok_or_else(|| missing(&format!("layer {index}")))
+    }
+
+    /// Ternary tensor `stem` (`<stem>.trits_d2`, `<stem>.scales`) of layer
+    /// `layer` as a `[rows, cols]` matrix; leading dims after the planes fold into
+    /// the rows.
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong geometry.
+    pub fn ternary(
+        &self,
+        layer: usize,
+        stem: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Qwen4TernaryTensor, NnError> {
+        let file = self.layer(layer)?;
+        let name = format!("model.language_model.layers.{layer}.{stem}");
+        let trits = file.entry(&format!("{name}.trits_d2"))?;
+        let planes = *trits.shape.first().ok_or_else(|| missing(&name))?;
+        let shape = MultiplaneD2Shape::new(planes, rows, cols)
+            .map_err(|error| NnError::Backend(format!("{name}: {error}")))?;
+        let folded = |dims: &[usize], last: usize| {
+            dims.len() >= 3
+                && dims[0] == planes
+                && dims[1..dims.len() - 1].iter().product::<usize>() == rows
+                && dims[dims.len() - 1] == last
+        };
+        let scales = file.entry(&format!("{name}.scales"))?;
+        if trits.dtype != "U8"
+            || scales.dtype != "F16"
+            || !folded(&trits.shape, cols / 4)
+            || !folded(&scales.shape, cols / 128)
+        {
+            return Err(NnError::MissingTensor(format!(
+                "{name} is {} {:?} / {} {:?}, expected {planes} planes of {rows}x{cols}",
+                trits.dtype, trits.shape, scales.dtype, scales.shape
+            )));
+        }
+        let trits_d2 = file.read_range(trits, 0, shape.d2_len())?;
+        let scale_bytes = file.read_range(scales, 0, shape.scales_len() * 2)?;
+        Ok(Qwen4TernaryTensor {
+            shape,
+            trits_d2,
+            scales: scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect(),
+        })
+    }
+
+    /// bf16 bits of layer tensor `suffix` (`model.language_model.layers.N.<suffix>`).
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong shape.
+    pub fn layer_bf16(
+        &self,
+        layer: usize,
+        suffix: &str,
+        shape: &[usize],
+    ) -> Result<Vec<u16>, NnError> {
+        self.layer(layer)?.bf16_bits(
+            &format!("model.language_model.layers.{layer}.{suffix}"),
+            shape,
+        )
+    }
+
+    /// Layer tensor `suffix`, bf16 widened to f32.
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong shape.
+    pub fn layer_f32(
+        &self,
+        layer: usize,
+        suffix: &str,
+        shape: &[usize],
+    ) -> Result<Vec<f32>, NnError> {
+        self.layer(layer)?.bf16_f32(
+            &format!("model.language_model.layers.{layer}.{suffix}"),
+            shape,
+        )
+    }
+
+    /// Layer tensor `suffix` as i64.
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong shape.
+    pub fn layer_i64(
+        &self,
+        layer: usize,
+        suffix: &str,
+        shape: &[usize],
+    ) -> Result<Vec<i64>, NnError> {
+        self.layer(layer)?.i64s(
+            &format!("model.language_model.layers.{layer}.{suffix}"),
+            shape,
+        )
+    }
+
+    /// bf16 bits of a `preserved.safetensors` tensor.
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong shape.
+    pub fn preserved_bf16(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>, NnError> {
+        self.preserved.bf16_bits(name, shape)
+    }
+
+    /// A `preserved.safetensors` tensor widened to f32.
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong shape.
+    pub fn preserved_f32(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, NnError> {
+        self.preserved.bf16_f32(name, shape)
+    }
+
+    /// Planes the manifest declares.
+    #[must_use]
+    pub const fn planes(&self) -> usize {
+        self.planes
+    }
+
+    /// The PLE n-gram table of PLE module `ple_index` (decoder layer `layer`),
+    /// read exactly from the bf16 source shards.
+    ///
+    /// # Errors
+    /// Missing shards or a table that disagrees with the hasher's row count.
+    pub fn ple_table(&self, layer: usize, ple_index: usize) -> Result<Qwen4PleShardTable, NnError> {
+        let ple = self
+            .config
+            .text
+            .ple
+            .as_ref()
+            .ok_or_else(|| NnError::MissingConfig("config has no PLE".into()))?;
+        let hasher = Qwen4PleNgramHasher::new(ple, self.config.text.vocab_size, ple_index)?;
+        Qwen4PleShardTable::open(
+            &self.source,
+            &format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding"),
+            hasher.padded_rows(),
+            ple.head_dim() as usize,
+        )
+    }
+}
+
+/// The PLE table read row by row from bf16 safetensors shards
+/// (`<prefix>.shard_<i>.weight`, equal row counts, concatenated by index).
+#[derive(Debug)]
+pub struct Qwen4PleShardTable {
+    shards: Vec<(Arc<SafetensorsFile>, Entry)>,
+    rows_per_shard: u64,
+    rows: u64,
+    row_dim: usize,
+}
+
+impl Qwen4PleShardTable {
+    /// Index the shards of `prefix` across the safetensors files of `dir`.
+    ///
+    /// # Errors
+    /// Missing or unequal shards, or a total row count other than `rows`.
+    pub fn open(dir: &Path, prefix: &str, rows: u64, row_dim: usize) -> Result<Self, NnError> {
+        let mut found: HashMap<usize, (Arc<SafetensorsFile>, Entry)> = HashMap::new();
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|error| io_error(dir, error))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+            .collect();
+        paths.sort();
+        let shard_prefix = format!("{prefix}.shard_");
+        for path in paths {
+            let file = Arc::new(SafetensorsFile::open(&path)?);
+            let names: Vec<(usize, Entry)> = file
+                .entries
+                .iter()
+                .filter_map(|(name, entry)| {
+                    let index = name.strip_prefix(&shard_prefix)?.strip_suffix(".weight")?;
+                    Some((index.parse().ok()?, entry.clone()))
+                })
+                .collect();
+            for (index, entry) in names {
+                found.insert(index, (Arc::clone(&file), entry));
+            }
+        }
+        let count = found.len();
+        let mut shards = Vec::with_capacity(count);
+        for index in 0..count {
+            shards.push(
+                found
+                    .remove(&index)
+                    .ok_or_else(|| missing(&format!("{shard_prefix}{index}.weight")))?,
+            );
+        }
+        let rows_per_shard = shards
+            .first()
+            .map(|(_, entry)| entry.shape.first().copied().unwrap_or(0) as u64)
+            .ok_or_else(|| missing(&format!("{shard_prefix}0.weight")))?;
+        for (_, entry) in &shards {
+            if entry.dtype != "BF16" || entry.shape != [rows_per_shard as usize, row_dim] {
+                return Err(NnError::MissingTensor(format!(
+                    "{prefix} shards must all be BF16 [{rows_per_shard}, {row_dim}]"
+                )));
+            }
+        }
+        if rows_per_shard * count as u64 != rows {
+            return Err(NnError::Shape {
+                expected: rows as usize,
+                got: (rows_per_shard * count as u64) as usize,
+            });
+        }
+        Ok(Self {
+            shards,
+            rows_per_shard,
+            rows,
+            row_dim,
+        })
+    }
+}
+
+impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
+    fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    fn row_dim(&self) -> usize {
+        self.row_dim
+    }
+
+    fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), NnError> {
+        use rayon::prelude::*;
+        let dim = self.row_dim;
+        if out.len() != rows.len() * dim {
+            return Err(NnError::Shape {
+                expected: rows.len() * dim,
+                got: out.len(),
+            });
+        }
+        // Rows sit far apart on disk; read them concurrently.
+        out.par_chunks_mut(dim)
+            .zip(rows.par_iter())
+            .try_for_each(|(slot, &row)| {
+                if row >= self.rows {
+                    return Err(NnError::Shape {
+                        expected: self.rows as usize,
+                        got: row as usize,
+                    });
+                }
+                let (file, entry) = &self.shards[(row / self.rows_per_shard) as usize];
+                let local = row % self.rows_per_shard;
+                let bytes = file.read_range(entry, local * dim as u64 * 2, dim * 2)?;
+                for (value, pair) in slot.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *value = bf16::from_bits(u16::from_le_bytes(*pair)).to_f32();
+                }
+                Ok(())
+            })
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub use resident::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
+
+#[cfg(feature = "cuda")]
+mod resident {
+    use super::*;
+    use crate::qwen4_moe_config::Qwen4MoeLayerType;
+    use rayon::prelude::*;
+    use tritium_cuda::{
+        CudaBackend, Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec,
+        Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec, Qwen4ResidentSpec, SaltV2ResidentTensor,
+    };
+    use tritium_format::multiplane_d2::pack_d2_planes_b3_into;
+
+    /// Whether decoder layer `index` is a DeltaNet layer.
+    fn is_deltanet(text: &Qwen4MoeTextConfig, index: usize) -> bool {
+        matches!(
+            text.layer_types.get(index),
+            Some(Qwen4MoeLayerType::DeltaNet)
+        )
+    }
+
+    /// How to build a [`Qwen4TernaryResident`].
+    #[derive(Debug, Clone)]
+    pub struct Qwen4ResidentLoadOptions {
+        /// Context to allocate (at most the indexer budget).
+        pub max_context: usize,
+        /// Record the state after every layer (parity aid).
+        pub capture_layers: bool,
+        /// Load only the first `layers` decoder layers (debugging; the head still
+        /// runs). `None` loads all.
+        pub layers: Option<usize>,
+    }
+
+    impl Default for Qwen4ResidentLoadOptions {
+        fn default() -> Self {
+            Self {
+                max_context: 2048,
+                capture_layers: false,
+                layers: None,
+            }
+        }
+    }
+
+    fn backend_error(error: impl std::fmt::Display) -> NnError {
+        NnError::Backend(error.to_string())
+    }
+
+    /// Pack `parts` (one width, one plane count) into one stacked resident tensor,
+    /// rows in part order.
+    fn upload_stacked(
+        cuda: &CudaBackend,
+        parts: &[&Qwen4TernaryTensor],
+    ) -> Result<Arc<SaltV2ResidentTensor>, NnError> {
+        let first = parts
+            .first()
+            .ok_or_else(|| backend_error("empty stack"))?
+            .shape;
+        if parts
+            .iter()
+            .any(|part| part.shape.cols != first.cols || part.shape.planes != first.planes)
+        {
+            return Err(backend_error(
+                "stacked ternary tensors disagree on width or planes",
+            ));
+        }
+        let rows: usize = parts.iter().map(|part| part.shape.rows).sum();
+        let mut payload = vec![0u8; first.b3_payload_len(rows)];
+        let mut scales = vec![0u16; first.b3_scales_len(rows)];
+        let mut payload_rest = payload.as_mut_slice();
+        let mut scale_rest = scales.as_mut_slice();
+        for part in parts {
+            let shape = part.shape;
+            let (payload_here, payload_tail) =
+                payload_rest.split_at_mut(shape.b3_payload_len(shape.rows));
+            let (scale_here, scale_tail) = scale_rest.split_at_mut(shape.b3_scales_len(shape.rows));
+            payload_rest = payload_tail;
+            scale_rest = scale_tail;
+            let chunk_rows = 256usize;
+            payload_here
+                .par_chunks_mut(shape.b3_payload_len(chunk_rows))
+                .zip(scale_here.par_chunks_mut(shape.b3_scales_len(chunk_rows)))
+                .enumerate()
+                .try_for_each(|(chunk, (payload, scales))| {
+                    let first_row = chunk * chunk_rows;
+                    let rows = chunk_rows.min(shape.rows - first_row);
+                    pack_d2_planes_b3_into(
+                        shape,
+                        &part.trits_d2,
+                        &part.scales,
+                        first_row,
+                        rows,
+                        payload,
+                        scales,
+                    )
+                })
+                .map_err(backend_error)?;
+        }
+        let tensor = cuda
+            .upload_salt_v2_b3_uniform(rows, first.cols, first.planes, &payload, &scales)
+            .map_err(backend_error)?;
+        Ok(Arc::new(tensor))
+    }
+
+    fn upload(
+        cuda: &CudaBackend,
+        tensor: &Qwen4TernaryTensor,
+    ) -> Result<Arc<SaltV2ResidentTensor>, NnError> {
+        upload_stacked(cuda, &[tensor])
+    }
+
+    struct HostHyper {
+        norm: Vec<f32>,
+        down: Vec<u16>,
+        up: Vec<u16>,
+        inject: Option<Vec<u16>>,
+    }
+
+    impl HostHyper {
+        fn spec(&self) -> Qwen4ResidentHyperSpec<'_> {
+            Qwen4ResidentHyperSpec {
+                norm: &self.norm,
+                down: &self.down,
+                up: &self.up,
+                inject: self.inject.as_deref(),
+            }
+        }
+    }
+
+    enum HostMixer {
+        DeltaNet {
+            qkv: Arc<SaltV2ResidentTensor>,
+            z: Arc<SaltV2ResidentTensor>,
+            ba: Vec<u16>,
+            out: Arc<SaltV2ResidentTensor>,
+            conv_weight: Vec<f32>,
+            norm_weight: Vec<f32>,
+            dt_bias: Vec<f32>,
+            a_log: Vec<f32>,
+        },
+        Attention {
+            q: Arc<SaltV2ResidentTensor>,
+            k: Arc<SaltV2ResidentTensor>,
+            v: Arc<SaltV2ResidentTensor>,
+            o: Arc<SaltV2ResidentTensor>,
+            q_norm: Vec<f32>,
+            k_norm: Vec<f32>,
+        },
+    }
+
+    struct HostLayer {
+        attn_hc: HostHyper,
+        mixer: HostMixer,
+        mlp_hc: HostHyper,
+        router: Vec<u16>,
+        gate_up: Arc<SaltV2ResidentTensor>,
+        down: Arc<SaltV2ResidentTensor>,
+    }
+
+    struct HostPle {
+        layer: usize,
+        kv_proj: Vec<u16>,
+        norm_key: Vec<f32>,
+        norm_query: Vec<f32>,
+        norm_conv: Vec<f32>,
+        conv_weight: Vec<f32>,
+    }
+
+    /// The token embedding table kept on the host as bf16 bits.
+    struct HostEmbedding {
+        bits: Vec<u16>,
+        hidden: usize,
+    }
+
+    /// Per-token PLE state on the host: the hasher, the table and the last
+    /// `ngram_size - 1` raw token ids.
+    struct HostPleRows {
+        hasher: Qwen4PleNgramHasher,
+        table: Box<dyn Qwen4PleEmbeddingTable>,
+        context: Vec<i64>,
+        rows: Vec<u64>,
+    }
+
+    /// A Qwen4 ternary checkpoint resident on one CUDA device, with the host-side
+    /// embedding and PLE gathers.
+    pub struct Qwen4TernaryResident {
+        executor: Qwen4Resident,
+        embedding: HostEmbedding,
+        ple: Option<HostPleRows>,
+        vocab: u32,
+        scratch: Vec<f32>,
+        ple_scratch: Vec<f32>,
+    }
+
+    impl std::fmt::Debug for Qwen4TernaryResident {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("Qwen4TernaryResident")
+                .field("executor", &self.executor)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Qwen4TernaryResident {
+        /// Load `checkpoint` onto `cuda`, with `table` as the PLE n-gram table
+        /// (exact: [`Qwen4TernaryCheckpoint::ple_table`]).
+        ///
+        /// # Errors
+        /// Any read, shape, packing or device error.
+        #[allow(clippy::too_many_lines)]
+        pub fn load(
+            checkpoint: &Qwen4TernaryCheckpoint,
+            cuda: &CudaBackend,
+            table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
+            options: &Qwen4ResidentLoadOptions,
+        ) -> Result<Self, NnError> {
+            let text = checkpoint.text();
+            let h = text.hidden_size as usize;
+            let c = text.hyper_connection.hc_count as usize;
+            let r = text.hyper_connection.hc_lowrank as usize;
+            let ch = c * h;
+            let vocab = text.vocab_size as usize;
+            let experts = text.moe.num_experts as usize;
+            let inter = text.moe.moe_intermediate_size as usize;
+            if text.moe.shared_expert_intermediate_size as usize != inter
+                || !text.moe.norm_topk_prob
+            {
+                return Err(NnError::MissingConfig(
+                    "the resident executor stacks the shared expert with the routed ones: it needs \
+                     equal intermediate widths and renormalised top-k"
+                        .into(),
+                ));
+            }
+            let dn = &text.delta_net;
+            let key_width = (dn.num_key_heads * dn.key_head_dim) as usize;
+            let value_heads = dn.num_value_heads as usize;
+            let value_width = value_heads * dn.value_head_dim as usize;
+            let conv_width = 2 * key_width + value_width;
+            let kernel = dn.conv_kernel_dim as usize;
+            let fa = &text.full_attention;
+            let head_dim = fa.head_dim as usize;
+            let query_width = fa.num_heads as usize * head_dim;
+            let kv_width = fa.num_key_value_heads as usize * head_dim;
+            let layer_count = options
+                .layers
+                .unwrap_or(text.layer_types.len())
+                .min(text.layer_types.len());
+            let max_context = options.max_context.min(text.indexer.budget as usize);
+
+            let hyper = |layer: usize, which: &str| -> Result<HostHyper, NnError> {
+                let prefix = format!("{which}.");
+                Ok(HostHyper {
+                    norm: checkpoint.layer_f32(layer, &format!("{prefix}hc_norm.weight"), &[ch])?,
+                    down: checkpoint.layer_bf16(
+                        layer,
+                        &format!("{prefix}input_mix_weight_down.weight"),
+                        &[r, ch],
+                    )?,
+                    up: checkpoint.layer_bf16(
+                        layer,
+                        &format!("{prefix}input_mix_weight_up.weight"),
+                        &[ch, r],
+                    )?,
+                    inject: Some(checkpoint.layer_bf16(
+                        layer,
+                        &format!("{prefix}block_inject_weight.weight"),
+                        &[c, ch],
+                    )?),
+                })
+            };
+
+            let mut layers = Vec::with_capacity(layer_count);
+            for index in 0..layer_count {
+                let ternary = |stem: &str, rows: usize, cols: usize| {
+                    checkpoint
+                        .ternary(index, stem, rows, cols)
+                        .and_then(|tensor| upload(cuda, &tensor))
+                };
+                let mixer = if is_deltanet(text, index) {
+                    let mut ba = checkpoint.layer_bf16(
+                        index,
+                        "linear_attn.in_proj_b.weight",
+                        &[value_heads, h],
+                    )?;
+                    ba.extend(checkpoint.layer_bf16(
+                        index,
+                        "linear_attn.in_proj_a.weight",
+                        &[value_heads, h],
+                    )?);
+                    HostMixer::DeltaNet {
+                        qkv: ternary("linear_attn.in_proj_qkv.weight", conv_width, h)?,
+                        z: ternary("linear_attn.in_proj_z.weight", value_width, h)?,
+                        ba,
+                        out: ternary("linear_attn.out_proj.weight", h, value_width)?,
+                        conv_weight: checkpoint.layer_f32(
+                            index,
+                            "linear_attn.conv1d.weight",
+                            &[conv_width, 1, kernel],
+                        )?,
+                        norm_weight: checkpoint.layer_f32(
+                            index,
+                            "linear_attn.norm.weight",
+                            &[dn.value_head_dim as usize],
+                        )?,
+                        dt_bias: checkpoint.layer_f32(
+                            index,
+                            "linear_attn.dt_bias",
+                            &[value_heads],
+                        )?,
+                        a_log: checkpoint.layer_f32(index, "linear_attn.A_log", &[value_heads])?,
+                    }
+                } else {
+                    HostMixer::Attention {
+                        q: ternary("self_attn.q_proj.weight", 2 * query_width, h)?,
+                        k: ternary("self_attn.k_proj.weight", kv_width, h)?,
+                        v: ternary("self_attn.v_proj.weight", kv_width, h)?,
+                        o: ternary("self_attn.o_proj.weight", h, query_width)?,
+                        q_norm: checkpoint.layer_f32(
+                            index,
+                            "self_attn.q_norm.weight",
+                            &[head_dim],
+                        )?,
+                        k_norm: checkpoint.layer_f32(
+                            index,
+                            "self_attn.k_norm.weight",
+                            &[head_dim],
+                        )?,
+                    }
+                };
+                let gate_up = {
+                    let routed = checkpoint.ternary(
+                        index,
+                        "mlp.experts.gate_up_proj",
+                        experts * 2 * inter,
+                        h,
+                    )?;
+                    let gate = checkpoint.ternary(
+                        index,
+                        "mlp.shared_expert.gate_proj.weight",
+                        inter,
+                        h,
+                    )?;
+                    let up =
+                        checkpoint.ternary(index, "mlp.shared_expert.up_proj.weight", inter, h)?;
+                    upload_stacked(cuda, &[&routed, &gate, &up])?
+                };
+                let down = {
+                    let routed =
+                        checkpoint.ternary(index, "mlp.experts.down_proj", experts * h, inter)?;
+                    let shared = checkpoint.ternary(
+                        index,
+                        "mlp.shared_expert.down_proj.weight",
+                        h,
+                        inter,
+                    )?;
+                    upload_stacked(cuda, &[&routed, &shared])?
+                };
+                let mut router = checkpoint.layer_bf16(index, "mlp.gate.weight", &[experts, h])?;
+                router.extend(checkpoint.layer_bf16(
+                    index,
+                    "mlp.shared_expert_gate.weight",
+                    &[1, h],
+                )?);
+                layers.push(HostLayer {
+                    attn_hc: hyper(index, "attn_hyper_connection")?,
+                    mixer,
+                    mlp_hc: hyper(index, "mlp_hyper_connection")?,
+                    router,
+                    gate_up,
+                    down,
+                });
+            }
+
+            // PLE (one module supported, at most).
+            let ple_config = text.ple.as_ref();
+            let ple_layers: Vec<usize> = (0..layer_count)
+                .filter(|&index| {
+                    ple_config.is_some_and(|ple| ple.ple_index_for_layer(index).is_some())
+                })
+                .collect();
+            if ple_layers.len() > 1 {
+                return Err(NnError::MissingConfig(
+                    "the resident executor runs at most one PLE layer".into(),
+                ));
+            }
+            let mut host_ple = None;
+            let mut ple_rows = None;
+            if let (Some(&layer), Some(config)) = (ple_layers.first(), ple_config) {
+                let ple_index = config
+                    .ple_index_for_layer(layer)
+                    .ok_or_else(|| NnError::MissingConfig("PLE index".into()))?;
+                let hasher = Qwen4PleNgramHasher::new(config, text.vocab_size, ple_index)?;
+                let embed = config.embed_dim as usize;
+                let heads = hasher.ngram_heads();
+                // The checkpoint's own hashing constants must be the hasher's.
+                let stored_multipliers = checkpoint.layer_i64(
+                    layer,
+                    "ple.ple_embedding.layer_multipliers",
+                    &[config.ngram_size as usize],
+                )?;
+                let stored_sizes = checkpoint.layer_i64(
+                    layer,
+                    "ple.ple_embedding.ngram_heads_vocab_sizes",
+                    &[heads],
+                )?;
+                let stored_offsets = checkpoint.layer_i64(
+                    layer,
+                    "ple.ple_embedding.ngram_heads_offsets",
+                    &[heads],
+                )?;
+                if stored_multipliers != hasher.multipliers()
+                    || stored_sizes != hasher.head_vocab_sizes()
+                    || stored_offsets != hasher.head_offsets()
+                {
+                    return Err(NnError::MissingConfig(
+                        "the checkpoint's PLE hashing constants disagree with the config".into(),
+                    ));
+                }
+                let mut kv_proj =
+                    checkpoint.layer_bf16(layer, "ple.key_proj.weight", &[ch, embed])?;
+                kv_proj.extend(checkpoint.layer_bf16(
+                    layer,
+                    "ple.value_proj.weight",
+                    &[h, embed],
+                )?);
+                let conv = config.conv_kernel_size as usize;
+                host_ple = Some(HostPle {
+                    layer,
+                    kv_proj,
+                    norm_key: checkpoint.layer_f32(layer, "ple.norm_key.weight", &[ch])?,
+                    norm_query: checkpoint.layer_f32(layer, "ple.norm_query.weight", &[ch])?,
+                    norm_conv: checkpoint.layer_f32(layer, "ple.norm_conv.weight", &[ch])?,
+                    conv_weight: checkpoint.layer_f32(
+                        layer,
+                        "ple.conv1d.weight",
+                        &[ch, 1, conv],
+                    )?,
+                });
+                let table: Box<dyn Qwen4PleEmbeddingTable> = match table {
+                    Some(table) => table,
+                    None => Box::new(checkpoint.ple_table(layer, ple_index)?),
+                };
+                if table.rows() != hasher.padded_rows() || table.row_dim() * heads != embed {
+                    return Err(NnError::Shape {
+                        expected: hasher.padded_rows() as usize,
+                        got: table.rows() as usize,
+                    });
+                }
+                let context = vec![hasher.eos_token_id(); hasher.context_len()];
+                ple_rows = Some(HostPleRows {
+                    hasher,
+                    table,
+                    context,
+                    rows: vec![0; heads],
+                });
+            }
+
+            let final_mixer = HostHyper {
+                norm: checkpoint.preserved_f32(
+                    "model.language_model.hyper_connection_mixer.hc_norm.weight",
+                    &[ch],
+                )?,
+                down: checkpoint.preserved_bf16(
+                    "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+                    &[r, ch],
+                )?,
+                up: checkpoint.preserved_bf16(
+                    "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+                    &[ch, r],
+                )?,
+                inject: None,
+            };
+            let lm_head = checkpoint.preserved_bf16("lm_head.weight", &[vocab, h])?;
+            let embedding = HostEmbedding {
+                bits: checkpoint
+                    .preserved_bf16("model.language_model.embed_tokens.weight", &[vocab, h])?,
+                hidden: h,
+            };
+
+            let spec = Qwen4ResidentSpec {
+                hidden: h,
+                hc_count: c,
+                lowrank: r,
+                vocab,
+                rms_norm_eps: text.rms_norm_eps as f32,
+                layers: layers
+                    .iter()
+                    .map(|layer| Qwen4ResidentLayerSpec {
+                        attn_hc: layer.attn_hc.spec(),
+                        mixer: match &layer.mixer {
+                            HostMixer::DeltaNet {
+                                qkv,
+                                z,
+                                ba,
+                                out,
+                                conv_weight,
+                                norm_weight,
+                                dt_bias,
+                                a_log,
+                            } => Qwen4ResidentMixerSpec::DeltaNet {
+                                qkv: Arc::clone(qkv),
+                                z: Arc::clone(z),
+                                ba,
+                                out: Arc::clone(out),
+                                conv_weight,
+                                norm_weight,
+                                dt_bias,
+                                a_log,
+                            },
+                            HostMixer::Attention {
+                                q,
+                                k,
+                                v,
+                                o,
+                                q_norm,
+                                k_norm,
+                            } => Qwen4ResidentMixerSpec::Attention {
+                                q: Arc::clone(q),
+                                k: Arc::clone(k),
+                                v: Arc::clone(v),
+                                o: Arc::clone(o),
+                                q_norm,
+                                k_norm,
+                            },
+                        },
+                        mlp_hc: layer.mlp_hc.spec(),
+                        router: &layer.router,
+                        experts_gate_up: Arc::clone(&layer.gate_up),
+                        experts_down: Arc::clone(&layer.down),
+                    })
+                    .collect(),
+                final_mixer: final_mixer.spec(),
+                lm_head: &lm_head,
+                ple: host_ple.as_ref().map(|ple| Qwen4ResidentPleSpec {
+                    layer: ple.layer,
+                    embed_dim: ple_config.map_or(0, |config| config.embed_dim as usize),
+                    kv_proj: &ple.kv_proj,
+                    norm_key: &ple.norm_key,
+                    norm_query: &ple.norm_query,
+                    norm_conv: &ple.norm_conv,
+                    conv_weight: &ple.conv_weight,
+                    kernel: ple_config.map_or(0, |config| config.conv_kernel_size as usize),
+                    dilation: ple_config.map_or(0, |config| config.conv_dilation() as usize),
+                }),
+                deltanet_key_heads: dn.num_key_heads as usize,
+                deltanet_value_heads: value_heads,
+                deltanet_key_head_dim: dn.key_head_dim as usize,
+                deltanet_value_head_dim: dn.value_head_dim as usize,
+                deltanet_conv_kernel: kernel,
+                attention_heads: fa.num_heads as usize,
+                attention_kv_heads: fa.num_key_value_heads as usize,
+                attention_head_dim: head_dim,
+                attention_rotary_dim: text.rope.rotary_dim as usize,
+                rope_theta: text.rope.theta as f32,
+                experts,
+                top_k: text.moe.num_experts_per_tok as usize,
+                expert_intermediate: inter,
+                max_context,
+                capture_layers: options.capture_layers,
+            };
+            let executor = cuda.build_qwen4_resident(&spec).map_err(backend_error)?;
+            let ple_dim = ple_config.map_or(0, |config| config.embed_dim as usize);
+            Ok(Self {
+                executor,
+                embedding,
+                ple: ple_rows,
+                vocab: text.vocab_size,
+                scratch: vec![0.0; h],
+                ple_scratch: vec![0.0; ple_dim],
+            })
+        }
+
+        /// The device executor (graph toggle, profiling, layer capture).
+        pub fn executor_mut(&mut self) -> &mut Qwen4Resident {
+            &mut self.executor
+        }
+
+        /// The device executor.
+        #[must_use]
+        pub const fn executor(&self) -> &Qwen4Resident {
+            &self.executor
+        }
+
+        /// Tokens consumed since the last reset.
+        #[must_use]
+        pub const fn position(&self) -> usize {
+            self.executor.position()
+        }
+
+        /// Start a new sequence.
+        ///
+        /// # Errors
+        /// A device error.
+        pub fn reset(&mut self) -> Result<(), NnError> {
+            if let Some(ple) = &mut self.ple {
+                ple.context.fill(ple.hasher.eos_token_id());
+            }
+            self.executor.reset().map_err(backend_error)
+        }
+
+        /// Gather `token`'s embedding row and PLE rows into the scratch buffers and
+        /// advance the PLE token context.
+        fn gather(&mut self, token: u32) -> Result<(), NnError> {
+            if token >= self.vocab {
+                return Err(NnError::Shape {
+                    expected: self.vocab as usize,
+                    got: token as usize,
+                });
+            }
+            let h = self.embedding.hidden;
+            let row = &self.embedding.bits[token as usize * h..(token as usize + 1) * h];
+            for (out, &bits) in self.scratch.iter_mut().zip(row) {
+                *out = bf16::from_bits(bits).to_f32();
+            }
+            if let Some(ple) = &mut self.ple {
+                ple.hasher
+                    .hash_tokens(&ple.context, &[i64::from(token)], &mut ple.rows)?;
+                ple.table.gather_rows(&ple.rows, &mut self.ple_scratch)?;
+                if !ple.context.is_empty() {
+                    ple.context.rotate_left(1);
+                    if let Some(last) = ple.context.last_mut() {
+                        *last = i64::from(token);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn ple_input(&self) -> Option<&[f32]> {
+            self.ple.as_ref().map(|_| self.ple_scratch.as_slice())
+        }
+
+        /// Consume `token` without computing logits.
+        ///
+        /// # Errors
+        /// An out-of-vocabulary token, a full context, a table or device error.
+        pub fn feed(&mut self, token: u32) -> Result<(), NnError> {
+            self.gather(token)?;
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.clone());
+            self.executor
+                .feed(&self.scratch, ple.as_deref())
+                .map_err(backend_error)
+        }
+
+        /// Consume `token` and return the greedy next token.
+        ///
+        /// # Errors
+        /// As [`Self::feed`].
+        pub fn step(&mut self, token: u32) -> Result<u32, NnError> {
+            self.gather(token)?;
+            let (embedding, ple) = (&self.scratch, self.ple_input());
+            let ple = ple.map(<[f32]>::to_vec);
+            self.executor
+                .step(embedding, ple.as_deref())
+                .map_err(backend_error)
+        }
+
+        /// Consume `token` and return its logits.
+        ///
+        /// # Errors
+        /// As [`Self::feed`].
+        pub fn step_logits(&mut self, token: u32) -> Result<Vec<f32>, NnError> {
+            self.gather(token)?;
+            let ple = self.ple_input().map(<[f32]>::to_vec);
+            self.executor
+                .step_logits(&self.scratch, ple.as_deref())
+                .map_err(backend_error)
+        }
+
+        /// Consume `token` with a per-launch timing breakdown of the step.
+        ///
+        /// # Errors
+        /// As [`Self::feed`].
+        pub fn profile_step(
+            &mut self,
+            token: u32,
+        ) -> Result<tritium_cuda::Qwen4ResidentProfile, NnError> {
+            self.gather(token)?;
+            let ple = self.ple_input().map(<[f32]>::to_vec);
+            self.executor
+                .profile_step(&self.scratch, ple.as_deref())
+                .map_err(backend_error)
+        }
+
+        /// Consume a prompt and return the greedy token after it.
+        ///
+        /// # Errors
+        /// An empty prompt, or as [`Self::feed`].
+        pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, NnError> {
+            let (&last, body) = tokens.split_last().ok_or(NnError::Shape {
+                expected: 1,
+                got: 0,
+            })?;
+            for &token in body {
+                self.feed(token)?;
+            }
+            self.step(last)
+        }
+
+        /// Greedy-decode `count` tokens after `prompt` (from a reset state).
+        ///
+        /// # Errors
+        /// As [`Self::prefill`].
+        pub fn generate(&mut self, prompt: &[u32], count: usize) -> Result<Vec<u32>, NnError> {
+            self.reset()?;
+            let mut out = Vec::with_capacity(count);
+            if count == 0 {
+                return Ok(out);
+            }
+            let mut next = self.prefill(prompt)?;
+            out.push(next);
+            while out.len() < count {
+                next = self.step(next)?;
+                out.push(next);
+            }
+            Ok(out)
+        }
+    }
+}
