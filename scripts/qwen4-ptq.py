@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""Post-training ternarization of Qwen4-35B-A3B with layer streaming, and its evaluation.
+
+Subcommands (all paths explicit; nothing is written next to the checkpoint):
+
+* ``prepare-data``: tokenize a calibration mix (Open-PerfectBlend chat + code +
+  math, WikiText-2 train) and held-out evaluation text (WikiText-2 test and
+  disjoint PerfectBlend rows) into fixed-length sequences.
+* ``ngram-rows``: gather the PLE n-gram table rows the prepared tokens hash
+  to (one sequential pass over the ~41 GB table).
+* ``calibrate``: sequential (GPTQ-style) G128 ternarization with 1-3 planes
+  (optionally per layer), optional G128-block GPTQ; writes the ternary
+  checkpoint layer by layer.
+* ``evaluate``: stream bf16 and one or more ternary models side by side over
+  held-out text: per-layer relative errors, KL(bf16 || ternary), top-1
+  agreement, perplexity.
+* ``oracle``: reference outputs of a ternary checkpoint for a native executor:
+  fp32 compute on the exactly dequantized weights, prefill plus greedy steps,
+  full-vocabulary top-k log-probabilities.
+
+See ``docs/research/qwen4-ptq-2026-12-04.md`` and
+``docs/research/qwen4-ptq-multiplane-2026-12-04.md``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import gc
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+from tritium.torch.layer_streamed_calibration import LayerStreamedCalibrator
+from tritium.torch.qwen4_ptq import (
+    GPTQ_ALGORITHM,
+    LANGUAGE_PREFIX,
+    LAYER_PREFIX,
+    MIXER_STAGE,
+    MLP_STAGE,
+    NGRAM_MODULE,
+    FitOptions,
+    Qwen4ChunkRunner,
+    Qwen4LayerSource,
+    SafetensorsCheckpoint,
+    TernaryCheckpointWriter,
+    dequantized_overrides,
+    experts_filter,
+    fit_layer,
+    gather_ngram_rows,
+    load_text_config,
+    ngram_row_ids,
+    read_ternary_layer,
+    unpack_trits_d2,
+    ternary_linear_filter,
+)
+
+STARTED = time.time()
+
+
+def log(message: str) -> None:
+    print(f"[{time.time() - STARTED:9.1f}s] {message}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Data
+
+
+def _arrow_rows(path: Path, limit: Optional[int] = None):
+    import pyarrow as pa
+
+    rows = []
+    with pa.memory_map(str(path)) as source:
+        for batch in pa.ipc.open_stream(source):
+            rows.extend(batch.to_pylist())
+            if limit is not None and len(rows) >= limit:
+                return rows[:limit]
+    return rows
+
+
+def _chatml(conversation) -> str:
+    roles = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant", "system": "system"}
+    parts = []
+    for turn in conversation:
+        role = roles.get(turn.get("from") or turn.get("role"), "user")
+        content = turn.get("value") or turn.get("content") or ""
+        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    return "".join(parts)
+
+
+def _pack(token_lists, length: int, count: int, eos: int) -> torch.Tensor:
+    stream = []
+    sequences = []
+    for tokens in token_lists:
+        stream.extend(tokens)
+        stream.append(eos)
+        while len(stream) >= length and len(sequences) < count:
+            sequences.append(stream[:length])
+            stream = stream[length:]
+        if len(sequences) >= count:
+            break
+    if len(sequences) < count:
+        raise ValueError(f"only {len(sequences)} sequences of {length} tokens available, need {count}")
+    return torch.tensor(sequences, dtype=torch.int32)
+
+
+def prepare_data(args) -> None:
+    from tokenizers import Tokenizer
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tokenizer = Tokenizer.from_file(str(Path(args.model) / "tokenizer-compat" / "tokenizer.json"))
+    eos = 248044
+    blend_files = sorted(Path(args.perfectblend).glob("*.arrow"))
+    # The first shard alone holds far more than enough rows; it mixes code, math and chat.
+    blend = _arrow_rows(blend_files[0], limit=args.blend_rows)
+    rng = random.Random(1234)
+    rng.shuffle(blend)
+    wiki = Path(args.wikitext)
+    wiki_train = [row["text"] for row in _arrow_rows(wiki / "wikitext-train.arrow")]
+    wiki_test = [row["text"] for row in _arrow_rows(wiki / "wikitext-test.arrow")]
+
+    def documents(lines):
+        doc = []
+        for line in lines:
+            if line.startswith(" = ") and not line.startswith(" = = ") and doc:
+                yield "".join(doc)
+                doc = []
+            doc.append(line)
+        if doc:
+            yield "".join(doc)
+
+    def encode(texts):
+        for text in texts:
+            yield tokenizer.encode(text, add_special_tokens=False).ids
+
+    held_out = len(blend) // 2
+    blend_calibration = (_chatml(row["conversations"]) for row in blend[:held_out])
+    blend_eval = (_chatml(row["conversations"]) for row in blend[held_out:])
+    length = args.length
+    calibration = torch.cat(
+        [
+            _pack(encode(blend_calibration), length, args.calibration_blend, eos),
+            _pack(encode(documents(wiki_train)), length, args.calibration_wiki, eos),
+        ]
+    )
+    evaluation = torch.cat(
+        [
+            _pack(encode(documents(wiki_test)), length, args.eval_wiki, eos),
+            _pack(encode(blend_eval), length, args.eval_blend, eos),
+        ]
+    )
+    torch.save(
+        dict(
+            input_ids=calibration,
+            sources=["perfectblend"] * args.calibration_blend + ["wikitext2-train"] * args.calibration_wiki,
+        ),
+        out / "calibration.pt",
+    )
+    torch.save(
+        dict(
+            input_ids=evaluation,
+            sources=["wikitext2-test"] * args.eval_wiki + ["perfectblend-heldout"] * args.eval_blend,
+        ),
+        out / "evaluation.pt",
+    )
+    log(f"calibration {tuple(calibration.shape)}, evaluation {tuple(evaluation.shape)}")
+
+
+# ---------------------------------------------------------------------------
+# PLE rows
+
+
+def ple_layers(config) -> list:
+    return [index for index in range(config.num_hidden_layers) if index + 1 in config.ple_layer_ids]
+
+
+def ngram_rows(args) -> None:
+    config = load_text_config(args.model)
+    checkpoint = SafetensorsCheckpoint(args.model)
+    ids = torch.cat([torch.load(path, weights_only=True)["input_ids"] for path in args.tokens]).long()
+    source = Qwen4LayerSource(config, checkpoint)
+    saved = {}
+    for index in ple_layers(config):
+        layer = source.empty_layer(index)
+        ngram = layer.ple.ple_embedding
+        prefix = LAYER_PREFIX.format(index) + "ple.ple_embedding."
+        buffers = checkpoint.load(
+            [prefix + name for name in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")]
+        )
+        ngram.load_state_dict(
+            {name[len(prefix) :]: value for name, value in buffers.items()}, strict=False, assign=True
+        )
+        rows = torch.cat([ngram_row_ids(ngram, ids[i : i + 64]) for i in range(0, ids.shape[0], 64)])
+        log(f"layer {index}: {rows.numel()} n-gram lookups, {torch.unique(rows).numel()} distinct rows")
+        compact = gather_ngram_rows(checkpoint, index, rows, log=log)
+        saved[index] = dict(row_ids=compact.row_ids, rows=compact.rows)
+    torch.save(saved, args.out)
+    log(f"wrote {args.out}")
+
+
+def load_ngram_rows(path: str):
+    from tritium.torch.qwen4_ptq import CompactRowEmbedding
+
+    saved = torch.load(path, weights_only=True)
+    return {index: CompactRowEmbedding(value["row_ids"], value["rows"]) for index, value in saved.items()}
+
+
+# ---------------------------------------------------------------------------
+# Calibration
+
+
+def parse_layer_planes(spec, layers: int, default: int) -> list:
+    """``["11-23=3", "5=1"]`` -> planes per layer (``default`` elsewhere)."""
+
+    planes = [default] * layers
+    for item in spec or []:
+        span, _, count = item.partition("=")
+        first, _, last = span.partition("-")
+        count = int(count)
+        if count not in (1, 2, 3):
+            raise SystemExit(f"--layer-planes {item!r}: planes must be 1, 2 or 3")
+        for index in range(int(first), int(last or first) + 1):
+            planes[index] = count
+    return planes
+
+
+def calibrate(args) -> None:
+    device = torch.device("cuda")
+    config = load_text_config(args.model)
+    checkpoint = SafetensorsCheckpoint(args.model)
+    data = torch.load(args.tokens, weights_only=True)
+    ids = data["input_ids"][: args.sequences].long()
+    runner = Qwen4ChunkRunner(config, ids, args.chunk, device)
+    source = Qwen4LayerSource(config, checkpoint, ngram_rows=load_ngram_rows(args.ngram_rows))
+    writer = TernaryCheckpointWriter(args.out, args.model)
+    layers = args.layers or config.num_hidden_layers
+    log(f"calibration tokens {ids.numel()} ({tuple(ids.shape)}), chunks {runner.chunks}, layers {layers}")
+    layer_planes = parse_layer_planes(args.layer_planes, config.num_hidden_layers, args.planes)
+    layer_options = {
+        planes: FitOptions(planes=planes, gptq=args.gptq, expert_prior_tokens=args.expert_prior_tokens)
+        for planes in set(layer_planes)
+    }
+    options = layer_options[args.planes] if args.planes in layer_options else next(iter(layer_options.values()))
+    log(f"fit options {options}, planes by layer {layer_planes}, stages {not args.no_stages}")
+    summary = []
+    pending = dict(fits=[], record={})
+
+    def rounded(value):
+        return None if value is None else round(value, 5)
+
+    def on_layer(index, layer, statistics):
+        started = time.perf_counter()
+        fits = fit_layer(layer, statistics, layer_options[layer_planes[index]])
+        torch.cuda.synchronize()
+        fitted = time.perf_counter()
+        pending["fits"].extend(fits)
+        record = pending["record"]
+        record.setdefault("capture_seconds", []).append(round(statistics.seconds, 2))
+        record.setdefault("fit_seconds", []).append(round(fitted - started, 2))
+        for expert_stats in statistics.experts.values():
+            counts = expert_stats.gate_up.counts
+            record.update(
+                experts_unrouted=int((counts == 0).sum()),
+                expert_tokens_min=int(counts.min()),
+                expert_tokens_median=int(counts.median()),
+            )
+        if not statistics.final:
+            return
+        fits = pending["fits"]
+        dense = {
+            name: value
+            for name, value in layer.state_dict().items()
+            if not name.startswith(NGRAM_MODULE)
+        }
+        writer.write_layer(index, fits, dense)
+        record = dict(
+            layer=index,
+            type=config.layer_types[index],
+            tokens=statistics.tokens,
+            **record,
+            write_seconds=round(time.perf_counter() - fitted, 2),
+            weighted_relative_error={item.name: rounded(item.relative_error) for item in fits},
+            block_relative_error={item.name: rounded(item.block_relative_error) for item in fits},
+            gptq_win_fraction={item.name: rounded(item.gptq_win) for item in fits},
+            zero_fraction={
+                item.name: [round(float((plane == 0).float().mean()), 4) for plane in item.fit.trits]
+                for item in fits
+            },
+        )
+        summary.append(record)
+        log(json.dumps(record))
+        pending["fits"] = []
+        pending["record"] = {}
+        del fits
+
+    calibrator = LayerStreamedCalibrator(
+        num_layers=layers,
+        load_layer=source.load_layer,
+        forward_layer=runner.forward_layer,
+        on_layer=on_layer,
+        device=device,
+        storage="pinned",
+        linear_filter=ternary_linear_filter,
+        expert_filter=experts_filter,
+        diagonal=True,
+        block=args.gptq,
+        propagate="quantized",
+        stages=None if args.no_stages else [MIXER_STAGE, MLP_STAGE],
+    )
+    embed = [source.dense(LANGUAGE_PREFIX + "embed_tokens.weight", device)]
+
+    def layer0_inputs():
+        for chunk in range(runner.chunks):
+            yield runner.embed(embed[0], chunk)
+        embed.clear()
+        torch.cuda.empty_cache()
+
+    calibrator.run(layer0_inputs())
+    if args.layers is None or args.layers == config.num_hidden_layers:
+        preserved = {
+            name: tensor.contiguous()
+            for name, tensor in checkpoint.load(
+                [LANGUAGE_PREFIX + "embed_tokens.weight", "lm_head.weight"]
+                + checkpoint.names(LANGUAGE_PREFIX + "hyper_connection_mixer.")
+            ).items()
+        }
+        from safetensors.torch import save_file
+
+        save_file(preserved, str(Path(args.out) / "preserved.safetensors"))
+    timings = calibrator.timings
+    writer.write_manifest(
+        dict(
+            calibration=dict(
+                tokens=int(ids.numel()),
+                sequences=int(ids.shape[0]),
+                length=int(ids.shape[1]),
+                sources=sorted(set(data["sources"][: args.sequences])),
+                propagation="quantized (sequential, GPTQ-style)"
+                + ("" if args.no_stages else "; per layer: mixer first, MLP/experts on quantized mixer output"),
+                statistic="diagonal input second moment E[x^2]"
+                + ("; G128 block second moments for GPTQ" if args.gptq else "")
+                + f"; routed experts: routed tokens shrunk toward the layer's pooled routed tokens "
+                f"({args.expert_prior_tokens:g} pseudo-tokens)",
+            ),
+            planes=args.planes if len(set(layer_planes)) == 1 else "per layer",
+            planes_by_layer=layer_planes[: layers],
+            gptq=dict(algorithm=GPTQ_ALGORITHM, damp=options.gptq_damp, rounds=options.gptq_rounds)
+            if args.gptq
+            else None,
+            preserved_file="preserved.safetensors (embed_tokens, lm_head, hyper_connection_mixer)",
+            ngram_table="not copied: read model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+            "shard_*.weight from the source checkpoint (bf16, unchanged)",
+            layers_written=layers,
+            timings=dict(
+                load=round(timings.load, 1),
+                forward=round(timings.forward, 1),
+                callback=round(timings.callback, 1),
+                total=round(time.time() - STARTED, 1),
+            ),
+        )
+    )
+    (Path(args.out) / "calibration-summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    log(f"done: load {timings.load:.1f}s forward {timings.forward:.1f}s callback {timings.callback:.1f}s")
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+
+
+def _norm(x: torch.Tensor) -> float:
+    return float(x.float().pow(2).sum())
+
+
+@torch.no_grad()
+def evaluate(args) -> None:
+    device = torch.device("cuda")
+    config = load_text_config(args.model)
+    checkpoint = SafetensorsCheckpoint(args.model)
+    data = torch.load(args.tokens, weights_only=True)
+    ids = data["input_ids"][: args.sequences].long()
+    sources = data["sources"][: args.sequences]
+    runner = Qwen4ChunkRunner(config, ids, args.chunk, device)
+    source = Qwen4LayerSource(config, checkpoint, ngram_rows=load_ngram_rows(args.ngram_rows))
+    directories = [Path(path) for path in args.ternary]
+    labels = args.label or [path.name for path in directories]
+    if len(labels) != len(directories) or len(set(labels)) != len(labels):
+        raise SystemExit("--label must give one distinct label per --ternary directory")
+    quantized = {}
+    for label, directory in zip(labels, directories):
+        layers = sorted(
+            index
+            for index in range(config.num_hidden_layers)
+            if (directory / f"layer-{index:02d}.safetensors").exists()
+        )
+        if args.ternary_layers is not None:
+            layers = [index for index in layers if index < args.ternary_layers]
+        quantized[label] = layers
+    log(f"eval tokens {ids.numel()} ({tuple(ids.shape)}), ternary layers {quantized}")
+
+    embed = source.dense(LANGUAGE_PREFIX + "embed_tokens.weight", device)
+    reference = [runner.embed(embed, chunk) for chunk in range(runner.chunks)]
+    del embed
+    streams = {label: [chunk.clone() for chunk in reference] for label in labels}
+    torch.cuda.empty_cache()
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(source.layer_state, 0)
+    per_layer = []
+    for index in range(config.num_hidden_layers):
+        started = time.perf_counter()
+        state = future.result()
+        if index + 1 < config.num_hidden_layers:
+            future = executor.submit(source.layer_state, index + 1)
+        layer = source.load_layer(index, device, state)
+        del state
+        loaded = time.perf_counter()
+        new_reference = [runner.forward_layer(layer, h, c) for c, h in enumerate(reference)]
+        record = dict(layer=index, type=config.layer_types[index], configs={})
+        # Unquantized streams first, while the layer still holds bf16 weights.
+        ordered = sorted(labels, key=lambda label: index in quantized[label])
+        parameters = dict(layer.named_parameters())
+        for label in ordered:
+            entry = dict(ternary=index in quantized[label])
+            if entry["ternary"]:
+                dense = dequantized_overrides(read_ternary_layer(directories[labels.index(label)], index))
+                for name, value in dense.items():
+                    parameters[name].data.copy_(value.to(device))
+                del dense
+                numerator = denominator = 0.0
+                for c, h in enumerate(reference):
+                    local = runner.forward_layer(layer, h, c)
+                    numerator += _norm(local - new_reference[c])
+                    denominator += _norm(new_reference[c] - h)
+                    del local
+                entry["local_update_relative_error"] = math.sqrt(numerator / denominator)
+            streams[label] = [runner.forward_layer(layer, h, c) for c, h in enumerate(streams[label])]
+            numerator = sum(_norm(q - r) for q, r in zip(streams[label], new_reference))
+            denominator = sum(_norm(r) for r in new_reference)
+            entry["stream_relative_error"] = math.sqrt(numerator / denominator)
+            record["configs"][label] = entry
+        reference = new_reference
+        record["seconds"] = round(time.perf_counter() - started, 1)
+        record["load_seconds"] = round(loaded - started, 1)
+        per_layer.append(record)
+        log(json.dumps(record))
+        del layer, parameters
+        gc.collect()
+        torch.cuda.empty_cache()
+        record["cuda_allocated_gib"] = round(torch.cuda.memory_allocated() / 2**30, 2)
+    executor.shutdown()
+
+    mixer, lm_head = source.head(device)
+    keys = ("tokens", "kl", "top1", "nll_reference", "nll_ternary", "predicted")
+    totals = {label: {} for label in labels}
+    slice_tokens = args.logit_slice
+    for c in range(runner.chunks):
+        chunk_ids = runner.ids(c).to(device)
+        mixed_reference = mixer(reference[c])
+        mixed = {label: mixer(streams[label][c]) for label in labels}
+        for row in range(chunk_ids.shape[0]):
+            source_label = sources[c * args.chunk + row]
+            for start in range(0, chunk_ids.shape[1], slice_tokens):
+                stop = min(chunk_ids.shape[1], start + slice_tokens)
+                logp_r = torch.log_softmax((mixed_reference[row, start:stop] @ lm_head.T).float(), dim=-1)
+                targets_stop = min(stop, chunk_ids.shape[1] - 1)
+                targets = chunk_ids[row, start + 1 : targets_stop + 1]
+                span = max(targets_stop - start, 0)
+                nll_reference = -float(logp_r[:span].gather(1, targets[:, None]).sum()) if span else 0.0
+                for label in labels:
+                    bucket = totals[label].setdefault(source_label, dict.fromkeys(keys, 0))
+                    logp_q = torch.log_softmax((mixed[label][row, start:stop] @ lm_head.T).float(), dim=-1)
+                    bucket["kl"] += float((logp_r.exp() * (logp_r - logp_q)).sum())
+                    bucket["top1"] += int((logp_r.argmax(-1) == logp_q.argmax(-1)).sum())
+                    bucket["tokens"] += stop - start
+                    if span:
+                        bucket["nll_reference"] += nll_reference
+                        bucket["nll_ternary"] -= float(logp_q[:span].gather(1, targets[:, None]).sum())
+                        bucket["predicted"] += span
+                    del logp_q
+                del logp_r
+        del mixed, mixed_reference
+
+    def finish(bucket):
+        return dict(
+            tokens=bucket["tokens"],
+            mean_kl_bf16_to_ternary=bucket["kl"] / bucket["tokens"],
+            top1_agreement=bucket["top1"] / bucket["tokens"],
+            perplexity_bf16=math.exp(bucket["nll_reference"] / bucket["predicted"]),
+            perplexity_ternary=math.exp(bucket["nll_ternary"] / bucket["predicted"]),
+        )
+
+    results = {}
+    for label, directory in zip(labels, directories):
+        overall = dict.fromkeys(keys, 0)
+        for bucket in totals[label].values():
+            for key in keys:
+                overall[key] += bucket[key]
+        results[label] = dict(
+            ternary=str(directory),
+            ternary_layers=quantized[label],
+            overall=finish(overall),
+            by_source={name: finish(bucket) for name, bucket in totals[label].items()},
+        )
+    report = dict(
+        model=str(args.model),
+        evaluation_tokens=int(ids.numel()),
+        sequence_length=int(ids.shape[1]),
+        configs=results,
+        per_layer=per_layer,
+        seconds=round(time.time() - STARTED, 1),
+    )
+    Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
+    for label in labels:
+        log(json.dumps({label: dict(overall=results[label]["overall"], by_source=results[label]["by_source"])}))
+
+
+# ---------------------------------------------------------------------------
+# Oracle for a native executor
+
+
+ORACLE_PROMPTS = (
+    "The capital of France is",
+    'def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n',
+    "<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n",
+)
+
+
+class ShardRowReader:
+    """Reads individual rows of a layer's sharded n-gram table (sliced reads, cached)."""
+
+    def __init__(self, checkpoint, layer: int) -> None:
+        from safetensors import safe_open
+
+        self.handles = []
+        self.offsets = []
+        offset = 0
+        for name in checkpoint.ngram_shards(layer):
+            handle = safe_open(str(checkpoint.directory / checkpoint.weight_map[name]), framework="pt")
+            rows = handle.get_slice(name).get_shape()[0]
+            self.handles.append((handle, name))
+            self.offsets.append(offset)
+            offset += rows
+        self.total = offset
+        self.cache = {}
+
+    def embedding(self, row_ids: torch.Tensor):
+        from tritium.torch.qwen4_ptq import CompactRowEmbedding
+
+        wanted = torch.unique(row_ids.reshape(-1).long().cpu())
+        for row in wanted.tolist():
+            if row in self.cache:
+                continue
+            if not 0 <= row < self.total:
+                raise ValueError(f"n-gram row {row} is beyond the table")
+            shard = max(i for i, start in enumerate(self.offsets) if start <= row)
+            handle, name = self.handles[shard]
+            local = row - self.offsets[shard]
+            self.cache[row] = handle.get_slice(name)[local : local + 1][0].clone()
+        return CompactRowEmbedding(wanted, torch.stack([self.cache[row] for row in wanted.tolist()]))
+
+
+def _topk(logprobs: torch.Tensor, k: int) -> dict:
+    values, ids = torch.topk(logprobs, k, dim=-1)
+    return dict(ids=ids.tolist(), logprobs=[[float(v) for v in row] for row in values.double()])
+
+
+@torch.no_grad()
+def oracle(args) -> None:
+    from safetensors.torch import load_file
+    from transformers import AutoTokenizer
+
+    from tritium.torch.gpu_ternary_fit import dequantize_planes
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    device = torch.device("cuda")
+    config = load_text_config(args.model)
+    checkpoint = SafetensorsCheckpoint(args.model)
+    ternary = Path(args.ternary)
+    manifest = json.loads((ternary / "tritium-ternary.json").read_text())
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    prompts = list(args.prompt or ORACLE_PROMPTS)
+    sequences = [tokenizer(prompt, add_special_tokens=False)["input_ids"] for prompt in prompts]
+    log(f"prompts {[len(ids) for ids in sequences]} tokens; checkpoint {manifest['format']}")
+
+    # Compressed layers stay in host memory; each pass dequantizes on the GPU.
+    started = time.perf_counter()
+    stored = []
+    for index in range(config.num_hidden_layers):
+        prefix = LAYER_PREFIX.format(index)
+        tensors = load_file(str(ternary / f"layer-{index:02d}.safetensors"))
+        stored.append({name[len(prefix) :]: value for name, value in tensors.items()})
+    preserved = load_file(str(ternary / "preserved.safetensors"))
+    log(f"loaded compressed checkpoint into host memory in {time.perf_counter() - started:.1f}s")
+
+    def layer_state(index: int) -> dict:
+        state = {}
+        tensors = stored[index]
+        for name, value in tensors.items():
+            if name.endswith(".scales"):
+                continue
+            if name.endswith(".trits_d2"):
+                base = name[: -len(".trits_d2")]
+                trits = unpack_trits_d2(value.to(device))
+                state[base] = dequantize_planes(trits, tensors[base + ".scales"].to(device))
+                del trits
+            else:
+                state[name] = value.to(device=device, dtype=torch.float32)
+        return state
+
+    checksums = {}
+
+    def record_checksums(index: int, state: dict) -> None:
+        for name in manifest["layers"][str(index)]:
+            relative = name[len(LAYER_PREFIX.format(index)) :]
+            value = state[relative].double()
+            checksums[name] = dict(
+                shape=list(value.shape),
+                sum=float(value.sum()),
+                sum_squares=float((value * value).sum()),
+                first8=[float(v) for v in state[relative].reshape(-1)[:8]],
+            )
+
+    source = Qwen4LayerSource(config, checkpoint, dtype=torch.float32)
+    readers = {index: ShardRowReader(checkpoint, index) for index in ple_layers(config)}
+    ngram_modules = {}
+    for index in readers:
+        layer = source.empty_layer(index)
+        ngram = layer.ple.ple_embedding
+        buffers = {
+            name[len("ple.ple_embedding.") :]: value
+            for name, value in stored[index].items()
+            if name.startswith("ple.ple_embedding.")
+        }
+        ngram.load_state_dict(buffers, strict=False, assign=True)
+        ngram_modules[index] = ngram
+
+    embed = preserved[LANGUAGE_PREFIX + "embed_tokens.weight"].to(device=device, dtype=torch.float32)
+    lm_head = preserved["lm_head.weight"].to(device=device, dtype=torch.float32)
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedResidual
+
+    with torch.device("meta"):
+        mixer = Qwen4MoeTextGatedResidual(config, use_combine=False)
+    mixer_prefix = LANGUAGE_PREFIX + "hyper_connection_mixer."
+    mixer.load_state_dict(
+        {
+            name[len(mixer_prefix) :]: value.to(device=device, dtype=torch.float32)
+            for name, value in preserved.items()
+            if name.startswith(mixer_prefix)
+        },
+        assign=True,
+    )
+    mixer.eval()
+
+    results = [dict(prompt=prompt, prompt_ids=list(ids), steps=[]) for prompt, ids in zip(prompts, sequences)]
+    current = [list(ids) for ids in sequences]
+    for step in range(args.steps):
+        step_started = time.perf_counter()
+        ids = [torch.tensor([sequence], dtype=torch.long) for sequence in current]
+        runners = [Qwen4ChunkRunner(config, sequence, 1, device) for sequence in ids]
+        for index, reader in readers.items():
+            rows = torch.cat([ngram_row_ids(ngram_modules[index], sequence).reshape(-1) for sequence in ids])
+            source.ngram_rows[index] = reader.embedding(rows)
+        hidden = [runner.embed(embed, 0) for runner in runners]
+        for index in range(config.num_hidden_layers):
+            state = layer_state(index)
+            if step == 0:
+                record_checksums(index, state)
+            layer = source.load_layer(index, device, state)
+            del state
+            hidden = [runner.forward_layer(layer, h, 0) for runner, h in zip(runners, hidden)]
+            del layer
+            gc.collect()
+        for number, (h, result) in enumerate(zip(hidden, results)):
+            logits = (mixer(h)[0] @ lm_head.T).float()
+            logprobs = torch.log_softmax(logits.double(), dim=-1)
+            if step == 0:
+                result["prefill"] = dict(
+                    positions=len(current[number]),
+                    note="row t is the next-token distribution after prompt token t",
+                    **_topk(logprobs, args.top_k),
+                )
+            last = logprobs[-1]
+            token = int(torch.argmax(logits[-1]))
+            result["steps"].append(
+                dict(
+                    step=step,
+                    context_tokens=len(current[number]),
+                    greedy_token=token,
+                    greedy_logprob=float(last[token]),
+                    greedy_text=tokenizer.decode([token]),
+                    top=_topk(last[None], args.top_k),
+                )
+            )
+            current[number].append(token)
+        log(f"step {step}: {[r['steps'][-1]['greedy_token'] for r in results]} "
+            f"({time.perf_counter() - step_started:.1f}s)")
+    for result, sequence in zip(results, current):
+        result["generated_ids"] = sequence[len(result["prompt_ids"]) :]
+        result["generated_text"] = tokenizer.decode(result["generated_ids"])
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    report = dict(
+        checkpoint=str(ternary),
+        checkpoint_format=manifest["format"],
+        planes=manifest.get("planes"),
+        planes_by_layer=manifest.get("planes_by_layer"),
+        model=str(args.model),
+        transformers_reference="transformers commit 6259c23, qwen4_moe modules",
+        compute=dict(
+            dtype="float32 (weights: exact f32 dequantization; bf16 tensors upcast to f32)",
+            tf32=False,
+            attention=config._attn_implementation,
+            experts="grouped routed expert forward (tritium.torch.gpu_calibration.routed_expert_forward)",
+            deltanet="transformers reference PyTorch fallbacks (no fla / causal_conv1d kernels)",
+            kv_cache=False,
+            greedy="argmax of fp32 logits, first index on ties",
+            logprobs="log_softmax in float64 of fp32 logits over the full vocabulary",
+        ),
+        top_k=args.top_k,
+        steps=args.steps,
+        tokenizer_special_tokens="add_special_tokens=False (no BOS inserted)",
+        results=results,
+        dequantized_checksums=checksums,
+        seconds=round(time.time() - STARTED, 1),
+    )
+    (out / "oracle.json").write_text(json.dumps(report, indent=1) + "\n")
+    for result in results:
+        log(f"{result['prompt']!r} -> {result['generated_text']!r}")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("prepare-data")
+    p.add_argument("--model", required=True)
+    p.add_argument("--perfectblend", required=True, help="directory of Open-PerfectBlend .arrow files")
+    p.add_argument("--wikitext", required=True, help="directory with wikitext-{train,test}.arrow")
+    p.add_argument("--out", required=True)
+    p.add_argument("--length", type=int, default=2048)
+    p.add_argument("--blend-rows", type=int, default=40_000)
+    p.add_argument("--calibration-blend", type=int, default=96)
+    p.add_argument("--calibration-wiki", type=int, default=48)
+    p.add_argument("--eval-wiki", type=int, default=16)
+    p.add_argument("--eval-blend", type=int, default=16)
+    p.set_defaults(func=prepare_data)
+
+    p = sub.add_parser("ngram-rows")
+    p.add_argument("--model", required=True)
+    p.add_argument("--tokens", nargs="+", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=ngram_rows)
+
+    p = sub.add_parser("calibrate")
+    p.add_argument("--model", required=True)
+    p.add_argument("--tokens", required=True)
+    p.add_argument("--ngram-rows", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--sequences", type=int, default=None)
+    p.add_argument("--chunk", type=int, default=4, help="sequences per streamed chunk")
+    p.add_argument("--layers", type=int, default=None, help="calibrate only the first N layers (pilot)")
+    p.add_argument("--planes", type=int, default=1, choices=(1, 2, 3))
+    p.add_argument("--gptq", action="store_true", help="G128 block GPTQ error feedback")
+    p.add_argument("--no-stages", action="store_true", help="capture mixer and MLP in one pass")
+    p.add_argument("--expert-prior-tokens", type=float, default=128.0)
+    p.add_argument(
+        "--layer-planes",
+        nargs="+",
+        default=None,
+        help="per-layer plane counts overriding --planes, e.g. 11-23=3",
+    )
+    p.set_defaults(func=calibrate)
+
+    p = sub.add_parser("evaluate")
+    p.add_argument("--model", required=True)
+    p.add_argument("--tokens", required=True)
+    p.add_argument("--ngram-rows", required=True)
+    p.add_argument("--ternary", required=True, nargs="+", help="one or more ternary checkpoint dirs")
+    p.add_argument("--label", nargs="+", default=None, help="one label per --ternary dir")
+    p.add_argument("--report", required=True)
+    p.add_argument("--sequences", type=int, default=None)
+    p.add_argument("--chunk", type=int, default=4)
+    p.add_argument("--ternary-layers", type=int, default=None)
+    p.add_argument("--logit-slice", type=int, default=512)
+    p.set_defaults(func=evaluate)
+
+    p = sub.add_parser("oracle")
+    p.add_argument("--model", required=True)
+    p.add_argument("--ternary", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--prompt", nargs="+", default=None)
+    p.add_argument("--steps", type=int, default=16, help="greedy steps (the first is the prefill pass)")
+    p.add_argument("--top-k", type=int, default=20)
+    p.set_defaults(func=oracle)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
