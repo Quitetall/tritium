@@ -10,6 +10,7 @@
 //!   layout / pack code lives in `tritium-format`; this is just the shared name + bpw.
 //! - [`ScaleGranularity`] + [`absmean`] — the scaling contract (BitNet b1.58 AbsMean).
 //! - [`GemmShape`] — `(M, N, K)` problem geometry.
+//! - [`fwht_normalized`] — the normalized Sylvester–Walsh–Hadamard transform every basis uses.
 //! - [`reference_mpgemm`] — the slow, obviously-correct mixed-precision GEMM that
 //!   every backend kernel must match within tolerance.
 //!
@@ -29,6 +30,7 @@ mod dense;
 mod dtype;
 mod error;
 mod feedback;
+mod hadamard;
 mod per_tile;
 mod reference;
 mod scale;
@@ -50,6 +52,7 @@ pub use error::TritError;
 #[cfg(feature = "std")]
 pub use feedback::auto_feedback_decay;
 pub use feedback::{FeedbackDecay, FeedbackDecayError};
+pub use hadamard::fwht_normalized;
 #[cfg(feature = "alloc")]
 pub use per_tile::OwnedPerTileIndex;
 pub use per_tile::{

@@ -73,7 +73,13 @@ fn automatic_calibration_rule_is_bit_exact_and_bounded() {
                 0.5 + t * (0.75 - 0.5)
             };
             let observed = auto_feedback_decay(tokens, columns);
-            assert_eq!(observed.to_bits(), original.to_bits());
+            if cfg!(miri) {
+                // Miri perturbs `ln` by a few ULP on every call, so two evaluations
+                // of the same formula are not bit-identical under it.
+                assert!((observed - original).abs() < 1e-9);
+            } else {
+                assert_eq!(observed.to_bits(), original.to_bits());
+            }
             assert!((0.5..=0.75).contains(&observed));
         }
     }
