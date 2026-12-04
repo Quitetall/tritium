@@ -7,8 +7,10 @@
 
 mod activation_basis;
 mod dense;
+mod hyper_connection;
 mod linear;
 mod mlp;
+mod moe;
 mod packed_salt;
 mod ple_ngram;
 mod projection;
@@ -30,8 +32,10 @@ pub(crate) use qwen35_deltanet::RecurrentStateObserver;
 
 pub use activation_basis::SignedBlockHadamard;
 pub use dense::DenseLinear;
+pub use hyper_connection::Qwen4HyperConnection;
 pub use linear::TernaryLinear;
 pub use mlp::{Mlp, Relu2Mlp, SwiGluMlp};
+pub use moe::{ExpertStore, MoeRouting, Qwen4MoeRouter, Qwen4SparseMoe, SwiGluExpertStore};
 pub use ple_ngram::{
     Qwen4Ple, Qwen4PleCache, Qwen4PleEmbeddingTable, Qwen4PleF32Table, Qwen4PleNgramHasher,
     Qwen4PleWeights,
