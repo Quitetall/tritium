@@ -36,12 +36,32 @@ pub struct DFlashConfig {
     pub rms_eps: f32,
     /// Window of the sliding (causal) layers.
     pub sliding_window: usize,
-    /// Per layer: causal sliding-window attention (`true`) or full attention over
-    /// the context and the whole block (`false`).
+    /// Per layer: sliding-window attention (`true`, keys within
+    /// `sliding_window` positions) or full attention (`false`).
     pub sliding: Vec<bool>,
+    /// Per layer: whether a block row sees only the block rows up to its own
+    /// (`true`) or the whole block (`false`). DFlash v1 makes exactly its sliding
+    /// layers causal; DFlash2 sets `is_causal: false` for every layer.
+    pub causal: Vec<bool>,
+    /// DFlash2's additions (dynamic convolutions and the candidate selector), or
+    /// `None` for a v1 drafter.
+    pub v2: Option<DFlash2Config>,
     /// Weight precision on the device: 8 (one scale per row) or 4 (one f16 scale
     /// per 64 columns of a row). The drafter's numerics never reach the output.
     pub weight_bits: u8,
+}
+
+/// What `DFlash2DraftModel` adds to a v1 drafter (`dflash_config` keys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DFlash2Config {
+    /// Taps of each grouped dynamic causal convolution (`conv_kernel_size`).
+    pub conv_kernel: usize,
+    /// Channels sharing one dynamic tap (`conv_group_size`).
+    pub conv_group: usize,
+    /// Width of the candidate selector's codebooks (`selector_rank`).
+    pub selector_rank: usize,
+    /// Candidates per drafted position (`selector_top_k`, at most 32).
+    pub selector_top_k: usize,
 }
 
 /// Head width the drafter kernels are written for.
@@ -92,7 +112,46 @@ struct DraftLayer {
     key_cache: CudaSlice<f32>,
     value_cache: CudaSlice<f32>,
     sliding: bool,
+    causal: bool,
+    /// DFlash2: the convolutions around the attention and MLP branches.
+    attention_conv: Option<DynamicConv>,
+    mlp_conv: Option<DynamicConv>,
 }
+
+/// One `GroupedDynamicCausalConv`: `prepare` convolves the branch input with
+/// `base[0]` plus the first half of the dynamic taps, `finish` the branch output
+/// with `base[1]` plus the second half (both halves projected from the input).
+struct DynamicConv {
+    /// `kernel_projection`, `[2 * kernel * groups, hidden]`.
+    projection: W8,
+    /// `base_kernel`, `[2, kernel, hidden]`.
+    base: CudaSlice<f32>,
+}
+
+/// DFlash2's candidate selector and the scratch of its additions.
+struct Selector {
+    params: DFlash2Config,
+    /// `hidden_projection`, `[rank, hidden]`.
+    hidden_projection: W8,
+    /// bf16 `[codebook_rows, rank]` predecessor and successor codebooks.
+    predecessor: CudaSlice<u16>,
+    successor: CudaSlice<u16>,
+    codebook_rows: usize,
+    /// `[block, rank]` projected final hidden states.
+    projected: CudaSlice<f32>,
+    /// `[block, 2 * kernel * groups]` dynamic taps of the current convolution.
+    dynamic: CudaSlice<f32>,
+    /// `[block, hidden]` convolution output.
+    conv: CudaSlice<f32>,
+    /// `[block, TOPK_CHUNKS, k]` per-chunk candidates, then `[block, k]` merged.
+    chunk_value: CudaSlice<f32>,
+    chunk_index: CudaSlice<u32>,
+    top_value: CudaSlice<f32>,
+    top_index: CudaSlice<u32>,
+}
+
+/// Vocabulary chunks of the first top-k stage, per drafted row.
+const TOPK_CHUNKS: usize = 64;
 
 struct Functions {
     split_act: CudaFunction,
@@ -105,6 +164,34 @@ struct Functions {
     norm_rope: CudaFunction,
     attention: CudaFunction,
     swiglu: CudaFunction,
+    grouped_conv: CudaFunction,
+    topk: CudaFunction,
+    select_path: CudaFunction,
+}
+
+impl Functions {
+    fn load(module: &Arc<CudaModule>) -> Result<Self, BackendError> {
+        let function = |name: &str| {
+            module
+                .load_function(name)
+                .map_err(|error| driver_err("resolve drafter kernel", &error))
+        };
+        Ok(Self {
+            split_act: function("dflash_split_act")?,
+            rows16: function("dflash_w8_rows16")?,
+            rows64: function("dflash_w8_rows64")?,
+            w4_block16: function("dflash_w4_block16")?,
+            w4_block64: function("dflash_w4_block64")?,
+            reduce: function("dflash_reduce")?,
+            concat: function("dflash_concat_features")?,
+            norm_rope: function("dflash_norm_rope")?,
+            attention: function("dflash_attention")?,
+            swiglu: function("dflash_swiglu_fused")?,
+            grouped_conv: function("dflash_grouped_conv")?,
+            topk: function("dflash_topk")?,
+            select_path: function("dflash_select_path")?,
+        })
+    }
 }
 
 /// Activation staging and K-split partials for the drafter's GEMMs.
@@ -168,6 +255,8 @@ pub(super) struct Drafter {
     act: CudaSlice<f32>,
     /// `[block]` block token ids.
     tokens: CudaSlice<u32>,
+    /// DFlash2's selector and scratch, or `None` for a v1 drafter.
+    selector: Option<Selector>,
     /// Positions whose target features are in the caches.
     pub(super) context: usize,
     capacity: usize,
@@ -306,23 +395,24 @@ impl Drafter {
         if bits != 4 && bits != 8 {
             return Err(invalid("drafter weight bits must be 4 or 8"));
         }
-        let function = |name: &str| {
-            module
-                .load_function(name)
-                .map_err(|error| driver_err("resolve drafter kernel", &error))
-        };
-        let functions = Functions {
-            split_act: function("dflash_split_act")?,
-            rows16: function("dflash_w8_rows16")?,
-            rows64: function("dflash_w8_rows64")?,
-            w4_block16: function("dflash_w4_block16")?,
-            w4_block64: function("dflash_w4_block64")?,
-            reduce: function("dflash_reduce")?,
-            concat: function("dflash_concat_features")?,
-            norm_rope: function("dflash_norm_rope")?,
-            attention: function("dflash_attention")?,
-            swiglu: function("dflash_swiglu_fused")?,
-        };
+        let functions = Functions::load(module)?;
+        if config.causal.len() != config.sliding.len() {
+            return Err(invalid(
+                "drafter config: causal flags differ from its layers",
+            ));
+        }
+        if let Some(params) = config.v2
+            && (params.conv_kernel == 0
+                || params.conv_group == 0
+                || !hidden.is_multiple_of(params.conv_group)
+                || params.selector_top_k == 0
+                || params.selector_top_k > 32
+                || params.selector_rank == 0)
+        {
+            return Err(invalid(format!(
+                "unsupported DFlash2 parameters {params:?}"
+            )));
+        }
         let mut matrix = |name: &str, rows: usize, columns: usize| {
             let (values, shape) = fetch(name)?;
             if shape != [rows, columns] {
@@ -394,6 +484,33 @@ impl Drafter {
                 "down_proj",
                 bits,
             )?;
+            let conv = |fetch: &mut DFlashFetch<'_>, prefix: &str| {
+                let Some(params) = config.v2 else {
+                    return Ok(None);
+                };
+                let taps = 2 * params.conv_kernel * (hidden / params.conv_group);
+                let projection_name = name(&format!("{prefix}.kernel_projection.weight"));
+                let (values, shape) = fetch(&projection_name)?;
+                if shape != [taps, hidden] {
+                    return Err(invalid(format!(
+                        "drafter tensor {projection_name} has shape {shape:?}"
+                    )));
+                }
+                let projection = quantize(stream, &values, taps, hidden, &projection_name, bits)?;
+                let base_name = name(&format!("{prefix}.base_kernel"));
+                let (values, shape) = fetch(&base_name)?;
+                if shape != [2, params.conv_kernel, hidden] {
+                    return Err(invalid(format!(
+                        "drafter tensor {base_name} has shape {shape:?}"
+                    )));
+                }
+                let base = stream
+                    .clone_htod(&values)
+                    .map_err(|error| driver_err("upload drafter conv kernel", &error))?;
+                Ok(Some(DynamicConv { projection, base }))
+            };
+            let attention_conv = conv(fetch, "attention_conv")?;
+            let mlp_conv = conv(fetch, "mlp_conv")?;
             let mut vector = |suffix: &str, len: usize| {
                 let (values, shape) = fetch(&name(suffix))?;
                 if shape != [len] {
@@ -406,6 +523,9 @@ impl Drafter {
                     .map_err(|error| driver_err("upload drafter vector", &error))
             };
             layers.push(DraftLayer {
+                attention_conv,
+                mlp_conv,
+                causal: config.causal[index],
                 input_norm: vector("input_layernorm.weight", hidden)?,
                 post_norm: vector("post_attention_layernorm.weight", hidden)?,
                 q_norm: vector("self_attn.q_norm.weight", HEAD_DIM)?,
@@ -426,7 +546,65 @@ impl Drafter {
         let features = config.target_layers.len() * hidden;
         let max_k = features.max(config.intermediate).max(q_width).max(hidden);
         let rows = PREFILL_CHUNK;
+        let selector = match config.v2 {
+            None => None,
+            Some(params) => {
+                let rank = params.selector_rank;
+                let k = params.selector_top_k;
+                let (values, shape) = fetch("candidate_selector.hidden_projection.weight")?;
+                if shape != [rank, hidden] {
+                    return Err(invalid(format!(
+                        "drafter selector hidden_projection has shape {shape:?}"
+                    )));
+                }
+                let hidden_projection =
+                    quantize(stream, &values, rank, hidden, "hidden_projection", bits)?;
+                let mut codebook = |name: &str| {
+                    let (values, shape) = fetch(name)?;
+                    if shape.len() != 2 || shape[1] != rank {
+                        return Err(invalid(format!(
+                            "drafter tensor {name} has shape {shape:?}"
+                        )));
+                    }
+                    let bits: Vec<u16> = values
+                        .iter()
+                        .map(|&value| half::bf16::from_f32(value).to_bits())
+                        .collect();
+                    let device = stream
+                        .clone_htod(&bits)
+                        .map_err(|error| driver_err("upload drafter codebook", &error))?;
+                    Ok((device, shape[0]))
+                };
+                let (predecessor, rows_a) = codebook("candidate_selector.predecessor_codebook")?;
+                let (successor, rows_b) = codebook("candidate_selector.successor_codebook")?;
+                if rows_a != rows_b {
+                    return Err(invalid("drafter codebooks differ in vocabulary"));
+                }
+                let taps = 2 * params.conv_kernel * (hidden / params.conv_group);
+                Some(Selector {
+                    params,
+                    hidden_projection,
+                    predecessor,
+                    successor,
+                    codebook_rows: rows_a,
+                    projected: zeros(block * rank, "allocate drafter selector")?,
+                    dynamic: zeros(block * taps, "allocate drafter conv taps")?,
+                    conv: zeros(block * hidden, "allocate drafter conv")?,
+                    chunk_value: zeros(block * TOPK_CHUNKS * k, "allocate drafter top-k")?,
+                    chunk_index: stream.alloc_zeros::<u32>(block * TOPK_CHUNKS * k).map_err(
+                        |error| {
+                            alloc_or_backend("allocate drafter top-k", &error, block * 64 * k * 4)
+                        },
+                    )?,
+                    top_value: zeros(block * k, "allocate drafter top-k")?,
+                    top_index: stream.alloc_zeros::<u32>(block * k).map_err(|error| {
+                        alloc_or_backend("allocate drafter top-k", &error, block * k * 4)
+                    })?,
+                })
+            }
+        };
         Ok(Self {
+            selector,
             fc,
             hidden_norm,
             norm,
@@ -444,7 +622,15 @@ impl Drafter {
                 let resident = 4 * u32::try_from(sms.max(1)).unwrap_or(1);
                 let kv2 = 2 * kv_width;
                 // (rows, columns, activation rows) of every drafter GEMM.
+                let (taps, rank) = config.v2.map_or((16, 16), |params| {
+                    (
+                        2 * params.conv_kernel * (hidden / params.conv_group),
+                        params.selector_rank,
+                    )
+                });
                 let shapes = [
+                    (taps, hidden, block),
+                    (rank, hidden, block),
                     (q_width, hidden, block),
                     (kv2, hidden, block),
                     (hidden, q_width, block),
@@ -747,13 +933,20 @@ impl Drafter {
             ));
         }
         let intermediate = to_u32(self.config.intermediate, "intermediate")?;
+        let hidden_u32 = to_u32(hidden, "hidden")?;
         for index in 0..self.layers.len() {
             let layer = &mut self.layers[index];
+            // DFlash2 leaves the previous layer's MLP branch in the selector's
+            // convolution output.
+            let previous = match &self.selector {
+                Some(selector) => &selector.conv,
+                None => &self.branch,
+            };
             plain_rmsnorm(
                 stream,
                 add_rmsnorm_fn,
                 &mut self.h,
-                &self.branch,
+                previous,
                 &layer.input_norm,
                 &mut self.hn,
                 hidden,
@@ -761,12 +954,29 @@ impl Drafter {
                 index != 0,
                 block,
             )?;
+            // DFlash2: the attention reads the convolved normalized input.
+            if let (Some(selector), Some(conv)) = (self.selector.as_mut(), &layer.attention_conv) {
+                conv_prepare(
+                    &self.functions,
+                    stream,
+                    &mut self.gemm,
+                    selector,
+                    conv,
+                    &self.hn,
+                    block,
+                    hidden_u32,
+                )?;
+            }
+            let attention_input = match (&self.selector, &layer.attention_conv) {
+                (Some(selector), Some(_)) => &selector.conv,
+                _ => &self.hn,
+            };
             Self::w8(
                 &self.functions,
                 stream,
                 &mut self.gemm,
                 &layer.q,
-                &self.hn,
+                attention_input,
                 block,
                 &mut self.q,
             )?;
@@ -797,7 +1007,7 @@ impl Drafter {
                 stream,
                 &mut self.gemm,
                 &layer.kv,
-                &self.hn,
+                attention_input,
                 block,
                 &mut self.kv,
             )?;
@@ -826,7 +1036,7 @@ impl Drafter {
                 },
                 "launch dflash_norm_rope (block keys)",
             )?;
-            let causal = i32::from(layer.sliding);
+            let causal = i32::from(layer.causal);
             let layer_window = if layer.sliding { window } else { 0 };
             let mut builder = stream.launch_builder(&self.functions.attention);
             builder
@@ -859,11 +1069,26 @@ impl Drafter {
                 block,
                 &mut self.branch,
             )?;
+            if let (Some(selector), Some(conv)) = (self.selector.as_mut(), &layer.attention_conv) {
+                conv_finish(
+                    &self.functions,
+                    stream,
+                    selector,
+                    conv,
+                    &self.branch,
+                    block,
+                    hidden_u32,
+                )?;
+            }
+            let attention_branch = match (&self.selector, &layer.attention_conv) {
+                (Some(selector), Some(_)) => &selector.conv,
+                _ => &self.branch,
+            };
             plain_rmsnorm(
                 stream,
                 add_rmsnorm_fn,
                 &mut self.h,
-                &self.branch,
+                attention_branch,
                 &layer.post_norm,
                 &mut self.hn,
                 hidden,
@@ -871,12 +1096,28 @@ impl Drafter {
                 true,
                 block,
             )?;
+            if let (Some(selector), Some(conv)) = (self.selector.as_mut(), &layer.mlp_conv) {
+                conv_prepare(
+                    &self.functions,
+                    stream,
+                    &mut self.gemm,
+                    selector,
+                    conv,
+                    &self.hn,
+                    block,
+                    hidden_u32,
+                )?;
+            }
+            let mlp_input = match (&self.selector, &layer.mlp_conv) {
+                (Some(selector), Some(_)) => &selector.conv,
+                _ => &self.hn,
+            };
             Self::w8(
                 &self.functions,
                 stream,
                 &mut self.gemm,
                 &layer.gate_up,
-                &self.hn,
+                mlp_input,
                 block,
                 &mut self.gate_up,
             )?;
@@ -900,19 +1141,100 @@ impl Drafter {
                 block,
                 &mut self.branch,
             )?;
+            if let (Some(selector), Some(conv)) = (self.selector.as_mut(), &layer.mlp_conv) {
+                conv_finish(
+                    &self.functions,
+                    stream,
+                    selector,
+                    conv,
+                    &self.branch,
+                    block,
+                    hidden_u32,
+                )?;
+            }
         }
+        let last = match &self.selector {
+            Some(selector) => &selector.conv,
+            None => &self.branch,
+        };
         plain_rmsnorm(
             stream,
             add_rmsnorm_fn,
             &mut self.h,
-            &self.branch,
+            last,
             &self.norm,
             &mut self.hn,
             hidden,
             eps,
             true,
             block,
+        )?;
+        // DFlash2: the selector's projection of every block row's final state.
+        if let Some(selector) = self.selector.as_mut() {
+            Self::w8(
+                &self.functions,
+                stream,
+                &mut self.gemm,
+                &selector.hidden_projection,
+                &self.hn,
+                block,
+                &mut selector.projected,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// DFlash2: pick the drafted tokens after `anchor` from the target head's
+    /// logits of block rows `1..block` (`logits`, `[rows, vocab]` from row 1):
+    /// the top-k candidates per row, then the selector's greedy path, into
+    /// `tokens` (`block - 1` entries).
+    pub(super) fn select(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        logits: &CudaView<'_, f32>,
+        vocab: usize,
+        anchor: u32,
+        tokens: &mut cudarc::driver::CudaViewMut<'_, u32>,
+    ) -> Result<(), BackendError> {
+        let selector = self
+            .selector
+            .as_mut()
+            .ok_or_else(|| invalid("a DFlash v1 drafter has no candidate selector"))?;
+        if vocab > selector.codebook_rows {
+            return Err(invalid(format!(
+                "target vocabulary {vocab} exceeds the drafter codebooks' {}",
+                selector.codebook_rows
+            )));
+        }
+        let rows = self.config.block_size - 1;
+        let rank = selector.params.selector_rank;
+        select_candidates(
+            &self.functions,
+            stream,
+            &mut CandidateScratch {
+                chunk_value: &mut selector.chunk_value,
+                chunk_index: &mut selector.chunk_index,
+                top_value: &mut selector.top_value,
+                top_index: &mut selector.top_index,
+            },
+            &SelectorWeights {
+                predecessor: &selector.predecessor,
+                successor: &selector.successor,
+                rank,
+                top_k: selector.params.selector_top_k,
+            },
+            logits,
+            vocab,
+            rows,
+            anchor,
+            &selector.projected.slice(rank..),
+            tokens,
         )
+    }
+
+    /// Whether this is a DFlash2 drafter (its tokens come from [`Self::select`]).
+    pub(super) const fn has_selector(&self) -> bool {
+        self.selector.is_some()
     }
 
     /// The last draft's final normalized hidden states, `[block, hidden]`.
@@ -928,6 +1250,232 @@ impl Drafter {
     pub(super) fn truncate(&mut self, positions: usize) {
         self.context = self.context.min(positions);
     }
+}
+
+/// `GroupedDynamicCausalConv.prepare`: project `input`'s dynamic taps into
+/// `selector.dynamic`, then convolve `input` with the first halves into
+/// `selector.conv`.
+#[allow(clippy::too_many_arguments)]
+fn conv_prepare(
+    functions: &Functions,
+    stream: &Arc<CudaStream>,
+    gemm: &mut GemmScratch,
+    selector: &mut Selector,
+    conv: &DynamicConv,
+    input: &CudaSlice<f32>,
+    rows: usize,
+    hidden: u32,
+) -> Result<(), BackendError> {
+    Drafter::w8(
+        functions,
+        stream,
+        gemm,
+        &conv.projection,
+        input,
+        rows,
+        &mut selector.dynamic,
+    )?;
+    conv_half(functions, stream, selector, conv, input, rows, hidden, 0)
+}
+
+/// `GroupedDynamicCausalConv.finish`: convolve `branch` with the second halves
+/// of the taps [`conv_prepare`] projected, into `selector.conv`.
+fn conv_finish(
+    functions: &Functions,
+    stream: &Arc<CudaStream>,
+    selector: &mut Selector,
+    conv: &DynamicConv,
+    branch: &CudaSlice<f32>,
+    rows: usize,
+    hidden: u32,
+) -> Result<(), BackendError> {
+    conv_half(functions, stream, selector, conv, branch, rows, hidden, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv_half(
+    functions: &Functions,
+    stream: &Arc<CudaStream>,
+    selector: &mut Selector,
+    conv: &DynamicConv,
+    input: &CudaSlice<f32>,
+    rows: usize,
+    hidden: u32,
+    half: usize,
+) -> Result<(), BackendError> {
+    let params = selector.params;
+    let kernel = params.conv_kernel;
+    let groups = hidden as usize / params.conv_group;
+    let taps = 2 * kernel * groups;
+    let base_len = kernel * hidden as usize;
+    let base = conv.base.slice(half * base_len..(half + 1) * base_len);
+    grouped_conv(
+        &functions.grouped_conv,
+        stream,
+        input,
+        &selector.dynamic.slice(..),
+        to_u32(taps, "conv taps")?,
+        to_u32(half * kernel * groups, "conv taps")?,
+        &base,
+        &mut selector.conv,
+        rows,
+        hidden,
+        to_u32(params.conv_group, "conv group")?,
+        to_u32(kernel, "conv kernel")?,
+    )
+}
+
+/// Launch `dflash_grouped_conv` (see `dflash.cu`).
+#[allow(clippy::too_many_arguments)]
+fn grouped_conv(
+    function: &CudaFunction,
+    stream: &CudaStream,
+    input: &CudaSlice<f32>,
+    dynamic: &CudaView<'_, f32>,
+    dynamic_stride: u32,
+    dynamic_offset: u32,
+    base: &CudaView<'_, f32>,
+    out: &mut CudaSlice<f32>,
+    rows: usize,
+    hidden: u32,
+    group: u32,
+    kernel: u32,
+) -> Result<(), BackendError> {
+    let rows_u32 = to_u32(rows, "conv rows")?;
+    let mut builder = stream.launch_builder(function);
+    builder
+        .arg(input)
+        .arg(dynamic)
+        .arg(&dynamic_stride)
+        .arg(&dynamic_offset)
+        .arg(base)
+        .arg(out)
+        .arg(&rows_u32)
+        .arg(&hidden)
+        .arg(&group)
+        .arg(&kernel);
+    run(
+        &mut builder,
+        elementwise(rows * hidden as usize),
+        "launch dflash_grouped_conv",
+    )
+}
+
+/// The selector's two-stage top-k scratch: `[rows, TOPK_CHUNKS, k]` then
+/// `[rows, k]`.
+struct CandidateScratch<'a> {
+    chunk_value: &'a mut CudaSlice<f32>,
+    chunk_index: &'a mut CudaSlice<u32>,
+    top_value: &'a mut CudaSlice<f32>,
+    top_index: &'a mut CudaSlice<u32>,
+}
+
+/// The selector's codebooks (bf16 `[vocab, rank]`) and candidate count.
+struct SelectorWeights<'a> {
+    predecessor: &'a CudaSlice<u16>,
+    successor: &'a CudaSlice<u16>,
+    rank: usize,
+    top_k: usize,
+}
+
+/// `CandidateSelector.select` at temperature 0: the top-k of each of `rows`
+/// logits rows (`[rows, vocab]`), then the greedy path from `anchor` scored with
+/// the `projected` hidden rows (`[rows, rank]`), into `tokens[..rows]`.
+#[allow(clippy::too_many_arguments)]
+fn select_candidates(
+    functions: &Functions,
+    stream: &CudaStream,
+    scratch: &mut CandidateScratch<'_>,
+    weights: &SelectorWeights<'_>,
+    logits: &CudaView<'_, f32>,
+    vocab: usize,
+    rows: usize,
+    anchor: u32,
+    projected: &CudaView<'_, f32>,
+    tokens: &mut cudarc::driver::CudaViewMut<'_, u32>,
+) -> Result<(), BackendError> {
+    let k = weights.top_k;
+    if rows == 0 {
+        return Ok(());
+    }
+    if k == 0
+        || k > 32
+        || vocab < k
+        || logits.len() < rows * vocab
+        || projected.len() < rows * weights.rank
+        || tokens.len() < rows
+        || scratch.chunk_value.len() < rows * TOPK_CHUNKS * k
+        || scratch.top_value.len() < rows * k
+    {
+        return Err(invalid("malformed DFlash2 candidate selection"));
+    }
+    let k_u32 = to_u32(k, "top-k")?;
+    let rows_u32 = to_u32(rows, "rows")?;
+    let vocab_u32 = to_u32(vocab, "vocab")?;
+    let chunk_len = to_u32(vocab.div_ceil(TOPK_CHUNKS), "chunk")?;
+    let null = 0u64;
+    let mut builder = stream.launch_builder(&functions.topk);
+    builder
+        .arg(logits)
+        .arg(&null)
+        .arg(&vocab_u32)
+        .arg(&vocab_u32)
+        .arg(&chunk_len)
+        .arg(&k_u32)
+        .arg(&mut *scratch.chunk_value)
+        .arg(&mut *scratch.chunk_index);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (TOPK_CHUNKS as u32, rows_u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        "launch dflash_topk (chunks)",
+    )?;
+    let merged = to_u32(TOPK_CHUNKS * k, "merged candidates")?;
+    let mut builder = stream.launch_builder(&functions.topk);
+    builder
+        .arg(&*scratch.chunk_value)
+        .arg(&*scratch.chunk_index)
+        .arg(&merged)
+        .arg(&merged)
+        .arg(&merged)
+        .arg(&k_u32)
+        .arg(&mut *scratch.top_value)
+        .arg(&mut *scratch.top_index);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (1, rows_u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        "launch dflash_topk (merge)",
+    )?;
+    let rank = to_u32(weights.rank, "rank")?;
+    let mut builder = stream.launch_builder(&functions.select_path);
+    builder
+        .arg(&*scratch.top_value)
+        .arg(&*scratch.top_index)
+        .arg(projected)
+        .arg(&rank)
+        .arg(weights.predecessor)
+        .arg(weights.successor)
+        .arg(&anchor)
+        .arg(tokens)
+        .arg(&rows_u32)
+        .arg(&k_u32)
+        .arg(&rank);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32 * k_u32, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        "launch dflash_select_path",
+    )
 }
 
 /// `out = x / rms(x) * w` per row (Qwen3's plain-weight norm), after
@@ -967,4 +1515,170 @@ fn plain_rmsnorm(
         },
         "launch drafter rmsnorm",
     )
+}
+
+impl CudaBackend {
+    /// `dflash_grouped_conv` on host data, for gating it against the reference
+    /// `_grouped_dynamic_convolve`: `x` is `[rows, hidden]`, `dynamic` rows of
+    /// `dynamic_stride` with this half's `[kernel, groups]` taps at
+    /// `dynamic_offset`, `base` this half's `[kernel, hidden]`.
+    ///
+    /// # Errors
+    /// Rejects inconsistent lengths, or returns a driver failure.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_grouped_conv(
+        &self,
+        x: &[f32],
+        dynamic: &[f32],
+        dynamic_stride: usize,
+        dynamic_offset: usize,
+        base: &[f32],
+        hidden: usize,
+        group: usize,
+        kernel: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        let groups = hidden.checked_div(group).unwrap_or(0);
+        let rows = x.len().checked_div(hidden).unwrap_or(0);
+        if groups == 0
+            || !hidden.is_multiple_of(group)
+            || rows == 0
+            || x.len() != rows * hidden
+            || base.len() != kernel * hidden
+            || dynamic_offset + kernel * groups > dynamic_stride
+            || dynamic.len() != rows * dynamic_stride
+        {
+            return Err(invalid("malformed grouped convolution test input"));
+        }
+        let functions = Functions::load(&self.dflash_module)?;
+        let upload = |host: &[f32]| {
+            self.stream
+                .clone_htod(host)
+                .map_err(|error| driver_err("upload convolution test input", &error))
+        };
+        let input = upload(x)?;
+        let taps = upload(dynamic)?;
+        let base = upload(base)?;
+        let mut out = self
+            .stream
+            .alloc_zeros::<f32>(x.len())
+            .map_err(|error| alloc_or_backend("allocate test output", &error, x.len() * 4))?;
+        grouped_conv(
+            &functions.grouped_conv,
+            &self.stream,
+            &input,
+            &taps.slice(..),
+            to_u32(dynamic_stride, "stride")?,
+            to_u32(dynamic_offset, "offset")?,
+            &base.slice(..),
+            &mut out,
+            rows,
+            to_u32(hidden, "hidden")?,
+            to_u32(group, "group")?,
+            to_u32(kernel, "kernel")?,
+        )?;
+        let mut host = vec![0.0f32; x.len()];
+        self.stream
+            .memcpy_dtoh(&out, &mut host)
+            .map_err(|error| driver_err("read convolution test output", &error))?;
+        Ok(host)
+    }
+
+    /// DFlash2's greedy candidate selection on host data, for gating it against
+    /// the reference `CandidateSelector.select`: `logits` `[rows, vocab]`,
+    /// `projected` `[rows, rank]`, codebooks `[vocab, rank]` (rounded to bf16
+    /// as the drafter stores them). Returns the drafted tokens and each row's
+    /// top-k candidates, best first.
+    ///
+    /// # Errors
+    /// Rejects inconsistent lengths, or returns a driver failure.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_select_candidates(
+        &self,
+        logits: &[f32],
+        vocab: usize,
+        top_k: usize,
+        projected: &[f32],
+        rank: usize,
+        predecessor: &[f32],
+        successor: &[f32],
+        anchor: u32,
+    ) -> Result<(Vec<u32>, Vec<u32>), BackendError> {
+        let rows = logits.len().checked_div(vocab).unwrap_or(0);
+        if rows == 0
+            || logits.len() != rows * vocab
+            || projected.len() != rows * rank
+            || predecessor.len() != vocab * rank
+            || successor.len() != vocab * rank
+            || anchor as usize >= vocab
+        {
+            return Err(invalid("malformed candidate selection test input"));
+        }
+        let functions = Functions::load(&self.dflash_module)?;
+        let upload = |host: &[f32]| {
+            self.stream
+                .clone_htod(host)
+                .map_err(|error| driver_err("upload selection test input", &error))
+        };
+        let codebook = |host: &[f32]| {
+            let bits: Vec<u16> = host
+                .iter()
+                .map(|&value| half::bf16::from_f32(value).to_bits())
+                .collect();
+            self.stream
+                .clone_htod(&bits)
+                .map_err(|error| driver_err("upload selection test codebook", &error))
+        };
+        let logits_device = upload(logits)?;
+        let projected_device = upload(projected)?;
+        let predecessor = codebook(predecessor)?;
+        let successor = codebook(successor)?;
+        let zeros_f32 = |len: usize| {
+            self.stream
+                .alloc_zeros::<f32>(len.max(1))
+                .map_err(|error| alloc_or_backend("allocate selection scratch", &error, len * 4))
+        };
+        let zeros_u32 = |len: usize| {
+            self.stream
+                .alloc_zeros::<u32>(len.max(1))
+                .map_err(|error| alloc_or_backend("allocate selection scratch", &error, len * 4))
+        };
+        let mut chunk_value = zeros_f32(rows * TOPK_CHUNKS * top_k)?;
+        let mut chunk_index = zeros_u32(rows * TOPK_CHUNKS * top_k)?;
+        let mut top_value = zeros_f32(rows * top_k)?;
+        let mut top_index = zeros_u32(rows * top_k)?;
+        let mut tokens = zeros_u32(rows)?;
+        select_candidates(
+            &functions,
+            &self.stream,
+            &mut CandidateScratch {
+                chunk_value: &mut chunk_value,
+                chunk_index: &mut chunk_index,
+                top_value: &mut top_value,
+                top_index: &mut top_index,
+            },
+            &SelectorWeights {
+                predecessor: &predecessor,
+                successor: &successor,
+                rank,
+                top_k,
+            },
+            &logits_device.slice(..),
+            vocab,
+            rows,
+            anchor,
+            &projected_device.slice(..),
+            &mut tokens.slice_mut(..),
+        )?;
+        let mut drafted = vec![0u32; rows];
+        let mut candidates = vec![0u32; rows * top_k];
+        self.stream
+            .memcpy_dtoh(&tokens.slice(..rows), &mut drafted)
+            .map_err(|error| driver_err("read selection test tokens", &error))?;
+        self.stream
+            .memcpy_dtoh(&top_index.slice(..rows * top_k), &mut candidates)
+            .map_err(|error| driver_err("read selection test candidates", &error))?;
+        Ok((drafted, candidates))
+    }
 }
