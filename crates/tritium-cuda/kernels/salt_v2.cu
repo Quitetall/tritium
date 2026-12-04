@@ -1130,6 +1130,77 @@ extern "C" __global__ void salt_v2_stream_f32_multi(
              tensor.terminal_map_value, tile_table_bytes);
 }
 
+// Grouped expert GEMV over one stacked mixture-of-experts tensor (Qwen4 MoE).
+//
+// A layer's routed experts are stored as ONE resident tensor: expert e owns rows
+// [e * rows_per_expert, (e + 1) * rows_per_expert). The router leaves the selected
+// expert ids on the device, so this launch reads them there and streams only
+// those experts' rows -- no host round trip between routing and the experts.
+//
+// Fused row f belongs to slot s = f / rows_per_expert and is row
+// `expert_ids[s] * rows_per_expert + f % rows_per_expert` of the stacked tensor.
+// Its output goes to `output[f]`, so the output is [slots, rows_per_expert].
+// Slot s reads its activation at `activation + (s / slot_group) * activation_stride`:
+//   - gate_up at decode: activation_stride 0 (every slot reads the one token);
+//   - down: slot_group 1, activation_stride = k (each slot reads its own row);
+//   - gate_up for m tokens of top_k slots each: slot_group top_k, stride = k.
+//
+// The descriptor is the stacked tensor's `SaltStreamTensor`; its `output` and
+// `first_row` fields are ignored. Each row is streamed by `stream_row` exactly as
+// `salt_v2_stream_f32` streams it, so every output is bit-identical to that kernel
+// on the same row: the arithmetic does not depend on where the row sits.
+// An expert id >= expert_count writes NaN to every output of its slot, for the
+// caller's non-finite check, instead of reading another expert's rows.
+extern "C" __global__ void salt_v2_stream_f32_experts(
+    const float* __restrict__ activation,
+    const SaltStreamTensor* __restrict__ tensor_descriptor,
+    const uint32_t* __restrict__ expert_ids,
+    float* __restrict__ output,
+    uint32_t slots,
+    uint32_t rows_per_expert,
+    uint32_t expert_count,
+    uint32_t slot_group,
+    uint32_t activation_stride,
+    uint32_t k,
+    uint32_t tile_table_bytes) {
+  extern __shared__ unsigned char stream_shared[];
+  unsigned short* b3_digits = reinterpret_cast<unsigned short*>(stream_shared);
+  for (uint32_t code = threadIdx.x; code < kB3TableEntries; code += blockDim.x) {
+    b3_digits[code] = static_cast<unsigned short>(
+        (code % 3U) | (((code / 3U) % 3U) << 2U) | (((code / 9U) % 3U) << 4U) |
+        (((code / 27U) % 3U) << 6U) | (((code / 81U) % 3U) << 8U));
+  }
+  __syncthreads();
+
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t warp_in_block = threadIdx.x >> 5U;
+  const uint32_t warps_per_block = blockDim.x >> 5U;
+  unsigned char* tile_of = stream_shared + kB3TableEntries * sizeof(unsigned short) +
+                           static_cast<size_t>(warp_in_block) * tile_table_bytes;
+  const uint64_t fused_row =
+      static_cast<uint64_t>(blockIdx.x) * warps_per_block + warp_in_block;
+  if (fused_row >= static_cast<uint64_t>(slots) * rows_per_expert) return;
+
+  const uint32_t slot = static_cast<uint32_t>(fused_row / rows_per_expert);
+  const uint32_t local = static_cast<uint32_t>(fused_row % rows_per_expert);
+  const uint32_t expert = expert_ids[slot];
+  if (expert >= expert_count) {
+    if (lane == 0U) output[fused_row] = __int_as_float(0x7FC00000);
+    return;
+  }
+  const SaltStreamTensor tensor = *tensor_descriptor;
+  const uint32_t row = expert * rows_per_expert + local;
+  const float* slot_activation =
+      activation + static_cast<size_t>(slot / slot_group) * activation_stride;
+  stream_row(b3_digits, tile_of, lane, slot_activation,
+             reinterpret_cast<const unsigned char*>(tensor.payload),
+             reinterpret_cast<const __half*>(tensor.scales),
+             reinterpret_cast<const unsigned char*>(tensor.index_metadata),
+             output + fused_row, row, k, tensor.tile_count, tensor.plane_count,
+             tensor.allocation_map_bytes, tensor.rank_prefix_count, tensor.terminal_map_value,
+             tile_table_bytes);
+}
+
 // Multi-row twin of `salt_v2_stream_f32_multi`, for prefill.
 //
 // Decoding T prompt tokens one at a time streams every weight T times. Here a
