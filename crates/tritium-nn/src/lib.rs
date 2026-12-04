@@ -53,11 +53,12 @@ pub use layers::CudaQteaLinear;
 #[cfg(feature = "host-qtea")]
 pub use layers::HostQteaLinear;
 pub use layers::{
-    ActivationPrecision, BlockDump, BlockScratch, DenseLinear, HostSaltV2Linear, Linear, Mlp,
-    Projection, ProjectionActivationMode, Q2Linear, Qwen35DeltaNet, Qwen35DeltaNetCache,
-    Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionCache,
-    Qwen35FullAttentionWeights, Relu2Mlp, SaltLinear, SignedBlockHadamard, SwiGluMlp, TensorLoader,
-    TernaryLinear, TokenEmbedding, TransformerBlock,
+    ActivationPrecision, BlockDump, BlockScratch, DenseLinear, ExpertStore, HostSaltV2Linear,
+    Linear, Mlp, MoeRouting, Projection, ProjectionActivationMode, Q2Linear, Qwen4HyperConnection,
+    Qwen4MoeRouter, Qwen4SparseMoe, Qwen35DeltaNet, Qwen35DeltaNetCache, Qwen35DeltaNetWeights,
+    Qwen35FullAttention, Qwen35FullAttentionCache, Qwen35FullAttentionWeights, Relu2Mlp,
+    SaltLinear, SignedBlockHadamard, SwiGluExpertStore, SwiGluMlp, TensorLoader, TernaryLinear,
+    TokenEmbedding, TransformerBlock,
 };
 #[cfg(all(feature = "host-qtea", feature = "cuda"))]
 pub use model::CudaQteaModelLimits;

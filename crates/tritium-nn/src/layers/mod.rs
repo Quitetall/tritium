@@ -7,8 +7,10 @@
 
 mod activation_basis;
 mod dense;
+mod hyper_connection;
 mod linear;
 mod mlp;
+mod moe;
 mod packed_salt;
 mod projection;
 mod q2;
@@ -29,8 +31,10 @@ pub(crate) use qwen35_deltanet::RecurrentStateObserver;
 
 pub use activation_basis::SignedBlockHadamard;
 pub use dense::DenseLinear;
+pub use hyper_connection::Qwen4HyperConnection;
 pub use linear::TernaryLinear;
 pub use mlp::{Mlp, Relu2Mlp, SwiGluMlp};
+pub use moe::{ExpertStore, MoeRouting, Qwen4MoeRouter, Qwen4SparseMoe, SwiGluExpertStore};
 pub use projection::{Projection, ProjectionActivationMode};
 pub use q2::Q2Linear;
 #[cfg(feature = "host-qtea")]
