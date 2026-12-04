@@ -36,6 +36,8 @@ pub use qtea_hybrid::HostQteaHybridModelLimits;
 #[cfg(all(feature = "host-qtea", feature = "tokenizer"))]
 pub use qtea_load_config::QteaLoadConfig;
 mod qwen35;
+mod qwen4_moe;
+mod qwen4_moe_gguf;
 #[cfg(feature = "host-qtea")]
 pub use qtea::HostQteaModelLimits;
 mod qwen35_execution;
@@ -82,6 +84,11 @@ pub use hf_json_tokenizer::HfJsonTokenizer;
 pub use limits::{CacheAdmission, StreamLimits};
 #[cfg(feature = "tokenizer")]
 pub use load_config::TypedLoadConfig;
+pub use qwen4_moe::{
+    Qwen4ExpertStore, Qwen4F32Embedding, Qwen4MoeCache, Qwen4MoeLayer, Qwen4MoeMixer,
+    Qwen4MoeTextRunner, Qwen4MoeWeights, Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_mixer_config,
+};
+pub use qwen4_moe_gguf::{Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt};
 pub use qwen35::{
     Qwen35TextCache, Qwen35TextLayerWeights, Qwen35TextMixerWeights, Qwen35TextOutput,
     Qwen35TextRunner, Qwen35TextWeights,

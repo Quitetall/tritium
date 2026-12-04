@@ -69,6 +69,31 @@ pub trait ExpertStore {
     ) -> Result<(), NnError>;
 }
 
+impl<T: ExpertStore + ?Sized> ExpertStore for Box<T> {
+    fn num_experts(&self) -> usize {
+        (**self).num_experts()
+    }
+
+    fn hidden(&self) -> usize {
+        (**self).hidden()
+    }
+
+    fn intermediate(&self) -> usize {
+        (**self).intermediate()
+    }
+
+    fn run_expert(
+        &self,
+        backend: &dyn TernaryBackend,
+        expert: usize,
+        x: &[f32],
+        m: usize,
+        out: &mut [f32],
+    ) -> Result<(), NnError> {
+        (**self).run_expert(backend, expert, x, m, out)
+    }
+}
+
 /// Routed experts held as one [`SwiGluMlp`] per expert, each built from
 /// [`Projection`]s (dense f32 today via [`Self::from_dense_f32`]).
 #[allow(missing_debug_implementations)] // `SwiGluMlp` is not `Debug`

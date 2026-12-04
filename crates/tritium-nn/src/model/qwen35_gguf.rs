@@ -351,9 +351,9 @@ impl Qwen35GgufLanguageModel {
 
 /// Geometry of the DeltaNet value-head reorder.
 #[derive(Clone, Copy, Debug)]
-struct HeadTiling {
-    key_heads: usize,
-    values_per_key: usize,
+pub(super) struct HeadTiling {
+    pub(super) key_heads: usize,
+    pub(super) values_per_key: usize,
 }
 
 impl HeadTiling {
@@ -361,7 +361,7 @@ impl HeadTiling {
     ///
     /// Each head owns `unit_len` consecutive elements (rows × row length, or 1 for a per-head
     /// scalar). Grouped head `k·r + j` (key head `k`, value `j`) sits at tiled position `j·K + k`.
-    fn regroup<T: Copy>(self, tiled: &[T], unit_len: usize) -> Vec<T> {
+    pub(super) fn regroup<T: Copy>(self, tiled: &[T], unit_len: usize) -> Vec<T> {
         let heads = self.key_heads * self.values_per_key;
         debug_assert_eq!(tiled.len(), heads * unit_len);
         let mut grouped = Vec::with_capacity(tiled.len());

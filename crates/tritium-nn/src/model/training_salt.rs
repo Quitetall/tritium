@@ -1023,7 +1023,8 @@ mod tests {
             | Projection::Tensor(_)
             | Projection::Ternary(_)
             | Projection::Q2(_)
-            | Projection::HostSaltV2(_) => {
+            | Projection::HostSaltV2(_)
+            | Projection::HostQ8(_) => {
                 panic!("reference loader must dequantize to exact dense")
             }
             #[cfg(feature = "host-qtea")]
@@ -1194,7 +1195,8 @@ mod tests {
             | Projection::Tensor(_)
             | Projection::Ternary(_)
             | Projection::Q2(_)
-            | Projection::HostSaltV2(_) => {
+            | Projection::HostSaltV2(_)
+            | Projection::HostQ8(_) => {
                 panic!("reference loader must dequantize the head to exact dense")
             }
             #[cfg(feature = "host-qtea")]
