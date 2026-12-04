@@ -10,6 +10,7 @@ mod dense;
 mod linear;
 mod mlp;
 mod packed_salt;
+mod ple_ngram;
 mod projection;
 mod q2;
 #[cfg(feature = "host-qtea")]
@@ -31,6 +32,10 @@ pub use activation_basis::SignedBlockHadamard;
 pub use dense::DenseLinear;
 pub use linear::TernaryLinear;
 pub use mlp::{Mlp, Relu2Mlp, SwiGluMlp};
+pub use ple_ngram::{
+    Qwen4Ple, Qwen4PleCache, Qwen4PleEmbeddingTable, Qwen4PleF32Table, Qwen4PleNgramHasher,
+    Qwen4PleWeights,
+};
 pub use projection::{Projection, ProjectionActivationMode};
 pub use q2::Q2Linear;
 #[cfg(feature = "host-qtea")]

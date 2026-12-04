@@ -26,6 +26,7 @@ mod ops;
 #[cfg(feature = "cuda")]
 mod pv_recovery;
 mod qwen35_config;
+mod qwen4_moe_config;
 #[cfg(feature = "cuda")]
 mod recovery;
 pub mod salt_fit;
@@ -54,8 +55,9 @@ pub use layers::CudaQteaLinear;
 pub use layers::HostQteaLinear;
 pub use layers::{
     ActivationPrecision, BlockDump, BlockScratch, DenseLinear, HostSaltV2Linear, Linear, Mlp,
-    Projection, ProjectionActivationMode, Q2Linear, Qwen35DeltaNet, Qwen35DeltaNetCache,
-    Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionCache,
+    Projection, ProjectionActivationMode, Q2Linear, Qwen4Ple, Qwen4PleCache,
+    Qwen4PleEmbeddingTable, Qwen4PleF32Table, Qwen4PleNgramHasher, Qwen4PleWeights, Qwen35DeltaNet,
+    Qwen35DeltaNetCache, Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionCache,
     Qwen35FullAttentionWeights, Relu2Mlp, SaltLinear, SignedBlockHadamard, SwiGluMlp, TensorLoader,
     TernaryLinear, TokenEmbedding, TransformerBlock,
 };
@@ -115,6 +117,11 @@ pub use pv_recovery::{
     DEFAULT_PV_HOST_GRADIENT_BLOCK_ELEMENTS, DevicePvRecoveryCheckpointArtifact,
     DevicePvRecoveryError, DevicePvRecoveryParentContext, DevicePvRecoverySession,
     DevicePvRecoveryStepReceipt, DevicePvRecoveryWeightVisitError,
+};
+pub use qwen4_moe_config::{
+    QWEN4_MOE_DEFAULT_NGRAM_SEED, Qwen4MoeCheckpointConfig, Qwen4MoeExpertConfig,
+    Qwen4MoeHyperConnectionConfig, Qwen4MoeIndexerConfig, Qwen4MoeLayerType, Qwen4MoePleConfig,
+    Qwen4MoeTextConfig,
 };
 pub use qwen35_config::{
     QWEN36_27B_REPOSITORY, QWEN36_27B_REVISION, Qwen35CheckpointConfig, Qwen35DeltaNetConfig,
