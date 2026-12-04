@@ -612,8 +612,10 @@ def oracle(args) -> None:
                 trits = unpack_trits_d2(value.to(device))
                 state[base] = dequantize_planes(trits, tensors[base + ".scales"].to(device))
                 del trits
-            else:
+            elif value.is_floating_point():
                 state[name] = value.to(device=device, dtype=torch.float32)
+            else:
+                state[name] = value.to(device=device)
         return state
 
     checksums = {}
