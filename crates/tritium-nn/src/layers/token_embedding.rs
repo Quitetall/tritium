@@ -15,7 +15,7 @@ use crate::error::NnError;
 use crate::layers::packed_salt::PackedSaltMatrix;
 #[cfg(feature = "cuda")]
 use crate::layers::projection::{salt_v2_cuda_backend, salt_v2_forward_exact};
-use crate::layers::{HostSaltV2Linear, Linear};
+use crate::layers::{HostSaltV2Linear, Linear, Q2Linear};
 
 #[derive(Clone, Debug)]
 enum Storage {
@@ -27,6 +27,8 @@ enum Storage {
     HostQtea(Arc<HostQteaLinear>),
     #[cfg(feature = "cuda")]
     CudaQtea(Arc<crate::CudaQteaLinear>),
+    /// Group-scaled 2-bit ternary rows, which carry their own input basis.
+    Q2(Arc<Q2Linear>),
     #[cfg(feature = "cuda")]
     SaltV2(Arc<tritium_cuda::SaltV2ResidentTensor>),
 }
@@ -251,6 +253,31 @@ impl TokenEmbedding {
         })
     }
 
+    /// Build a token table around packed Q2_0 rows.
+    ///
+    /// The rows carry their own basis: a folded table stores `B·w` per token, and gather
+    /// un-rotates each row it reads through [`Q2Linear::gather_row`]. The table's own
+    /// `rotation` field stays unset, because the tensor already knows.
+    ///
+    /// # Errors
+    /// [`NnError::Shape`] when the matrix has empty geometry.
+    pub fn from_q2(tensor: Arc<Q2Linear>) -> Result<Self, NnError> {
+        let rows = tensor.n_out();
+        let cols = tensor.k_in();
+        if rows == 0 || cols == 0 {
+            return Err(NnError::Shape {
+                expected: 1,
+                got: rows.saturating_mul(cols),
+            });
+        }
+        Ok(Self {
+            rows,
+            cols,
+            rotation: None,
+            storage: Storage::Q2(tensor),
+        })
+    }
+
     /// Build a dense fp32 token table.
     ///
     /// # Errors
@@ -312,7 +339,7 @@ impl TokenEmbedding {
     pub fn as_dense(&self) -> Option<&[f32]> {
         match &self.storage {
             Storage::Dense(values) => Some(values),
-            Storage::Tensor(_) | Storage::Salt(_) | Storage::HostSaltV2(_) => None,
+            Storage::Tensor(_) | Storage::Salt(_) | Storage::HostSaltV2(_) | Storage::Q2(_) => None,
             #[cfg(feature = "host-qtea")]
             Storage::HostQtea(_) => None,
             #[cfg(feature = "cuda")]
@@ -344,7 +371,7 @@ impl TokenEmbedding {
             Storage::Salt(_) | Storage::HostSaltV2(_) => true,
             #[cfg(feature = "cuda")]
             Storage::SaltV2(_) => true,
-            Storage::Dense(_) | Storage::Tensor(_) => false,
+            Storage::Dense(_) | Storage::Tensor(_) | Storage::Q2(_) => false,
             #[cfg(feature = "host-qtea")]
             Storage::HostQtea(_) => false,
             #[cfg(feature = "cuda")]
@@ -359,7 +386,7 @@ impl TokenEmbedding {
         match &self.storage {
             Storage::Dense(_) | Storage::Tensor(_) => 0,
             Storage::Salt(matrix) => matrix.sparse_plane_count(),
-            Storage::HostSaltV2(_) => 0,
+            Storage::HostSaltV2(_) | Storage::Q2(_) => 0,
             #[cfg(feature = "host-qtea")]
             Storage::HostQtea(_) => 0,
             #[cfg(feature = "cuda")]
@@ -387,6 +414,7 @@ impl TokenEmbedding {
                 .saturating_add(size_of::<HostQteaLinear>()),
             #[cfg(feature = "cuda")]
             Storage::CudaQtea(tensor) => tensor.encoded_bytes(),
+            Storage::Q2(tensor) => tensor.packed_bytes(),
             #[cfg(feature = "cuda")]
             Storage::SaltV2(tensor) => {
                 usize::try_from(tensor.allocation_receipt().steady_resident_bytes())
@@ -421,6 +449,21 @@ impl TokenEmbedding {
             Storage::CudaQtea(_) => Err(NnError::Backend(
                 "QTEA CUDA gather requires gather_with_backend".into(),
             )),
+            Storage::Q2(tensor) => {
+                let expected = tokens.len().checked_mul(self.cols).ok_or(NnError::Shape {
+                    expected: usize::MAX,
+                    got: out.len(),
+                })?;
+                if out.len() != expected {
+                    return Err(NnError::Shape {
+                        expected,
+                        got: out.len(),
+                    });
+                }
+                out.par_chunks_mut(self.cols)
+                    .zip(tokens.par_iter())
+                    .try_for_each(|(dst, &token)| tensor.gather_row(token as usize, dst))
+            }
             #[cfg(feature = "cuda")]
             Storage::SaltV2(_) => Err(NnError::Backend(
                 "resident SALT V2 embedding gather requires the backend-aware gather_with_backend"
@@ -508,7 +551,7 @@ impl TokenEmbedding {
                 let _receipt = cuda.salt_v2_gather_rows(tensor, tokens, out)?;
                 Ok(())
             }
-            Storage::Dense(_) | Storage::Salt(_) | Storage::HostSaltV2(_) => {
+            Storage::Dense(_) | Storage::Salt(_) | Storage::HostSaltV2(_) | Storage::Q2(_) => {
                 self.gather(tokens, out)
             }
             #[cfg(feature = "host-qtea")]
@@ -557,6 +600,8 @@ impl TokenEmbedding {
             Storage::HostQtea(tensor) => tensor.forward(hidden, 1, logits),
             #[cfg(feature = "cuda")]
             Storage::CudaQtea(_) => Err(NnError::Backend("QTEA CUDA unembedding requires unembed_exact_with_backend".into())),
+            // A folded tied head rotates its input inside the projection.
+            Storage::Q2(tensor) => tensor.forward(hidden, 1, logits),
             #[cfg(feature = "cuda")]
             Storage::SaltV2(_) => Err(NnError::Backend(
                 "resident SALT V2 unembedding requires the backend-aware unembed_exact_with_backend"
@@ -592,7 +637,7 @@ impl TokenEmbedding {
             Storage::Tensor(tensor) => tensor.forward(backend, hidden, 1, logits),
             #[cfg(feature = "cuda")]
             Storage::SaltV2(tensor) => salt_v2_forward_exact(backend, tensor, hidden, 1, logits),
-            Storage::Dense(_) | Storage::Salt(_) | Storage::HostSaltV2(_) => {
+            Storage::Dense(_) | Storage::Salt(_) | Storage::HostSaltV2(_) | Storage::Q2(_) => {
                 self.unembed_exact(hidden, logits)
             }
             #[cfg(feature = "host-qtea")]
