@@ -253,6 +253,10 @@ fn rates(model: &mut Qwen4TernaryResident, prompt: &[u32], label: &str) {
             decode_seconds * 1e3 / decode_tokens as f64,
         );
     }
+    device_decode_rate(model, prompt, label);
+    prefill_rates(model, label);
+    model.reset().expect("reset");
+    model.prefill(prompt).expect("prefill");
     let (phases, total) = model.profile_step(prompt[0]).expect("profile");
     eprintln!("[{label}] one step, eager launches event-timed: {total:.3} ms");
     for (phase, ms, launches) in &phases {
@@ -261,6 +265,166 @@ fn rates(model: &mut Qwen4TernaryResident, prompt: &[u32], label: &str) {
     eprintln!(
         "[{label}] launches per step: {}",
         model.executor().launches_per_step()
+    );
+}
+
+/// A deterministic prompt of `len` tokens: the oracle's prompts and generations,
+/// cycled.
+fn long_prompt(oracle: &Value, len: usize) -> Vec<u32> {
+    let mut pool = Vec::new();
+    for result in oracle["results"].as_array().expect("results") {
+        pool.extend(ids(&result["prompt_ids"]));
+        pool.extend(ids(&result["generated_ids"]));
+    }
+    pool.iter().copied().cycle().take(len).collect()
+}
+
+/// Prefill rate at several prompt lengths, batched and token by token, timed on
+/// the device side: the embedding and PLE rows are gathered first (timed apart;
+/// the bf16 PLE table is read from disk), then fed. Each rate includes the last
+/// token's full decode step and is a second, warm pass.
+fn prefill_rates(model: &mut Qwen4TernaryResident, label: &str) {
+    let oracle = oracle().expect("oracle");
+    let hidden = 2048;
+    for len in [16usize, 128, 512, 2048] {
+        let prompt = long_prompt(&oracle, len);
+        let mut batched = 0.0;
+        let mut single = 0.0;
+        let mut gather = 0.0;
+        for _ in 0..2 {
+            model.reset().expect("reset");
+            let started = Instant::now();
+            let (embeddings, ple) = model.gather_rows(&prompt).expect("gather");
+            gather = started.elapsed().as_secs_f64();
+            let ple_dim = ple.len() / len;
+            let ple_rows = |range: std::ops::Range<usize>| {
+                (ple_dim != 0).then(|| &ple[range.start * ple_dim..range.end * ple_dim])
+            };
+            let executor = model.executor_mut();
+            executor.reset().expect("reset");
+            let started = Instant::now();
+            executor
+                .feed_rows(&embeddings[..(len - 1) * hidden], ple_rows(0..len - 1))
+                .expect("batched prefill");
+            let a = executor
+                .step(&embeddings[(len - 1) * hidden..], ple_rows(len - 1..len))
+                .expect("step");
+            batched = started.elapsed().as_secs_f64();
+            executor.reset().expect("reset");
+            let started = Instant::now();
+            for t in 0..len - 1 {
+                executor
+                    .feed(
+                        &embeddings[t * hidden..(t + 1) * hidden],
+                        ple_rows(t..t + 1),
+                    )
+                    .expect("feed");
+            }
+            let b = executor
+                .step(&embeddings[(len - 1) * hidden..], ple_rows(len - 1..len))
+                .expect("step");
+            single = started.elapsed().as_secs_f64();
+            assert_eq!(
+                a, b,
+                "batched and token-by-token prefill disagree at {len} tokens"
+            );
+        }
+        eprintln!(
+            "[{label}] prefill {len} tokens (device side): batched {:.1} tok/s ({:.1} ms), token \
+             by token {:.1} tok/s ({:.1} ms); host row gather {:.1} ms",
+            len as f64 / batched,
+            batched * 1e3,
+            len as f64 / single,
+            single * 1e3,
+            gather * 1e3
+        );
+    }
+    let chunk = tritium_cuda::QWEN4_PREFILL_CHUNK;
+    let prompt = long_prompt(&oracle, chunk);
+    model.reset().expect("reset");
+    let (phases, total) = model.profile_prefill(&prompt).expect("profile prefill");
+    eprintln!(
+        "[{label}] one {chunk}-token prefill chunk, eager launches event-timed: {total:.3} ms \
+         ({:.1} us/token)",
+        total * 1e3 / chunk as f64
+    );
+    for (phase, ms, launches) in &phases {
+        eprintln!("[{label}]   {phase:?}: {ms:.3} ms over {launches} launches");
+    }
+    model.reset().expect("reset");
+}
+
+/// Warm decode on the device side, graphs on: one token's rows gathered once and
+/// stepped `count` times (positions advance; the host gather is out of the loop).
+fn device_decode_rate(model: &mut Qwen4TernaryResident, prompt: &[u32], label: &str) {
+    let count = 256;
+    model.reset().expect("reset");
+    model.prefill(prompt).expect("prefill");
+    let (embedding, ple) = model.gather_rows(&prompt[..1]).expect("gather");
+    let ple = (!ple.is_empty()).then_some(ple.as_slice());
+    let executor = model.executor_mut();
+    for _ in 0..8 {
+        executor.step(&embedding, ple).expect("warm-up");
+    }
+    let started = Instant::now();
+    for _ in 0..count {
+        executor.step(&embedding, ple).expect("step");
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "[{label}] warm decode, device side, graphs on: {count} tokens {:.1} tok/s ({:.3} \
+         ms/token)",
+        count as f64 / seconds,
+        seconds * 1e3 / count as f64
+    );
+    model.reset().expect("reset");
+}
+
+/// Batched prefill against token-by-token feeding on every oracle prompt: the
+/// logits after the prompt (bitwise, else the max relative difference) and the
+/// greedy continuation.
+fn batched_prefill_parity(model: &mut Qwen4TernaryResident, oracle: &Value, label: &str) {
+    let mut identical = 0usize;
+    let mut worst = 0.0f64;
+    let mut prompts = 0usize;
+    for result in oracle["results"].as_array().expect("results") {
+        let prompt = ids(&result["prompt_ids"]);
+        let generated = ids(&result["generated_ids"]);
+        model.reset().expect("reset");
+        let batched = model.prefill_logits(&prompt).expect("batched prefill");
+        let batched_greedy = model.generate(&prompt, generated.len()).expect("generate");
+        model.reset().expect("reset");
+        for &token in &prompt[..prompt.len() - 1] {
+            model.feed(token).expect("feed");
+        }
+        let single = model.step_logits(prompt[prompt.len() - 1]).expect("step");
+        let mut next = argmax_first(&single);
+        let mut single_greedy = vec![next];
+        while single_greedy.len() < generated.len() {
+            next = model.step(next).expect("step");
+            single_greedy.push(next);
+        }
+        let peak = single.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        let diff = batched
+            .iter()
+            .zip(&single)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        worst = worst.max(f64::from(diff / peak.max(f32::MIN_POSITIVE)));
+        identical += usize::from(batched == single);
+        prompts += 1;
+        assert_eq!(
+            argmax_first(&batched),
+            argmax_first(&single),
+            "[{label}] batched prefill changes the next token"
+        );
+        assert_eq!(
+            batched_greedy, single_greedy,
+            "[{label}] batched prefill changes the greedy continuation"
+        );
+    }
+    eprintln!(
+        "[{label}] batched vs token-by-token prefill: logits bit-identical on {identical}/{prompts} \
+         prompts, max |diff| / max |logit| {worst:.3e}; greedy continuations identical"
     );
 }
 
@@ -287,6 +451,7 @@ fn resident_matches_the_oracle_and_reports_rates() {
     eprintln!("load: {:.1} s", started.elapsed().as_secs_f64());
 
     let exact = oracle_agreement(&mut model, &oracle, "bf16 PLE table");
+    batched_prefill_parity(&mut model, &oracle, "bf16 PLE table");
     let prompt = ids(&oracle["results"][0]["prompt_ids"]);
     rates(&mut model, &prompt, "bf16 PLE table");
 

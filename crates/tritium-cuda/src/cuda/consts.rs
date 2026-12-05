@@ -426,6 +426,8 @@ pub(super) const KERNEL_NAME_SALT_V2_STREAM_MULTI: &str = "salt_v2_stream_f32_mu
 pub(super) const KERNEL_NAME_SALT_V2_STREAM_EXPERTS: &str = "salt_v2_stream_f32_experts";
 /// Multi-row (prefill) twin of the fused row-stream GEMV.
 pub(super) const KERNEL_NAME_SALT_V2_STREAM_ROWS: &str = "salt_v2_stream_rows_f32";
+/// Token-grouped expert twin of the multi-row row-stream GEMV (Qwen4 MoE prefill).
+pub(super) const KERNEL_NAME_SALT_V2_STREAM_ROWS_EXPERTS: &str = "salt_v2_stream_rows_experts";
 /// Activation rows one `salt_v2_stream_rows_f32` block applies a weight word to
 /// (its `kStreamRowsMax`); grid.y covers more.
 pub(super) const SALT_V2_STREAM_ROWS_MAX: u32 = 8;

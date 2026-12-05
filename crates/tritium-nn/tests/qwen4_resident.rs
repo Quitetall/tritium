@@ -919,3 +919,75 @@ fn resident_matches_the_host_reference_per_layer_and_per_token() {
         next = argmax(&resident.step_logits(next).unwrap()) as u32;
     }
 }
+
+/// Batched prefill (row-batched chunks) against token-by-token feeding on the
+/// same executor: the logits after the prompt and every later decode step must
+/// be bit-identical, for several chunk sizes (one chunk, chunk boundaries inside
+/// the prompt, single-row chunks).
+#[test]
+fn batched_prefill_is_bit_identical_to_token_by_token() {
+    let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
+        eprintln!("skipping Qwen4 batched prefill: no CUDA device");
+        return;
+    };
+    let (dir, _source) = write_checkpoint(0xba7c);
+    let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: 64,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    assert!(
+        resident.executor().batched_prefill(),
+        "batched prefill unavailable"
+    );
+
+    // Reference: one decode step per prompt token, then 8 greedy steps.
+    let continuation = |resident: &mut Qwen4TernaryResident, first: &[f32]| {
+        let mut logits = vec![first.to_vec()];
+        let mut next = argmax(first) as u32;
+        for _ in 0..8 {
+            let row = resident.step_logits(next).unwrap();
+            next = argmax(&row) as u32;
+            logits.push(row);
+        }
+        logits
+    };
+    resident.reset().unwrap();
+    for &token in &TOKENS[..TOKENS.len() - 1] {
+        resident.feed(token).unwrap();
+    }
+    let last = resident.step_logits(TOKENS[TOKENS.len() - 1]).unwrap();
+    let want = continuation(&mut resident, &last);
+
+    for chunk in [tritium_cuda::QWEN4_PREFILL_CHUNK, 7, 1, 4] {
+        resident.executor_mut().set_prefill_chunk(chunk);
+        resident.reset().unwrap();
+        let last = resident.prefill_logits(&TOKENS).unwrap();
+        let got = continuation(&mut resident, &last);
+        for (step, (got, want)) in got.iter().zip(&want).enumerate() {
+            let worst = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| (g - w).abs() / w.abs().max(1e-6))
+                .fold(0.0f32, f32::max);
+            assert!(
+                got == want,
+                "chunk {chunk}, step {step}: batched prefill differs from token-by-token \
+                 (max rel diff {worst:.3e})"
+            );
+        }
+        eprintln!(
+            "chunk {chunk}: batched prefill logits and 8 greedy steps bit-identical to \
+             token-by-token"
+        );
+    }
+    // Generation through `prefill` (batched) matches the token-by-token argmax chain.
+    resident
+        .executor_mut()
+        .set_prefill_chunk(tritium_cuda::QWEN4_PREFILL_CHUNK);
+    let generated = resident.generate(&TOKENS, 9).unwrap();
+    let chain: Vec<u32> = want.iter().map(|row| argmax(row) as u32).collect();
+    assert_eq!(generated, chain, "batched generate differs");
+}
