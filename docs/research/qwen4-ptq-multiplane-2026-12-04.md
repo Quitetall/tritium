@@ -3,8 +3,9 @@
 Status: run on the real checkpoint. Follows
 [qwen4-ptq-2026-12-04.md](qwen4-ptq-2026-12-04.md) (single plane, unusable:
 top-1 11.8%, PPL 887). Same data, metrics, hardware and reference forward.
-Evidence: `/mnt/4tb/artifacts/Tritium/keep/qwen4-ptq/round2-pilots/` and
-`/mnt/4tb/artifacts/Tritium/keep/qwen4-ptq/round2-full/`.
+Evidence: `/mnt/4tb/artifacts/Tritium/keep/qwen4-ptq/round2-pilots/`,
+`round2-full/` and `round2-mixed/` under the same directory. A reference oracle
+for native executors is in `…/qwen4-ptq/oracle/`.
 
 ## What changed
 
@@ -164,8 +165,7 @@ Wall time:
   planes gave 91.4% top-1. All 40 give 83.0%. The error accumulates mostly
   through layers 11-23. Three planes + GPTQ (pilot top-1 93.3%) would raise
   the full-model number at 6.375 bits (D2) or 5.175 (B3), which is more than
-  4-bit formats. Mixing 3 planes in layers 11-23 with 2 planes elsewhere is
-  the natural next experiment.
+  4-bit formats. The mixed-plane run below is the per-layer version of that trade.
 * **Decode traffic.** Per token, a decoder reads ~1.28 GB of ternary data in
   D2 (1.04 GB in B3) for the 2.41 B active ternary parameters, plus the
   bf16 tensors.
@@ -174,11 +174,52 @@ Wall time:
   expert (2048² per site) but 8.6 GB in f64 for the routed `gate_up`
   experts. It is the next lever after per-layer plane allocation.
 
+## Mixed planes: 3 planes + GPTQ in layers 11-23, 2 planes + GPTQ elsewhere
+
+The checkpoint is at `/mnt/2tb/models/qwen4-35b-a3b-ternary-ptq-mixed-p3-l11-23/`
+(format v2; the manifest has `planes_by_layer`), 22 GB on disk. It was
+produced with `--planes 2 --layer-planes 11-23=3 --gptq` and the same data and
+recipe.
+
+| config | KL(bf16 ‖ q) | top-1 | PPL bf16 → q | bits/w D2 (B3) | ternary bytes D2 (B3) | active bytes/token D2 (B3) |
+|---|---|---|---|---|---|---|
+| 2 planes + GPTQ, all layers | 0.2452 | 83.04% | 6.215 → 6.439 | 4.250 (3.450) | 17.86 GB (14.50 GB) | 1.281 GB (1.040 GB) |
+| 3 planes in layers 11-23, 2 elsewhere | 0.2044 | 84.84% | 6.225 → 6.424 | 4.940 (4.010) | 20.76 GB (16.85 GB) | 1.488 GB (1.208 GB) |
+
+By source, the mixed checkpoint gives:
+
+| eval set | KL | top-1 | PPL bf16 → q |
+|---|---|---|---|
+| WikiText-2 test | 0.1842 | 82.97% | 6.967 → 7.260 |
+| PerfectBlend held-out | 0.2245 | 86.72% | 5.561 → 5.685 |
+
+Exact D2 bytes are 20,760,084,480: 19,538,903,040 for the trits and
+1,221,181,440 for the scales. That is 2.90 GB (+16%) more than the 2-plane
+checkpoint.
+
+Calibration took 9,496 s: fit 8,176 s, capture 868 s, write 224 s. A
+3-plane layer fits in about 300 s, against about 140 s for a 2-plane layer.
+Evaluation took 1,251 s.
+
+The third plane cuts the per-layer update error in layers 11-23 from
+0.16-0.35 to 0.06-0.15. The accumulated stream error at layer 23 drops from
+0.448 to 0.348 and ends at 0.360 (2-plane run: 0.390). The routed experts'
+block relative error in those layers is about 0.0025-0.0027 (2-plane run:
+about 0.018). Layers 24-39 still add 0.18-0.31 update error each, so the
+stream error stays near 0.30-0.36 to the end.
+
+Verdict: +16% bytes buys 1.8 points of top-1 (83.04% → 84.84%) and 17% less
+KL. Layers 0-10 and 24-39 now carry most of the remaining error. Spending
+the third plane on the layers with the highest update error per byte, or
+applying cross-group GPTQ, is the next step. Taking one or two more points
+from planes alone would cost several GB more.
+
 ## Reproduce
 
 ```
 python scripts/qwen4-ptq.py calibrate --model <qwen4-35b-a3b> --tokens calibration.pt \
-    --ngram-rows ngram-rows.pt --out <dir> --planes 2 --gptq [--layers 4]
+    --ngram-rows ngram-rows.pt --out <dir> --planes 2 --gptq [--layers 4] [--layer-planes 11-23=3]
 python scripts/qwen4-ptq.py evaluate --model <qwen4-35b-a3b> --tokens evaluation.pt \
     --ngram-rows ngram-rows.pt --ternary <dir> [<dir2> ...] --label <l1> [<l2> ...] --report report.json
+python scripts/qwen4-ptq.py oracle --model <qwen4-35b-a3b> --ternary <dir> --out <oracle dir>
 ```
