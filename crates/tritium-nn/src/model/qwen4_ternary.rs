@@ -659,6 +659,13 @@ mod resident {
         }
     }
 
+    /// Whether prompts prefill in row-batched chunks (default on;
+    /// `TRITIUM_QWEN4_BATCHED_PREFILL=0` feeds them one decode step at a time,
+    /// the reference the batched path is gated bit-identical against).
+    fn batched_prefill_enabled() -> bool {
+        std::env::var("TRITIUM_QWEN4_BATCHED_PREFILL").as_deref() != Ok("0")
+    }
+
     fn backend_error(error: impl std::fmt::Display) -> NnError {
         NnError::Backend(error.to_string())
     }
@@ -1321,6 +1328,63 @@ mod resident {
                 .map_err(backend_error)
         }
 
+        /// Consume `tokens` without computing logits, in row-batched chunks when
+        /// the executor supports them (bit-identical to feeding them one by one;
+        /// `TRITIUM_QWEN4_BATCHED_PREFILL=0` feeds them one by one).
+        ///
+        /// # Errors
+        /// As [`Self::feed`].
+        pub fn feed_batch(&mut self, tokens: &[u32]) -> Result<(), NnError> {
+            if !batched_prefill_enabled() || !self.executor.batched_prefill() {
+                for &token in tokens {
+                    self.feed(token)?;
+                }
+                return Ok(());
+            }
+            let (embeddings, ple_rows) = self.gather_rows(tokens)?;
+            let ple = self.ple.as_ref().map(|_| ple_rows.as_slice());
+            self.executor
+                .feed_rows(&embeddings, ple)
+                .map_err(backend_error)
+        }
+
+        /// Feed `tokens` (at most one prefill chunk) as one batched chunk with a
+        /// per-launch timing breakdown.
+        ///
+        /// # Errors
+        /// No batched prefill, more tokens than a chunk, or as [`Self::feed`].
+        pub fn profile_prefill(
+            &mut self,
+            tokens: &[u32],
+        ) -> Result<tritium_cuda::Qwen4ResidentProfile, NnError> {
+            let (embeddings, ple_rows) = self.gather_rows(tokens)?;
+            let ple = self.ple.as_ref().map(|_| ple_rows.as_slice());
+            self.executor
+                .profile_feed_rows(&embeddings, ple)
+                .map_err(backend_error)
+        }
+
+        /// The `[n, H]` embedding rows and `[n, E]` PLE rows of `tokens` (empty
+        /// without a PLE block), advancing the PLE n-gram context as feeding them
+        /// would; what [`Qwen4Resident::feed_rows`] takes.
+        ///
+        /// # Errors
+        /// An out-of-vocabulary token or a table error.
+        pub fn gather_rows(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), NnError> {
+            let h = self.embedding.hidden;
+            let ple_dim = self.ple_scratch.len();
+            let mut embeddings = Vec::with_capacity(tokens.len() * h);
+            let mut ple_rows = Vec::with_capacity(tokens.len() * ple_dim);
+            for &token in tokens {
+                self.gather(token)?;
+                embeddings.extend_from_slice(&self.scratch);
+                if self.ple.is_some() {
+                    ple_rows.extend_from_slice(&self.ple_scratch);
+                }
+            }
+            Ok((embeddings, ple_rows))
+        }
+
         /// Consume a prompt and return the greedy token after it.
         ///
         /// # Errors
@@ -1330,10 +1394,21 @@ mod resident {
                 expected: 1,
                 got: 0,
             })?;
-            for &token in body {
-                self.feed(token)?;
-            }
+            self.feed_batch(body)?;
             self.step(last)
+        }
+
+        /// Consume a prompt and return the logits after its last token.
+        ///
+        /// # Errors
+        /// As [`Self::prefill`].
+        pub fn prefill_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, NnError> {
+            let (&last, body) = tokens.split_last().ok_or(NnError::Shape {
+                expected: 1,
+                got: 0,
+            })?;
+            self.feed_batch(body)?;
+            self.step_logits(last)
         }
 
         /// Greedy-decode `count` tokens after `prompt` (from a reset state).
