@@ -371,3 +371,59 @@ fn partial_model_smoke() {
         eprintln!("  {phase:?}: {ms:.3} ms over {launches} launches");
     }
 }
+
+/// Diagnostic: the GGUF's IQ4_NL PLE table against the exact bf16 source
+/// shards, row by row (relative L2 and cosine).
+#[test]
+#[ignore = "needs the Qwen4 ternary checkpoint and TRITIUM_QWEN4_PLE_GGUF"]
+fn iq4_nl_ple_table_matches_the_bf16_rows() {
+    use tritium_nn::Qwen4PleEmbeddingTable;
+    let (Some(checkpoint), Some(splits)) =
+        (checkpoint(), std::env::var_os("TRITIUM_QWEN4_PLE_GGUF"))
+    else {
+        eprintln!("skipping: TRITIUM_QWEN4_TERNARY / TRITIUM_QWEN4_PLE_GGUF not set");
+        return;
+    };
+    let splits: Vec<PathBuf> = std::env::split_paths(&splits).collect();
+    let config = std::fs::read_to_string(checkpoint.source().join("config.json")).expect("config");
+    let iq4 = qwen4_gguf_ple_table_in_memory(&splits, &config).expect("IQ4_NL table");
+    let exact = checkpoint.ple_table(1, 0).expect("bf16 table");
+    let dim = exact.row_dim();
+    let rows: Vec<u64> = [0u64, 1, 2, 1_250_027, 1_250_028, 40_000_001, 80_000_000]
+        .into_iter()
+        .chain((0..64).map(|i| (i * 2_500_049 + 977) % exact.rows()))
+        .collect();
+    let mut a = vec![0.0f32; rows.len() * dim];
+    let mut b = vec![0.0f32; rows.len() * dim];
+    exact.gather_rows(&rows, &mut a).expect("bf16 rows");
+    iq4.gather_rows(&rows, &mut b).expect("IQ4 rows");
+    let mut worst = 0.0f64;
+    for (index, (x, y)) in a.chunks(dim).zip(b.chunks(dim)).enumerate() {
+        let dot: f64 = x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| f64::from(*p) * f64::from(*q))
+            .sum();
+        let nx: f64 = x.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+        let ny: f64 = y.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+        let diff: f64 = x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| f64::from(p - q).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let rel = diff / nx.max(1e-30);
+        worst = worst.max(rel);
+        if index < 8 || rel > 0.2 {
+            eprintln!(
+                "row {}: |bf16| {nx:.4} |iq4| {ny:.4} cos {:.5} rel L2 {rel:.4}",
+                rows[index],
+                dot / (nx * ny).max(1e-30)
+            );
+        }
+    }
+    eprintln!(
+        "IQ4_NL vs bf16 PLE rows: worst relative L2 {worst:.4} over {} rows",
+        rows.len()
+    );
+}
