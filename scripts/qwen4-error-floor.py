@@ -42,6 +42,7 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import concurrent.futures
@@ -74,11 +75,13 @@ from tritium.torch.qwen4_ptq import (  # noqa: E402
     Qwen4ChunkRunner,
     Qwen4LayerSource,
     SafetensorsCheckpoint,
+    TERNARY_LINEARS,
     load_text_config,
     unpack_trits_d2,
 )
 
 STARTED = time.time()
+_TERNARY_NAMES = {name + ".weight" for name in TERNARY_LINEARS}
 FAMILIES = ("mixer", "shared", "experts")
 
 
@@ -122,6 +125,9 @@ class Config:
         self.force_hc = bool(raw.get("force_hc", False))
         self.deterministic = bool(raw.get("deterministic", False))
         self.router_fp32 = bool(raw.get("router_fp32", False))
+        self.q8_families = set(raw.get("q8_families", ()))
+        if not self.q8_families <= set(FAMILIES) or self.q8_families & (self.families if self.ternary else set()):
+            raise SystemExit(f"{self.label}: q8_families must be families not taken from the checkpoint")
 
     def describe(self) -> dict:
         return dict(
@@ -133,6 +139,7 @@ class Config:
             force_hc=self.force_hc,
             deterministic=self.deterministic,
             router_fp32=self.router_fp32,
+            q8_families=sorted(self.q8_families),
         )
 
 
@@ -152,6 +159,21 @@ def read_packed(directory: Path, index: int):
             base = name[: -len(".trits_d2")]
             out[base[len(prefix) :]] = (value, tensors[base + ".scales"])
     return out
+
+
+def q8_0_emulate(weight: torch.Tensor, batch: int = 16) -> torch.Tensor:
+    """ggml Q8_0 round trip along the input (last) dimension: blocks of 32, d = amax / 127 stored as f16."""
+
+    def one(w):
+        x = w.float().reshape(*w.shape[:-1], -1, 32)
+        d = x.abs().amax(-1, keepdim=True) / 127.0
+        inverse = torch.where(d > 0, 1.0 / d, torch.zeros_like(d))
+        q = torch.round(x * inverse).clamp(-127, 127)
+        return (q * d.half().float()).reshape(w.shape).to(w.dtype)
+
+    if weight.ndim == 3:
+        return torch.cat([one(weight[i : i + batch]) for i in range(0, weight.shape[0], batch)])
+    return one(weight)
 
 
 def dequantize_on_device(packed, device, dtype=torch.bfloat16, batch=32):
@@ -344,7 +366,14 @@ def run(args) -> None:
     embed = source.dense(LANGUAGE_PREFIX + "embed_tokens.weight", device)
     reference = [runner.embed(embed, chunk) for chunk in range(runner.chunks)]
     del embed
-    streams = {label: [chunk.clone() for chunk in reference] for label in labels}
+    stream_device = torch.device(args.stream_device)
+
+    def park(x):
+        if stream_device.type == "cpu":
+            return x.to("cpu", non_blocking=False).pin_memory()
+        return x
+
+    streams = {label: [park(chunk.clone()) for chunk in reference] for label in labels}
     torch.cuda.empty_cache()
 
     directories = sorted({c.ternary for c in configs if c.ternary is not None}, key=str)
@@ -374,12 +403,21 @@ def run(args) -> None:
         dense = {d: dequantize_on_device(p, device) for d, p in packed.items()}
         del packed
         assignments = {}
+        q8_cache = {}
+        ternary_names = [name for name in bf16 if name in _TERNARY_NAMES or name.startswith("mlp.experts.")]
         for c in configs:
             chosen = {}
             if c.ternary is not None and index in c.layers:
                 for name, value in dense[c.ternary].items():
                     if family(name) in c.families:
                         chosen[name] = value
+            if c.q8_families:
+                names = dense[c.ternary].keys() if c.ternary is not None and c.ternary in dense else ternary_names
+                for name in names:
+                    if family(name) in c.q8_families:
+                        if name not in q8_cache:
+                            q8_cache[name] = q8_0_emulate(bf16[name])
+                        chosen[name] = q8_cache[name]
             assignments[c.label] = chosen
         loaded = time.perf_counter()
         sums = {label: dict(num=0.0, den=0.0, tokens=0, flips=0, changed=0, tv=0.0, top1_expert_changed=0) for label in labels}
@@ -399,13 +437,13 @@ def run(args) -> None:
                 ctx.config = c
                 ctx.own = None
                 with deterministic(c.deterministic):
-                    out = runner.forward_layer(layer, streams[c.label][chunk], chunk)
+                    out = runner.forward_layer(layer, streams[c.label][chunk].to(device), chunk)
                 s = sums[c.label]
                 s["num"] += _sq(out - new_reference)
                 s["den"] += _sq(new_reference)
                 for key in ("tokens", "flips", "changed", "tv", "top1_expert_changed"):
                     s[key] += ctx.own[key]
-                streams[c.label][chunk] = out
+                streams[c.label][chunk] = park(out)
                 del out
             reference[chunk] = new_reference
             ctx.record = {}
@@ -440,7 +478,7 @@ def run(args) -> None:
         record["load_seconds"] = round(loaded - started, 1)
         per_layer.append(record)
         log(json.dumps(record))
-        del layer, parameters, bf16, dense, assignments
+        del layer, parameters, bf16, dense, assignments, q8_cache
         gc.collect()
         torch.cuda.empty_cache()
     executor.shutdown()
@@ -467,7 +505,7 @@ def run(args) -> None:
         chunk_ids = runner.ids(chunk).to(device)
         hidden = {"ref": mixer(reference[chunk])}
         for label in labels:
-            hidden[label] = mixer(streams[label][chunk])
+            hidden[label] = mixer(streams[label][chunk].to(device))
         for row in range(chunk_ids.shape[0]):
             source_label = sources[chunk * args.chunk + row]
             for start in range(0, length, slice_tokens):
@@ -580,6 +618,7 @@ def main(argv=None) -> int:
     parser.add_argument("--chunk", type=int, default=4)
     parser.add_argument("--layers", type=int, default=None, help="run only the first N layers (smoke test)")
     parser.add_argument("--logit-slice", type=int, default=128)
+    parser.add_argument("--stream-device", default="cuda", help="where config streams live between layers (cuda or cpu)")
     args = parser.parse_args(argv)
     run(args)
     return 0
