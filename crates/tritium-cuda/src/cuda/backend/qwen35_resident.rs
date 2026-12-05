@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use super::salt_v2_runtime::{
-    SALT_STREAM_DESCRIPTOR_WORDS, SaltMmaScratch, launch_salt_v2_mma_rows_on,
+    SALT_STREAM_DESCRIPTOR_WORDS, SaltMmaScratch, SmallRows, launch_salt_v2_mma_rows_on,
     launch_salt_v2_quant_act_on, launch_salt_v2_stream_i8_multi_on, launch_salt_v2_stream_i8_on,
     launch_salt_v2_stream_multi_on, launch_salt_v2_stream_on, launch_salt_v2_stream_rows_on,
     salt_stream_descriptor, salt_v2_stream_dispatch,
@@ -1867,6 +1867,7 @@ fn argmax_rows(
 /// One multi-row prefill projection group over `m` rows of `input`: on the
 /// tensor cores when `mma` is given and the group allows it, otherwise with the
 /// multi-row GEMV that matches decode bit for bit.
+#[allow(clippy::too_many_arguments)]
 fn project_rows(
     kernels: &Kernels,
     stream: &CudaStream,
@@ -1874,6 +1875,7 @@ fn project_rows(
     input: &CudaSlice<f32>,
     m: u32,
     mma: Option<&mut SaltMmaScratch>,
+    small: SmallRows,
     probe: Option<&mut f32>,
 ) -> Result<(), BackendError> {
     let exact = || {
@@ -1907,6 +1909,7 @@ fn project_rows(
             group.k,
             input,
             m,
+            small,
         )
     };
     let Some(worst) = probe else {
@@ -2286,6 +2289,7 @@ impl Qwen35Resident {
         let gated_query = to_i32(count * query_width, "gated query")?;
         let dims = self.scan_dims()?;
         let tc = tensor_core_prefill_enabled();
+        let small = SmallRows::from_env();
         let mut tc_probe = self.tc_probe;
 
         let hidden = self.hidden;
@@ -2343,6 +2347,7 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 tc_probe.as_mut(),
             )?;
             match &mut layer.mixer {
@@ -2424,6 +2429,7 @@ impl Qwen35Resident {
                         projection_input(stream, kernels, basis, &prefill.gated, value_width, m)?,
                         m,
                         tc.then_some(&mut prefill.mma),
+                        small,
                         tc_probe.as_mut(),
                     )?;
                 }
@@ -2502,6 +2508,7 @@ impl Qwen35Resident {
                         )?,
                         m,
                         tc.then_some(&mut prefill.mma),
+                        small,
                         tc_probe.as_mut(),
                     )?;
                 }
@@ -2525,6 +2532,7 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 tc_probe.as_mut(),
             )?;
             let intermediate = layer.gate.rows;
@@ -2547,6 +2555,7 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.mlp_act, intermediate, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 tc_probe.as_mut(),
             )?;
         }
@@ -2578,6 +2587,7 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 None,
             )?;
             argmax_rows(stream, kernels, verify_state, 0, count)?;
@@ -2647,6 +2657,7 @@ impl Qwen35Resident {
     pub fn draft(&mut self, anchor: u32) -> Result<Vec<u32>, BackendError> {
         let _untracked = Untracked::new(&self.stream);
         let tc = tensor_core_prefill_enabled();
+        let small = SmallRows::from_env();
         let hidden = self.hidden;
         let Self {
             stream,
@@ -2680,6 +2691,7 @@ impl Qwen35Resident {
             projection_input(stream, kernels, basis, drafter.hidden(), hidden, m)?,
             m,
             tc.then_some(&mut prefill.mma),
+            small,
             None,
         )?;
         if drafter.has_selector() {
@@ -2722,6 +2734,29 @@ impl Qwen35Resident {
             .memcpy_dtoh(&self.verify.tokens.slice(..tokens.len()), &mut out)
             .map_err(|error| driver_err("read verification tokens", &error))?;
         Ok(out)
+    }
+
+    /// Row `row`'s logits from the latest [`Self::verify`] (or draft), for parity
+    /// checks against decode steps. Downloads `vocab` floats.
+    ///
+    /// # Errors
+    /// Rejects a row past [`QWEN35_VERIFY_MAX`], or returns a driver failure.
+    #[doc(hidden)]
+    pub fn verification_logits(&self, row: usize) -> Result<Vec<f32>, BackendError> {
+        if row >= QWEN35_VERIFY_MAX {
+            return Err(invalid(format!("verification row {row} out of range")));
+        }
+        let mut logits = vec![0.0f32; self.vocab];
+        self.stream
+            .memcpy_dtoh(
+                &self
+                    .verify
+                    .logits
+                    .slice(row * self.vocab..(row + 1) * self.vocab),
+                &mut logits,
+            )
+            .map_err(|error| driver_err("read verification logits", &error))?;
+        Ok(logits)
     }
 
     /// Keep the first `accepted` rows of the latest [`Self::verify`]: advance the
