@@ -93,30 +93,6 @@ __device__ __forceinline__ size_t out_index(int row, int act, int rows, int out_
 // `_rows` twin (a prompt chunk), so a batched row computes exactly what the
 // single-token launch computes on that row.
 
-__device__ __forceinline__ void hc_norm_body(float* __restrict__ row,
-                                             const float* __restrict__ sublayer_out,
-                                             float inject,
-                                             int add,
-                                             const float* __restrict__ weight,
-                                             float* __restrict__ out,
-                                             int hidden,
-                                             float eps,
-                                             float* scratch) {
-  float squares = 0.0f;
-  for (int index = threadIdx.x; index < hidden; index += blockDim.x) {
-    float value = row[index];
-    if (add) {
-      value += sublayer_out[index] * inject;
-      row[index] = value;
-    }
-    squares += value * value;
-  }
-  const float inverse = rsqrtf(block_sum(squares, scratch) / static_cast<float>(hidden) + eps);
-  for (int index = threadIdx.x; index < hidden; index += blockDim.x) {
-    out[index] = row[index] * inverse * (1.0f + weight[index]);
-  }
-}
-
 // One warp's share of a hidden lane of the hyper-connection up projection and
 // stream combine (see `q4r_hc_up_combine`); lane 0's return value is the lane.
 template <bool STREAMING>
@@ -141,6 +117,85 @@ __device__ __forceinline__ float up_combine_lane(const uint16_t* __restrict__ we
     total += sigmoidf(acc) * normed[row];
   }
   return total / static_cast<float>(streams);
+}
+
+// Chunks of eight lanes a warp lane covers in a hyper-connection stream dot:
+// lane `l` takes chunks l, l + 32, ...; `hidden / 256` of them, at most this many.
+constexpr int kHcChunks = 8;
+
+// The per-stream pass of a hyper-connection, by a 256-thread block over stream
+// j: thread `tid` owns lanes [8 tid, 8 tid + 8) (hidden <= 2048). Computes
+//   x' = x (mode 0) | x + w_j y (add) and xn = x' (1 + norm_j) into `xn`,
+// sums x'^2 (each thread's chain, then `block_sum`) and returns the stream's
+// inv = rsqrt(mean + eps). With `state_out`, also stores x' there and
+// n_j = x' inv (1 + norm_j) in `normed`. The decode mixer and the prompt-row
+// prep both run this, so their stream norms agree bit for bit.
+__device__ __forceinline__ float hc_stream_block(const float* x,
+                                                 const float* __restrict__ y,
+                                                 float inject,
+                                                 int add,
+                                                 const float* __restrict__ nw,
+                                                 float* xn,
+                                                 float* state_out,
+                                                 float* __restrict__ normed,
+                                                 int hidden,
+                                                 float eps,
+                                                 float* scratch) {
+  const int base = threadIdx.x * 8;
+  const bool owner = base < hidden;
+  float v[8];
+  float ns[8];
+  float squares = 0.0f;
+  if (owner) {
+    const float4 x0 = *reinterpret_cast<const float4*>(x + base);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + base + 4);
+    float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 y1 = y0;
+    if (add) {
+      y0 = *reinterpret_cast<const float4*>(y + base);
+      y1 = *reinterpret_cast<const float4*>(y + base + 4);
+    }
+    const float4 n0 = *reinterpret_cast<const float4*>(nw + base);
+    const float4 n1 = *reinterpret_cast<const float4*>(nw + base + 4);
+    const float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    const float ys[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+    const float nn[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      v[e] = add ? fmaf(ys[e], inject, xs[e]) : xs[e];
+      ns[e] = 1.0f + nn[e];
+      squares = fmaf(v[e], v[e], squares);
+    }
+    float out[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) out[e] = v[e] * ns[e];
+    *reinterpret_cast<float4*>(xn + base) = make_float4(out[0], out[1], out[2], out[3]);
+    *reinterpret_cast<float4*>(xn + base + 4) = make_float4(out[4], out[5], out[6], out[7]);
+  }
+  const float inverse =
+      rsqrtf(block_sum(squares, scratch) / static_cast<float>(hidden) + eps);
+  if (owner && state_out != nullptr) {
+    float out[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) out[e] = v[e] * inverse * ns[e];
+    *reinterpret_cast<float4*>(state_out + base) = make_float4(v[0], v[1], v[2], v[3]);
+    *reinterpret_cast<float4*>(state_out + base + 4) = make_float4(v[4], v[5], v[6], v[7]);
+    *reinterpret_cast<float4*>(normed + base) = make_float4(out[0], out[1], out[2], out[3]);
+    *reinterpret_cast<float4*>(normed + base + 4) = make_float4(out[4], out[5], out[6], out[7]);
+  }
+  return inverse;
+}
+
+// The hyper-connection mixer's output row `row` from its C stream partials
+// (summed in stream order), through the input-mixer epilogue.
+__device__ __forceinline__ float hc_combine(const float* __restrict__ partial,
+                                            int streams,
+                                            int row,
+                                            int split,
+                                            float inv_c) {
+  float sum = 0.0f;
+  for (int stream = 0; stream < streams; ++stream) sum += partial[stream];
+  return epilogue(sum, kEpilogueHyper, row, split, inv_c);
 }
 
 __device__ __forceinline__ void gated_norm_body(const float* __restrict__ core,
@@ -248,9 +303,6 @@ __device__ __forceinline__ void ple_conv_body(float* __restrict__ state,
 // applies them to.
 constexpr int kWarpRowsW = 4;
 constexpr int kWarpRowsA = 8;
-// The same for a block of `q4r_gemv_bf16_block_rows`.
-constexpr int kBlockRowsW = 8;
-constexpr int kBlockRowsA = 4;
 
 }  // namespace
 
@@ -302,45 +354,6 @@ extern "C" __global__ void q4r_inject_rows(float* __restrict__ state,
   const size_t t = index / width;
   const int within = static_cast<int>(index - t * width);
   state[index] += sublayer_out[t * hidden + within % hidden] * weights[t * w_stride + within / hidden];
-}
-
-// One block per stream j: optionally x_j += w_j * y (the previous sublayer's
-// pending residual update), then n_j = rmsnorm(x_j) * (1 + norm_j), the grouped
-// `hc_norm` of the next hyper-connection.
-extern "C" __global__ void q4r_hc_norm(float* __restrict__ state,
-                                       const float* __restrict__ sublayer_out,
-                                       const float* __restrict__ inject_weights,
-                                       int add,
-                                       const float* __restrict__ norm_weight,
-                                       float* __restrict__ normed,
-                                       int hidden,
-                                       float eps) {
-  __shared__ float scratch[32];
-  const int stream = blockIdx.x;
-  const size_t base = static_cast<size_t>(stream) * hidden;
-  hc_norm_body(state + base, sublayer_out, add ? inject_weights[stream] : 0.0f, add,
-               norm_weight + base, normed + base, hidden, eps, scratch);
-}
-
-// `q4r_hc_norm` for m tokens, grid (streams, m): token t's state and normed rows
-// are `C * H` apart, its sublayer output `H`, its inject weights `w_stride`.
-extern "C" __global__ void q4r_hc_norm_rows(float* __restrict__ state,
-                                            const float* __restrict__ sublayer_out,
-                                            const float* __restrict__ inject_weights,
-                                            int w_stride,
-                                            int add,
-                                            const float* __restrict__ norm_weight,
-                                            float* __restrict__ normed,
-                                            int hidden,
-                                            float eps) {
-  __shared__ float scratch[32];
-  const int stream = blockIdx.x;
-  const size_t t = blockIdx.y;
-  const size_t base = static_cast<size_t>(stream) * hidden;
-  const size_t row = t * gridDim.x * hidden + base;
-  hc_norm_body(state + row, sublayer_out + t * hidden,
-               add ? inject_weights[t * w_stride + stream] : 0.0f, add, norm_weight + base,
-               normed + row, hidden, eps, scratch);
 }
 
 // Dense bf16 GEMV, one warp per output row, eight rows per 256-thread block:
@@ -431,122 +444,227 @@ extern "C" __global__ void q4r_gemv_bf16_warp_rows(const uint16_t* __restrict__ 
   }
 }
 
-// Dense bf16 GEMV for long rows: one 256-thread block per output row, the row's
-// k split over the block's eight warps.
-extern "C" __global__ void q4r_gemv_bf16_block(const uint16_t* __restrict__ weight,
-                                               const float* __restrict__ input,
-                                               float* __restrict__ output,
-                                               int rows,
-                                               int k,
-                                               int mode,
-                                               int split,
-                                               float inv_c,
-                                               int out_split,
-                                               int out_second) {
-  __shared__ float scratch[32];
-  const int row = blockIdx.x;
-  if (row >= rows) return;
-  const uint4* w = reinterpret_cast<const uint4*>(weight + static_cast<size_t>(row) * k);
-  const int chunks = k >> 3;
-  float acc = 0.0f;
-#pragma unroll 4
-  for (int chunk = threadIdx.x; chunk < chunks; chunk += blockDim.x) {
-    acc = dot8(__ldcs(w + chunk), input + chunk * 8, acc);
-  }
-  const float total = block_sum(acc, scratch);
-  if (threadIdx.x == 0) {
-    output[out_index(row, 0, rows, out_split, out_second)] =
-        epilogue(total, mode, row, split, inv_c);
-  }
-}
 
-// `q4r_gemv_bf16_block` for m activation rows: a 256-thread block holds eight
-// weight rows and four activation rows, grid (activation tiles, weight tiles).
-// Each output is the single-row kernel's per-thread chain and `block_sum`,
-// statement for statement (eight warp partials summed in warp order from 0).
-extern "C" __global__ void q4r_gemv_bf16_block_rows(const uint16_t* __restrict__ weight,
-                                                    const float* __restrict__ input,
-                                                    int in_stride,
-                                                    float* __restrict__ output,
-                                                    int rows,
-                                                    int k,
-                                                    int mode,
-                                                    int split,
-                                                    float inv_c,
-                                                    int m,
-                                                    int out_split,
-                                                    int out_second) {
-  __shared__ float scratch[kBlockRowsW * kBlockRowsA][32];
+// The fused hyper-connection input, part one: the pending residual update, the
+// grouped `hc_norm` and the input-mixer (low-rank down | block-inject) GEMV.
+//
+// Grid (rows / 8, C), 256 threads; warp w of block (g, j) owns mixer row 8g + w
+// and stream j. The mixer row's dot with n_j = x'_j inv_j (1 + norm_j) is inv_j
+// times its dot with xn = x'_j (1 + norm_j), so each block issues its weight
+// loads, builds xn in shared memory and the stream's inv (`hc_stream_block`),
+// then each warp writes
+//   partial[row, j] = inv_j * sum_i W[row, j H + i] xn[i]
+// x'_j is x_j (mode 0), x_j + w_j y (mode 1), or the embedding `state_in` itself
+// (mode 2: stream init). Block (0, j) stores x'_j in `state_out` (never
+// `state_in`: the state ping-pongs) and n_j in `normed`; `q4r_hc_up` finishes.
+extern "C" __global__ void __launch_bounds__(256) q4r_hc_down(const float* __restrict__ state_in,
+                                                              float* __restrict__ state_out,
+                                                              const float* __restrict__ branch,
+                                                              const float* __restrict__ inject_weights,
+                                                              int mode,
+                                                              const float* __restrict__ norm_weight,
+                                                              const uint16_t* __restrict__ weight,
+                                                              float* __restrict__ partial,
+                                                              float* __restrict__ normed,
+                                                              int rows,
+                                                              int hidden,
+                                                              int streams,
+                                                              float eps) {
+  extern __shared__ __align__(16) float xn[];
+  __shared__ float scratch[32];
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int warps = blockDim.x >> 5;
-  const int row0 = blockIdx.y * kBlockRowsW;
-  const int act0 = blockIdx.x * kBlockRowsA;
-  const int nrows = min(kBlockRowsW, rows - row0);
-  const int nacts = min(kBlockRowsA, m - act0);
-  const int chunks = k >> 3;
-  float acc[kBlockRowsW][kBlockRowsA];
+  const int j = blockIdx.y;
+  const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+  const int per_lane = hidden >> 8;
+  const size_t width = static_cast<size_t>(streams) * hidden;
+  const size_t offset = static_cast<size_t>(j) * hidden;
+  const bool live = row < rows;
+  uint4 w[kHcChunks];
+  const uint4* weight_row =
+      reinterpret_cast<const uint4*>(weight + static_cast<size_t>(live ? row : 0) * width + offset);
 #pragma unroll
-  for (int r = 0; r < kBlockRowsW; ++r) {
-#pragma unroll
-    for (int a = 0; a < kBlockRowsA; ++a) acc[r][a] = 0.0f;
+  for (int k = 0; k < kHcChunks; ++k) {
+    if (k >= per_lane) break;
+    w[k] = live ? __ldcs(weight_row + lane + 32 * k) : make_uint4(0U, 0U, 0U, 0U);
   }
-  for (int chunk = threadIdx.x; chunk < chunks; chunk += blockDim.x) {
-    uint4 w[kBlockRowsW];
+  const int add = mode == 1 ? 1 : 0;
+  const bool writer = blockIdx.x == 0;
+  const float inverse = hc_stream_block(
+      mode == 2 ? state_in : state_in + offset, branch, add ? inject_weights[j] : 0.0f, add,
+      norm_weight + offset, xn, writer ? state_out + offset : nullptr,
+      writer ? normed + offset : nullptr, hidden, eps, scratch);
+  __syncthreads();
+  if (!live) return;
+  float dot = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kBlockRowsW; ++r) {
+  for (int k = 0; k < kHcChunks; ++k) {
+    if (k >= per_lane) break;
+    dot = dot8(w[k], xn + (lane + 32 * k) * 8, dot);
+  }
+  dot = warp_sum(dot);
+  if (lane == 0) partial[static_cast<size_t>(row) * streams + j] = dot * inverse;
+}
+
+// The fused hyper-connection input, part two: every block sums the mixer rows'
+// stream partials into the low-rank mix and inject weights (in shared memory;
+// block 0 also stores them in `low_out` for the next pending update), then one
+// warp per hidden lane i computes u[i] = (1 / C) sum_j sigmoid(W_up[j H + i] .
+// low) n_j[i], `up_combine_lane`'s arithmetic. The warp's up weights are loaded
+// before the combine when they fit in registers (lowrank 256, C <= 8).
+extern "C" __global__ void __launch_bounds__(256) q4r_hc_up(const uint16_t* __restrict__ weight_up,
+                                                            const float* __restrict__ partial,
+                                                            float* __restrict__ low_out,
+                                                            const float* __restrict__ normed,
+                                                            float* __restrict__ mixed,
+                                                            int rows,
+                                                            int hidden,
+                                                            int streams,
+                                                            int lowrank,
+                                                            float inv_c) {
+  extern __shared__ __align__(16) float low[];
+  const int lane = threadIdx.x & 31;
+  const int lane_index = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const bool prefetch = lowrank == 256 && streams <= 8;
+  uint4 w[8];
+  if (prefetch && lane_index < hidden) {
+#pragma unroll
+    for (int stream = 0; stream < 8; ++stream) {
+      if (stream >= streams) break;
+      const size_t row = static_cast<size_t>(stream) * hidden + lane_index;
+      w[stream] = __ldcs(reinterpret_cast<const uint4*>(weight_up + row * lowrank) + lane);
+    }
+  }
+  for (int index = threadIdx.x; index < rows; index += blockDim.x) {
+    const float value =
+        hc_combine(partial + static_cast<size_t>(index) * streams, streams, index, lowrank, inv_c);
+    low[index] = value;
+    if (blockIdx.x == 0) low_out[index] = value;
+  }
+  __syncthreads();
+  if (lane_index >= hidden) return;
+  float total;
+  if (prefetch) {
+    total = 0.0f;
+#pragma unroll
+    for (int stream = 0; stream < 8; ++stream) {
+      if (stream >= streams) break;
+      const float acc = warp_sum(dot8(w[stream], low + lane * 8, 0.0f));
+      total += sigmoidf(acc) * normed[static_cast<size_t>(stream) * hidden + lane_index];
+    }
+    total = total / static_cast<float>(streams);
+  } else {
+    total = up_combine_lane<true>(weight_up, low, normed, lane_index, hidden, streams, lowrank);
+  }
+  if (lane == 0) mixed[lane_index] = total;
+}
+
+// Prompt rows of `q4r_hc_down`, step one: grid (C, m), 256 threads, the
+// decode mixer's `hc_stream_block` per token and stream, in place on the state
+// rows. Writes n_j, xn and inv_j for `q4r_hc_dots_rows`. Token t's rows are
+// `C * H` apart, its sublayer output `H`, its inject weights `w_stride`.
+extern "C" __global__ void __launch_bounds__(256) q4r_hc_prep_rows(float* state,
+                                                                   const float* __restrict__ branch,
+                                                                   const float* __restrict__ inject_weights,
+                                                                   int w_stride,
+                                                                   int add,
+                                                                   const float* __restrict__ norm_weight,
+                                                                   float* __restrict__ normed,
+                                                                   float* __restrict__ xn_out,
+                                                                   float* __restrict__ inverse_out,
+                                                                   int hidden,
+                                                                   int streams,
+                                                                   float eps) {
+  __shared__ float scratch[32];
+  const int j = blockIdx.x;
+  const size_t t = blockIdx.y;
+  const size_t row = t * streams * hidden + static_cast<size_t>(j) * hidden;
+  const float inverse =
+      hc_stream_block(state + row, branch + t * hidden, add ? inject_weights[t * w_stride + j] : 0.0f,
+                      add, norm_weight + static_cast<size_t>(j) * hidden, xn_out + row, state + row,
+                      normed + row, hidden, eps, scratch);
+  if (threadIdx.x == 0) inverse_out[t * streams + j] = inverse;
+}
+
+// Prompt rows of `q4r_hc_down`, step two: the stream partials of every mixer row
+// for m tokens, grid (m / 8, rows / 32, C). A warp holds four mixer rows' share
+// of stream j and applies each weight load to eight tokens' xn; each partial is
+// `q4r_hc_down`'s lane chains and warp tree, times the same inv_j. Output
+// `[m, rows, C]`.
+extern "C" __global__ void q4r_hc_dots_rows(const uint16_t* __restrict__ weight,
+                                            const float* __restrict__ xn,
+                                            const float* __restrict__ inverse,
+                                            float* __restrict__ partial,
+                                            int rows,
+                                            int hidden,
+                                            int streams,
+                                            int m) {
+  const int lane = threadIdx.x & 31;
+  const int j = blockIdx.z;
+  const int row0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * kWarpRowsW;
+  const int act0 = blockIdx.x * kWarpRowsA;
+  if (row0 >= rows || act0 >= m) return;
+  const int nrows = min(kWarpRowsW, rows - row0);
+  const int nacts = min(kWarpRowsA, m - act0);
+  const int per_lane = hidden >> 8;
+  const size_t width = static_cast<size_t>(streams) * hidden;
+  const size_t offset = static_cast<size_t>(j) * hidden;
+  float acc[kWarpRowsW][kWarpRowsA];
+#pragma unroll
+  for (int r = 0; r < kWarpRowsW; ++r) {
+#pragma unroll
+    for (int a = 0; a < kWarpRowsA; ++a) acc[r][a] = 0.0f;
+  }
+  for (int k = 0; k < per_lane; ++k) {
+    const int chunk = lane + 32 * k;
+    uint4 w[kWarpRowsW];
+#pragma unroll
+    for (int r = 0; r < kWarpRowsW; ++r) {
       w[r] = r < nrows ? __ldg(reinterpret_cast<const uint4*>(
-                             weight + static_cast<size_t>(row0 + r) * k) + chunk)
+                             weight + static_cast<size_t>(row0 + r) * width + offset) + chunk)
                        : make_uint4(0U, 0U, 0U, 0U);
     }
 #pragma unroll
-    for (int a = 0; a < kBlockRowsA; ++a) {
+    for (int a = 0; a < kWarpRowsA; ++a) {
       if (a >= nacts) break;
-      const float* x = input + static_cast<size_t>(act0 + a) * in_stride + chunk * 8;
+      const float* x = xn + static_cast<size_t>(act0 + a) * width + offset + chunk * 8;
 #pragma unroll
-      for (int r = 0; r < kBlockRowsW; ++r) acc[r][a] = dot8(w[r], x, acc[r][a]);
+      for (int r = 0; r < kWarpRowsW; ++r) acc[r][a] = dot8(w[r], x, acc[r][a]);
     }
   }
 #pragma unroll
-  for (int r = 0; r < kBlockRowsW; ++r) {
+  for (int r = 0; r < kWarpRowsW; ++r) {
 #pragma unroll
-    for (int a = 0; a < kBlockRowsA; ++a) {
-      const float partial = warp_sum(acc[r][a]);
-      if (lane == 0) scratch[r * kBlockRowsA + a][warp] = partial;
-    }
-  }
-  __syncthreads();
-  if (threadIdx.x < kBlockRowsW * kBlockRowsA) {
-    const int r = threadIdx.x / kBlockRowsA;
-    const int a = threadIdx.x % kBlockRowsA;
-    if (r < nrows && a < nacts) {
-      float total = 0.0f;
-      for (int index = 0; index < warps; ++index) total += scratch[threadIdx.x][index];
-      output[out_index(row0 + r, act0 + a, rows, out_split, out_second)] =
-          epilogue(total, mode, row0 + r, split, inv_c);
+    for (int a = 0; a < kWarpRowsA; ++a) {
+      const float dot = warp_sum(acc[r][a]);
+      if (lane == 0 && r < nrows && a < nacts) {
+        const size_t t = static_cast<size_t>(act0 + a);
+        partial[(t * rows + row0 + r) * streams + j] = dot * inverse[t * streams + j];
+      }
     }
   }
 }
 
-// The hyper-connection up projection fused with the stream combine: one warp per
-// hidden lane i computes mix_j = W_up[j * H + i, :] . low for each stream j and
-// writes u[i] = (1 / C) * sum_j sigmoid(mix_j) * n[j * H + i]. `lowrank` must be a
-// multiple of 256.
-extern "C" __global__ void q4r_hc_up_combine(const uint16_t* __restrict__ weight_up,
-                                             const float* __restrict__ low,
-                                             const float* __restrict__ normed,
-                                             float* __restrict__ mixed,
-                                             int hidden,
-                                             int streams,
-                                             int lowrank) {
-  const int lane_index = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (lane_index >= hidden) return;
-  const float total =
-      up_combine_lane<true>(weight_up, low, normed, lane_index, hidden, streams, lowrank);
-  if ((threadIdx.x & 31) == 0) mixed[lane_index] = total;
+// Prompt rows of the low-rank mix: low[t, row] from the stream partials, as
+// `q4r_hc_up` computes it; token t's row goes to `low + t * low_stride`.
+extern "C" __global__ void q4r_hc_combine_rows(const float* __restrict__ partial,
+                                               float* __restrict__ low,
+                                               int low_stride,
+                                               int rows,
+                                               int streams,
+                                               int split,
+                                               float inv_c,
+                                               int m) {
+  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= static_cast<size_t>(m) * rows) return;
+  const size_t t = index / rows;
+  const int row = static_cast<int>(index - t * rows);
+  low[t * low_stride + row] =
+      hc_combine(partial + index * streams, streams, row, split, inv_c);
 }
 
-// `q4r_hc_up_combine` for m tokens, grid (hidden / 8, m / 8): token t's low-rank
+// `q4r_hc_up`'s up projection and stream combine for m tokens, grid
+// (hidden / 8, m / 8): token t's low-rank
 // mix is `low + t * low_stride`, its normed streams and output `C * H` and `H` on.
 extern "C" __global__ void q4r_hc_up_combine_rows(const uint16_t* __restrict__ weight_up,
                                                   const float* __restrict__ low,
@@ -569,6 +687,8 @@ extern "C" __global__ void q4r_hc_up_combine_rows(const uint16_t* __restrict__ w
     if ((threadIdx.x & 31) == 0) mixed[t * hidden + lane_index] = total;
   }
 }
+
+
 
 // Per value head: out = core * rsqrt(mean(core^2) + eps) * w * sigmoid(z), the
 // Qwen4 DeltaNet gated norm (`output_gate_type: "sigmoid"`, weight applied

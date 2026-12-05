@@ -362,6 +362,12 @@ struct RowsBuffers {
     input: CudaSlice<f32>,
     state: CudaSlice<f32>,
     normed: CudaSlice<f32>,
+    /// `[chunk, C * H]`: x' (1 + norm), the mixer GEMV's input.
+    xn: CudaSlice<f32>,
+    /// `[chunk, C]`: each stream's RMS inverse.
+    inverse: CudaSlice<f32>,
+    /// `[chunk, r + C, C]`: the mixer's per-stream partials.
+    partial: CudaSlice<f32>,
     low_inject: CudaSlice<f32>,
     mixed: CudaSlice<f32>,
     branch: CudaSlice<f32>,
@@ -416,7 +422,12 @@ struct Buffers {
     ctrl: CudaSlice<i32>,
     /// `[H + E]`: the token's embedding row, then its gathered PLE rows.
     input: CudaSlice<f32>,
+    /// The hyper-connection state `x`, `[C * H]`, and its ping-pong twin: each
+    /// fused mixer reads one and writes the updated state to the other.
     state: CudaSlice<f32>,
+    state_alt: CudaSlice<f32>,
+    /// `[r + C, C]`: the input mixer's per-stream partial dot products.
+    partial: CudaSlice<f32>,
     normed: CudaSlice<f32>,
     /// `[r + C]`: the low-rank mix, then the inject weights.
     low_inject: CudaSlice<f32>,
@@ -612,6 +623,7 @@ impl CudaBackend {
         }
         if h == 0
             || !h.is_multiple_of(256)
+            || h > 256 * 8
             || c < 2
             || r == 0
             || !r.is_multiple_of(256)
@@ -710,19 +722,19 @@ impl CudaBackend {
         };
         let k_init = kernels.raw(resolve(&module, "q4r_init_streams")?);
         let k_inject = kernels.raw(resolve(&module, "q4r_inject")?);
-        let k_hc_norm = kernels.raw(resolve(&module, "q4r_hc_norm")?);
+        let k_hc_down = kernels.raw(resolve(&module, "q4r_hc_down")?);
+        let k_hc_up = kernels.raw(resolve(&module, "q4r_hc_up")?);
         let k_gemv_warp = kernels.raw(resolve(&module, "q4r_gemv_bf16_warp")?);
-        let k_gemv_block = kernels.raw(resolve(&module, "q4r_gemv_bf16_block")?);
-        let k_up_combine = kernels.raw(resolve(&module, "q4r_hc_up_combine")?);
         let k_gated_norm = kernels.raw(resolve(&module, "q4r_gated_rmsnorm_sigmoid")?);
         let k_moe_combine = kernels.raw(resolve(&module, "q4r_moe_combine")?);
         let k_ple_gate = kernels.raw(resolve(&module, "q4r_ple_gate")?);
         let k_ple_conv = kernels.raw(resolve(&module, "q4r_ple_conv")?);
         let k_init_rows = kernels.raw(resolve(&module, "q4r_init_streams_rows")?);
         let k_inject_rows = kernels.raw(resolve(&module, "q4r_inject_rows")?);
-        let k_hc_norm_rows = kernels.raw(resolve(&module, "q4r_hc_norm_rows")?);
+        let k_hc_prep_rows = kernels.raw(resolve(&module, "q4r_hc_prep_rows")?);
+        let k_hc_dots_rows = kernels.raw(resolve(&module, "q4r_hc_dots_rows")?);
+        let k_hc_combine_rows = kernels.raw(resolve(&module, "q4r_hc_combine_rows")?);
         let k_gemv_warp_rows = kernels.raw(resolve(&module, "q4r_gemv_bf16_warp_rows")?);
-        let k_gemv_block_rows = kernels.raw(resolve(&module, "q4r_gemv_bf16_block_rows")?);
         let k_up_combine_rows = kernels.raw(resolve(&module, "q4r_hc_up_combine_rows")?);
         let k_gated_norm_rows = kernels.raw(resolve(&module, "q4r_gated_rmsnorm_sigmoid_rows")?);
         let k_moe_combine_rows = kernels.raw(resolve(&module, "q4r_moe_combine_rows")?);
@@ -759,6 +771,8 @@ impl CudaBackend {
                 .map_err(|error| alloc_or_backend("allocate Qwen4 ctrl", &error, 16))?,
             input: zeros(h + ple_dim, "allocate Qwen4 input")?,
             state: zeros(ch, "allocate Qwen4 state")?,
+            state_alt: zeros(ch, "allocate Qwen4 state")?,
+            partial: zeros((r + c) * c, "allocate Qwen4 mixer partials")?,
             normed: zeros(ch, "allocate Qwen4 normed")?,
             low_inject: zeros(r + c, "allocate Qwen4 low-rank mix")?,
             mixed: zeros(h, "allocate Qwen4 sublayer input")?,
@@ -848,6 +862,9 @@ impl CudaBackend {
                 input: zeros(n * (h + ple_dim), "allocate Qwen4 prefill input")?,
                 state: zeros(n * ch, "allocate Qwen4 prefill state")?,
                 normed: zeros(n * ch, "allocate Qwen4 prefill normed")?,
+                xn: zeros(n * ch, "allocate Qwen4 prefill mixer input")?,
+                inverse: zeros(n * c, "allocate Qwen4 prefill stream norms")?,
+                partial: zeros(n * (r + c) * c, "allocate Qwen4 prefill mixer partials")?,
                 low_inject: zeros(n * (r + c), "allocate Qwen4 prefill low-rank mix")?,
                 mixed: zeros(n * h, "allocate Qwen4 prefill sublayer input")?,
                 branch: zeros(n * h, "allocate Qwen4 prefill sublayer output")?,
@@ -905,7 +922,7 @@ impl CudaBackend {
         };
         let mut resettable: Vec<(sys::CUdeviceptr, usize)> = Vec::new();
 
-        // A dense bf16 GEMV: block-per-row for few long rows, else warp-per-row.
+        // A dense bf16 GEMV, warp per row.
         let gemv = |planner: &mut Planner<'_>,
                     weight: &CudaSlice<u16>,
                     input: sys::CUdeviceptr,
@@ -931,25 +948,14 @@ impl CudaBackend {
                 Arg::I32(to_i32(rows, "GEMV rows")?),
                 Arg::I32(0),
             ];
-            if rows < 1024 && k >= 4096 {
-                planner.launch(
-                    k_gemv_block,
-                    (to_u32(rows, "GEMV rows")?, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    args,
-                    phase,
-                );
-            } else {
-                planner.launch(
-                    k_gemv_warp,
-                    (blocks(rows, 8)?, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    args,
-                    phase,
-                );
-            }
+            planner.launch(
+                k_gemv_warp,
+                (blocks(rows, 8)?, 1, 1),
+                (256, 1, 1),
+                0,
+                args,
+                phase,
+            );
             Ok(())
         };
         // A fused row-stream SALT GEMV over `members`, each writing its own output.
@@ -995,30 +1001,14 @@ impl CudaBackend {
             );
             Ok(descriptors)
         };
-        let hc_norm =
-            |planner: &mut Planner<'_>, buffers: &Buffers, norm: &CudaSlice<f32>, add: bool| {
-                let args = vec![
-                    planner.ptr(&buffers.state),
-                    planner.ptr(&buffers.branch),
-                    Arg::Ptr(dptr(&buffers.low_inject, stream) + (r * 4) as u64),
-                    Arg::I32(i32::from(add)),
-                    planner.ptr(norm),
-                    planner.ptr(&buffers.normed),
-                    Arg::I32(h_i),
-                    Arg::F32(eps),
-                ];
-                planner.launch(
-                    k_hc_norm,
-                    (c as u32, 1, 1),
-                    (1024, 1, 1),
-                    0,
-                    args,
-                    Qwen4ResidentPhase::HyperConnection,
-                );
-            };
-        let inject = |planner: &mut Planner<'_>, buffers: &Buffers| -> Result<(), BackendError> {
+        // x += w * y in place on the state buffer at `state` (the pending update,
+        // where a fused mixer cannot take it).
+        let inject = |planner: &mut Planner<'_>,
+                      buffers: &Buffers,
+                      state: sys::CUdeviceptr|
+         -> Result<(), BackendError> {
             let args = vec![
-                planner.ptr(&buffers.state),
+                Arg::Ptr(state),
                 planner.ptr(&buffers.branch),
                 Arg::Ptr(dptr(&buffers.low_inject, stream) + (r * 4) as u64),
                 Arg::I32(h_i),
@@ -1034,39 +1024,63 @@ impl CudaBackend {
             );
             Ok(())
         };
-        // A hyper-connection's mixer after its norm: low|inject, then u.
-        let hyper_mix = |planner: &mut Planner<'_>,
-                         buffers: &Buffers,
-                         down_inject: &CudaSlice<u16>,
-                         up: &CudaSlice<u16>,
-                         rows: usize|
+        // One hyper-connection mixer in two launches: the pending update, norm and
+        // down|inject GEMV (`q4r_hc_down`, state_in -> state_out), then the
+        // low-rank combine and up projection into `mixed` (`q4r_hc_up`).
+        let hyper = |planner: &mut Planner<'_>,
+                     buffers: &Buffers,
+                     state_in: sys::CUdeviceptr,
+                     state_out: sys::CUdeviceptr,
+                     mode: i32,
+                     norm: &CudaSlice<f32>,
+                     down_inject: &CudaSlice<u16>,
+                     up: &CudaSlice<u16>,
+                     rows: usize|
          -> Result<(), BackendError> {
-            gemv(
-                planner,
-                down_inject,
-                dptr(&buffers.normed, stream),
-                dptr(&buffers.low_inject, stream),
-                rows,
-                ch,
-                1,
-                r,
-                Qwen4ResidentPhase::HyperConnection,
-            )?;
-            let args = vec![
-                planner.ptr(up),
-                planner.ptr(&buffers.low_inject),
-                planner.ptr(&buffers.normed),
-                planner.ptr(&buffers.mixed),
-                Arg::I32(h_i),
-                Arg::I32(c_i),
-                Arg::I32(to_i32(r, "lowrank")?),
-            ];
+            if down_inject.len() != rows * ch || up.len() != ch * r {
+                return Err(invalid(
+                    "resident Qwen4 hyper-connection shape is inconsistent",
+                ));
+            }
             planner.launch(
-                k_up_combine,
+                k_hc_down,
+                (blocks(rows, 8)?, to_u32(c, "hc_count")?, 1),
+                (256, 1, 1),
+                to_u32(h * 4, "hidden")?,
+                vec![
+                    Arg::Ptr(state_in),
+                    Arg::Ptr(state_out),
+                    planner.ptr(&buffers.branch),
+                    Arg::Ptr(dptr(&buffers.low_inject, stream) + (r * 4) as u64),
+                    Arg::I32(mode),
+                    planner.ptr(norm),
+                    planner.ptr(down_inject),
+                    planner.ptr(&buffers.partial),
+                    planner.ptr(&buffers.normed),
+                    Arg::I32(to_i32(rows, "mixer rows")?),
+                    Arg::I32(h_i),
+                    Arg::I32(c_i),
+                    Arg::F32(eps),
+                ],
+                Qwen4ResidentPhase::HyperConnection,
+            );
+            planner.launch(
+                k_hc_up,
                 (blocks(h, 8)?, 1, 1),
                 (256, 1, 1),
-                0,
-                args,
+                to_u32(rows * 4, "mixer rows")?,
+                vec![
+                    planner.ptr(up),
+                    planner.ptr(&buffers.partial),
+                    planner.ptr(&buffers.low_inject),
+                    planner.ptr(&buffers.normed),
+                    planner.ptr(&buffers.mixed),
+                    Arg::I32(to_i32(rows, "mixer rows")?),
+                    Arg::I32(h_i),
+                    Arg::I32(c_i),
+                    Arg::I32(to_i32(r, "lowrank")?),
+                    Arg::F32(inv_c),
+                ],
                 Qwen4ResidentPhase::HyperConnection,
             );
             Ok(())
@@ -1098,13 +1112,8 @@ impl CudaBackend {
                          out_second: usize,
                          phase: Qwen4ResidentPhase|
          -> Result<(), BackendError> {
-            // The same block/warp choice as `gemv`: each output row is that
-            // kernel's arithmetic.
-            let (function, per_act, per_tile) = if rows < 1024 && k >= 4096 {
-                (k_gemv_block_rows, 4, 8)
-            } else {
-                (k_gemv_warp_rows, 8, 32)
-            };
+            // Each output row is `gemv`'s warp arithmetic.
+            let (function, per_act, per_tile) = (k_gemv_warp_rows, 8, 32);
             let tiles = to_u32(rows.div_ceil(per_tile), "GEMV row tiles")?;
             ops.push(RowsOp {
                 function,
@@ -1172,7 +1181,10 @@ impl CudaBackend {
             });
             Ok(descriptors)
         };
-        // hc_norm (with the pending update) and the mixer of one hyper-connection.
+        // `hyper` for prompt rows: state update, norms and xn in place
+        // (`q4r_hc_prep_rows`), the stream partials (`q4r_hc_dots_rows`), the
+        // low-rank mix (`q4r_hc_combine_rows`) and the up projection, each row the
+        // decode kernels' arithmetic.
         let hyper_rows = |ops: &mut Vec<RowsOp>,
                           rb: &RowsBuffers,
                           norm: &CudaSlice<f32>,
@@ -1181,10 +1193,11 @@ impl CudaBackend {
                           up: &CudaSlice<u16>,
                           rows: usize|
          -> Result<(), BackendError> {
+            let streams = to_u32(c, "hc_count")?;
             ops.push(RowsOp {
-                function: k_hc_norm_rows,
-                grid: Box::new(move |m| (c as u32, per_rows(m, 1), 1)),
-                block: (1024, 1, 1),
+                function: k_hc_prep_rows,
+                grid: Box::new(move |m| (streams, per_rows(m, 1), 1)),
+                block: (256, 1, 1),
                 shared: Box::new(|_| 0),
                 args: vec![
                     fixed(Arg::Ptr(dptr(&rb.state, stream))),
@@ -1194,25 +1207,49 @@ impl CudaBackend {
                     fixed(Arg::I32(i32::from(add))),
                     fixed(Arg::Ptr(dptr(norm, stream))),
                     fixed(Arg::Ptr(dptr(&rb.normed, stream))),
+                    fixed(Arg::Ptr(dptr(&rb.xn, stream))),
+                    fixed(Arg::Ptr(dptr(&rb.inverse, stream))),
                     fixed(Arg::I32(h_i)),
+                    fixed(Arg::I32(c_i)),
                     fixed(Arg::F32(eps)),
                 ],
                 phase: Qwen4ResidentPhase::HyperConnection,
             });
-            gemv_rows(
-                ops,
-                dptr(down_inject, stream),
-                dptr(&rb.normed, stream),
-                ch,
-                dptr(&rb.low_inject, stream),
-                rows,
-                ch,
-                1,
-                r,
-                rows,
-                0,
-                Qwen4ResidentPhase::HyperConnection,
-            )?;
+            let row_blocks = to_u32(rows.div_ceil(32), "mixer row tiles")?;
+            ops.push(RowsOp {
+                function: k_hc_dots_rows,
+                grid: Box::new(move |m| (per_rows(m, 8), row_blocks, streams)),
+                block: (256, 1, 1),
+                shared: Box::new(|_| 0),
+                args: vec![
+                    fixed(Arg::Ptr(dptr(down_inject, stream))),
+                    fixed(Arg::Ptr(dptr(&rb.xn, stream))),
+                    fixed(Arg::Ptr(dptr(&rb.inverse, stream))),
+                    fixed(Arg::Ptr(dptr(&rb.partial, stream))),
+                    fixed(Arg::I32(to_i32(rows, "mixer rows")?)),
+                    fixed(Arg::I32(h_i)),
+                    fixed(Arg::I32(c_i)),
+                    rows_i32(1),
+                ],
+                phase: Qwen4ResidentPhase::HyperConnection,
+            });
+            ops.push(RowsOp {
+                function: k_hc_combine_rows,
+                grid: Box::new(move |m| (per_rows(m * rows, ELEMENTWISE_THREADS as usize), 1, 1)),
+                block: (ELEMENTWISE_THREADS, 1, 1),
+                shared: Box::new(|_| 0),
+                args: vec![
+                    fixed(Arg::Ptr(dptr(&rb.partial, stream))),
+                    fixed(Arg::Ptr(dptr(&rb.low_inject, stream))),
+                    fixed(Arg::I32(to_i32(r + c, "low-rank stride")?)),
+                    fixed(Arg::I32(to_i32(rows, "mixer rows")?)),
+                    fixed(Arg::I32(c_i)),
+                    fixed(Arg::I32(to_i32(r, "lowrank")?)),
+                    fixed(Arg::F32(inv_c)),
+                    rows_i32(1),
+                ],
+                phase: Qwen4ResidentPhase::HyperConnection,
+            });
             let lane_blocks = blocks(h, 8)?;
             ops.push(RowsOp {
                 function: k_up_combine_rows,
@@ -1256,19 +1293,30 @@ impl CudaBackend {
                 phase: Qwen4ResidentPhase::HyperConnection,
             });
         }
-        planner.launch(
-            k_init,
-            (blocks(ch, ELEMENTWISE_THREADS)?, 1, 1),
-            (ELEMENTWISE_THREADS, 1, 1),
-            0,
-            vec![
-                planner.ptr(&buffers.input),
-                planner.ptr(&buffers.state),
-                Arg::I32(h_i),
-                Arg::I32(c_i),
-            ],
-            Qwen4ResidentPhase::HyperConnection,
-        );
+        // The decode state ping-pongs between two buffers; `current` is the live
+        // one. The first mixer reads the embedding itself (mode 2), unless the
+        // PLE block runs first and needs the streams materialized.
+        let hc_states = [
+            dptr(&buffers.state, stream),
+            dptr(&buffers.state_alt, stream),
+        ];
+        let mut current = 0usize;
+        let ple_first = spec.ple.as_ref().is_some_and(|ple| ple.layer == 0);
+        if ple_first {
+            planner.launch(
+                k_init,
+                (blocks(ch, ELEMENTWISE_THREADS)?, 1, 1),
+                (ELEMENTWISE_THREADS, 1, 1),
+                0,
+                vec![
+                    planner.ptr(&buffers.input),
+                    Arg::Ptr(hc_states[current]),
+                    Arg::I32(h_i),
+                    Arg::I32(c_i),
+                ],
+                Qwen4ResidentPhase::HyperConnection,
+            );
+        }
 
         // PLE parameters.
         let mut ple_gemvs = Vec::new();
@@ -1308,9 +1356,13 @@ impl CudaBackend {
             // (With layer capture the previous layer applied its update already.)
             let ple_here = spec.ple.as_ref().filter(|ple| ple.layer == index);
             let pending = index != 0 && fused_inject;
-            let attn_add = pending && ple_here.is_none();
+            let attn_mode = if index == 0 && !ple_first {
+                2
+            } else {
+                i32::from(pending && ple_here.is_none())
+            };
             if pending && ple_here.is_some() {
-                inject(&mut planner, &buffers)?;
+                inject(&mut planner, &buffers, hc_states[current])?;
                 if let Some(rb) = &rows_buffers {
                     rows_ops.push(RowsOp {
                         function: k_inject_rows,
@@ -1349,7 +1401,7 @@ impl CudaBackend {
                     0,
                     vec![
                         planner.ptr(&buffers.ple_kv),
-                        planner.ptr(&buffers.state),
+                        Arg::Ptr(hc_states[current]),
                         planner.ptr(&ple_params[0]),
                         planner.ptr(&ple_params[1]),
                         planner.ptr(&ple_params[2]),
@@ -1367,7 +1419,7 @@ impl CudaBackend {
                     (ELEMENTWISE_THREADS, 1, 1),
                     0,
                     vec![
-                        planner.ptr(&buffers.state),
+                        Arg::Ptr(hc_states[current]),
                         planner.ptr(&buffers.ple_gated),
                         planner.ptr(&buffers.ple_normed),
                         planner.ptr(conv_state),
@@ -1436,8 +1488,23 @@ impl CudaBackend {
 
             // Attention hyper-connection.
             let (down, up, norm) = hyper_weights(&layer.attn_hc, "attention hyper-connection")?;
-            hc_norm(&mut planner, &buffers, &norm, attn_add);
-            hyper_mix(&mut planner, &buffers, &down, &up, r + c)?;
+            let source = if attn_mode == 2 {
+                dptr(&buffers.input, stream)
+            } else {
+                hc_states[current]
+            };
+            hyper(
+                &mut planner,
+                &buffers,
+                source,
+                hc_states[1 - current],
+                attn_mode,
+                &norm,
+                &down,
+                &up,
+                r + c,
+            )?;
+            current = 1 - current;
             let rows_add = index != 0 && ple_here.is_none();
             if let Some(rb) = &rows_buffers {
                 hyper_rows(&mut rows_ops, rb, &norm, rows_add, &down, &up, r + c)?;
@@ -1890,10 +1957,20 @@ impl CudaBackend {
             // MoE hyper-connection: apply the mixer's update, norm, mix.
             let (down, up, norm) = hyper_weights(&layer.mlp_hc, "MoE hyper-connection")?;
             if !fused_inject {
-                inject(&mut planner, &buffers)?;
+                inject(&mut planner, &buffers, hc_states[current])?;
             }
-            hc_norm(&mut planner, &buffers, &norm, fused_inject);
-            hyper_mix(&mut planner, &buffers, &down, &up, r + c)?;
+            hyper(
+                &mut planner,
+                &buffers,
+                hc_states[current],
+                hc_states[1 - current],
+                i32::from(fused_inject),
+                &norm,
+                &down,
+                &up,
+                r + c,
+            )?;
+            current = 1 - current;
             if let Some(rb) = &rows_buffers {
                 hyper_rows(&mut rows_ops, rb, &norm, true, &down, &up, r + c)?;
             }
@@ -2180,10 +2257,10 @@ impl CudaBackend {
             ]);
 
             if let Some(capture) = &buffers.capture {
-                inject(&mut planner, &buffers)?;
+                inject(&mut planner, &buffers, hc_states[current])?;
                 planner.ops.push(Op::Copy {
                     dst: dptr(capture, stream) + (index * ch * 4) as u64,
-                    src: dptr(&buffers.state, stream),
+                    src: hc_states[current],
                     bytes: ch * 4,
                 });
             }
@@ -2203,8 +2280,17 @@ impl CudaBackend {
             return Err(invalid("the final mixer must have no inject weights"));
         }
         // The capture plan already applied the last update.
-        hc_norm(&mut planner, &buffers, &norm, fused_inject);
-        hyper_mix(&mut planner, &buffers, &down, &up, r)?;
+        hyper(
+            &mut planner,
+            &buffers,
+            hc_states[current],
+            hc_states[1 - current],
+            i32::from(fused_inject),
+            &norm,
+            &down,
+            &up,
+            r,
+        )?;
         let lm_head = upload_bf16(&[(spec.lm_head, spec.vocab * h)], "lm_head")?;
         gemv(
             &mut planner,
