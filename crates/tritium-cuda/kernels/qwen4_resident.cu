@@ -198,6 +198,85 @@ __device__ __forceinline__ float hc_combine(const float* __restrict__ partial,
   return epilogue(sum, kEpilogueHyper, row, split, inv_c);
 }
 
+// Gated DeltaNet heads are this wide (query/key and value); one thread per lane.
+constexpr int kDeltaLanes = 128;
+
+// The causal depthwise conv of one channel, then SiLU. The channel's state is a
+// ring of its last `kernel` raw inputs, slot p % kernel holding position p, so a
+// step writes one slot instead of shifting, and no slot it reads is written in
+// the same step. Taps run oldest first with unfused multiply-adds, as
+// `q35_deltanet_conv` (built without FMA contraction) sums them.
+__device__ __forceinline__ float conv_ring(const float* __restrict__ ring,
+                                           const float* __restrict__ weight,
+                                           float incoming,
+                                           int position,
+                                           int kernel) {
+  float sum = 0.0f;
+  for (int tap = 0; tap < kernel - 1; ++tap) {
+    const int earlier = position - (kernel - 1) + tap;
+    const int slot = ((earlier % kernel) + kernel) % kernel;
+    sum = __fadd_rn(sum, __fmul_rn(ring[slot], weight[tap]));
+  }
+  sum = __fadd_rn(sum, __fmul_rn(incoming, weight[kernel - 1]));
+  return siluf(sum);
+}
+
+// beta = sigmoid(b) and decay = exp(-exp(a_log) softplus(a + dt_bias)) of one
+// value head.
+__device__ __forceinline__ void deltanet_gates(float b,
+                                               float a,
+                                               float a_log,
+                                               float dt_bias,
+                                               float& beta,
+                                               float& decay) {
+  beta = sigmoidf(b);
+  const float x = a + dt_bias;
+  const float softplus = x > 20.0f ? x : log1pf(expf(x));
+  decay = expf(-expf(a_log) * softplus);
+}
+
+// A warp's dot product of bf16 row `weight` with `input` (`k` a multiple of 256),
+// exactly as `q4r_gemv_bf16_warp` computes a row.
+__device__ __forceinline__ float warp_row_dot(const uint16_t* __restrict__ weight,
+                                              const float* __restrict__ input,
+                                              int k) {
+  const int lane = threadIdx.x & 31;
+  const uint4* w = reinterpret_cast<const uint4*>(weight);
+  const int chunks = k >> 3;
+  float acc = 0.0f;
+#pragma unroll 4
+  for (int chunk = lane; chunk < chunks; chunk += 32) {
+    acc = dot8(__ldcs(w + chunk), input + chunk * 8, acc);
+  }
+  return warp_sum(acc);
+}
+
+// One value lane's delta-rule step on its state column (registers), the
+// arithmetic of `qwen35_deltanet_recurrent_rows128` (round-to-nearest
+// intrinsics, the same order). `projected` holds kk then qq.
+__device__ __forceinline__ float deltanet_column_step(float (&column)[kDeltaLanes],
+                                                      const float* projected,
+                                                      float value,
+                                                      float beta,
+                                                      float decay) {
+  float memory = 0.0f;
+#pragma unroll
+  for (int key_lane = 0; key_lane < kDeltaLanes; ++key_lane) {
+    column[key_lane] = __fmul_rn(column[key_lane], decay);
+    memory = __fadd_rn(memory, __fmul_rn(projected[key_lane], column[key_lane]));
+  }
+  asm volatile("" ::: "memory");
+  const float delta = __fmul_rn(beta, __fsub_rn(value, memory));
+  float mixed = 0.0f;
+#pragma unroll
+  for (int key_lane = 0; key_lane < kDeltaLanes; ++key_lane) {
+    const float updated = __fadd_rn(column[key_lane], __fmul_rn(projected[key_lane], delta));
+    column[key_lane] = updated;
+    mixed = __fadd_rn(mixed, __fmul_rn(projected[kDeltaLanes + key_lane], updated));
+  }
+  return mixed;
+}
+
 __device__ __forceinline__ void gated_norm_body(const float* __restrict__ core,
                                                 const float* __restrict__ z,
                                                 const float* __restrict__ weight,
@@ -690,20 +769,167 @@ extern "C" __global__ void q4r_hc_up_combine_rows(const uint16_t* __restrict__ w
 
 
 
-// Per value head: out = core * rsqrt(mean(core^2) + eps) * w * sigmoid(z), the
-// Qwen4 DeltaNet gated norm (`output_gate_type: "sigmoid"`, weight applied
-// directly). One block per value head, one thread per lane.
-extern "C" __global__ void q4r_gated_rmsnorm_sigmoid(const float* __restrict__ core,
-                                                     const float* __restrict__ z,
-                                                     const float* __restrict__ weight,
-                                                     float* __restrict__ out,
-                                                     int value_head_dim,
-                                                     float eps) {
+// The whole Gated DeltaNet core of one decode token, one block per value head
+// (128 threads, one per lane), after the fused q|k|v|z projection:
+//   b, a      the head's two rows of the bf16 b|a projection of `mixed` (warps
+//             0 and 1, `q4r_gemv_bf16_warp`'s arithmetic)
+//   conv      the head's key-head q and k channels and its v channels (ring
+//             state; only the group's first value head stores the shared q/k
+//             inputs, and no block reads the slot being written)
+//   prep      L2-normalized q (times 1/sqrt(dk)) and k, beta and decay
+//   recurrence  each lane's 128-float state column in registers
+//   gated norm  rmsnorm over the head times w and sigmoid(z)
+// Every stage is the device body the prompt-row kernels run, so batched prefill
+// stays bit-identical to decode. Requires 128-wide key and value heads.
+extern "C" __global__ void __launch_bounds__(kDeltaLanes) q4r_deltanet_core(
+    const float* __restrict__ qkv,
+    const float* __restrict__ z,
+    const float* __restrict__ mixed,
+    const uint16_t* __restrict__ ba_weight,
+    float* __restrict__ conv_state,
+    const float* __restrict__ conv_weight,
+    float* __restrict__ state,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ norm_weight,
+    float* __restrict__ gated,
+    const int* __restrict__ ctrl,
+    int key_heads,
+    int value_heads,
+    int hidden,
+    int kernel,
+    float query_scale,
+    float eps) {
   __shared__ float scratch[32];
-  gated_norm_body(core, z, weight, out, blockIdx.x, value_head_dim, eps, scratch);
+  __shared__ float projected[2 * kDeltaLanes];
+  __shared__ float ba[2];
+  const int head = blockIdx.x;
+  const int lane = threadIdx.x;
+  const int warp = lane >> 5;
+  const int group = value_heads / key_heads;
+  const int key_head = head / group;
+  const int key_width = key_heads * kDeltaLanes;
+  const int position = ctrl[0];
+
+  if (warp < 2) {
+    const int row = warp == 0 ? head : value_heads + head;
+    const float dot =
+        warp_row_dot(ba_weight + static_cast<size_t>(row) * hidden, mixed, hidden);
+    if ((lane & 31) == 0) ba[warp] = dot;
+  }
+
+  const int q_channel = key_head * kDeltaLanes + lane;
+  const int k_channel = key_width + q_channel;
+  const int v_channel = 2 * key_width + head * kDeltaLanes + lane;
+  const float q_raw = qkv[q_channel];
+  const float k_raw = qkv[k_channel];
+  const float v_raw = qkv[v_channel];
+  const size_t qo = static_cast<size_t>(q_channel) * kernel;
+  const size_t ko = static_cast<size_t>(k_channel) * kernel;
+  const size_t vo = static_cast<size_t>(v_channel) * kernel;
+  const float q = conv_ring(conv_state + qo, conv_weight + qo, q_raw, position, kernel);
+  const float k = conv_ring(conv_state + ko, conv_weight + ko, k_raw, position, kernel);
+  const float v = conv_ring(conv_state + vo, conv_weight + vo, v_raw, position, kernel);
+  const int slot = position % kernel;
+  if (head % group == 0) {
+    conv_state[qo + slot] = q_raw;
+    conv_state[ko + slot] = k_raw;
+  }
+  conv_state[vo + slot] = v_raw;
+
+  const float q_inverse = rsqrtf(block_sum(q * q, scratch) + 1e-6f) * query_scale;
+  const float k_inverse = rsqrtf(block_sum(k * k, scratch) + 1e-6f);
+  projected[lane] = k * k_inverse;
+  projected[kDeltaLanes + lane] = q * q_inverse;
+  __syncthreads();
+  float beta;
+  float decay;
+  deltanet_gates(ba[0], ba[1], a_log[head], dt_bias[head], beta, decay);
+
+  float* column_base = state + static_cast<size_t>(head) * kDeltaLanes * kDeltaLanes + lane;
+  float column[kDeltaLanes];
+#pragma unroll
+  for (int key_lane = 0; key_lane < kDeltaLanes; ++key_lane) {
+    column[key_lane] = column_base[static_cast<size_t>(key_lane) * kDeltaLanes];
+  }
+  const float core = deltanet_column_step(column, projected, v, beta, decay);
+#pragma unroll
+  for (int key_lane = 0; key_lane < kDeltaLanes; ++key_lane) {
+    column_base[static_cast<size_t>(key_lane) * kDeltaLanes] = column[key_lane];
+  }
+
+  const float inverse =
+      rsqrtf(block_sum(core * core, scratch) / static_cast<float>(kDeltaLanes) + eps);
+  const int index = head * kDeltaLanes + lane;
+  gated[index] = core * inverse * norm_weight[lane] * sigmoidf(z[index]);
 }
 
-// `q4r_gated_rmsnorm_sigmoid` for gridDim.y tokens of `[value_heads * dv]` rows.
+// Prompt rows of the DeltaNet conv: one thread per channel steps its ring
+// through tokens 0, 1, ... (positions `ctrl[4 t]`), as decode steps would.
+extern "C" __global__ void q4r_deltanet_conv_rows(const float* __restrict__ raw,
+                                                  float* __restrict__ conv_state,
+                                                  const float* __restrict__ conv_weight,
+                                                  float* __restrict__ out,
+                                                  const int* __restrict__ ctrl,
+                                                  int width,
+                                                  int kernel,
+                                                  int m) {
+  const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+  if (channel >= width) return;
+  const size_t offset = static_cast<size_t>(channel) * kernel;
+  for (int t = 0; t < m; ++t) {
+    const size_t row = static_cast<size_t>(t) * width + channel;
+    const int position = ctrl[4 * t];
+    const float incoming = raw[row];
+    out[row] = conv_ring(conv_state + offset, conv_weight + offset, incoming, position, kernel);
+    conv_state[offset + position % kernel] = incoming;
+  }
+}
+
+// Prompt rows of the DeltaNet prep, grid (key_heads + 1, m), 128 threads: key
+// head blocks write the L2-normalized kk and qq rows (q times `query_scale`), the
+// last block every value head's beta and decay from the b|a rows (`b` at `ba`,
+// `a` at `ba + a_offset`, `[m, value_heads]` each).
+extern "C" __global__ void __launch_bounds__(kDeltaLanes) q4r_deltanet_prep_rows(
+    const float* __restrict__ convolved,
+    const float* __restrict__ ba,
+    int a_offset,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ kk,
+    float* __restrict__ qq,
+    float* __restrict__ beta,
+    float* __restrict__ decay,
+    int key_heads,
+    int value_heads,
+    int conv_width,
+    float query_scale) {
+  __shared__ float scratch[32];
+  const size_t t = blockIdx.y;
+  const int lane = threadIdx.x;
+  const int head = blockIdx.x;
+  if (head == key_heads) {
+    for (int value_head = lane; value_head < value_heads; value_head += blockDim.x) {
+      const size_t index = t * value_heads + value_head;
+      deltanet_gates(ba[index], ba[a_offset + index], a_log[value_head], dt_bias[value_head],
+                     beta[index], decay[index]);
+    }
+    return;
+  }
+  const int key_width = key_heads * kDeltaLanes;
+  const float* row = convolved + t * conv_width;
+  const float q = row[head * kDeltaLanes + lane];
+  const float k = row[key_width + head * kDeltaLanes + lane];
+  const float q_inverse = rsqrtf(block_sum(q * q, scratch) + 1e-6f) * query_scale;
+  const float k_inverse = rsqrtf(block_sum(k * k, scratch) + 1e-6f);
+  const size_t out = t * key_width + head * kDeltaLanes + lane;
+  qq[out] = q * q_inverse;
+  kk[out] = k * k_inverse;
+}
+
+// The gated norm of `q4r_deltanet_core` for gridDim.y tokens of
+// `[value_heads * dv]` rows: out = core * rsqrt(mean(core^2) + eps) * w *
+// sigmoid(z), one block per value head, one thread per lane.
 extern "C" __global__ void q4r_gated_rmsnorm_sigmoid_rows(const float* __restrict__ core,
                                                           const float* __restrict__ z,
                                                           const float* __restrict__ weight,

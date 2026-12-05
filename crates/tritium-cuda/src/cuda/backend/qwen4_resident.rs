@@ -353,6 +353,9 @@ fn rows_u32(factor: usize) -> RowsArg {
 /// it once, at build).
 pub const QWEN4_PREFILL_CHUNK: usize = 256;
 
+/// The fused DeltaNet kernels' head width and block size (`kDeltaLanes`).
+const DELTANET_LANES: u32 = 128;
+
 /// Device activations of the batched prefill, `[chunk, width]` each; the same
 /// roles as [`Buffers`].
 struct RowsBuffers {
@@ -435,13 +438,6 @@ struct Buffers {
     branch: CudaSlice<f32>,
     qkv: CudaSlice<f32>,
     z: CudaSlice<f32>,
-    ba: CudaSlice<f32>,
-    convolved: CudaSlice<f32>,
-    kk: CudaSlice<f32>,
-    qq: CudaSlice<f32>,
-    beta: CudaSlice<f32>,
-    decay: CudaSlice<f32>,
-    core: CudaSlice<f32>,
     gated: CudaSlice<f32>,
     fused_query: CudaSlice<f32>,
     key: CudaSlice<f32>,
@@ -637,8 +633,10 @@ impl CudaBackend {
             || inter == 0
             || spec.deltanet_key_heads == 0
             || !value_heads.is_multiple_of(spec.deltanet_key_heads)
-            || spec.deltanet_key_head_dim > 1024
-            || spec.deltanet_value_head_dim > 1024
+            // The fused DeltaNet kernels hold one 128-wide state column per thread.
+            || spec.deltanet_key_head_dim != DELTANET_LANES as usize
+            || spec.deltanet_value_head_dim != DELTANET_LANES as usize
+            || spec.deltanet_conv_kernel < 2
             || spec.attention_kv_heads == 0
             || !spec.attention_heads.is_multiple_of(spec.attention_kv_heads)
             || spec.attention_head_dim > 1024
@@ -725,7 +723,6 @@ impl CudaBackend {
         let k_hc_down = kernels.raw(resolve(&module, "q4r_hc_down")?);
         let k_hc_up = kernels.raw(resolve(&module, "q4r_hc_up")?);
         let k_gemv_warp = kernels.raw(resolve(&module, "q4r_gemv_bf16_warp")?);
-        let k_gated_norm = kernels.raw(resolve(&module, "q4r_gated_rmsnorm_sigmoid")?);
         let k_moe_combine = kernels.raw(resolve(&module, "q4r_moe_combine")?);
         let k_ple_gate = kernels.raw(resolve(&module, "q4r_ple_gate")?);
         let k_ple_conv = kernels.raw(resolve(&module, "q4r_ple_conv")?);
@@ -742,21 +739,19 @@ impl CudaBackend {
         let k_ple_conv_rows = kernels.raw(resolve(&module, "q4r_ple_conv_rows")?);
         let k_group_experts = kernels.raw(resolve(&module, "q4r_group_experts")?);
         let q35 = &self.qwen35_decode_module;
-        let k_conv = kernels.raw(resolve(q35, "q35_deltanet_conv")?);
-        let k_prep = kernels.raw(resolve(q35, "q35_deltanet_prep")?);
+        let k_deltanet = kernels.raw(resolve(&module, "q4r_deltanet_core")?);
         let k_attn_prep = kernels.raw(resolve(q35, "q35_attn_prep")?);
         let k_attention = kernels.raw(resolve(q35, "q35_attention")?);
         let k_sigmoid_mul = kernels.raw(resolve(q35, "q35_sigmoid_mul")?);
         let k_argmax_partial = kernels.raw(resolve(q35, "q35_argmax_partial")?);
         let k_argmax_final = kernels.raw(resolve(q35, "q35_argmax_final")?);
-        let k_conv_rows = kernels.raw(resolve(q35, "q35_deltanet_conv_rows")?);
-        let k_prep_rows = kernels.raw(resolve(q35, "q35_deltanet_prep_rows")?);
+        let k_conv_rows = kernels.raw(resolve(&module, "q4r_deltanet_conv_rows")?);
+        let k_prep_rows = kernels.raw(resolve(&module, "q4r_deltanet_prep_rows")?);
         let k_attn_prep_rows = kernels.raw(resolve(q35, "q35_attn_prep_rows")?);
         let k_attention_rows = kernels.raw(resolve(q35, "q35_attention_rows")?);
         let moe = &self.qwen4_moe_module;
         let k_router = kernels.raw(resolve(moe, "q4_router_topk")?);
         let k_swiglu = kernels.raw(resolve(moe, "q4_expert_swiglu")?);
-        let k_recurrent = kernels.raw(self.func_deltanet_step.clone());
         let k_stream_multi = kernels.raw(self.func_salt_v2_stream_multi.clone());
         let k_experts = kernels.raw(self.func_salt_v2_stream_experts.clone());
         let k_stream_rows = kernels.raw(self.func_salt_v2_stream_rows.clone());
@@ -779,13 +774,6 @@ impl CudaBackend {
             branch: zeros(h, "allocate Qwen4 sublayer output")?,
             qkv: zeros(conv_width, "allocate Qwen4 qkv")?,
             z: zeros(value_width, "allocate Qwen4 z")?,
-            ba: zeros(2 * value_heads, "allocate Qwen4 b|a")?,
-            convolved: zeros(conv_width, "allocate Qwen4 convolved")?,
-            kk: zeros(key_width, "allocate Qwen4 kk")?,
-            qq: zeros(key_width, "allocate Qwen4 qq")?,
-            beta: zeros(value_heads, "allocate Qwen4 beta")?,
-            decay: zeros(value_heads, "allocate Qwen4 decay")?,
-            core: zeros(value_width, "allocate Qwen4 core")?,
             gated: zeros(value_width, "allocate Qwen4 gated")?,
             fused_query: zeros(2 * query_width, "allocate Qwen4 fused query")?,
             key: zeros(kv_width, "allocate Qwen4 key")?,
@@ -841,12 +829,8 @@ impl CudaBackend {
             },
         };
 
-        // The batched prefill needs the 128-wide register-state recurrence; the
-        // capture plan (a parity aid) keeps token-by-token prefill.
-        let batched = !spec.capture_layers
-            && spec.deltanet_key_head_dim == 128
-            && spec.deltanet_value_head_dim.is_multiple_of(32)
-            && experts < 1024;
+        // The capture plan (a parity aid) keeps token-by-token prefill.
+        let batched = !spec.capture_layers && experts < 1024;
         let chunk = QWEN4_PREFILL_CHUNK.min(spec.max_context);
         let max_items = move |m: usize| {
             (m * top_k).div_ceil(SALT_V2_STREAM_ROWS_MAX as usize)
@@ -1538,107 +1522,43 @@ impl CudaBackend {
                         Qwen4ResidentPhase::DeltaNetProjection,
                     )?);
                     let ba_weight = upload_bf16(&[(ba, 2 * value_heads * h)], "DeltaNet b|a")?;
-                    gemv(
-                        &mut planner,
-                        &ba_weight,
-                        mixed,
-                        dptr(&buffers.ba, stream),
-                        2 * value_heads,
-                        h,
-                        0,
-                        0,
-                        Qwen4ResidentPhase::DeltaNetProjection,
-                    )?;
                     let kernel = spec.deltanet_conv_kernel;
                     let conv_w = upload_f32(conv_weight, conv_width * kernel, "DeltaNet conv")?;
                     let norm_w =
                         upload_f32(norm_weight, spec.deltanet_value_head_dim, "DeltaNet norm")?;
                     let dt = upload_f32(dt_bias, value_heads, "DeltaNet dt_bias")?;
                     let alog = upload_f32(a_log, value_heads, "DeltaNet A_log")?;
+                    // A ring of each channel's last `kernel` inputs (see `conv_ring`).
                     let conv_state = zeros(conv_width * kernel, "allocate DeltaNet conv state")?;
                     let dk = spec.deltanet_key_head_dim;
                     let dv = spec.deltanet_value_head_dim;
                     let recurrent = zeros(value_heads * dk * dv, "allocate DeltaNet state")?;
                     resettable.push((dptr(&conv_state, stream), conv_width * kernel * 4));
                     resettable.push((dptr(&recurrent, stream), value_heads * dk * dv * 4));
+                    // b|a GEMV, conv, prep, recurrence and gated norm: one launch.
                     planner.launch(
-                        k_conv,
-                        (blocks(conv_width, ELEMENTWISE_THREADS)?, 1, 1),
-                        (ELEMENTWISE_THREADS, 1, 1),
+                        k_deltanet,
+                        (to_u32(value_heads, "value heads")?, 1, 1),
+                        (DELTANET_LANES, 1, 1),
                         0,
                         vec![
                             planner.ptr(&buffers.qkv),
+                            planner.ptr(&buffers.z),
+                            Arg::Ptr(mixed),
+                            planner.ptr(&ba_weight),
                             planner.ptr(&conv_state),
                             planner.ptr(&conv_w),
-                            planner.ptr(&buffers.convolved),
-                            Arg::I32(to_i32(conv_width, "conv width")?),
-                            Arg::I32(to_i32(kernel, "conv kernel")?),
-                        ],
-                        Qwen4ResidentPhase::DeltaNetCore,
-                    );
-                    let ba_ptr = dptr(&buffers.ba, stream);
-                    planner.launch(
-                        k_prep,
-                        (to_u32(spec.deltanet_key_heads + 1, "prep blocks")?, 1, 1),
-                        (to_u32(dk.max(64), "key head dim")?, 1, 1),
-                        0,
-                        vec![
-                            planner.ptr(&buffers.convolved),
-                            Arg::Ptr(ba_ptr),
-                            Arg::Ptr(ba_ptr + (value_heads * 4) as u64),
+                            planner.ptr(&recurrent),
                             planner.ptr(&alog),
                             planner.ptr(&dt),
-                            planner.ptr(&buffers.kk),
-                            planner.ptr(&buffers.qq),
-                            planner.ptr(&buffers.beta),
-                            planner.ptr(&buffers.decay),
-                            Arg::I32(to_i32(spec.deltanet_key_heads, "key heads")?),
-                            Arg::I32(to_i32(value_heads, "value heads")?),
-                            Arg::I32(to_i32(dk, "key head dim")?),
-                            Arg::F32(1.0 / (dk as f32).sqrt()),
-                            Arg::F32(1e-6),
-                        ],
-                        Qwen4ResidentPhase::DeltaNetCore,
-                    );
-                    let (lane_blocks, lane_threads) = if dv.is_multiple_of(32) {
-                        (dv / 32, 32)
-                    } else {
-                        (1, dv)
-                    };
-                    planner.launch(
-                        k_recurrent,
-                        (
-                            to_u32(value_heads, "value heads")?,
-                            to_u32(lane_blocks, "lane blocks")?,
-                            1,
-                        ),
-                        (to_u32(lane_threads, "lane threads")?, 1, 1),
-                        to_u32(2 * dk * 4, "recurrent shared")?,
-                        vec![
-                            planner.ptr(&recurrent),
-                            planner.ptr(&buffers.kk),
-                            planner.ptr(&buffers.qq),
-                            Arg::Ptr(dptr(&buffers.convolved, stream) + (2 * key_width * 4) as u64),
-                            planner.ptr(&buffers.beta),
-                            planner.ptr(&buffers.decay),
-                            planner.ptr(&buffers.core),
-                            Arg::U32(to_u32(dk, "key head dim")?),
-                            Arg::U32(to_u32(dv, "value head dim")?),
-                            Arg::U32(to_u32(value_heads / spec.deltanet_key_heads, "group")?),
-                        ],
-                        Qwen4ResidentPhase::DeltaNetCore,
-                    );
-                    planner.launch(
-                        k_gated_norm,
-                        (to_u32(value_heads, "value heads")?, 1, 1),
-                        (to_u32(dv.max(64), "value head dim")?, 1, 1),
-                        0,
-                        vec![
-                            planner.ptr(&buffers.core),
-                            planner.ptr(&buffers.z),
                             planner.ptr(&norm_w),
                             planner.ptr(&buffers.gated),
-                            Arg::I32(to_i32(dv, "value head dim")?),
+                            planner.ptr(&buffers.ctrl),
+                            Arg::I32(to_i32(spec.deltanet_key_heads, "key heads")?),
+                            Arg::I32(to_i32(value_heads, "value heads")?),
+                            Arg::I32(h_i),
+                            Arg::I32(to_i32(kernel, "conv kernel")?),
+                            Arg::F32(1.0 / (dk as f32).sqrt()),
                             Arg::F32(eps),
                         ],
                         Qwen4ResidentPhase::DeltaNetCore,
@@ -1682,10 +1602,10 @@ impl CudaBackend {
                                 fixed(Arg::Ptr(dptr(&conv_state, stream))),
                                 fixed(Arg::Ptr(dptr(&conv_w, stream))),
                                 fixed(Arg::Ptr(dptr(&rb.convolved, stream))),
+                                fixed(Arg::Ptr(dptr(&rb.ctrl, stream))),
                                 fixed(Arg::I32(to_i32(conv_width, "conv width")?)),
                                 fixed(Arg::I32(to_i32(kernel, "conv kernel")?)),
                                 rows_i32(1),
-                                fixed(Arg::I32(1)),
                             ],
                             phase: Qwen4ResidentPhase::DeltaNetCore,
                         });
@@ -1694,12 +1614,12 @@ impl CudaBackend {
                         rows_ops.push(RowsOp {
                             function: k_prep_rows,
                             grid: Box::new(move |m| (prep_blocks, per_rows(m, 1), 1)),
-                            block: (to_u32(dk.max(64), "key head dim")?, 1, 1),
+                            block: (DELTANET_LANES, 1, 1),
                             shared: Box::new(|_| 0),
                             args: vec![
                                 fixed(Arg::Ptr(dptr(&rb.convolved, stream))),
                                 fixed(Arg::Ptr(ba_rows)),
-                                fixed(Arg::Ptr(ba_rows + (n * value_heads * 4) as u64)),
+                                fixed(Arg::I32(to_i32(n * value_heads, "a offset")?)),
                                 fixed(Arg::Ptr(dptr(&alog, stream))),
                                 fixed(Arg::Ptr(dptr(&dt, stream))),
                                 fixed(Arg::Ptr(dptr(&rb.kk, stream))),
@@ -1708,10 +1628,8 @@ impl CudaBackend {
                                 fixed(Arg::Ptr(dptr(&rb.decay, stream))),
                                 fixed(Arg::I32(to_i32(spec.deltanet_key_heads, "key heads")?)),
                                 fixed(Arg::I32(to_i32(value_heads, "value heads")?)),
-                                fixed(Arg::I32(to_i32(dk, "key head dim")?)),
-                                fixed(Arg::F32(1.0 / (dk as f32).sqrt())),
-                                fixed(Arg::F32(1e-6)),
                                 fixed(Arg::I32(to_i32(conv_width, "conv width")?)),
+                                fixed(Arg::F32(1.0 / (dk as f32).sqrt())),
                             ],
                             phase: Qwen4ResidentPhase::DeltaNetCore,
                         });
