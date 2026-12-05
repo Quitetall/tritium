@@ -237,7 +237,7 @@ pub struct Qwen4TernaryCheckpoint {
     dir: PathBuf,
     source: PathBuf,
     config: Qwen4MoeCheckpointConfig,
-    planes: usize,
+    planes_by_layer: Vec<usize>,
     layers: Vec<SafetensorsFile>,
     preserved: SafetensorsFile,
 }
@@ -269,11 +269,18 @@ impl Qwen4TernaryCheckpoint {
                 "the ternary checkpoint must use f16 scales over 128-column groups".into(),
             ));
         }
-        let planes = manifest["planes"]
+        // `planes` is a count, or (mixed checkpoints) a string with the counts in
+        // `planes_by_layer`.
+        let plane_count = |value: &Value| {
+            value
+                .as_u64()
+                .filter(|planes| (1..=3).contains(planes))
+                .map(|planes| planes as usize)
+                .ok_or_else(|| NnError::MissingConfig("manifest plane counts must be 1..=3".into()))
+        };
+        let uniform = manifest["planes"]
             .as_u64()
-            .filter(|planes| (1..=3).contains(planes))
-            .ok_or_else(|| NnError::MissingConfig("manifest planes must be 1..=3".into()))?
-            as usize;
+            .map(|_| plane_count(&manifest["planes"]));
         let source = match source {
             Some(source) => source.to_owned(),
             None => PathBuf::from(manifest["source"].as_str().ok_or_else(|| {
@@ -286,6 +293,24 @@ impl Qwen4TernaryCheckpoint {
                 .map_err(|error| io_error(&config_path, error))?,
         )?;
         let layer_count = config.text.layer_types.len();
+        let planes_by_layer = match (uniform, manifest["planes_by_layer"].as_array()) {
+            (_, Some(by_layer)) => by_layer
+                .iter()
+                .map(plane_count)
+                .collect::<Result<Vec<_>, _>>()?,
+            (Some(uniform), None) => vec![uniform?; layer_count],
+            (None, None) => {
+                return Err(NnError::MissingConfig(
+                    "manifest gives neither planes nor planes_by_layer".into(),
+                ));
+            }
+        };
+        if planes_by_layer.len() != layer_count {
+            return Err(NnError::MissingConfig(format!(
+                "manifest planes_by_layer has {} entries for {layer_count} layers",
+                planes_by_layer.len()
+            )));
+        }
         let layers = (0..layer_count)
             .map(|index| SafetensorsFile::open(&dir.join(format!("layer-{index:02}.safetensors"))))
             .collect::<Result<Vec<_>, _>>()?;
@@ -294,7 +319,7 @@ impl Qwen4TernaryCheckpoint {
             dir: dir.to_owned(),
             source,
             config,
-            planes,
+            planes_by_layer,
             layers,
             preserved,
         })
@@ -347,6 +372,12 @@ impl Qwen4TernaryCheckpoint {
         let name = format!("model.language_model.layers.{layer}.{stem}");
         let trits = file.entry(&format!("{name}.trits_d2"))?;
         let planes = *trits.shape.first().ok_or_else(|| missing(&name))?;
+        if planes != self.layer_planes(layer) {
+            return Err(NnError::MissingTensor(format!(
+                "{name} has {planes} planes; the manifest declares {} for layer {layer}",
+                self.layer_planes(layer)
+            )));
+        }
         let shape = MultiplaneD2Shape::new(planes, rows, cols)
             .map_err(|error| NnError::Backend(format!("{name}: {error}")))?;
         let folded = |dims: &[usize], last: usize| {
@@ -444,10 +475,10 @@ impl Qwen4TernaryCheckpoint {
         self.preserved.bf16_f32(name, shape)
     }
 
-    /// Planes the manifest declares.
+    /// Planes the manifest declares for decoder layer `layer` (0 past the end).
     #[must_use]
-    pub const fn planes(&self) -> usize {
-        self.planes
+    pub fn layer_planes(&self, layer: usize) -> usize {
+        self.planes_by_layer.get(layer).copied().unwrap_or(0)
     }
 
     /// The PLE n-gram table of PLE module `ple_index` (decoder layer `layer`),
