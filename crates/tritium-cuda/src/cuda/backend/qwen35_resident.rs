@@ -509,6 +509,58 @@ fn invalid(message: impl Into<String>) -> BackendError {
     BackendError::InvalidInput(message.into())
 }
 
+/// cudarc's per-buffer event tracking, switched off for the length of one
+/// executor call and restored when this drops.
+///
+/// The backend's working stream is a fork of the default stream, which puts its
+/// context in cudarc's multi-stream mode: every kernel argument then costs a
+/// `cuStreamWaitEvent` and a `cuEventRecord` (about ten driver calls a launch),
+/// and the executor issues 1,000 to 1,700 launches a step or verification, most
+/// of them tiny. The executor needs none of it:
+///
+/// - every launch and copy it issues runs on its one stream, in program order;
+/// - its buffers are its own, or weights that are only read after upload;
+/// - the calls under the guard allocate nothing, so no buffer is ever created
+///   without events (cudarc fixes that per buffer at allocation), and a later
+///   tracked use of a buffer the call touched at worst waits on an older event of
+///   the same stream.
+///
+/// The flag is the context's, shared by everything built on the same
+/// [`CudaBackend`]: a second stream used concurrently on another thread during an
+/// executor call would run untracked too. Nothing in this crate does that with a
+/// resident executor's backend.
+struct Untracked {
+    context: Arc<CudaContext>,
+    restore: bool,
+}
+
+impl Untracked {
+    fn new(stream: &CudaStream) -> Self {
+        let context = Arc::clone(stream.context());
+        let restore = context.is_event_tracking();
+        if restore {
+            // SAFETY: see the type's documentation; tracking is restored on drop.
+            #[allow(unsafe_code)]
+            unsafe {
+                context.disable_event_tracking();
+            }
+        }
+        Self { context, restore }
+    }
+}
+
+impl Drop for Untracked {
+    fn drop(&mut self) {
+        if self.restore {
+            // SAFETY: restores the state `new` found.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.context.enable_event_tracking();
+            }
+        }
+    }
+}
+
 fn to_i32(value: usize, name: &str) -> Result<i32, BackendError> {
     i32::try_from(value).map_err(|_| invalid(format!("{name} exceeds the i32 kernel ABI")))
 }
@@ -2160,6 +2212,7 @@ impl Qwen35Resident {
     /// # Errors
     /// As [`Self::step`]; rejects an empty prompt.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         let (&last, rest) = tokens
             .split_last()
             .ok_or_else(|| invalid("resident Qwen prefill needs at least one token"))?;
@@ -2592,6 +2645,7 @@ impl Qwen35Resident {
     /// Rejects a call with no drafter attached or an out-of-step context, or
     /// returns a driver failure.
     pub fn draft(&mut self, anchor: u32) -> Result<Vec<u32>, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         let tc = tensor_core_prefill_enabled();
         let hidden = self.hidden;
         let Self {
@@ -2661,6 +2715,7 @@ impl Qwen35Resident {
     /// Rejects an empty or oversized block, an out-of-vocabulary token or a full
     /// context, or returns a driver failure.
     pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         self.forward_rows(tokens, true)?;
         let mut out = vec![0u32; tokens.len()];
         self.stream
@@ -2678,6 +2733,7 @@ impl Qwen35Resident {
     /// Rejects a commit with no pending verification or more rows than it had, or
     /// returns a driver failure.
     pub fn commit(&mut self, accepted: usize) -> Result<(), BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         let pending = self
             .verify
             .pending
@@ -2727,6 +2783,7 @@ impl Qwen35Resident {
     /// Rejects a token outside the vocabulary or a full context, or returns a
     /// driver failure.
     pub fn step(&mut self, token: u32) -> Result<u32, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         self.forward(token, true)?;
         self.argmax()?;
         let mut next = [0u32; 1];
@@ -2744,6 +2801,7 @@ impl Qwen35Resident {
     /// # Errors
     /// As [`Self::step`].
     pub fn step_logits(&mut self, token: u32) -> Result<Vec<f32>, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         self.forward(token, true)?;
         let mut logits = vec![0.0f32; self.vocab];
         self.stream
