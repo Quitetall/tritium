@@ -29,6 +29,11 @@ Recipe (see ``docs/research/qwen4-ptq-2026-12-04.md``):
   or DeltaNet) is fitted first and the MLP / experts are calibrated on the
   quantized mixer's output (:data:`MIXER_STAGE`, :data:`MLP_STAGE`).
 
+Checkpoints may carry the ``q8_0-linears`` extension (``scripts/qwen4-q8-mixers.py``,
+``docs/research/qwen4-q8-mixers-2026-12-05.md``): listed linears are stored as
+``<name>.q8_0`` / ``<name>.q8_0_scales`` instead of planes; :func:`read_ternary_layer`
+returns them as :class:`Q8Linear` and :func:`dequantized_overrides` dequantizes them.
+
 The PLE n-gram table (160M x 128 bf16, ~41 GB) is never loaded whole: the rows
 that the calibration and evaluation tokens hash to are gathered once with
 :func:`gather_ngram_rows` and served by :class:`CompactRowEmbedding`.
@@ -610,10 +615,28 @@ def fit_layer(
     return fits
 
 
-def dequantized_overrides(fits: Mapping[str, Tuple[torch.Tensor, torch.Tensor]], dtype=torch.bfloat16):
-    """``{name: dense}`` from ``{name: (trits int8 [P, ...], scales f16 [P, ..., groups])}``."""
+@dataclass(frozen=True)
+class Q8Linear:
+    """A linear stored as ggml-style Q8_0 (:mod:`.qwen4_int8`): int8 ``q`` and f16 ``d`` per 32 columns."""
 
-    return {name: dequantize_planes(trits, scales).to(dtype) for name, (trits, scales) in fits.items()}
+    q: torch.Tensor
+    d: torch.Tensor
+
+
+def dequantized_overrides(fits: Mapping[str, object], dtype=torch.bfloat16):
+    """``{name: dense}`` from ``{name: (trits int8 [P, ...], scales f16 [P, ..., groups])}``
+    (or :class:`Q8Linear` values, the Q8_0 extension)."""
+
+    from .qwen4_int8 import q8_0_dequantize_chunked
+
+    out = {}
+    for name, value in fits.items():
+        if isinstance(value, Q8Linear):
+            out[name] = q8_0_dequantize_chunked(value.q, value.d, dtype)
+        else:
+            trits, scales = value
+            out[name] = dequantize_planes(trits, scales).to(dtype)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -704,16 +727,22 @@ class TernaryCheckpointWriter:
         (self.directory / "tritium-ternary.json").write_text(json.dumps(manifest, indent=1) + "\n")
 
 
-def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
-    """``{layer-relative name: (trits int8, scales f16)}`` for one written layer."""
+def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
+    """``{layer-relative name: (trits int8, scales f16)}`` for one written layer; linears of
+    the Q8_0 extension (``<name>.q8_0`` / ``<name>.q8_0_scales``) come back as :class:`Q8Linear`."""
 
     from safetensors.torch import load_file
 
+    from .qwen4_int8 import Q8_0_SCALES_SUFFIX, Q8_0_SUFFIX
+
     prefix = LAYER_PREFIX.format(index)
     tensors = load_file(str(Path(directory) / f"layer-{index:02d}.safetensors"))
-    out = {}
+    out: Dict[str, object] = {}
     for name, value in tensors.items():
         if name.endswith(".trits_d2"):
             base = name[: -len(".trits_d2")]
             out[base[len(prefix) :]] = (unpack_trits_d2(value), tensors[base + ".scales"])
+        elif name.endswith(Q8_0_SUFFIX):
+            base = name[: -len(Q8_0_SUFFIX)]
+            out[base[len(prefix) :]] = Q8Linear(value, tensors[base + Q8_0_SCALES_SUFFIX])
     return out

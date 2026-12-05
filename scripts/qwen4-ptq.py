@@ -577,6 +577,7 @@ def oracle(args) -> None:
     from transformers import AutoTokenizer
 
     from tritium.torch.gpu_ternary_fit import dequantize_planes
+    from tritium.torch.qwen4_int8 import Q8_0_SCALES_SUFFIX, Q8_0_SUFFIX, q8_0_dequantize
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -605,9 +606,13 @@ def oracle(args) -> None:
         state = {}
         tensors = stored[index]
         for name, value in tensors.items():
-            if name.endswith(".scales"):
+            if name.endswith(".scales") or name.endswith(Q8_0_SCALES_SUFFIX):
                 continue
-            if name.endswith(".trits_d2"):
+            if name.endswith(Q8_0_SUFFIX):  # the q8_0-linears extension
+                base = name[: -len(Q8_0_SUFFIX)]
+                scales = tensors[base + Q8_0_SCALES_SUFFIX].to(device)
+                state[base] = q8_0_dequantize(value.to(device), scales, torch.float32)
+            elif name.endswith(".trits_d2"):
                 base = name[: -len(".trits_d2")]
                 trits = unpack_trits_d2(value.to(device))
                 state[base] = dequantize_planes(trits, tensors[base + ".scales"].to(device))

@@ -121,9 +121,10 @@ fn dequantization_reproduces_the_oracle_checksums() {
         let shape: Vec<usize> = floats(&want["shape"]).iter().map(|&d| d as usize).collect();
         let cols = *shape.last().expect("cols");
         let rows = shape[..shape.len() - 1].iter().product();
+        // Ternary planes or, under the `q8_0-linears` extension, Q8_0.
         let values = checkpoint
-            .ternary(layer, stem, rows, cols)
-            .expect("ternary")
+            .linear(layer, stem, rows, cols)
+            .expect("linear")
             .dequantize()
             .expect("dequantize");
         let sum: f64 = values.iter().map(|&v| f64::from(v)).sum();

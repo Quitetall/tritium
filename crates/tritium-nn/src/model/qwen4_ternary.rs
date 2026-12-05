@@ -13,6 +13,13 @@
 //! is read from the bf16 source checkpoint the manifest names
 //! (`ngram_embedding.shard_*.weight`), together with `config.json`.
 //!
+//! **Q8_0 extension** (`"extensions": ["q8_0-linears"]`, written by
+//! `scripts/qwen4-q8-mixers.py`). The linears the manifest lists in
+//! `q8_0_linears` (the mixer projections and the shared expert) are stored as
+//! `<name>.weight.q8_0` (I8 `[rows, cols]`) and `<name>.weight.q8_0_scales` (F16
+//! `[rows, cols / 32]`): ggml Q8_0 made by round-to-nearest from the bf16
+//! weights, `w = q * d`. [`Qwen4TernaryCheckpoint::linear`] reads either kind.
+//!
 //! **Resident form** (`--features cuda`, [`Qwen4TernaryResident`]). Ternary
 //! linears become SALT V2 B3 tensors with all `P` planes per tile (3.5 bits per
 //! weight at P = 2). Each layer's routed experts and its shared expert are packed
@@ -37,6 +44,12 @@ use crate::qwen4_moe_config::{Qwen4MoeCheckpointConfig, Qwen4MoeTextConfig};
 
 /// The manifest `format` this loader reads.
 pub const QWEN4_TERNARY_FORMAT: &str = "tritium.qwen4-ternary-ptq-safetensors-v2";
+
+/// The manifest extension for Q8_0 linears.
+pub const QWEN4_Q8_EXTENSION: &str = "q8_0-linears";
+
+/// Columns per Q8_0 scale.
+const Q8_BLOCK: usize = 32;
 
 /// Fills `buf` from `file` at `offset` without moving a shared cursor.
 #[cfg(unix)]
@@ -231,6 +244,67 @@ impl Qwen4TernaryTensor {
     }
 }
 
+/// A linear stored as Q8_0: int8 codes and an f16 scale per 32 columns.
+#[derive(Clone, Debug)]
+pub struct Qwen4Q8Tensor {
+    /// Output rows.
+    pub rows: usize,
+    /// Input columns (a multiple of 32).
+    pub cols: usize,
+    /// `[rows, cols]` int8 codes.
+    pub codes: Vec<i8>,
+    /// `[rows, cols / 32]` f16 scale bits.
+    pub scales: Vec<u16>,
+}
+
+impl Qwen4Q8Tensor {
+    /// Dense f32 weights `[rows, cols]`: `code * f32(scale)`.
+    #[must_use]
+    pub fn dequantize(&self) -> Vec<f32> {
+        self.codes
+            .as_chunks::<Q8_BLOCK>()
+            .0
+            .iter()
+            .zip(&self.scales)
+            .flat_map(|(block, &scale)| {
+                let d = half::f16::from_bits(scale).to_f32();
+                block.iter().map(move |&code| f32::from(code) * d)
+            })
+            .collect()
+    }
+
+    /// The codes as raw bytes (two's complement), for upload.
+    #[must_use]
+    pub fn code_bytes(&self) -> Vec<u8> {
+        self.codes
+            .iter()
+            .map(|&code| code.cast_unsigned())
+            .collect()
+    }
+}
+
+/// A linear of the checkpoint: ternary planes or (the Q8_0 extension) int8.
+#[derive(Clone, Debug)]
+pub enum Qwen4Linear {
+    /// Multi-plane D2 ternary.
+    Ternary(Qwen4TernaryTensor),
+    /// Q8_0.
+    Q8(Qwen4Q8Tensor),
+}
+
+impl Qwen4Linear {
+    /// Dense f32 weights `[rows, cols]`.
+    ///
+    /// # Errors
+    /// A malformed ternary code.
+    pub fn dequantize(&self) -> Result<Vec<f32>, NnError> {
+        match self {
+            Self::Ternary(tensor) => tensor.dequantize(),
+            Self::Q8(tensor) => Ok(tensor.dequantize()),
+        }
+    }
+}
+
 /// An opened ternary PTQ checkpoint.
 #[derive(Debug)]
 pub struct Qwen4TernaryCheckpoint {
@@ -261,6 +335,18 @@ impl Qwen4TernaryCheckpoint {
                 manifest_path.display(),
                 manifest["format"]
             )));
+        }
+        if let Some(extensions) = manifest.get("extensions") {
+            let known = extensions.as_array().is_some_and(|list| {
+                list.iter()
+                    .all(|extension| extension.as_str() == Some(QWEN4_Q8_EXTENSION))
+            });
+            if !known {
+                return Err(NnError::MissingConfig(format!(
+                    "{}: unsupported extensions {extensions}",
+                    manifest_path.display()
+                )));
+            }
         }
         if manifest["group_size"].as_u64() != Some(128)
             || manifest["scale_dtype"].as_str() != Some("float16")
@@ -409,6 +495,66 @@ impl Qwen4TernaryCheckpoint {
                 .map(|pair| u16::from_le_bytes(*pair))
                 .collect(),
         })
+    }
+
+    /// Whether layer `layer` stores `stem` as Q8_0 (`<stem>.q8_0`).
+    #[must_use]
+    pub fn is_q8(&self, layer: usize, stem: &str) -> bool {
+        self.layer(layer).is_ok_and(|file| {
+            file.entries
+                .contains_key(&format!("model.language_model.layers.{layer}.{stem}.q8_0"))
+        })
+    }
+
+    /// Q8_0 tensor `stem` (`<stem>.q8_0`, `<stem>.q8_0_scales`) of layer `layer`.
+    ///
+    /// # Errors
+    /// A missing tensor or one of the wrong geometry.
+    pub fn q8(
+        &self,
+        layer: usize,
+        stem: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Qwen4Q8Tensor, NnError> {
+        if cols == 0 || !cols.is_multiple_of(Q8_BLOCK) {
+            return Err(NnError::MissingTensor(format!(
+                "{stem}: {cols} columns are not whole Q8_0 blocks"
+            )));
+        }
+        let file = self.layer(layer)?;
+        let name = format!("model.language_model.layers.{layer}.{stem}");
+        let codes = file.bytes(&format!("{name}.q8_0"), "I8", &[rows, cols])?;
+        let scales = file.u16s(
+            &format!("{name}.q8_0_scales"),
+            "F16",
+            &[rows, cols / Q8_BLOCK],
+        )?;
+        Ok(Qwen4Q8Tensor {
+            rows,
+            cols,
+            codes: codes.into_iter().map(u8::cast_signed).collect(),
+            scales,
+        })
+    }
+
+    /// Linear `stem` of layer `layer`, ternary or Q8_0, whichever the layer holds.
+    ///
+    /// # Errors
+    /// As [`Self::ternary`] / [`Self::q8`].
+    pub fn linear(
+        &self,
+        layer: usize,
+        stem: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Qwen4Linear, NnError> {
+        if self.is_q8(layer, stem) {
+            self.q8(layer, stem, rows, cols).map(Qwen4Linear::Q8)
+        } else {
+            self.ternary(layer, stem, rows, cols)
+                .map(Qwen4Linear::Ternary)
+        }
     }
 
     /// bf16 bits of layer tensor `suffix` (`model.language_model.layers.N.<suffix>`).
@@ -928,7 +1074,8 @@ mod resident {
     use rayon::prelude::*;
     use tritium_cuda::{
         CudaBackend, Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec,
-        Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec, Qwen4ResidentSpec, SaltV2ResidentTensor,
+        Qwen4ResidentLinear, Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec,
+        Qwen4ResidentSharedExpert, Qwen4ResidentSpec, SaltV2ResidentTensor,
     };
     use tritium_format::multiplane_d2::pack_d2_planes_b3_into;
 
@@ -1029,11 +1176,38 @@ mod resident {
         Ok(Arc::new(tensor))
     }
 
-    fn upload(
+    fn upload_q8(
         cuda: &CudaBackend,
-        tensor: &Qwen4TernaryTensor,
-    ) -> Result<Arc<SaltV2ResidentTensor>, NnError> {
-        upload_stacked(cuda, &[tensor])
+        parts: &[&Qwen4Q8Tensor],
+    ) -> Result<Arc<tritium_cuda::Qwen4Q8ResidentTensor>, NnError> {
+        let cols = parts
+            .first()
+            .ok_or_else(|| backend_error("empty stack"))?
+            .cols;
+        if parts.iter().any(|part| part.cols != cols) {
+            return Err(backend_error("stacked Q8_0 tensors disagree on width"));
+        }
+        let rows = parts.iter().map(|part| part.rows).sum();
+        let codes: Vec<u8> = parts.iter().flat_map(|part| part.code_bytes()).collect();
+        let scales: Vec<u16> = parts
+            .iter()
+            .flat_map(|part| part.scales.iter().copied())
+            .collect();
+        cuda.upload_qwen4_q8(rows, cols, &codes, &scales)
+            .map(Arc::new)
+            .map_err(backend_error)
+    }
+
+    fn upload_linear(
+        cuda: &CudaBackend,
+        linear: &Qwen4Linear,
+    ) -> Result<Qwen4ResidentLinear, NnError> {
+        Ok(match linear {
+            Qwen4Linear::Ternary(tensor) => {
+                Qwen4ResidentLinear::Ternary(upload_stacked(cuda, &[tensor])?)
+            }
+            Qwen4Linear::Q8(tensor) => Qwen4ResidentLinear::Q8(upload_q8(cuda, &[tensor])?),
+        })
     }
 
     struct HostHyper {
@@ -1056,20 +1230,20 @@ mod resident {
 
     enum HostMixer {
         DeltaNet {
-            qkv: Arc<SaltV2ResidentTensor>,
-            z: Arc<SaltV2ResidentTensor>,
+            qkv: Qwen4ResidentLinear,
+            z: Qwen4ResidentLinear,
             ba: Vec<u16>,
-            out: Arc<SaltV2ResidentTensor>,
+            out: Qwen4ResidentLinear,
             conv_weight: Vec<f32>,
             norm_weight: Vec<f32>,
             dt_bias: Vec<f32>,
             a_log: Vec<f32>,
         },
         Attention {
-            q: Arc<SaltV2ResidentTensor>,
-            k: Arc<SaltV2ResidentTensor>,
-            v: Arc<SaltV2ResidentTensor>,
-            o: Arc<SaltV2ResidentTensor>,
+            q: Qwen4ResidentLinear,
+            k: Qwen4ResidentLinear,
+            v: Qwen4ResidentLinear,
+            o: Qwen4ResidentLinear,
             q_norm: Vec<f32>,
             k_norm: Vec<f32>,
         },
@@ -1082,6 +1256,7 @@ mod resident {
         router: Vec<u16>,
         gate_up: Arc<SaltV2ResidentTensor>,
         down: Arc<SaltV2ResidentTensor>,
+        shared: Option<Qwen4ResidentSharedExpert>,
     }
 
     struct HostPle {
@@ -1200,8 +1375,8 @@ mod resident {
             for index in 0..layer_count {
                 let ternary = |stem: &str, rows: usize, cols: usize| {
                     checkpoint
-                        .ternary(index, stem, rows, cols)
-                        .and_then(|tensor| upload(cuda, &tensor))
+                        .linear(index, stem, rows, cols)
+                        .and_then(|tensor| upload_linear(cuda, &tensor))
                 };
                 let mixer = if is_deltanet(text, index) {
                     let mut ba = checkpoint.layer_bf16(
@@ -1254,33 +1429,46 @@ mod resident {
                         )?,
                     }
                 };
-                let gate_up = {
-                    let routed = checkpoint.ternary(
-                        index,
-                        "mlp.experts.gate_up_proj",
-                        experts * 2 * inter,
-                        h,
-                    )?;
-                    let gate = checkpoint.ternary(
-                        index,
-                        "mlp.shared_expert.gate_proj.weight",
-                        inter,
-                        h,
-                    )?;
-                    let up =
-                        checkpoint.ternary(index, "mlp.shared_expert.up_proj.weight", inter, h)?;
-                    upload_stacked(cuda, &[&routed, &gate, &up])?
-                };
-                let down = {
-                    let routed =
-                        checkpoint.ternary(index, "mlp.experts.down_proj", experts * h, inter)?;
-                    let shared = checkpoint.ternary(
-                        index,
-                        "mlp.shared_expert.down_proj.weight",
-                        h,
-                        inter,
-                    )?;
-                    upload_stacked(cuda, &[&routed, &shared])?
+                // The shared expert joins the routed stack as its last expert, or
+                // (Q8_0 checkpoints) runs as its own gate|up and down tensors.
+                let shared_gate =
+                    checkpoint.linear(index, "mlp.shared_expert.gate_proj.weight", inter, h)?;
+                let shared_up =
+                    checkpoint.linear(index, "mlp.shared_expert.up_proj.weight", inter, h)?;
+                let shared_down =
+                    checkpoint.linear(index, "mlp.shared_expert.down_proj.weight", h, inter)?;
+                let routed_gate_up = checkpoint.ternary(
+                    index,
+                    "mlp.experts.gate_up_proj",
+                    experts * 2 * inter,
+                    h,
+                )?;
+                let routed_down =
+                    checkpoint.ternary(index, "mlp.experts.down_proj", experts * h, inter)?;
+                let (gate_up, down, shared) = match (&shared_gate, &shared_up, &shared_down) {
+                    (
+                        Qwen4Linear::Ternary(gate),
+                        Qwen4Linear::Ternary(up),
+                        Qwen4Linear::Ternary(shared_down),
+                    ) => (
+                        upload_stacked(cuda, &[&routed_gate_up, gate, up])?,
+                        upload_stacked(cuda, &[&routed_down, shared_down])?,
+                        None,
+                    ),
+                    (Qwen4Linear::Q8(gate), Qwen4Linear::Q8(up), Qwen4Linear::Q8(shared_down)) => (
+                        upload_stacked(cuda, &[&routed_gate_up])?,
+                        upload_stacked(cuda, &[&routed_down])?,
+                        Some(Qwen4ResidentSharedExpert {
+                            gate_up: upload_q8(cuda, &[gate, up])?,
+                            down: upload_q8(cuda, &[shared_down])?,
+                        }),
+                    ),
+                    _ => {
+                        return Err(NnError::MissingTensor(format!(
+                            "layer {index}: the shared expert's projections must all be ternary \
+                             or all Q8_0"
+                        )));
+                    }
                 };
                 let mut router = checkpoint.layer_bf16(index, "mlp.gate.weight", &[experts, h])?;
                 router.extend(checkpoint.layer_bf16(
@@ -1295,6 +1483,7 @@ mod resident {
                     router,
                     gate_up,
                     down,
+                    shared,
                 });
             }
 
@@ -1425,10 +1614,10 @@ mod resident {
                                 dt_bias,
                                 a_log,
                             } => Qwen4ResidentMixerSpec::DeltaNet {
-                                qkv: Arc::clone(qkv),
-                                z: Arc::clone(z),
+                                qkv: qkv.clone(),
+                                z: z.clone(),
                                 ba,
-                                out: Arc::clone(out),
+                                out: out.clone(),
                                 conv_weight,
                                 norm_weight,
                                 dt_bias,
@@ -1442,10 +1631,10 @@ mod resident {
                                 q_norm,
                                 k_norm,
                             } => Qwen4ResidentMixerSpec::Attention {
-                                q: Arc::clone(q),
-                                k: Arc::clone(k),
-                                v: Arc::clone(v),
-                                o: Arc::clone(o),
+                                q: q.clone(),
+                                k: k.clone(),
+                                v: v.clone(),
+                                o: o.clone(),
                                 q_norm,
                                 k_norm,
                             },
@@ -1454,6 +1643,7 @@ mod resident {
                         router: &layer.router,
                         experts_gate_up: Arc::clone(&layer.gate_up),
                         experts_down: Arc::clone(&layer.down),
+                        shared_expert: layer.shared.clone(),
                     })
                     .collect(),
                 final_mixer: final_mixer.spec(),
@@ -1732,5 +1922,147 @@ mod resident {
             }
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod q8_checkpoint_tests {
+    use super::*;
+    use serde_json::json;
+
+    const CONFIG: &str = include_str!("../../tests/fixtures/qwen4-35b-a3b-config.json");
+
+    fn safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, bytes) in tensors {
+            header.insert(
+                (*name).to_owned(),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()]}),
+            );
+            offset += bytes.len();
+        }
+        let mut header = serde_json::to_vec(&Value::Object(header)).unwrap();
+        header.resize(header.len().div_ceil(8) * 8, b' ');
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend(header);
+        for (_, _, _, bytes) in tensors {
+            out.extend(bytes);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// A one-layer checkpoint: `in_proj_z` as Q8_0, `out_proj` as 1-plane ternary.
+    fn write(dir: &Path, extensions: Value) -> (Vec<i8>, Vec<u16>) {
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut config: Value = serde_json::from_str(CONFIG).unwrap();
+        config["text_config"]["num_hidden_layers"] = json!(1);
+        config["text_config"]["layer_types"] = json!(["linear_attention"]);
+        config["text_config"]["ple_layer_ids"] = json!([]);
+        std::fs::write(source.join("config.json"), config.to_string()).unwrap();
+        let (rows, cols) = (4usize, 64usize);
+        let codes: Vec<i8> = (0..rows * cols)
+            .map(|i| i8::try_from(i % 255).unwrap_or(0).wrapping_sub(63))
+            .collect();
+        let scales: Vec<u16> = (0..rows * cols / 32)
+            .map(|i| half::f16::from_f32(0.01 * (i + 1) as f32).to_bits())
+            .collect();
+        let p = "model.language_model.layers.0";
+        safetensors(
+            &dir.join("layer-00.safetensors"),
+            &[
+                (
+                    &format!("{p}.linear_attn.in_proj_z.weight.q8_0"),
+                    "I8",
+                    vec![rows, cols],
+                    codes.iter().map(|&c| c.cast_unsigned()).collect(),
+                ),
+                (
+                    &format!("{p}.linear_attn.in_proj_z.weight.q8_0_scales"),
+                    "F16",
+                    vec![rows, cols / 32],
+                    scales.iter().flat_map(|s| s.to_le_bytes()).collect(),
+                ),
+                (
+                    &format!("{p}.linear_attn.out_proj.weight.trits_d2"),
+                    "U8",
+                    vec![1, rows, 256 / 4],
+                    vec![0b0110_0110; rows * 64],
+                ),
+                (
+                    &format!("{p}.linear_attn.out_proj.weight.scales"),
+                    "F16",
+                    vec![1, rows, 2],
+                    half::f16::from_f32(0.5).to_le_bytes().repeat(rows * 2),
+                ),
+            ],
+        );
+        safetensors(&dir.join("preserved.safetensors"), &[]);
+        std::fs::write(
+            dir.join("tritium-ternary.json"),
+            json!({
+                "format": QWEN4_TERNARY_FORMAT,
+                "source": source.to_str().unwrap(),
+                "group_size": 128,
+                "scale_dtype": "float16",
+                "planes": 1,
+                "extensions": extensions,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (codes, scales)
+    }
+
+    #[test]
+    fn q8_and_ternary_linears_read_side_by_side() {
+        let dir = std::env::temp_dir().join(format!("qwen4-q8-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (codes, scales) = write(&dir, json!([QWEN4_Q8_EXTENSION]));
+        let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+        assert!(checkpoint.is_q8(0, "linear_attn.in_proj_z.weight"));
+        assert!(!checkpoint.is_q8(0, "linear_attn.out_proj.weight"));
+        let Qwen4Linear::Q8(z) = checkpoint
+            .linear(0, "linear_attn.in_proj_z.weight", 4, 64)
+            .unwrap()
+        else {
+            panic!("in_proj_z should be Q8_0");
+        };
+        assert_eq!(
+            (z.codes.as_slice(), z.scales.as_slice()),
+            (&codes[..], &scales[..])
+        );
+        let dense = z.dequantize();
+        for (index, value) in dense.iter().enumerate() {
+            let d = half::f16::from_bits(scales[index / 32]).to_f32();
+            assert_eq!(*value, f32::from(codes[index]) * d);
+        }
+        assert_eq!(z.code_bytes()[1], codes[1].cast_unsigned());
+        // The wrong geometry is refused.
+        assert!(
+            checkpoint
+                .q8(0, "linear_attn.in_proj_z.weight", 4, 32)
+                .is_err()
+        );
+        let Qwen4Linear::Ternary(out) = checkpoint
+            .linear(0, "linear_attn.out_proj.weight", 4, 256)
+            .unwrap()
+        else {
+            panic!("out_proj should be ternary");
+        };
+        // Slots LSB first: code 0b10 (+1), then 0b01 (0): w = 0.5, 0, 0.5, 0, ...
+        let weights = out.dequantize().unwrap();
+        assert_eq!(&weights[..4], &[0.5, 0.0, 0.5, 0.0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_extensions_are_refused() {
+        let dir = std::env::temp_dir().join(format!("qwen4-q8-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, json!([QWEN4_Q8_EXTENSION, "something-newer"]));
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
