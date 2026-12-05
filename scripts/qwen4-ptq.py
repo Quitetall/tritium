@@ -24,8 +24,15 @@ See ``docs/research/qwen4-ptq-2026-12-04.md`` and
 
 from __future__ import annotations
 
+import os
+
+# Before CUDA initializes: with torch.use_deterministic_algorithms this makes cuBLAS
+# bit-reproducible (``evaluate`` runs its bf16 reference that way).
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = os.environ.get("CUBLAS_WORKSPACE_CONFIG") or ":4096:8"
+
 import argparse
 import concurrent.futures
+import contextlib
 import gc
 import json
 import math
@@ -37,7 +44,12 @@ from typing import Optional
 
 import torch
 
-from tritium.torch.layer_streamed_calibration import LayerStreamedCalibrator
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qwen4_bench import use_pure_python_tritium  # noqa: E402
+
+use_pure_python_tritium()
+
+from tritium.torch.layer_streamed_calibration import LayerStreamedCalibrator  # noqa: E402
 from tritium.torch.qwen4_ptq import (
     GPTQ_ALGORITHM,
     LANGUAGE_PREFIX,
@@ -62,6 +74,7 @@ from tritium.torch.qwen4_ptq import (
 )
 
 STARTED = time.time()
+NOISE_LABEL = "bf16-nondet"
 
 
 def log(message: str) -> None:
@@ -378,9 +391,29 @@ def _norm(x: torch.Tensor) -> float:
     return float(x.float().pow(2).sum())
 
 
+@contextlib.contextmanager
+def deterministic_algorithms(enabled: bool):
+    """Deterministic kernels around a forward. The bf16 MoE sum scatters expert outputs with
+    ``index_add_`` atomics, so two default runs of the same forward differ (KL ~0.039 vs
+    each other, see the error-floor study); with this on, a rerun is bit-identical."""
+
+    if not enabled:
+        yield
+        return
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(False)
+
+
 @torch.no_grad()
 def evaluate(args) -> None:
-    device = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    device = torch.device(args.device)
+    det = bool(args.deterministic)
+    noise = bool(args.noise_floor)
     config = load_text_config(args.model)
     checkpoint = SafetensorsCheckpoint(args.model)
     data = torch.load(args.tokens, weights_only=True)
@@ -408,6 +441,10 @@ def evaluate(args) -> None:
     reference = [runner.embed(embed, chunk) for chunk in range(runner.chunks)]
     del embed
     streams = {label: [chunk.clone() for chunk in reference] for label in labels}
+    # The noise floor: a second bf16 stream on default (nondeterministic) kernels. Its
+    # KL / top-1 / PPL against the deterministic reference is what any config is judged against.
+    noise_stream = [chunk.clone() for chunk in reference] if noise else None
+    log(f"reference deterministic={det}; noise-floor stream={noise}; logits in fp32")
     torch.cuda.empty_cache()
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -421,8 +458,14 @@ def evaluate(args) -> None:
         layer = source.load_layer(index, device, state)
         del state
         loaded = time.perf_counter()
-        new_reference = [runner.forward_layer(layer, h, c) for c, h in enumerate(reference)]
+        with deterministic_algorithms(det):
+            new_reference = [runner.forward_layer(layer, h, c) for c, h in enumerate(reference)]
         record = dict(layer=index, type=config.layer_types[index], configs={})
+        if noise:
+            noise_stream = [runner.forward_layer(layer, h, c) for c, h in enumerate(noise_stream)]
+            numerator = sum(_norm(q - r) for q, r in zip(noise_stream, new_reference))
+            denominator = sum(_norm(r) for r in new_reference)
+            record["noise_floor"] = dict(stream_relative_error=math.sqrt(numerator / denominator))
         # Unquantized streams first, while the layer still holds bf16 weights.
         ordered = sorted(labels, key=lambda label: index in quantized[label])
         parameters = dict(layer.named_parameters())
@@ -435,12 +478,14 @@ def evaluate(args) -> None:
                 del dense
                 numerator = denominator = 0.0
                 for c, h in enumerate(reference):
-                    local = runner.forward_layer(layer, h, c)
+                    with deterministic_algorithms(det):
+                        local = runner.forward_layer(layer, h, c)
                     numerator += _norm(local - new_reference[c])
                     denominator += _norm(new_reference[c] - h)
                     del local
                 entry["local_update_relative_error"] = math.sqrt(numerator / denominator)
-            streams[label] = [runner.forward_layer(layer, h, c) for c, h in enumerate(streams[label])]
+            with deterministic_algorithms(det):
+                streams[label] = [runner.forward_layer(layer, h, c) for c, h in enumerate(streams[label])]
             numerator = sum(_norm(q - r) for q, r in zip(streams[label], new_reference))
             denominator = sum(_norm(r) for r in new_reference)
             entry["stream_relative_error"] = math.sqrt(numerator / denominator)
@@ -457,25 +502,29 @@ def evaluate(args) -> None:
     executor.shutdown()
 
     mixer, lm_head = source.head(device)
+    lm_head = lm_head.float()  # fp32 logits: a bf16 ``mixed @ lm_head.T`` is a small noise source of its own
     keys = ("tokens", "kl", "top1", "nll_reference", "nll_ternary", "predicted")
-    totals = {label: {} for label in labels}
+    compared = labels + ([NOISE_LABEL] if noise else [])
+    totals = {label: {} for label in compared}
     slice_tokens = args.logit_slice
     for c in range(runner.chunks):
         chunk_ids = runner.ids(c).to(device)
         mixed_reference = mixer(reference[c])
         mixed = {label: mixer(streams[label][c]) for label in labels}
+        if noise:
+            mixed[NOISE_LABEL] = mixer(noise_stream[c])
         for row in range(chunk_ids.shape[0]):
             source_label = sources[c * args.chunk + row]
             for start in range(0, chunk_ids.shape[1], slice_tokens):
                 stop = min(chunk_ids.shape[1], start + slice_tokens)
-                logp_r = torch.log_softmax((mixed_reference[row, start:stop] @ lm_head.T).float(), dim=-1)
+                logp_r = torch.log_softmax(mixed_reference[row, start:stop].float() @ lm_head.T, dim=-1)
                 targets_stop = min(stop, chunk_ids.shape[1] - 1)
                 targets = chunk_ids[row, start + 1 : targets_stop + 1]
                 span = max(targets_stop - start, 0)
                 nll_reference = -float(logp_r[:span].gather(1, targets[:, None]).sum()) if span else 0.0
-                for label in labels:
+                for label in compared:
                     bucket = totals[label].setdefault(source_label, dict.fromkeys(keys, 0))
-                    logp_q = torch.log_softmax((mixed[label][row, start:stop] @ lm_head.T).float(), dim=-1)
+                    logp_q = torch.log_softmax(mixed[label][row, start:stop].float() @ lm_head.T, dim=-1)
                     bucket["kl"] += float((logp_r.exp() * (logp_r - logp_q)).sum())
                     bucket["top1"] += int((logp_r.argmax(-1) == logp_q.argmax(-1)).sum())
                     bucket["tokens"] += stop - start
@@ -508,6 +557,18 @@ def evaluate(args) -> None:
             overall=finish(overall),
             by_source={name: finish(bucket) for name, bucket in totals[label].items()},
         )
+    noise_floor = None
+    if noise:
+        overall = dict.fromkeys(keys, 0)
+        for bucket in totals[NOISE_LABEL].values():
+            for key in keys:
+                overall[key] += bucket[key]
+        noise_floor = dict(
+            label=NOISE_LABEL,
+            description="nondeterministic bf16 rerun vs the deterministic bf16 reference",
+            overall=finish(overall),
+            by_source={name: finish(bucket) for name, bucket in totals[NOISE_LABEL].items()},
+        )
     report = dict(
         model=str(args.model),
         evaluation_tokens=int(ids.numel()),
@@ -515,10 +576,21 @@ def evaluate(args) -> None:
         configs=results,
         per_layer=per_layer,
         seconds=round(time.time() - STARTED, 1),
+        deterministic_reference=det,
+        logits_dtype="float32",
+        noise_floor=noise_floor,
     )
     Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
     for label in labels:
         log(json.dumps({label: dict(overall=results[label]["overall"], by_source=results[label]["by_source"])}))
+        line = results[label]["overall"]
+        text = (f"{label}: KL {line['mean_kl_bf16_to_ternary']:.4f} top1 {line['top1_agreement']:.4f} "
+                f"PPL {line['perplexity_ternary']:.4f} (reference {line['perplexity_bf16']:.4f})")
+        if noise_floor is not None:
+            floor = noise_floor["overall"]
+            text += (f" | noise floor KL {floor['mean_kl_bf16_to_ternary']:.4f} top1 {floor['top1_agreement']:.4f} "
+                     f"PPL {floor['perplexity_ternary']:.4f}")
+        log(text)
 
 
 # ---------------------------------------------------------------------------
@@ -798,6 +870,19 @@ def main(argv=None) -> int:
     p.add_argument("--chunk", type=int, default=4)
     p.add_argument("--ternary-layers", type=int, default=None)
     p.add_argument("--logit-slice", type=int, default=512)
+    p.add_argument("--device", default="cuda", help="cuda (the real run) or cpu (tiny test models)")
+    p.add_argument(
+        "--deterministic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="deterministic kernels for the bf16 reference and the ternary streams (bit-reproducible)",
+    )
+    p.add_argument(
+        "--noise-floor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="extra nondeterministic bf16 stream; its KL/top-1/PPL vs the reference is the noise floor",
+    )
     p.set_defaults(func=evaluate)
 
     p = sub.add_parser("oracle")
