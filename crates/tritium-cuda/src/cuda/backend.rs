@@ -23,6 +23,7 @@ pub use qtea::{
     QteaSwiGluAllocationLedger,
 };
 pub(super) mod qwen35_resident;
+pub(super) mod qwen4_resident;
 mod salt_v2_reader_upload;
 mod salt_v2_runtime;
 mod semantic;
@@ -8392,6 +8393,116 @@ impl CudaBackend {
             scale_group_size,
             allocation_map_bytes: to_u32(map_bytes, "allocation map bytes")?,
             rank_prefix_count: to_u32(rank_prefixes.len(), "rank prefix count")?,
+            terminal_map_value,
+            receipt,
+        })
+    }
+
+    /// Upload a `[rows, columns]` SALT V2 B3 tensor whose every 256-column tile
+    /// carries `planes` planes, from its already-packed resident payload (52 B3
+    /// bytes per plane-tile, tile-major then plane order) and scale bits (two f16
+    /// per plane-tile), as `tritium_format::multiplane_d2::pack_d2_planes_b3_into`
+    /// writes them.
+    ///
+    /// The result is the tensor [`Self::upload_salt_v2`] builds from a
+    /// `SaltV2Tensor` of those tiles, byte for byte; this path skips materializing
+    /// the tiles, which for a 35B checkpoint is most of the load time.
+    ///
+    /// # Errors
+    /// Rejects columns that are not whole tiles, a plane count outside `1..=3`,
+    /// buffers of the wrong length, a shape past the u32 kernel ABI, or a device
+    /// allocation failure.
+    pub fn upload_salt_v2_b3_uniform(
+        &self,
+        rows: usize,
+        columns: usize,
+        planes: usize,
+        payload: &[u8],
+        scale_bits: &[u16],
+    ) -> Result<SaltV2ResidentTensor, BackendError> {
+        let invalid = |message: String| BackendError::InvalidInput(message);
+        if columns == 0 || !columns.is_multiple_of(SALT_V2_ALLOCATION_TILE_SIZE) || rows == 0 {
+            return Err(invalid(format!(
+                "uniform SALT V2 tensor {rows}x{columns} is not whole 256-column tiles"
+            )));
+        }
+        let tiles = rows
+            .checked_mul(columns / SALT_V2_ALLOCATION_TILE_SIZE)
+            .ok_or_else(|| invalid("uniform SALT V2 tile count overflows".into()))?;
+        let planned = SaltV2IndexedRuntimeLedger::for_uniform_tiles(
+            tiles as u64,
+            planes as u64,
+            SaltV2Codec::B3,
+        )
+        .map_err(|error| invalid(format!("uniform SALT V2 plan: {error}")))?;
+        if payload.len() as u64 != planned.payload_bytes()
+            || scale_bits.len() as u64 * 2 != planned.scale_bytes()
+        {
+            return Err(invalid(format!(
+                "uniform SALT V2 buffers are {} payload / {} scale bytes, expected {} / {}",
+                payload.len(),
+                scale_bits.len() * 2,
+                planned.payload_bytes(),
+                planned.scale_bytes()
+            )));
+        }
+        let to_u32 = |value: usize, field: &str| {
+            u32::try_from(value)
+                .map_err(|_| invalid(format!("SALT V2 {field} exceeds the u32 kernel ABI")))
+        };
+        to_u32(rows, "row count")?;
+        to_u32(columns, "column count")?;
+        let map_bytes = usize::try_from(planned.allocation_map_bytes())
+            .map_err(|_| invalid("SALT V2 map bytes exceed host usize".into()))?;
+        let code = (planes - 1) as u8;
+        // Every tile's two-bit map code is `planes - 1`; a byte holds four.
+        let mut index_metadata = vec![code | (code << 2) | (code << 4) | (code << 6); map_bytes];
+        let mut terminal_map_value = 0u32;
+        for tile in map_bytes * 4..tiles {
+            terminal_map_value |= u32::from(code) << ((tile - map_bytes * 4) * 2);
+        }
+        let mut rank_prefixes = 0usize;
+        let mut tile = SALT_V2_INDEXED_RUNTIME_RANK_STRIDE_TILES;
+        while tile < tiles {
+            index_metadata.extend_from_slice(&to_u32(tile * planes, "rank prefix")?.to_le_bytes());
+            rank_prefixes += 1;
+            tile += SALT_V2_INDEXED_RUNTIME_RANK_STRIDE_TILES;
+        }
+        debug_assert_eq!(
+            index_metadata.len() as u64,
+            planned.allocation_map_bytes() + planned.rank_prefix_bytes()
+        );
+        let receipt = SaltV2ResidentAllocationReceipt::new(SaltV2Codec::B3, planned);
+        let d_payload = self
+            .stream
+            .clone_htod(payload)
+            .map_err(|error| alloc_or_backend("upload SALT V2 payload", &error, payload.len()))?;
+        let d_scales = self.stream.clone_htod(scale_bits).map_err(|error| {
+            alloc_or_backend("upload SALT V2 scales", &error, scale_bits.len() * 2)
+        })?;
+        let d_index_metadata = if index_metadata.is_empty() {
+            None
+        } else {
+            Some(self.stream.clone_htod(&index_metadata).map_err(|error| {
+                alloc_or_backend("upload SALT V2 compact index", &error, index_metadata.len())
+            })?)
+        };
+        Ok(SaltV2ResidentTensor {
+            stream: Arc::clone(&self.stream),
+            payload: d_payload,
+            scales: d_scales,
+            index_metadata: d_index_metadata,
+            index_metadata_host: index_metadata,
+            tensor_index: None,
+            rows,
+            columns,
+            tile_count: tiles,
+            plane_count: tiles * planes,
+            codec_tag: 1,
+            codec: SaltV2Codec::B3,
+            scale_group_size: 128,
+            allocation_map_bytes: to_u32(map_bytes, "allocation map bytes")?,
+            rank_prefix_count: to_u32(rank_prefixes, "rank prefix count")?,
             terminal_map_value,
             receipt,
         })

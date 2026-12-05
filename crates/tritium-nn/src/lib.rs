@@ -94,12 +94,17 @@ pub use model::{
     GgufBpeTokenizer, HfJsonTokenizer, LoadedModel, ModelLoadResources, ModelResourceAdmission,
     TypedLoadConfig, load, load_streamed_with_resources, load_with_limits, load_with_resources,
 };
+pub use model::{
+    QWEN4_TERNARY_FORMAT, Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
+};
 pub use model::{QteaModelInventory, QteaModelProfile};
 pub use model::{
     Qwen4ExpertStore, Qwen4F32Embedding, Qwen4MoeCache, Qwen4MoeGgufLanguageModel,
     Qwen4MoeGgufLoadReceipt, Qwen4MoeLayer, Qwen4MoeMixer, Qwen4MoeTextRunner, Qwen4MoeWeights,
-    Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_mixer_config,
+    Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_gguf_ple_table_in_memory, qwen4_mixer_config,
 };
+#[cfg(feature = "cuda")]
+pub use model::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
 #[cfg(feature = "cuda")]
 pub use model::{
     SaltV2LoadedTensorReceipt, SaltV2ModelAllocationReceipt, SaltV2PreservedTensorReceipt,

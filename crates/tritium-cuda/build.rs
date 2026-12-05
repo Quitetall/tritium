@@ -64,6 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/qtea.cu");
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
+    println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -97,6 +98,7 @@ fn main() {
             "semantic_additive.ptx",
             "qtea.ptx",
             "qwen4_moe.ptx",
+            "qwen4_resident.ptx",
         ] {
             std::fs::write(out_dir.join(ptx), "")
                 .expect("tritium-cuda: failed to write check-only placeholder PTX");
@@ -245,6 +247,16 @@ fn main() {
         &out_dir.join("qwen4_moe.ptx"),
         add_min_arch,
         &["--fmad=false"],
+    );
+    // Qwen4 resident decode kernels (hyper-connections, bf16 GEMVs, PLE): fast
+    // tier, gated on relative error and greedy agreement, so FMA contraction is
+    // allowed.
+    compile_ptx(
+        &nvcc,
+        Path::new("kernels/qwen4_resident.cu"),
+        &out_dir.join("qwen4_resident.ptx"),
+        add_min_arch,
+        &[],
     );
 }
 

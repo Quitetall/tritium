@@ -1201,6 +1201,79 @@ impl Iq4NlFileTable {
     }
 }
 
+/// The IQ4_NL PLE table of a Qwen4 GGUF, read whole into memory (about 11.5 GB
+/// for Qwen4-35B-A3B) so each token's 16 rows cost no disk reads. IQ4_NL is a
+/// lossy re-quantization of the bf16 table: use it for speed, and the bf16
+/// source table for reference agreement.
+///
+/// # Errors
+/// Missing or mistyped table, or an unreadable GGUF.
+pub fn qwen4_gguf_ple_table_in_memory(
+    splits: &[PathBuf],
+    config_json: &str,
+) -> Result<Box<dyn Qwen4PleEmbeddingTable>, NnError> {
+    let config = Qwen4MoeCheckpointConfig::from_hf_config(config_json)?;
+    let source = Qwen4GgufSource::open(splits, &config.text)?;
+    let file_table = Iq4NlFileTable::new(source.get("per_layer_token_embd.weight")?)?;
+    let total = usize::try_from(file_table.rows)
+        .ok()
+        .and_then(|rows| rows.checked_mul(file_table.row_bytes))
+        .ok_or_else(|| NnError::Backend("PLE table is too large for memory".into()))?;
+    let mut bytes = vec![0u8; total];
+    const CHUNK: usize = 256 << 20;
+    for (index, chunk) in bytes.chunks_mut(CHUNK).enumerate() {
+        read_exact_at(
+            &file_table.table.file,
+            chunk,
+            file_table.table.start + (index * CHUNK) as u64,
+        )
+        .map_err(|error| NnError::Backend(format!("read the PLE table: {error}")))?;
+    }
+    Ok(Box::new(Iq4NlMemoryTable {
+        bytes,
+        rows: file_table.rows,
+        row_dim: file_table.row_dim,
+        row_bytes: file_table.row_bytes,
+    }))
+}
+
+struct Iq4NlMemoryTable {
+    bytes: Vec<u8>,
+    rows: u64,
+    row_dim: usize,
+    row_bytes: usize,
+}
+
+impl Qwen4PleEmbeddingTable for Iq4NlMemoryTable {
+    fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    fn row_dim(&self) -> usize {
+        self.row_dim
+    }
+
+    fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), NnError> {
+        if out.len() != rows.len() * self.row_dim {
+            return Err(NnError::Shape {
+                expected: rows.len() * self.row_dim,
+                got: out.len(),
+            });
+        }
+        for (&row, slot) in rows.iter().zip(out.chunks_exact_mut(self.row_dim)) {
+            if row >= self.rows {
+                return Err(NnError::Shape {
+                    expected: usize::try_from(self.rows).unwrap_or(usize::MAX),
+                    got: usize::try_from(row).unwrap_or(usize::MAX),
+                });
+            }
+            let start = row as usize * self.row_bytes;
+            dequantize_iq4_nl(&self.bytes[start..start + self.row_bytes], slot)?;
+        }
+        Ok(())
+    }
+}
+
 impl Qwen4PleEmbeddingTable for Iq4NlFileTable {
     fn rows(&self) -> u64 {
         self.rows
