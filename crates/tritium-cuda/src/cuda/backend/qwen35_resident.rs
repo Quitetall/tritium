@@ -1891,7 +1891,9 @@ fn project_rows(
             m,
         )
     };
-    let Some(scratch) = mma.filter(|_| group.mma_ok) else {
+    // One row is a GEMV: the row-stream kernel reads the weights at nearly twice
+    // the tensor-core kernel's rate there (and is the decode step's arithmetic).
+    let Some(scratch) = mma.filter(|_| group.mma_ok && m > 1) else {
         return exact();
     };
     let total = group.group.total_rows;

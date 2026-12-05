@@ -681,9 +681,7 @@ extern "C" __global__ void salt_v2_mma_rows64_f32(const __half* __restrict__ act
 namespace salt_imma {
 
 constexpr uint32_t kTile = 256;
-constexpr uint32_t kRankStrideTiles = 256;
 constexpr uint32_t kRows = 16;
-constexpr uint32_t kWarps = 8;
 // Bytes per staged activation row of one limb: 256 slots plus 32 bytes of
 // padding, so a half-warp's 8-byte fragment loads hit 32 distinct banks.
 constexpr uint32_t kLimbStride = kTile + 32U;
@@ -768,96 +766,97 @@ using salt_mma::rank_at;
 // Shared staging of one activation tile.
 struct Stage {
   int8_t limb[3][kRows * kLimbStride];
+  // Scaled integer activations, each row in slot order: slot 4r + i holds slot i
+  // of register r = 8 * step + 2 * c + half (see `pack`).
   int value[kRows][kTile];
   float scale[kRows][2];  // 2^-E per row and group (NaN for a non-finite group)
   int sum[kRows][2];      // sum of x per row and group
+  uint8_t slot[kTile];    // column -> slot, fixed for the kernel
 };
+
+// Fill `stage.slot` (once per block, before the first barrier).
+__device__ __forceinline__ void build_slots(Stage& stage) {
+  for (uint32_t q = threadIdx.x; q < kTile; q += blockDim.x) {
+    const uint32_t r = q >> 2U;  // register position 8 * step + 2 * c + half
+    const uint32_t i = q & 3U;
+    const uint32_t reg = 2U * (r >> 3U) + (r & 1U);
+    const uint32_t c = (r >> 1U) & 3U;
+    stage.slot[column_of(reg, c, i)] = static_cast<uint8_t>(q);
+  }
+}
 
 // Phase 1: thread t quantizes 16 consecutive columns of row t / 16 (8 threads per
 // group) from `x` into `stage.value`, with its group's scale and sum.
 __device__ __forceinline__ void quantize(Stage& stage, const float4 (&x)[4], uint32_t staged) {
   const uint32_t row = threadIdx.x >> 4U;
   const uint32_t seg = threadIdx.x & 15U;
-  float peak = 0.0f;
+  const float* values = reinterpret_cast<const float*>(x);
+  // The group's peak magnitude as float bits: an integer max over |x| bits also
+  // catches inf and NaN (exponent 255), so the same value says "not finite".
+  uint32_t peak = 0U;
 #pragma unroll
-  for (uint32_t j = 0; j < 4U; ++j) {
-    peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x[j].x), fabsf(x[j].y)), fmaxf(fabsf(x[j].z), fabsf(x[j].w))));
-  }
-  // fmaxf drops a NaN operand, so finiteness is reduced on its own; a non-finite
-  // group gets a NaN scale and propagates to every output it feeds.
-  int finite = 1;
-#pragma unroll
-  for (uint32_t j = 0; j < 4U; ++j) {
-    finite &= isfinite(x[j].x) && isfinite(x[j].y) && isfinite(x[j].z) && isfinite(x[j].w);
-  }
+  for (uint32_t j = 0; j < 16U; ++j) peak = max(peak, __float_as_uint(values[j]) & 0x7FFFFFFFU);
 #pragma unroll
   for (uint32_t offset = 1U; offset < 8U; offset <<= 1U) {
-    peak = fmaxf(peak, __shfl_xor_sync(0xFFFFFFFFU, peak, offset));
-    finite &= __shfl_xor_sync(0xFFFFFFFFU, finite, offset);
+    peak = max(peak, __shfl_xor_sync(0xFFFFFFFFU, peak, offset));
   }
   // 2^E with peak * 2^E in [2^21, 2^22): peak = 1.f * 2^(b - 127) gives
   // E = 148 - b. Capped so 2^E and 2^-E stay normal (a group that small rounds
   // to zero, which costs nothing measurable).
-  const int biased = (__float_as_int(peak) >> 23) & 0xFF;
-  int e = 148 - biased;
+  int e = 148 - static_cast<int>(peak >> 23U);
   e = e > 126 ? 126 : e;
   const float up = __int_as_float((127 + e) << 23);
-  const float down = __int_as_float((127 - e) << 23);
-  int sum = 0;
+  const float down = peak < 0x7F800000U ? __int_as_float((127 - e) << 23) : __int_as_float(0x7FC00000);
+  // Round to nearest even through the float adder: |x 2^E| <= 2^22, so
+  // x 2^E + 1.5 * 2^23 lands where the float spacing is 1.
   int v[16];
+  int sum = 0;
 #pragma unroll
-  for (uint32_t j = 0; j < 4U; ++j) {
-    v[4 * j + 0] = finite ? __float2int_rn(x[j].x * up) : 0;
-    v[4 * j + 1] = finite ? __float2int_rn(x[j].y * up) : 0;
-    v[4 * j + 2] = finite ? __float2int_rn(x[j].z * up) : 0;
-    v[4 * j + 3] = finite ? __float2int_rn(x[j].w * up) : 0;
+  for (uint32_t j = 0; j < 16U; ++j) {
+    v[j] = __float_as_int(fmaf(values[j], up, 12582912.0f)) - 0x4B400000;
+    sum += v[j];
   }
-#pragma unroll
-  for (uint32_t j = 0; j < 16U; ++j) sum += v[j];
 #pragma unroll
   for (uint32_t offset = 1U; offset < 8U; offset <<= 1U) {
     sum += __shfl_xor_sync(0xFFFFFFFFU, sum, offset);
   }
   if (row < staged) {
-    int4* to = reinterpret_cast<int4*>(&stage.value[row][seg * 16U]);
+    const uint4 slots = *reinterpret_cast<const uint4*>(&stage.slot[seg * 16U]);
+    const uint32_t words[4] = {slots.x, slots.y, slots.z, slots.w};
 #pragma unroll
-    for (uint32_t j = 0; j < 4U; ++j) to[j] = make_int4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
+    for (uint32_t j = 0; j < 16U; ++j) {
+      stage.value[row][(words[j >> 2U] >> (8U * (j & 3U))) & 0xFFU] = v[j];
+    }
     if ((seg & 7U) == 0U) {
-      stage.scale[row][seg >> 3U] = finite ? down : __int_as_float(0x7FC00000);
+      stage.scale[row][seg >> 3U] = down;
       stage.sum[row][seg >> 3U] = sum;
     }
   }
 }
 
-// Phase 2: every 4-slot register of every staged row into the three limb arrays,
-// in the MMA's K order. Register `r` of a row = (step, lane c, half) packed as
-// r = 8 * step + 2 * c + half, which is also its 4-byte offset in the row.
+// Phase 2: every 4-slot register of every staged row into the three limb arrays.
+// x = l0 * 2^16 + l1 * 2^8 + l2 with every limb in [-128, 127]: l2 is x's low
+// byte, l1 the low byte of (x + 128) >> 8, l0 = (((x + 128) >> 8) + 128) >> 8.
 __device__ __forceinline__ void pack(Stage& stage, uint32_t staged) {
   for (uint32_t q = threadIdx.x; q < staged * 64U; q += blockDim.x) {
     const uint32_t row = q >> 6U;
     const uint32_t r = q & 63U;
-    const uint32_t step = r >> 3U;
-    const uint32_t c = (r >> 1U) & 3U;
-    const uint32_t reg = 2U * step + (r & 1U);
-    uint32_t limb0 = 0U;
-    uint32_t limb1 = 0U;
-    uint32_t limb2 = 0U;
-#pragma unroll
-    for (uint32_t i = 0; i < 4U; ++i) {
-      const int x = stage.value[row][column_of(reg, c, i)];
-      // x = l0 * 2^16 + l1 * 2^8 + l2, every limb in [-128, 127].
-      const int l2 = static_cast<int>(static_cast<int8_t>(x & 0xFF));
-      const int rest = (x - l2) >> 8;
-      const int l1 = static_cast<int>(static_cast<int8_t>(rest & 0xFF));
-      const int l0 = (rest - l1) >> 8;
-      limb0 |= (static_cast<uint32_t>(l0) & 0xFFU) << (8U * i);
-      limb1 |= (static_cast<uint32_t>(l1) & 0xFFU) << (8U * i);
-      limb2 |= (static_cast<uint32_t>(l2) & 0xFFU) << (8U * i);
-    }
+    const int4 x = *reinterpret_cast<const int4*>(&stage.value[row][4U * r]);
+    const int m0 = (x.x + 128) >> 8;
+    const int m1 = (x.y + 128) >> 8;
+    const int m2 = (x.z + 128) >> 8;
+    const int m3 = (x.w + 128) >> 8;
+    const int h0 = (m0 + 128) >> 8;
+    const int h1 = (m1 + 128) >> 8;
+    const int h2 = (m2 + 128) >> 8;
+    const int h3 = (m3 + 128) >> 8;
     const uint32_t at = row * kLimbStride + 4U * r;
-    *reinterpret_cast<uint32_t*>(stage.limb[0] + at) = limb0;
-    *reinterpret_cast<uint32_t*>(stage.limb[1] + at) = limb1;
-    *reinterpret_cast<uint32_t*>(stage.limb[2] + at) = limb2;
+    *reinterpret_cast<uint32_t*>(stage.limb[0] + at) =
+        __byte_perm(__byte_perm(h0, h1, 0x0040U), __byte_perm(h2, h3, 0x0040U), 0x5410U);
+    *reinterpret_cast<uint32_t*>(stage.limb[1] + at) =
+        __byte_perm(__byte_perm(m0, m1, 0x0040U), __byte_perm(m2, m3, 0x0040U), 0x5410U);
+    *reinterpret_cast<uint32_t*>(stage.limb[2] + at) =
+        __byte_perm(__byte_perm(x.x, x.y, 0x0040U), __byte_perm(x.z, x.w, 0x0040U), 0x5410U);
   }
 }
 
@@ -945,6 +944,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
     for (uint32_t e = 0; e < 4U; ++e) out[n][e] = 0.0f;
   }
 
+  build_slots(stage);
   float4 x[4];
   load_activation(x, act, tile_begin, m, k);
   for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {
@@ -962,6 +962,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
         }
       }
     }
+    if (tile == tile_begin) __syncthreads();  // the slot table
     quantize(stage, x, staged);
     __syncthreads();
     pack(stage, staged);
@@ -1018,6 +1019,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
             for (uint32_t grp = 0; grp < 2U; ++grp) {
 #pragma unroll
               for (uint32_t n = 0; n < 2U; ++n) {
+                if (n >= n_tiles) break;
 #pragma unroll
                 for (uint32_t e = 0; e < 4U; ++e) acc[grp][n][e] <<= 8;
               }
