@@ -95,7 +95,8 @@ pub use model::{
     TypedLoadConfig, load, load_streamed_with_resources, load_with_limits, load_with_resources,
 };
 pub use model::{
-    QWEN4_TERNARY_FORMAT, Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
+    QWEN4_PLE_INT8_FORMAT, QWEN4_TERNARY_FORMAT, Qwen4PleInt8Residency, Qwen4PleInt8Table,
+    Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
 };
 pub use model::{QteaModelInventory, QteaModelProfile};
 pub use model::{

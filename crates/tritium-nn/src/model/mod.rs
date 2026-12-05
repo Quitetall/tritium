@@ -93,7 +93,8 @@ pub use qwen4_moe_gguf::{
     Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt, qwen4_gguf_ple_table_in_memory,
 };
 pub use qwen4_ternary::{
-    QWEN4_TERNARY_FORMAT, Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
+    QWEN4_PLE_INT8_FORMAT, QWEN4_TERNARY_FORMAT, Qwen4PleInt8Residency, Qwen4PleInt8Table,
+    Qwen4PleShardTable, Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
 };
 #[cfg(feature = "cuda")]
 pub use qwen4_ternary::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};

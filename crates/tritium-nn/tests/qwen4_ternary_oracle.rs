@@ -11,7 +11,10 @@
 //! ```
 //!
 //! `TRITIUM_QWEN4_PLE_GGUF` (the Q8_0 GGUF's splits, `:`-separated) adds a
-//! second pass with the GGUF's IQ4_NL PLE table held in memory.
+//! second pass with the GGUF's IQ4_NL PLE table held in memory;
+//! `TRITIUM_QWEN4_PLE_INT8` (a directory written by `scripts/qwen4-ple-int8.py`)
+//! adds a pass with the per-row int8 table (`TRITIUM_QWEN4_PLE_INT8_RESIDENCY`
+//! = `memory`, the default, or `file`).
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
@@ -19,12 +22,19 @@ use std::time::Instant;
 
 use serde_json::Value;
 use tritium_nn::{
-    Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
-    qwen4_gguf_ple_table_in_memory,
+    Qwen4PleEmbeddingTable, Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4ResidentLoadOptions,
+    Qwen4TernaryCheckpoint, Qwen4TernaryResident, qwen4_gguf_ple_table_in_memory,
 };
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from)
+}
+
+fn int8_residency() -> Qwen4PleInt8Residency {
+    match std::env::var("TRITIUM_QWEN4_PLE_INT8_RESIDENCY").as_deref() {
+        Ok("file") => Qwen4PleInt8Residency::File,
+        _ => Qwen4PleInt8Residency::InMemory,
+    }
 }
 
 fn oracle() -> Option<Value> {
@@ -471,6 +481,22 @@ fn resident_matches_the_oracle_and_reports_rates() {
         rates(&mut model, &prompt, "IQ4_NL PLE table in RAM");
     }
 
+    // Optional: the per-row int8 table (`scripts/qwen4-ple-int8.py`).
+    if let Some(dir) = env_path("TRITIUM_QWEN4_PLE_INT8") {
+        let residency = int8_residency();
+        let started = Instant::now();
+        let table = Qwen4PleInt8Table::open(&dir, residency).expect("int8 table");
+        eprintln!(
+            "int8 PLE table ({residency:?}) opened in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        model.set_ple_table(Box::new(table)).expect("swap table");
+        let label = format!("int8 PLE table ({residency:?})");
+        oracle_agreement(&mut model, &oracle, &label);
+        batched_prefill_parity(&mut model, &oracle, &label);
+        rates(&mut model, &prompt, &label);
+    }
+
     for (agree, total) in exact {
         assert!(
             agree > 0,
@@ -537,12 +563,74 @@ fn partial_model_smoke() {
     }
 }
 
+/// Rows compared by the PLE table diagnostics: shard edges and a spread sample.
+fn diagnostic_rows(rows: u64) -> Vec<u64> {
+    [0u64, 1, 2, 1_250_027, 1_250_028, 40_000_001, 80_000_000]
+        .into_iter()
+        .chain((0..4096).map(|i| (i * 39_063 + 977) % rows))
+        .collect()
+}
+
+/// Relative L2 and cosine of `other` against `exact` on `rows`; returns the
+/// worst relative L2.
+fn compare_tables(
+    label: &str,
+    exact: &dyn Qwen4PleEmbeddingTable,
+    other: &dyn Qwen4PleEmbeddingTable,
+    rows: &[u64],
+) -> f64 {
+    let dim = exact.row_dim();
+    assert_eq!(other.row_dim(), dim);
+    assert_eq!(other.rows(), exact.rows());
+    let mut a = vec![0.0f32; rows.len() * dim];
+    let mut b = vec![0.0f32; rows.len() * dim];
+    exact.gather_rows(rows, &mut a).expect("bf16 rows");
+    other.gather_rows(rows, &mut b).expect("rows");
+    let (mut worst, mut sum, mut worst_cos) = (0.0f64, 0.0f64, 1.0f64);
+    let (mut err2, mut ref2) = (0.0f64, 0.0f64);
+    for (index, (x, y)) in a.chunks(dim).zip(b.chunks(dim)).enumerate() {
+        let dot: f64 = x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| f64::from(*p) * f64::from(*q))
+            .sum();
+        let nx2: f64 = x.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>();
+        let ny: f64 = y.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+        let d2: f64 = x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| f64::from(p - q).powi(2))
+            .sum::<f64>();
+        let nx = nx2.sqrt();
+        let rel = d2.sqrt() / nx.max(1e-30);
+        let cos = dot / (nx * ny).max(1e-30);
+        worst = worst.max(rel);
+        worst_cos = worst_cos.min(cos);
+        sum += rel;
+        err2 += d2;
+        ref2 += nx2;
+        if index < 8 || rel > 0.2 {
+            eprintln!(
+                "[{label}] row {}: |bf16| {nx:.4} |other| {ny:.4} cos {cos:.5} rel L2 {rel:.4}",
+                rows[index]
+            );
+        }
+    }
+    eprintln!(
+        "{label} vs bf16 PLE rows over {} rows: relative L2 mean {:.5} worst {worst:.5}, \
+         global {:.5}, worst cosine {worst_cos:.6}",
+        rows.len(),
+        sum / rows.len() as f64,
+        (err2 / ref2).sqrt()
+    );
+    worst
+}
+
 /// Diagnostic: the GGUF's IQ4_NL PLE table against the exact bf16 source
 /// shards, row by row (relative L2 and cosine).
 #[test]
 #[ignore = "needs the Qwen4 ternary checkpoint and TRITIUM_QWEN4_PLE_GGUF"]
 fn iq4_nl_ple_table_matches_the_bf16_rows() {
-    use tritium_nn::Qwen4PleEmbeddingTable;
     let (Some(checkpoint), Some(splits)) =
         (checkpoint(), std::env::var_os("TRITIUM_QWEN4_PLE_GGUF"))
     else {
@@ -553,42 +641,28 @@ fn iq4_nl_ple_table_matches_the_bf16_rows() {
     let config = std::fs::read_to_string(checkpoint.source().join("config.json")).expect("config");
     let iq4 = qwen4_gguf_ple_table_in_memory(&splits, &config).expect("IQ4_NL table");
     let exact = checkpoint.ple_table(1, 0).expect("bf16 table");
-    let dim = exact.row_dim();
-    let rows: Vec<u64> = [0u64, 1, 2, 1_250_027, 1_250_028, 40_000_001, 80_000_000]
-        .into_iter()
-        .chain((0..64).map(|i| (i * 2_500_049 + 977) % exact.rows()))
-        .collect();
-    let mut a = vec![0.0f32; rows.len() * dim];
-    let mut b = vec![0.0f32; rows.len() * dim];
-    exact.gather_rows(&rows, &mut a).expect("bf16 rows");
-    iq4.gather_rows(&rows, &mut b).expect("IQ4 rows");
-    let mut worst = 0.0f64;
-    for (index, (x, y)) in a.chunks(dim).zip(b.chunks(dim)).enumerate() {
-        let dot: f64 = x
-            .iter()
-            .zip(y)
-            .map(|(p, q)| f64::from(*p) * f64::from(*q))
-            .sum();
-        let nx: f64 = x.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
-        let ny: f64 = y.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
-        let diff: f64 = x
-            .iter()
-            .zip(y)
-            .map(|(p, q)| f64::from(p - q).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let rel = diff / nx.max(1e-30);
-        worst = worst.max(rel);
-        if index < 8 || rel > 0.2 {
-            eprintln!(
-                "row {}: |bf16| {nx:.4} |iq4| {ny:.4} cos {:.5} rel L2 {rel:.4}",
-                rows[index],
-                dot / (nx * ny).max(1e-30)
-            );
-        }
-    }
-    eprintln!(
-        "IQ4_NL vs bf16 PLE rows: worst relative L2 {worst:.4} over {} rows",
-        rows.len()
+    compare_tables(
+        "IQ4_NL",
+        &exact,
+        iq4.as_ref(),
+        &diagnostic_rows(exact.rows()),
+    );
+}
+
+/// Diagnostic (host only, no GPU): the per-row int8 PLE table against the exact
+/// bf16 source shards. Reads the int8 rows from the file (no 20.8 GB load).
+#[test]
+#[ignore = "needs the Qwen4 ternary checkpoint and TRITIUM_QWEN4_PLE_INT8"]
+fn int8_ple_table_matches_the_bf16_rows() {
+    let (Some(checkpoint), Some(dir)) = (checkpoint(), env_path("TRITIUM_QWEN4_PLE_INT8")) else {
+        eprintln!("skipping: TRITIUM_QWEN4_TERNARY / TRITIUM_QWEN4_PLE_INT8 not set");
+        return;
+    };
+    let int8 = Qwen4PleInt8Table::open(&dir, Qwen4PleInt8Residency::File).expect("int8 table");
+    let exact = checkpoint.ple_table(1, 0).expect("bf16 table");
+    let worst = compare_tables("int8", &exact, &int8, &diagnostic_rows(exact.rows()));
+    assert!(
+        worst < 0.02,
+        "int8 row error {worst} above the converter's bound"
     );
 }

@@ -615,6 +615,309 @@ impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
     }
 }
 
+/// The manifest `format` of an int8 PLE table directory
+/// (`scripts/qwen4-ple-int8.py`).
+pub const QWEN4_PLE_INT8_FORMAT: &str = "tritium.qwen4-ple-int8-rows-v1";
+
+/// Where a [`Qwen4PleInt8Table`] keeps its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4PleInt8Residency {
+    /// Read the whole table into one host allocation (about 20.8 GB for
+    /// Qwen4-35B-A3B). Ordinary pageable memory, like the IQ4_NL table: the
+    /// device never reads the table (each token's 16 rows reach it through the
+    /// per-step input copy), so pinning would buy nothing.
+    InMemory,
+    /// Positioned reads per row from the file (130 bytes each), served by the
+    /// page cache: the fallback when the host cannot spare the RAM.
+    File,
+}
+
+enum Int8Rows {
+    Memory(Vec<u8>),
+    File(SafetensorsFile, Entry),
+}
+
+/// The PLE n-gram table as per-row int8: each row is an f16 scale `d` followed
+/// by `row_dim` int8 codes, `x = q * d` (format [`QWEN4_PLE_INT8_FORMAT`],
+/// written by `scripts/qwen4-ple-int8.py` from the bf16 shards: half the bytes
+/// of bf16, relative L2 error ~0.0065 per row).
+pub struct Qwen4PleInt8Table {
+    rows: u64,
+    row_dim: usize,
+    storage: Int8Rows,
+}
+
+impl std::fmt::Debug for Qwen4PleInt8Table {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Qwen4PleInt8Table")
+            .field("rows", &self.rows)
+            .field("row_dim", &self.row_dim)
+            .field("residency", &self.residency())
+            .finish()
+    }
+}
+
+impl Qwen4PleInt8Table {
+    /// The tensor holding the `[rows, 2 + row_dim]` records.
+    pub const TENSOR: &'static str = "ple_int8_rows";
+
+    /// Open the table directory `dir` (`ple-int8.json`, `ple-int8.safetensors`).
+    ///
+    /// # Errors
+    /// A missing or malformed manifest or file, or a record width that is not
+    /// `2 + row_dim`.
+    pub fn open(dir: &Path, residency: Qwen4PleInt8Residency) -> Result<Self, NnError> {
+        let manifest_path = dir.join("ple-int8.json");
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read(&manifest_path).map_err(|error| io_error(&manifest_path, error))?,
+        )
+        .map_err(|error| io_error(&manifest_path, error))?;
+        if manifest["format"].as_str() != Some(QWEN4_PLE_INT8_FORMAT) {
+            return Err(NnError::MissingConfig(format!(
+                "{}: format {:?}, expected {QWEN4_PLE_INT8_FORMAT}",
+                manifest_path.display(),
+                manifest["format"]
+            )));
+        }
+        let file_name = manifest["file"].as_str().unwrap_or("ple-int8.safetensors");
+        Self::open_file(&dir.join(file_name), residency)
+    }
+
+    /// Open a records file directly.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_file(path: &Path, residency: Qwen4PleInt8Residency) -> Result<Self, NnError> {
+        let file = SafetensorsFile::open(path)?;
+        let entry = file.entry(Self::TENSOR)?.clone();
+        let (rows, width) = match entry.shape[..] {
+            [rows, width] if entry.dtype == "U8" && width > 2 => (rows as u64, width),
+            _ => {
+                return Err(NnError::MissingTensor(format!(
+                    "{}: {} is {} {:?}, expected U8 [rows, 2 + row_dim]",
+                    path.display(),
+                    Self::TENSOR,
+                    entry.dtype,
+                    entry.shape
+                )));
+            }
+        };
+        if entry.len != rows * width as u64 {
+            return Err(io_error(
+                path,
+                "record tensor length disagrees with its shape",
+            ));
+        }
+        let storage = match residency {
+            Qwen4PleInt8Residency::File => Int8Rows::File(file, entry),
+            Qwen4PleInt8Residency::InMemory => {
+                let total = usize::try_from(entry.len)
+                    .map_err(|_| io_error(path, "table too large for memory"))?;
+                let mut bytes = vec![0u8; total];
+                const CHUNK: usize = 256 << 20;
+                for (index, chunk) in bytes.chunks_mut(CHUNK).enumerate() {
+                    read_exact_at(&file.file, chunk, entry.start + (index * CHUNK) as u64)
+                        .map_err(|error| io_error(path, error))?;
+                }
+                Int8Rows::Memory(bytes)
+            }
+        };
+        Ok(Self {
+            rows,
+            row_dim: width - 2,
+            storage,
+        })
+    }
+
+    /// Where the rows live.
+    #[must_use]
+    pub const fn residency(&self) -> Qwen4PleInt8Residency {
+        match self.storage {
+            Int8Rows::Memory(_) => Qwen4PleInt8Residency::InMemory,
+            Int8Rows::File(..) => Qwen4PleInt8Residency::File,
+        }
+    }
+
+    /// Decode one `[f16 scale, row_dim x i8]` record into `out` (`row_dim` f32).
+    ///
+    /// # Errors
+    /// `record` is not `out.len() + 2` bytes.
+    pub fn decode_record(record: &[u8], out: &mut [f32]) -> Result<(), NnError> {
+        if record.len() != out.len() + 2 {
+            return Err(NnError::Shape {
+                expected: out.len() + 2,
+                got: record.len(),
+            });
+        }
+        let scale = half::f16::from_le_bytes([record[0], record[1]]).to_f32();
+        for (value, &code) in out.iter_mut().zip(&record[2..]) {
+            *value = f32::from(code.cast_signed()) * scale;
+        }
+        Ok(())
+    }
+}
+
+impl Qwen4PleEmbeddingTable for Qwen4PleInt8Table {
+    fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    fn row_dim(&self) -> usize {
+        self.row_dim
+    }
+
+    fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), NnError> {
+        let dim = self.row_dim;
+        let width = dim + 2;
+        if out.len() != rows.len() * dim {
+            return Err(NnError::Shape {
+                expected: rows.len() * dim,
+                got: out.len(),
+            });
+        }
+        for (&row, slot) in rows.iter().zip(out.chunks_exact_mut(dim)) {
+            if row >= self.rows {
+                return Err(NnError::Shape {
+                    expected: usize::try_from(self.rows).unwrap_or(usize::MAX),
+                    got: usize::try_from(row).unwrap_or(usize::MAX),
+                });
+            }
+            match &self.storage {
+                Int8Rows::Memory(bytes) => {
+                    let start = row as usize * width;
+                    Self::decode_record(&bytes[start..start + width], slot)?;
+                }
+                Int8Rows::File(file, entry) => {
+                    let record = file.read_range(entry, row * width as u64, width)?;
+                    Self::decode_record(&record, slot)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ple_int8_tests {
+    use super::*;
+
+    /// The converter's quantizer (`ple_int8_quantize_rows`), for test data.
+    fn quantize(row: &[f32]) -> Vec<u8> {
+        let amax = row.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let scale = half::f16::from_f32(amax / 127.0);
+        let d = scale.to_f32();
+        let mut out = scale.to_le_bytes().to_vec();
+        out.extend(row.iter().map(|&value| {
+            let code = if d > 0.0 {
+                (value / d).round_ties_even().clamp(-127.0, 127.0)
+            } else {
+                0.0
+            };
+            (code as i8).cast_unsigned()
+        }));
+        out
+    }
+
+    fn write_table(dir: &Path, rows: &[Vec<f32>]) {
+        let dim = rows[0].len();
+        let data: Vec<u8> = rows.iter().flat_map(|row| quantize(row)).collect();
+        let mut header = serde_json::json!({
+            "ple_int8_rows": {
+                "dtype": "U8",
+                "shape": [rows.len(), dim + 2],
+                "data_offsets": [0, data.len()],
+            }
+        })
+        .to_string()
+        .into_bytes();
+        header.resize(header.len().div_ceil(8) * 8, b' ');
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(data);
+        std::fs::write(dir.join("ple-int8.safetensors"), file).unwrap();
+        std::fs::write(
+            dir.join("ple-int8.json"),
+            serde_json::json!({"format": QWEN4_PLE_INT8_FORMAT, "file": "ple-int8.safetensors"})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn sample_rows(count: usize, dim: usize) -> Vec<Vec<f32>> {
+        let mut state = 0x9e37_79b9_u32;
+        (0..count)
+            .map(|row| {
+                (0..dim)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let unit = (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                        // bf16-representable values of varying row magnitude; row 3 is zero.
+                        if row == 3 {
+                            0.0
+                        } else {
+                            bf16::from_f32(unit * (1.0 + row as f32)).to_f32()
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn int8_rows_gather_in_both_residencies_within_the_quantization_bound() {
+        let dir = std::env::temp_dir().join(format!("qwen4-ple-int8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (count, dim) = (9, 128);
+        let rows = sample_rows(count, dim);
+        write_table(&dir, &rows);
+        let wanted = [7u64, 0, 3, 7, 8];
+        let mut results = Vec::new();
+        for residency in [Qwen4PleInt8Residency::InMemory, Qwen4PleInt8Residency::File] {
+            let table = Qwen4PleInt8Table::open(&dir, residency).unwrap();
+            assert_eq!(table.residency(), residency);
+            assert_eq!((table.rows(), table.row_dim()), (count as u64, dim));
+            let mut out = vec![f32::NAN; wanted.len() * dim];
+            table.gather_rows(&wanted, &mut out).unwrap();
+            for (&row, got) in wanted.iter().zip(out.chunks_exact(dim)) {
+                let exact = &rows[row as usize];
+                let amax = exact.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+                // Half a code step, plus the f16 rounding of the scale over 127 codes.
+                let bound = amax / 127.0 * 127.0f32.mul_add(2f32.powi(-11), 0.5) + 1e-7;
+                for (a, b) in exact.iter().zip(got) {
+                    assert!(
+                        (a - b).abs() <= bound,
+                        "row {row}: {a} vs {b} (bound {bound})"
+                    );
+                }
+                if row == 3 {
+                    assert!(got.iter().all(|&value| value == 0.0));
+                }
+            }
+            // Errors: a wrong buffer length and an out-of-range row.
+            assert!(table.gather_rows(&wanted, &mut out[1..]).is_err());
+            let mut one = vec![0.0; dim];
+            assert!(table.gather_rows(&[count as u64], &mut one).is_err());
+            results.push(out);
+        }
+        assert_eq!(
+            results[0], results[1],
+            "residencies must decode identically"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn int8_table_rejects_a_foreign_manifest() {
+        let dir = std::env::temp_dir().join(format!("qwen4-ple-int8-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_table(&dir, &sample_rows(2, 8));
+        std::fs::write(dir.join("ple-int8.json"), r#"{"format": "something-else"}"#).unwrap();
+        assert!(Qwen4PleInt8Table::open(&dir, Qwen4PleInt8Residency::File).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub use resident::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
 
