@@ -425,7 +425,9 @@ fn parse_text_config(object: &Map<String, Value>) -> Result<Qwen35TextConfig, Nn
     })
 }
 
-fn parse_full_attention(object: &Map<String, Value>) -> Result<Qwen35FullAttentionConfig, NnError> {
+pub(crate) fn parse_full_attention(
+    object: &Map<String, Value>,
+) -> Result<Qwen35FullAttentionConfig, NnError> {
     const PATH: &str = "text_config";
     let num_heads = require_u32(object, "num_attention_heads", PATH)?;
     let num_key_value_heads = require_u32(object, "num_key_value_heads", PATH)?;
@@ -460,7 +462,9 @@ fn parse_full_attention(object: &Map<String, Value>) -> Result<Qwen35FullAttenti
     })
 }
 
-fn parse_delta_net(object: &Map<String, Value>) -> Result<Qwen35DeltaNetConfig, NnError> {
+pub(crate) fn parse_delta_net(
+    object: &Map<String, Value>,
+) -> Result<Qwen35DeltaNetConfig, NnError> {
     const PATH: &str = "text_config";
     let conv_kernel_dim = require_u32(object, "linear_conv_kernel_dim", PATH)?;
     let num_key_heads = require_u32(object, "linear_num_key_heads", PATH)?;
@@ -509,7 +513,10 @@ fn parse_delta_net(object: &Map<String, Value>) -> Result<Qwen35DeltaNetConfig, 
     })
 }
 
-fn parse_rope(object: &Map<String, Value>, head_dim: u32) -> Result<Qwen35RopeConfig, NnError> {
+pub(crate) fn parse_rope(
+    object: &Map<String, Value>,
+    head_dim: u32,
+) -> Result<Qwen35RopeConfig, NnError> {
     const TEXT_PATH: &str = "text_config";
     const ROPE_PATH: &str = "text_config.rope_parameters";
     let partial_rotary_factor = require_f64(object, "partial_rotary_factor", TEXT_PATH)?;
@@ -628,11 +635,11 @@ fn parse_architecture(root: &Map<String, Value>) -> Result<String, NnError> {
     Ok(OUTER_ARCHITECTURE.to_owned())
 }
 
-fn invalid(message: impl Into<String>) -> NnError {
+pub(crate) fn invalid(message: impl Into<String>) -> NnError {
     NnError::MissingConfig(message.into())
 }
 
-fn require_object<'a>(
+pub(crate) fn require_object<'a>(
     object: &'a Map<String, Value>,
     key: &str,
     path: &str,
@@ -643,14 +650,18 @@ fn require_object<'a>(
         .ok_or_else(|| invalid(format!("{path}.{key}")))
 }
 
-fn require_bool(object: &Map<String, Value>, key: &str, path: &str) -> Result<bool, NnError> {
+pub(crate) fn require_bool(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<bool, NnError> {
     object
         .get(key)
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid(format!("{path}.{key}")))
 }
 
-fn require_exact_bool(
+pub(crate) fn require_exact_bool(
     object: &Map<String, Value>,
     key: &str,
     path: &str,
@@ -663,7 +674,7 @@ fn require_exact_bool(
     }
 }
 
-fn require_exact_str(
+pub(crate) fn require_exact_str(
     object: &Map<String, Value>,
     key: &str,
     path: &str,
@@ -676,7 +687,11 @@ fn require_exact_str(
     }
 }
 
-fn require_u32(object: &Map<String, Value>, key: &str, path: &str) -> Result<u32, NnError> {
+pub(crate) fn require_u32(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<u32, NnError> {
     let value = object
         .get(key)
         .and_then(Value::as_u64)
@@ -684,7 +699,11 @@ fn require_u32(object: &Map<String, Value>, key: &str, path: &str) -> Result<u32
     u32::try_from(value).map_err(|_| invalid(format!("{path}.{key} exceeds u32")))
 }
 
-fn require_f64(object: &Map<String, Value>, key: &str, path: &str) -> Result<f64, NnError> {
+pub(crate) fn require_f64(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<f64, NnError> {
     object
         .get(key)
         .and_then(Value::as_f64)
@@ -714,7 +733,11 @@ fn parse_three_u32(
     Ok(output)
 }
 
-fn reject_non_null(object: &Map<String, Value>, key: &str, path: &str) -> Result<(), NnError> {
+pub(crate) fn reject_non_null(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<(), NnError> {
     if object.get(key).is_some_and(|value| !value.is_null()) {
         Err(invalid(format!("unsupported {path}.{key} semantics")))
     } else {
@@ -722,7 +745,7 @@ fn reject_non_null(object: &Map<String, Value>, key: &str, path: &str) -> Result
     }
 }
 
-fn validate_axis(value: u32, maximum: u32, name: &str) -> Result<(), NnError> {
+pub(crate) fn validate_axis(value: u32, maximum: u32, name: &str) -> Result<(), NnError> {
     if value == 0 || value > maximum {
         Err(invalid(format!("{name} is zero or exceeds safety limit")))
     } else {
@@ -730,14 +753,14 @@ fn validate_axis(value: u32, maximum: u32, name: &str) -> Result<(), NnError> {
     }
 }
 
-fn checked_width(count: u32, width: u32, name: &str) -> Result<u32, NnError> {
+pub(crate) fn checked_width(count: u32, width: u32, name: &str) -> Result<u32, NnError> {
     count
         .checked_mul(width)
         .filter(|value| *value <= MAX_AXIS)
         .ok_or_else(|| invalid(format!("{name} exceeds safety limit")))
 }
 
-const fn finite_positive(value: f64) -> bool {
+pub(crate) const fn finite_positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
 }
 

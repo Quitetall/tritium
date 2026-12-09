@@ -7,9 +7,13 @@
 
 mod activation_basis;
 mod dense;
+mod host_q8;
+mod hyper_connection;
 mod linear;
 mod mlp;
+mod moe;
 mod packed_salt;
+mod ple_ngram;
 mod projection;
 mod q2;
 #[cfg(feature = "host-qtea")]
@@ -29,8 +33,19 @@ pub(crate) use qwen35_deltanet::RecurrentStateObserver;
 
 pub use activation_basis::SignedBlockHadamard;
 pub use dense::DenseLinear;
+pub use host_q8::HostQ8Linear;
+pub(crate) use host_q8::{
+    IQ4_NL_BLOCK_BYTES, Q8_0_BLOCK, Q8_0_BLOCK_BYTES, dequantize_bf16, dequantize_iq4_nl,
+    iq4_nl_row_bytes, q8_0_row_bytes,
+};
+pub use hyper_connection::Qwen4HyperConnection;
 pub use linear::TernaryLinear;
 pub use mlp::{Mlp, Relu2Mlp, SwiGluMlp};
+pub use moe::{ExpertStore, MoeRouting, Qwen4MoeRouter, Qwen4SparseMoe, SwiGluExpertStore};
+pub use ple_ngram::{
+    Qwen4Ple, Qwen4PleCache, Qwen4PleEmbeddingTable, Qwen4PleF32Table, Qwen4PleNgramHasher,
+    Qwen4PleWeights,
+};
 pub use projection::{Projection, ProjectionActivationMode};
 pub use q2::Q2Linear;
 #[cfg(feature = "host-qtea")]

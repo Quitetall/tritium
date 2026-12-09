@@ -33,6 +33,9 @@ struct DeltaNetSpec {
     conv_state_len: usize,
     recurrent_state_len: usize,
     rms_norm_eps_bits: u32,
+    /// Gated-norm output activation: swish for Qwen3.5/3.6, sigmoid for Qwen4
+    /// (`output_gate_type: "sigmoid"`).
+    output_gate: Qwen35OutputGate,
 }
 
 type RecurrentStateCallback<'a> = dyn for<'state> FnMut(usize, &'state [f32]) + 'a;
@@ -91,7 +94,10 @@ impl DeltaNetSpec {
             ));
         }
         if delta.state_arithmetic_dtype != Qwen35Dtype::Float32
-            || delta.output_gate != Qwen35OutputGate::Swish
+            || !matches!(
+                delta.output_gate,
+                Qwen35OutputGate::Swish | Qwen35OutputGate::Sigmoid
+            )
             || delta.gated_norm_weight_semantics
                 != Qwen35NormWeightSemantics::UnitCenteredDirectWeight
             || !config.use_cache
@@ -136,11 +142,21 @@ impl DeltaNetSpec {
             conv_state_len,
             recurrent_state_len,
             rms_norm_eps_bits: rms_norm_eps.to_bits(),
+            output_gate: delta.output_gate,
         })
     }
 
     fn rms_norm_eps(self) -> f32 {
         f32::from_bits(self.rms_norm_eps_bits)
+    }
+
+    /// The gated norm's output activation applied to the `z` lane.
+    #[inline]
+    fn gate(self, z: f32) -> f32 {
+        match self.output_gate {
+            Qwen35OutputGate::Sigmoid => sigmoid(z),
+            _ => silu(z),
+        }
     }
 }
 
@@ -368,6 +384,11 @@ impl Qwen35DeltaNet {
     #[cfg(feature = "tokenizer")]
     pub(crate) fn resident_binding(&self) -> Result<tritium_spec::DecoderDeltaNet<'_>, NnError> {
         use crate::model::resident::matrix;
+        if self.spec.output_gate != Qwen35OutputGate::Swish {
+            return Err(NnError::MissingConfig(
+                "the resident DeltaNet decoder implements only the swish output gate".into(),
+            ));
+        }
         Ok(tritium_spec::DecoderDeltaNet {
             geometry: tritium_spec::DeltaMixerGeometry {
                 recurrence: tritium_spec::DeltaNetGeometry {
@@ -983,8 +1004,10 @@ impl Qwen35DeltaNet {
             let inverse_rms = 1.0 / (variance + self.spec.rms_norm_eps()).sqrt();
             for (value_lane, &row_value) in row.iter().enumerate() {
                 let lane = row_start + value_lane;
-                normalized_core[lane] =
-                    row_value * inverse_rms * self.weights.norm_weight[value_lane] * silu(z[lane]);
+                normalized_core[lane] = row_value
+                    * inverse_rms
+                    * self.weights.norm_weight[value_lane]
+                    * self.spec.gate(z[lane]);
             }
         }
     }
@@ -1072,7 +1095,7 @@ impl Qwen35DeltaNet {
                     normalized_core[lane] = row_value
                         * inverse_rms
                         * self.weights.norm_weight[value_lane]
-                        * silu(z[lane]);
+                        * self.spec.gate(z[lane]);
                 }
             }
         }
