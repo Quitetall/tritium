@@ -15,7 +15,11 @@
 //!
 //! each for the plain checkpoint and for its Q8_0 variant (format extension
 //! `q8_0-linears`: mixer projections and the shared expert as int8 with an f16
-//! scale per 32 columns, the shared expert outside the expert stack).
+//! scale per 32 columns, the shared expert outside the expert stack), and the
+//! host-reference and batched-prefill checks again for both with low-rank
+//! corrections on every projection (format extension `lowrank-correction`; the
+//! host reference folds `U V` into the dense weights, the executor runs the two
+//! correction launches).
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
@@ -227,12 +231,58 @@ impl Writer {
     }
 }
 
+/// Every projection a low-rank correction can add to in a layer of `kind`:
+/// `(stem, stacked experts, rows, cols)`.
+fn lowrank_sites(kind: Qwen4MoeLayerType) -> Vec<(&'static str, Option<usize>, usize, usize)> {
+    let config = tiny_config();
+    let dn = &config.delta_net;
+    let key_width = (dn.num_key_heads * dn.key_head_dim) as usize;
+    let value_width = (dn.num_value_heads * dn.value_head_dim) as usize;
+    let fa = &config.full_attention;
+    let query_width = (fa.num_heads * fa.head_dim) as usize;
+    let kv_width = (fa.num_key_value_heads * fa.head_dim) as usize;
+    let mut sites = match kind {
+        Qwen4MoeLayerType::DeltaNet => vec![
+            (
+                "linear_attn.in_proj_qkv.weight",
+                None,
+                2 * key_width + value_width,
+                H,
+            ),
+            ("linear_attn.in_proj_z.weight", None, value_width, H),
+            ("linear_attn.out_proj.weight", None, H, value_width),
+        ],
+        Qwen4MoeLayerType::IndexedAttention => vec![
+            ("self_attn.q_proj.weight", None, 2 * query_width, H),
+            ("self_attn.k_proj.weight", None, kv_width, H),
+            ("self_attn.v_proj.weight", None, kv_width, H),
+            ("self_attn.o_proj.weight", None, H, query_width),
+        ],
+    };
+    sites.extend([
+        ("mlp.shared_expert.gate_proj.weight", None, INTER, H),
+        ("mlp.shared_expert.up_proj.weight", None, INTER, H),
+        ("mlp.shared_expert.down_proj.weight", None, H, INTER),
+        ("mlp.experts.gate_up_proj", Some(EXPERTS), 2 * INTER, H),
+        ("mlp.experts.down_proj", Some(EXPERTS), H, INTER),
+    ]);
+    sites
+}
+
 /// Write a synthetic checkpoint and its bf16 source directory; return both. With
-/// `q8` the mixer projections and the shared expert are Q8_0.
-fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
+/// `q8` the mixer projections and the shared expert are Q8_0. With `lowrank > 0`
+/// every projection of [`lowrank_sites`] also gets a rank-`lowrank` correction
+/// (`U V` about a quarter of the weights' magnitude; the base weights do not
+/// depend on `lowrank`).
+fn write_checkpoint_with(seed: u64, q8: bool, lowrank: usize) -> (PathBuf, PathBuf) {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "qwen4-resident-{seed}{}",
-        if q8 { "-q8" } else { "" }
+        "qwen4-resident-{seed}{}{}",
+        if q8 { "-q8" } else { "" },
+        if lowrank > 0 {
+            format!("-lowrank{lowrank}")
+        } else {
+            String::new()
+        }
     ));
     let dir = root.join("ternary");
     let source = root.join("source");
@@ -525,6 +575,34 @@ fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
             }
             table.write(&source.join("model-00001-of-00001.safetensors"));
         }
+        if lowrank > 0 {
+            let mut rng = Rng(seed ^ 0x10_4a2c ^ index as u64);
+            let mut bits = |len: usize, scale: f32| -> Vec<u8> {
+                (0..len)
+                    .flat_map(|_| bf16::from_f32(rng.next() * scale).to_bits().to_le_bytes())
+                    .collect()
+            };
+            for (stem, experts, rows, cols) in lowrank_sites(*kind) {
+                let lead: Vec<usize> = experts.into_iter().collect();
+                let shape = |tail: [usize; 2]| [lead.as_slice(), &tail[..]].concat();
+                let count = experts.unwrap_or(1);
+                // Entries uniform in +-a/2: (U V) has std sqrt(r) a_u a_v / 12.
+                let target = 0.25 * 2.0 / (cols as f32).sqrt();
+                let v_scale = 12.0 * target / (lowrank as f32).sqrt();
+                w.add(
+                    &format!("{p}.{stem}.lowrank_u"),
+                    "BF16",
+                    &shape([rows, lowrank]),
+                    bits(count * rows * lowrank, 1.0),
+                );
+                w.add(
+                    &format!("{p}.{stem}.lowrank_v"),
+                    "BF16",
+                    &shape([lowrank, cols]),
+                    bits(count * lowrank * cols, v_scale),
+                );
+            }
+        }
         w.write(&dir.join(format!("layer-{index:02}.safetensors")));
     }
     let mut preserved = Writer::default();
@@ -559,6 +637,14 @@ fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
     if q8 {
         manifest["extensions"] = json!(["q8_0-linears"]);
     }
+    if lowrank > 0 {
+        let mut extensions = manifest["extensions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        extensions.push(json!("lowrank-correction"));
+        manifest["extensions"] = Value::Array(extensions);
+    }
     fs::write(dir.join("tritium-ternary.json"), manifest.to_string()).unwrap();
     (dir, source)
 }
@@ -589,16 +675,31 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
     let fa = &config.full_attention;
     let query_width = (fa.num_heads * fa.head_dim) as usize;
     let kv_width = (fa.num_key_value_heads * fa.head_dim) as usize;
+    // Every projection with its low-rank correction (if any) folded in.
     let ternary = |layer: usize, stem: &str, rows: usize, cols: usize| {
-        dense(
-            checkpoint
-                .linear(layer, stem, rows, cols)
-                .unwrap()
-                .dequantize()
-                .unwrap(),
-            rows,
-            cols,
-        )
+        let mut weight = checkpoint
+            .linear(layer, stem, rows, cols)
+            .unwrap()
+            .dequantize()
+            .unwrap();
+        if let Some(correction) = checkpoint.lowrank(layer, stem, rows, cols).unwrap() {
+            correction.fold_into(&mut weight).unwrap();
+        }
+        dense(weight, rows, cols)
+    };
+    let experts = |layer: usize, stem: &str, rows: usize, cols: usize| {
+        let mut weight = checkpoint
+            .ternary(layer, stem, EXPERTS * rows, cols)
+            .unwrap()
+            .dequantize()
+            .unwrap();
+        if let Some(correction) = checkpoint
+            .lowrank_experts(layer, stem, EXPERTS, rows, cols)
+            .unwrap()
+        {
+            correction.fold_into(&mut weight).unwrap();
+        }
+        weight
     };
     let f32s = |layer: usize, suffix: &str, shape: &[usize]| {
         checkpoint.layer_f32(layer, suffix, shape).unwrap()
@@ -684,16 +785,8 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
             ),
         };
         let store = SwiGluExpertStore::from_dense_f32(
-            &checkpoint
-                .ternary(index, "mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H)
-                .unwrap()
-                .dequantize()
-                .unwrap(),
-            &checkpoint
-                .ternary(index, "mlp.experts.down_proj", EXPERTS * H, INTER)
-                .unwrap()
-                .dequantize()
-                .unwrap(),
+            &experts(index, "mlp.experts.gate_up_proj", 2 * INTER, H),
+            &experts(index, "mlp.experts.down_proj", H, INTER),
             EXPERTS,
             H,
             INTER,
@@ -894,12 +987,26 @@ fn q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
     parity(true);
 }
 
+#[test]
+fn lowrank_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(false, 8);
+}
+
+#[test]
+fn q8_mixers_lowrank_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(true, 8);
+}
+
 fn parity(q8: bool) {
+    parity_with(q8, 0);
+}
+
+fn parity_with(q8: bool, lowrank: usize) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 resident parity: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0x5eed, q8);
+    let (dir, _source) = write_checkpoint_with(0x5eed, q8, lowrank);
     let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
     let host = host_model(&checkpoint);
     let (host_logits, host_states) = host_forward(&host, &TOKENS);
@@ -935,7 +1042,7 @@ fn parity(q8: bool) {
         agree += usize::from(argmax(&logits) == argmax(&host_logits[position]));
     }
     eprintln!(
-        "Qwen4 resident (q8 mixers: {q8}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
+        "Qwen4 resident (q8 mixers: {q8}, low-rank: {lowrank}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
          {worst_logits:.3e}, greedy agreement {agree}/{}",
         TOKENS.len()
     );
@@ -997,12 +1104,26 @@ fn q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
     prefill_parity(true);
 }
 
+#[test]
+fn lowrank_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(false, 8);
+}
+
+#[test]
+fn q8_mixers_lowrank_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(true, 8);
+}
+
 fn prefill_parity(q8: bool) {
+    prefill_parity_with(q8, 0);
+}
+
+fn prefill_parity_with(q8: bool, lowrank: usize) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 batched prefill: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0xba7c, q8);
+    let (dir, _source) = write_checkpoint_with(0xba7c, q8, lowrank);
     let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
     let options = Qwen4ResidentLoadOptions {
         max_context: 64,

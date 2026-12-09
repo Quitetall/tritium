@@ -94,6 +94,7 @@ pub use model::{
     GgufBpeTokenizer, HfJsonTokenizer, LoadedModel, ModelLoadResources, ModelResourceAdmission,
     TypedLoadConfig, load, load_streamed_with_resources, load_with_limits, load_with_resources,
 };
+pub use model::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 pub use model::{
     QWEN4_PLE_INT8_FORMAT, QWEN4_Q8_EXTENSION, QWEN4_TERNARY_FORMAT, Qwen4Linear,
     Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4PleShardTable, Qwen4Q8Tensor,
