@@ -16,6 +16,11 @@ does, per stage, after the GPTQ fit (:func:`.qwen4_ptq.fit_layer`):
    the routed experts) and add them to the resident weights, so later stages and
    layers calibrate on the corrected model.
 
+With both enabled, each tensor alternates instead: (B), then (A) tuned against
+``W - U V`` (the corrected output), then (B) refitted to what is left
+(:func:`.ternary_corrections.tune_and_correct_linear`). Tuning first and
+correcting the rest ends worse than the correction alone at moderate ranks.
+
 The trits never change and the scales stay f16 G128, so (A) needs no format
 change. (B) adds the ``lowrank-correction`` checkpoint extension
 (:data:`LOWRANK_EXTENSION`): ``<name>.lowrank_u`` (bf16 ``[..., rows, r]``) and
@@ -45,6 +50,7 @@ from .ternary_corrections import (
     split_held_out,
     swiglu_block_loss,
     swiglu_reference,
+    tune_and_correct_linear,
     tune_linear_scales,
 )
 
@@ -58,6 +64,7 @@ LOWRANK_SCHEME = (
     "fitted as the activation-weighted truncated SVD of W - W_hat (EoRA: full input second moment, "
     "damped; LQER: diagonal E[x^2] for the routed experts)"
 )
+JOINT_ORDER = "lowrank, scale tune against W - U V, lowrank refit"
 SCALE_TUNE_ALGORITHM = "tritium.frozen-trit-adam-scale-tune-1"
 
 EXPERTS = "mlp.experts"
@@ -284,6 +291,58 @@ def _expert_batch(
     return x, mask, [index.numel() for index in rows]
 
 
+def _shifted(objective, offsets):
+    return lambda dense: objective([weight + offset for weight, offset in zip(dense, offsets)])
+
+
+def _compute_dtype(tensor: torch.Tensor) -> torch.dtype:
+    # The 4090's f64 rate is 1/64 of f32; CPU runs (tests) stay exact.
+    return torch.float32 if tensor.is_cuda else torch.float64
+
+
+def _joint_linear(item, reference, gram, options):
+    """(B), (A) against ``W - U V``, (B) refitted, for one mixer linear."""
+
+    trits, scales = item.fit.trits, item.fit.scales
+    reference = reference.to(device=trits.device, dtype=torch.float32)
+    result = tune_and_correct_linear(
+        reference,
+        trits,
+        scales,
+        gram,
+        options.lowrank_rank,
+        options=options.tune,
+        damp=options.lowrank_damp,
+        compute_dtype=_compute_dtype(reference),
+    )
+    tuned = _replace_fit(item, result.scales)
+    approx = tuned.fit.dequantize(torch.float32)
+    objective = "tr(E H E^T) / tr(W H W^T), H = full input second moment"
+    records = dict(
+        scale_tune=dict(
+            algorithm=SCALE_TUNE_ALGORITHM,
+            objective=objective + ", with the first low-rank correction applied",
+            order=JOINT_ORDER,
+            before=_round(result.lowrank_only),
+            after=_round(result.tuned_with_first),
+            rows_accepted=_round(result.rows_accepted),
+            steps=options.tune.steps,
+        ),
+        lowrank=dict(
+            rank=result.correction.rank,
+            objective=objective,
+            order=JOINT_ORDER,
+            before=_round(relative_gram_error(reference, approx, gram)),
+            after=_round(result.after),
+            gptq=_round(result.gptq),
+            lowrank_only=_round(result.lowrank_only),
+            u_bytes=result.correction.u.numel() * 2,
+            v_bytes=result.correction.v.numel() * 2,
+        ),
+    )
+    return tuned, result.correction, approx + result.correction.dense(), records
+
+
 def _tune_linear(item, reference, gram, options):
     trits, scales = item.fit.trits, item.fit.scales
     reference = reference.to(trits.device)
@@ -306,9 +365,11 @@ def _tune_block(
     mask: torch.Tensor,
     fused: bool,
     tune: ScaleTuneOptions,
+    offsets: Optional[Sequence[torch.Tensor]] = None,
 ):
     """Tune the fits ``items`` (item dim 1 = experts) of SwiGLU blocks on rows ``x``,
-    accepted per expert on held-out rows."""
+    accepted per expert on held-out rows. ``offsets`` (dense ``[B, R, C]`` per fit, the
+    first low-rank corrections) are added to the tuned weights in the objective."""
 
     fit_mask, held_mask = split_held_out(mask, tune.held_out)
     references = [reference.to(device=x.device, dtype=torch.float32) for reference in references]
@@ -317,6 +378,10 @@ def _tune_block(
         targets = swiglu_reference(x, references, fused_gate_up=fused)
     loss = swiglu_block_loss(x, fit_mask, targets, fused_gate_up=fused)
     accept = swiglu_block_loss(x, held_mask, targets, fused_gate_up=fused)
+    if offsets is not None:
+        offsets = [offset.to(device=x.device, dtype=torch.float32) for offset in offsets]
+        loss = _shifted(loss, offsets)
+        accept = _shifted(accept, offsets)
     return adam_scale_tune(
         [item[0] for item in items], [item[1] for item in items], loss, options=tune, accept_fn=accept
     )
@@ -331,7 +396,7 @@ def correct_stage(
     samples: LayerSamples,
     options: CorrectionOptions,
 ) -> StageCorrections:
-    """Apply (A) then (B) to this stage's fits and resident weights; see the module doc."""
+    """Apply (A) and (B) to this stage's fits and resident weights; see the module doc."""
 
     modules = dict(layer.named_modules())
     fits = list(fits)
@@ -350,6 +415,9 @@ def correct_stage(
     shared_block = all(name in index_of for name in shared)
     gate_up, down = f"{EXPERTS}.gate_up_proj", f"{EXPERTS}.down_proj"
     routed = gate_up in index_of and down in index_of
+    # Both on: alternate per tensor (see the module doc).
+    joint = options.scale_tune and options.lowrank_rank > 0
+    corrected_linears = set()
 
     # (A) scale tuning.
     if options.scale_tune:
@@ -360,6 +428,17 @@ def correct_stage(
             gram = _gram_for(statistics, samples, module)
             if gram is None:
                 records.setdefault(name, {})["scale_tune"] = dict(skipped="no input statistics or samples")
+                continue
+            if joint:
+                item, correction, corrected, joint_records = _joint_linear(
+                    fits[index_of[name]], references[name], gram, options
+                )
+                fits[index_of[name]] = item
+                records.setdefault(name, {}).update(joint_records)
+                tensors[name + LOWRANK_U_SUFFIX] = correction.u.cpu()
+                tensors[name + LOWRANK_V_SUFFIX] = correction.v.cpu()
+                resident(name).copy_(corrected.to(resident(name).dtype))
+                corrected_linears.add(name)
                 continue
             item, record = _tune_linear(fits[index_of[name]], references[name], gram, options)
             fits[index_of[name]] = item
@@ -372,6 +451,14 @@ def correct_stage(
                     records.setdefault(name, {})["scale_tune"] = dict(skipped="no sampled inputs")
             else:
                 items = [fits[index_of[name]] for name in shared]
+                # With (B) on, tune against the block with first corrections applied;
+                # (B) below refits them to the tuned planes.
+                offsets = None
+                if joint:
+                    offsets = [
+                        _first_correction(item, references[name], statistics, samples, options)
+                        for name, item in zip(shared, items)
+                    ]
                 result = _tune_block(
                     [(item.fit.trits[:, None], item.fit.scales[:, None]) for item in items],
                     [references[name][None] for name in shared],
@@ -379,6 +466,7 @@ def correct_stage(
                     torch.ones(1, rows.shape[0], dtype=torch.bool, device=rows.device),
                     False,
                     options.tune,
+                    offsets=offsets,
                 )
                 for name, item, scales in zip(shared, items, result.scales):
                     tuned = _replace_fit(item, scales[:, 0])
@@ -386,7 +474,9 @@ def correct_stage(
                     resident(name).copy_(tuned.fit.dequantize(torch.float32).to(resident(name).dtype))
                     records.setdefault(name, {})["scale_tune"] = dict(
                         algorithm=SCALE_TUNE_ALGORITHM,
-                        objective="shared-expert SwiGLU block output, relative squared error on held-out samples",
+                        objective="shared-expert SwiGLU block output, relative squared error on held-out samples"
+                        + (", with the first low-rank corrections applied" if joint else ""),
+                        **(dict(order=JOINT_ORDER) if joint else {}),
                         before=_round(float(result.before[0])),
                         after=_round(float(result.after[0])),
                         accepted=bool(result.accepted[0]),
@@ -394,11 +484,19 @@ def correct_stage(
                         steps=options.tune.steps,
                     )
         if routed:
-            records.update(_tune_routed(fits, index_of, references, samples, options, resident))
+            first = None
+            if options.lowrank_expert_rank > 0 and statistics.experts.get(EXPERTS) is not None:
+                first = {
+                    name: (u, v)
+                    for name, (u, v, _) in _fit_routed_lowrank(fits, index_of, references, statistics, options).items()
+                }
+            records.update(_tune_routed(fits, index_of, references, samples, options, resident, first))
 
-    # (B) low-rank corrections.
+    # (B) low-rank corrections (refitted to the tuned planes).
     if options.lowrank_rank > 0:
         for name in linear_names:
+            if name in corrected_linears:
+                continue
             module = name[: -len(".weight")]
             gram = _gram_for(statistics, samples, module)
             if gram is None:
@@ -413,7 +511,7 @@ def correct_stage(
                 rank,
                 gram=gram,
                 damp=options.lowrank_damp,
-                compute_dtype=torch.float32 if reference.is_cuda else torch.float64,
+                compute_dtype=_compute_dtype(reference),
             )
             corrected = approx + correction.dense()
             tensors[name + LOWRANK_U_SUFFIX] = correction.u.cpu()
@@ -435,7 +533,29 @@ def correct_stage(
     return StageCorrections(fits=fits, records=records, tensors=tensors)
 
 
-def _tune_routed(fits, index_of, references, samples, options, resident) -> Dict[str, dict]:
+def _first_correction(item, reference, statistics, samples, options) -> torch.Tensor:
+    """The dense first low-rank correction ``[1, R, C]`` of a shared-expert linear (zero
+    without input statistics), the offset its block tuning sees."""
+
+    approx = item.fit.dequantize(torch.float32)
+    gram = _gram_for(statistics, samples, item.name[: -len(".weight")])
+    if gram is None:
+        return torch.zeros_like(approx)[None]
+    reference = reference.to(device=approx.device, dtype=torch.float32)
+    correction = fit_lowrank_correction(
+        reference - approx,
+        min(options.lowrank_rank, *reference.shape),
+        gram=gram,
+        damp=options.lowrank_damp,
+        compute_dtype=_compute_dtype(reference),
+    )
+    return correction.dense()[None]
+
+
+def _tune_routed(fits, index_of, references, samples, options, resident, first=None) -> Dict[str, dict]:
+    """Block-tune the routed experts; ``first`` (``{name: (U [E, R, r], V [E, r, C])}``,
+    the first LQER pass) is applied in the objective when given."""
+
     gate_up, down = f"{EXPERTS}.gate_up_proj", f"{EXPERTS}.down_proj"
     if samples.expert_hidden is None:
         skipped = dict(skipped="no sampled routed tokens")
@@ -469,6 +589,14 @@ def _tune_routed(fits, index_of, references, samples, options, resident) -> Dict
             mask.index_select(0, slots),
             True,
             dataclasses.replace(options.tune, tie_groups=options.expert_tie_groups),
+            offsets=None
+            if first is None
+            else [
+                torch.matmul(
+                    u.index_select(0, chosen.to(u.device)).float(), v.index_select(0, chosen.to(v.device)).float()
+                )
+                for u, v in (first[gate_up], first[down])
+            ],
         )
         gu_scales[:, chosen] = result.scales[0]
         dn_scales[:, chosen] = result.scales[1]
@@ -485,7 +613,8 @@ def _tune_routed(fits, index_of, references, samples, options, resident) -> Dict
     record = dict(
         algorithm=SCALE_TUNE_ALGORITHM,
         objective="routed-expert SwiGLU block output, relative squared error on held-out sampled routed "
-        "tokens, mean over tuned experts",
+        "tokens, mean over tuned experts" + ("" if first is None else ", with the first LQER pass applied"),
+        **({} if first is None else dict(order=JOINT_ORDER)),
         tie_groups=options.expert_tie_groups,
         before=_round(before_sum / tuned) if tuned else None,
         after=_round(after_sum / tuned) if tuned else None,
@@ -498,20 +627,19 @@ def _tune_routed(fits, index_of, references, samples, options, resident) -> Dict
     return {gate_up: dict(scale_tune=record), down: dict(scale_tune=dict(record, joint_with=gate_up))}
 
 
-def _lowrank_routed(fits, index_of, references, statistics, options, resident):
-    records: Dict[str, dict] = {}
-    tensors: Dict[str, torch.Tensor] = {}
-    stats = statistics.experts.get(EXPERTS)
-    if stats is None:
-        return records, tensors
+def _fit_routed_lowrank(fits, index_of, references, statistics, options):
+    """LQER of both routed-expert tensors against their current fits: ``{name: (U [E, R, r],
+    V [E, r, C], (before, after, total))}`` on the fits' device, the resident weights untouched."""
+
+    out = {}
+    stats = statistics.experts[EXPERTS]
     for parameter, expert_stats in (("gate_up_proj", stats.gate_up), ("down_proj", stats.down)):
         name = f"{EXPERTS}.{parameter}"
         item = fits[index_of[name]]
         diagonal = shrink_expert_statistics(
             expert_stats.diagonal_sum, expert_stats.counts, prior_tokens=options.expert_prior_tokens
         )
-        weight = resident(name)
-        experts, rows, columns = weight.shape
+        _, experts, rows, columns = item.fit.trits.shape
         rank = min(options.lowrank_expert_rank, rows, columns)
         us, vs = [], []
         terms = [0.0, 0.0, 0.0]
@@ -525,7 +653,7 @@ def _lowrank_routed(fits, index_of, references, statistics, options, resident):
                 rank,
                 diagonal=d,
                 damp=options.lowrank_damp,
-                compute_dtype=torch.float32 if weight.is_cuda else torch.float64,
+                compute_dtype=_compute_dtype(reference),
             )
             corrected = approx + correction.dense()
             dd = d.double()[:, None, :]
@@ -533,19 +661,35 @@ def _lowrank_routed(fits, index_of, references, statistics, options, resident):
             terms[0] += float(((r - approx.double()) ** 2 * dd).sum())
             terms[1] += float(((r - corrected.double()) ** 2 * dd).sum())
             terms[2] += float((r**2 * dd).sum())
-            weight[start:stop] = corrected.to(weight.dtype)
-            us.append(correction.u.cpu())
-            vs.append(correction.v.cpu())
-        tensors[name + LOWRANK_U_SUFFIX] = torch.cat(us)
-        tensors[name + LOWRANK_V_SUFFIX] = torch.cat(vs)
+            us.append(correction.u)
+            vs.append(correction.v)
+        out[name] = (torch.cat(us), torch.cat(vs), tuple(terms))
+    return out
+
+
+def _lowrank_routed(fits, index_of, references, statistics, options, resident):
+    records: Dict[str, dict] = {}
+    tensors: Dict[str, torch.Tensor] = {}
+    if statistics.experts.get(EXPERTS) is None:
+        return records, tensors
+    for name, (u, v, terms) in _fit_routed_lowrank(fits, index_of, references, statistics, options).items():
+        item = fits[index_of[name]]
+        weight = resident(name)
+        for start in range(0, weight.shape[0], options.expert_batch):
+            stop = min(weight.shape[0], start + options.expert_batch)
+            approx = planes_dense(item.fit.trits[:, start:stop], item.fit.scales[:, start:stop])
+            delta = torch.matmul(u[start:stop].float(), v[start:stop].float()).to(approx.device)
+            weight[start:stop] = (approx + delta).to(weight.dtype)
+        tensors[name + LOWRANK_U_SUFFIX] = u.cpu()
+        tensors[name + LOWRANK_V_SUFFIX] = v.cpu()
         records[name] = dict(
             lowrank=dict(
-                rank=rank,
+                rank=int(u.shape[-1]),
                 objective="sum_e tr(E_e D_e E_e^T) / sum_e tr(W_e D_e W_e^T), D_e = shrunk routed E[x^2] (LQER)",
                 before=_round(terms[0] / max(terms[2], 1e-300)),
                 after=_round(terms[1] / max(terms[2], 1e-300)),
-                u_bytes=int(tensors[name + LOWRANK_U_SUFFIX].numel() * 2),
-                v_bytes=int(tensors[name + LOWRANK_V_SUFFIX].numel() * 2),
+                u_bytes=int(u.numel() * 2),
+                v_bytes=int(v.numel() * 2),
             )
         )
     return records, tensors
@@ -561,6 +705,7 @@ __all__ = [
     "CorrectionOptions",
     "EXPERTS",
     "InputSampler",
+    "JOINT_ORDER",
     "LOWRANK_EXTENSION",
     "LOWRANK_SCHEME",
     "LOWRANK_U_SUFFIX",

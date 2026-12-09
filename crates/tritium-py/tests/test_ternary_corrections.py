@@ -53,6 +53,7 @@ from tritium.torch.ternary_corrections import (  # noqa: E402
     split_held_out,
     swiglu_block_loss,
     swiglu_reference,
+    tune_and_correct_linear,
     tune_linear_scales,
 )
 
@@ -234,6 +235,33 @@ def test_lowrank_error_falls_monotonically_with_rank():
     ]
     assert all(b < a for a, b in zip(lqer, lqer[1:])), lqer
     assert errors[4] < lqer[4]
+
+
+def test_alternating_tune_and_correct_is_never_worse_than_the_correction_alone():
+    weight = _weight(64, 512, seed=51)
+    rows = _activations(6144, 512, seed=52)
+    calibration, held_out = rows[:4096], rows[4096:]
+    trits, scales = _gptq_fit(weight, calibration)
+    gram = normalized_gram(calibration)
+    options = ScaleTuneOptions(steps=300)
+    for rank in (4, 16):
+        joint = tune_and_correct_linear(weight, trits, scales, gram, rank, options=options)
+        # Each step of the alternation lowers the calibration objective.
+        assert joint.lowrank_only < joint.gptq
+        assert joint.tuned_with_first < joint.lowrank_only, joint
+        assert joint.after <= joint.tuned_with_first * (1 + 1e-9), joint
+        corrected = dequantize_planes(trits, joint.scales) + joint.correction.dense()
+        assert abs(relative_gram_error(weight, corrected, gram) - joint.after) < 1e-9
+        # Tuning first and correcting the rest, for comparison.
+        tuned = tune_linear_scales(weight, trits, scales, gram, options=options)
+        approx = dequantize_planes(trits, tuned.scales)
+        sequential = approx + fit_lowrank_correction(weight - approx, rank, gram=gram).dense()
+        assert joint.after <= relative_gram_error(weight, sequential, gram) * (1 + 1e-6)
+        # Held out: below the correction alone.
+        alone = dequantize_planes(trits, scales) + fit_lowrank_correction(
+            weight - dequantize_planes(trits, scales), rank, gram=gram
+        ).dense()
+        assert relative_output_error(weight, corrected, held_out) < relative_output_error(weight, alone, held_out)
 
 
 def test_lowrank_correction_is_exact_at_full_rank_and_applies_as_two_gemvs():

@@ -34,6 +34,10 @@ SVD of ``(W - W_hat) S`` mapped back by ``S^-1``, where ``S S^T = H`` (damped):
 EoRA with the full ``H``, LQER with its diagonal. The ranks are nested, so the
 (damped) objective falls monotonically with ``r``. ``U [rows, r]`` and
 ``V [r, cols]`` are stored in bf16; the forward is ``y = W_hat x + U (V x)``.
+
+**Both.** (A) then (B) can end worse than (B) alone: the scale moves take out error
+the correction would have taken out anyway. :func:`tune_and_correct_linear` (and the
+calibration stage) therefore alternates: (B), (A) against ``W - U V``, (B) refitted.
 See ``docs/research/qwen4-scale-tune-lowrank-2026-12-09.md``.
 """
 
@@ -542,6 +546,74 @@ def lowrank_rank_sweep(
     return out
 
 
+# ---------------------------------------------------------------------------
+# (A) and (B) together
+
+
+@dataclass
+class JointLinearResult:
+    """:func:`tune_and_correct_linear`: tuned f16 scales, the final correction, and the
+    relative ``H``-weighted errors of each step (all against the bf16 ``W``)."""
+
+    scales: torch.Tensor
+    correction: LowRankCorrection
+    gptq: float  # the input fit, no correction
+    lowrank_only: float  # the input fit + the first correction
+    tuned_with_first: float  # tuned scales + the first correction
+    after: float  # tuned scales + the final correction
+    rows_accepted: float
+
+
+def tune_and_correct_linear(
+    weight: torch.Tensor,
+    trits: torch.Tensor,
+    scales: torch.Tensor,
+    gram: torch.Tensor,
+    rank: int,
+    *,
+    options: ScaleTuneOptions = ScaleTuneOptions(),
+    damp: float = 1e-4,
+    compute_dtype: torch.dtype = torch.float64,
+) -> JointLinearResult:
+    """(B), then (A) with that correction applied, then (B) refitted: alternating
+    minimisation of ``tr(E H E^T)`` over the scales and the rank-``rank`` correction.
+
+    Tuning the scales first and correcting what is left is *not* better than the
+    correction alone once ``rank`` is moderate: the scale moves remove error the
+    correction would have removed anyway and leave a residual that is less
+    low-rank (measured on real Qwen4 layers, see the research note). Alternating
+    starts from the correction alone, tunes the scales against ``W - U0 V0`` (each
+    row accepted only if that objective falls), then refits ``U V`` to the new
+    residual and keeps whichever correction is better, so the result is never worse
+    than the correction alone on the calibration objective.
+    """
+
+    w = weight.to(torch.float32)
+    base = planes_dense(trits, scales.to(torch.float16))
+    rank = min(rank, *w.shape)
+
+    def fit(approx: torch.Tensor) -> LowRankCorrection:
+        return fit_lowrank_correction(w - approx, rank, gram=gram, damp=damp, compute_dtype=compute_dtype)
+
+    first = fit(base)
+    first_dense = first.dense()
+    tuned = tune_linear_scales(w - first_dense, trits, scales, gram, options=options)
+    approx = planes_dense(trits, tuned.scales)
+    second = fit(approx)
+    with_first = relative_gram_error(w, approx + first_dense, gram)
+    with_second = relative_gram_error(w, approx + second.dense(), gram)
+    correction, after = (second, with_second) if with_second <= with_first else (first, with_first)
+    return JointLinearResult(
+        scales=tuned.scales,
+        correction=correction,
+        gptq=relative_gram_error(w, base, gram),
+        lowrank_only=relative_gram_error(w, base + first_dense, gram),
+        tuned_with_first=with_first,
+        after=after,
+        rows_accepted=tuned.rows_accepted,
+    )
+
+
 def lowrank_bytes(rows: int, columns: int, rank: int, *, items: int = 1, element_bytes: int = 2) -> int:
     """Stored (and device) bytes of a correction: ``items * rank * (rows + columns)`` bf16."""
 
@@ -550,6 +622,7 @@ def lowrank_bytes(rows: int, columns: int, rank: int, *, items: int = 1, element
 
 __all__ = [
     "GROUP_SIZE",
+    "JointLinearResult",
     "LinearTuneResult",
     "LowRankCorrection",
     "ScaleTuneOptions",
@@ -567,5 +640,6 @@ __all__ = [
     "split_held_out",
     "swiglu_block_loss",
     "swiglu_reference",
+    "tune_and_correct_linear",
     "tune_linear_scales",
 ]

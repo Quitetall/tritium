@@ -77,6 +77,7 @@ from tritium.torch.qwen4_ptq import (
     ternary_linear_filter,
 )
 from tritium.torch.qwen4_corrections import (  # noqa: E402
+    JOINT_ORDER,
     LOWRANK_EXTENSION,
     LOWRANK_SCHEME,
     SCALE_TUNE_ALGORITHM,
@@ -474,6 +475,8 @@ def correction_manifest(args, corrections: CorrectionOptions) -> dict:
             expert_tie_groups=corrections.expert_tie_groups,
             per_tensor="layers.<i>.<name>.scale_tune (before/after objective)",
         )
+        if corrections.lowrank_rank or corrections.lowrank_expert_rank:
+            out["scale_tune"]["order"] = JOINT_ORDER
     if corrections.lowrank_rank or corrections.lowrank_expert_rank:
         out["extensions"] = [LOWRANK_EXTENSION]
         out["lowrank_correction"] = dict(
