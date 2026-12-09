@@ -195,7 +195,7 @@ the shared expert's joint 32 at or below EoRA 32 on both layers. The records car
   * The Python reader (`read_ternary_layer`) does not read the manifest; it folds
     every correction it finds and refuses a `U` without its tensor or its `V`.
 * The format is recorded as a proposed ADR:
-  [`docs/adr/0178-qwen4-lowrank-correction-extension.md`](../adr/0178-qwen4-lowrank-correction-extension.md).
+  [`docs/adr/0190-qwen4-lowrank-correction-extension.md`](../adr/0190-qwen4-lowrank-correction-extension.md).
 * `scripts/qwen4-q8-mixers.py` drops the corrections of the linears it replaces
   with Q8_0 and records `dropped_lowrank_rank`. The expert corrections stay.
 * The Python readers fold the correction in: `read_ternary_layer` returns a

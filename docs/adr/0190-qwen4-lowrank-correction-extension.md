@@ -1,4 +1,4 @@
-# ADR 0178 — Qwen4 ternary checkpoint extension `lowrank-correction`
+# ADR 0190 — Qwen4 ternary checkpoint extension `lowrank-correction`
 
 Status: **PROPOSED** (2026-12-09)
 
