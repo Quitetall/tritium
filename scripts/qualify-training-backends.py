@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble seven candidate backend bundles into release qualification."""
+"""Assemble the declared candidate backend bundles into release qualification."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def parse_bindings(values: list[str]) -> dict[str, str]:
             raise QualificationError(f"duplicate bundle binding for {family}")
         result[family] = artifact_id
     if tuple(result) != FAMILIES:
-        raise QualificationError("bundle bindings must follow all seven families in order")
+        raise QualificationError("bundle bindings must follow every declared family in order")
     if len(set(result.values())) != len(FAMILIES):
         raise QualificationError("bundle artifact IDs must be unique")
     return result

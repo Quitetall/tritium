@@ -13,7 +13,9 @@ from typing import Any
 
 
 SCHEMA = "tritium.training-performance-qualification.v1"
-FAMILIES = ("cpu", "cuda", "rocm", "metal", "wgpu", "wasi", "mcu")
+# Declared v1.1 backend families (ADR 0178 D1); must equal the conformance verifier's
+# FAMILIES. Release policy, not receipt format: see verify-training-backend-receipt.py.
+FAMILIES = ("cpu", "cuda")
 FIELDS = {
     "schema", "receipt_id", "result", "release", "source_revision", "run_id",
     "candidate_manifest_sha256", "backend_manifest_receipt_id", "workload_id",
@@ -255,7 +257,7 @@ def validate(
     artifacts = inventory(candidate)
     measurements = receipt["measurements"]
     if not isinstance(measurements, list) or len(measurements) != len(FAMILIES):
-        raise TrainingPerformanceError("all seven backend measurements are required")
+        raise TrainingPerformanceError("every declared backend measurement is required")
     cpu_median = None
     seen_devices = set()
     support_root = receipt_path.parent.resolve(strict=True)

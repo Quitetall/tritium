@@ -35,6 +35,10 @@ REGISTRY_SCHEMA = STATUS["SCHEMA"]
 TOP_FIELDS = STATUS["TOP_FIELDS"]
 RECEIPT_FIELDS = STATUS["RECEIPT_FIELDS"]
 KNOWN_KINDS = STATUS["KNOWN_KINDS"]
+# Every gated kind is required once. A known kind that no gate requires (ADR 0178
+# defers `browser-conformance`) may appear at most once; evaluate() still validates it
+# and the reviewer still reviews it.
+GATED_KINDS = frozenset(kind for _, required in STATUS["GATES"] for kind in required)
 evaluate = STATUS["evaluate"]
 review_scope_sha256 = STATUS["review_scope_sha256"]
 
@@ -117,12 +121,15 @@ def validate_registry(
         entry = object_(raw, RECEIPT_FIELDS, f"registry.receipts[{ordinal}]")
         ids.append(string(entry["id"], "registry receipt id"))
         kinds.append(string(entry["kind"], "registry receipt kind"))
-    expected_kinds = KNOWN_KINDS - {"independent-review"}
+    required_kinds = GATED_KINDS - {"independent-review"}
+    optional_kinds = KNOWN_KINDS - GATED_KINDS
     if (
         len(ids) != len(set(ids)) or len(kinds) != len(set(kinds))
-        or set(kinds) != expected_kinds
+        or not required_kinds <= set(kinds) <= required_kinds | optional_kinds
     ):
-        raise QualificationError("pre-review registry must contain every non-review kind once")
+        raise QualificationError(
+            "pre-review registry must contain every gated non-review kind once"
+        )
     report = evaluate(registry_path, candidate, candidate_document, digest_tool)
     for row in report["rows"]:
         if row["id"] == "reproduction-signoff":

@@ -1571,9 +1571,13 @@ one pinned manylinux CPU wheel clean-install plus differentiable smoke. Receipts
 tree and bind that full revision. They remain local evidence until candidate
 assembly, compatibility-matrix harvesting, and registry binding.
 
-The twelve gates and their 38 evidence kinds are defined in code, not here —
+The gates and their evidence kinds are defined in code, not here —
 `scripts/release-evidence-status.py`, constants `GATES` and `KNOWN_KINDS`. That is
-deliberate: a partial or adversarial registry cannot remove a gate.
+deliberate: a partial or adversarial registry cannot remove a gate. Since
+[ADR 0178](adr/0178-cuda-only-v11-release-scope.md) (2026-12-09) there are eleven gates
+requiring 38 kinds: the `browser` gate is gone, `browser-conformance` is still validated
+when registered but no gate requires it, and `backend-manifest` and `performance` cover
+the declared CPU and CUDA families only.
 
 The table below is the measured **union** across every local registry under
 `release/v1.1/` (23 registries, 105 receipts). A union is more generous than any
@@ -1672,12 +1676,12 @@ already exist as an ordinary file — run `trivy image --download-db-only
 | `qwen-source-admission` | EVIDENCE | — | — |
 | `packages` | PARTIAL | `compatibility-matrix` | **Not blocked — CI produces this on every release and the release workflow now carries it into the payload.** The rc.2 `abi3-compatibility-receipt` passes `aggregate-wheel-smoke.py`'s own validator: `tritium.abi3-matrix-qualification.v1`, bound to `d16c0dda`, `passed: true`, 16 cells spanning CPython 3.9.25–3.14.7 across three platforms and three distinct wheels. Harvesting it advances the union 15→16. It does **not** by itself close the gate: crate, npm, clean-install, and compatibility receipts still must bind one exact revision before a coherent `packages` PASS. For local candidate `6723dcda`, the PR-150 wheels run (`37157008596`) records the GitHub merge commit `16fff0db` (base plus PR head) in its receipt, while the candidate manifest binds only PR head `6723dcda`; that matrix is not admissible to this candidate. |
 | `pytorch-hf` | PARTIAL | `distributed-training` | Two or more GPUs. |
-| `native-backends` | PARTIAL | `backend-manifest`, `performance` | All seven trace families, in order — `FAMILIES = ("cpu", "cuda", "rocm", "metal", "wgpu", "wasi", "mcu")`. Needs AMD *and* Apple *and* an MCU board. |
+| `native-backends` | PARTIAL | `backend-manifest`, `performance` | The declared families only, in order — `FAMILIES = ("cpu", "cuda")` ([ADR 0178](adr/0178-cuda-only-v11-release-scope.md)). Physical CPU and RTX 4090 runs of the full corpus; this box has both. Until ADR 0178 this needed all seven families (`rocm`, `metal`, `wgpu`, `wasi`, `mcu` too), so AMD, Apple and an MCU board; those are deferred and need no v1.1 evidence. |
 | `estimators-refinement` | PARTIAL | `refinement`, `baseline-ablation` | Separate local SALT campaign runs and baseline ablations; no current receipt is registered for these kinds. |
 | `flagship-qwen` | **NOT RUNNING — canonical record says stalled** | `conversion-refinement`, `quality`, `task-retention`, `runtime`, `physical-bytes` | The durable workspace `/mnt/4tb/tritium-qwen36-campaign-20260813` exists and the 2026-10-04 canonical probe found 0/506 published masters, no seal, and one dead incomplete staged record. The 506 legacy captures still lack an admitted capture-binding receipt for the approved pack. Complete the Stage 7 recipe freeze and establish capture provenance before any fitting resume. |
 | `stage7-freeze` | NONE | `stage7-recipe-freeze` | Complete the 1.7B recipe freeze before unsealing/running the pinned Qwen flagship, as required by plan 0043. |
 | `onnx` | NONE | `onnx-inference` | Whole-Qwen ONNX execution traces — downstream of the flagship artifact. |
-| `browser` | **UNREGISTERED FRAGMENTS** | `browser-conformance` | Chrome and Firefox traces exist for source `7523eb94`, but no combined receipt is registered. **Three** lanes are required: `--chrome-lane`, `--firefox-lane`, `--safari-lane`. Safari is gated on macOS and needs Apple hardware. |
+| `browser` | **REMOVED by [ADR 0178](adr/0178-cuda-only-v11-release-scope.md)** | — | Browser WebGPU training is deferred from v1.1, so no gate requires `browser-conformance`; a registered receipt is still validated. Chrome and Firefox traces exist for source `7523eb94`. The three-lane receipt (`--chrome-lane`, `--firefox-lane`, `--safari-lane`, Safari on physical macOS) returns only with the browser lane, under ADR 0178 D4. |
 | `serving` | PARTIAL | `oci-runtime-{cpu,cuda}`, `serving-deployment-{cpu,cuda}` | Both `oci-security-*` kinds are **done** (2026-09-03). The remaining four need an admissible serving bundle, which is not available. The loader computes `manifest_package_id` from exact `tritium.json` bytes (raw lowercase BLAKE3); SALT, preserved, and config packages use domain-separated `trp1_…` IDs. ADR 0033 now records that distinction, and local startup/OCI validators plus regression tests enforce it. This fixes the identified software contract mismatch, but no production runtime or deployment receipt has been produced from the current source; serving remains open. Deployment additionally needs Kubernetes, a Helm chart archive, and a `--bundle-manifest`. |
 | `zoo-community` | NONE | `model-zoo`, `generated-claims`, `governance-docs` | All three come from **one** `qualify-zoo-community.py` call. It requires a `--governance-review` whose `independent_from_maintainers` field must be `True` (`verify-zoo-community-receipt.py:426-429`) and a named reviewer with an `organization` — i.e. a second person. It also requires four frozen model entries, the fourth being the flagship. Source-to-generated drift checks passed locally on 2026-10-04 (`generate-release-claims.py --check`, `generate-compatibility.py --check`; 9 focused tests passed), but these checks are not candidate-bound zoo/community receipts. |
 | `reproduction-signoff` | NONE | `second-machine`, `independent-review` | A second machine, plus a reviewer whose identity differs from the reproduction operator. |
@@ -1689,7 +1693,7 @@ attestation must assert `independent_from_maintainers`. And because
 requirement holds `model-zoo` and `generated-claims` hostage alongside it. There
 is no flag to produce one of the three alone.
 
-Grouping the 23 remaining kinds by what actually unblocks them:
+Grouping the 22 remaining required kinds by what actually unblocks them:
 
 - **An admissible serving bundle** (13): the five `flagship-qwen` kinds,
   `stage7-recipe-freeze`, `onnx-inference`, `model-zoo` and `generated-claims`
@@ -1705,9 +1709,12 @@ Grouping the 23 remaining kinds by what actually unblocks them:
   which was wrong. GitHub's macOS and Windows runners supply exactly the
   platforms this box cannot, the receipt is regenerated every release, and the
   rc.2 one validates today. Harvesting it closes the `packages` gate outright.
-- **Hardware this project does not have** (4): `distributed-training` (≥2 GPUs,
-  rentable), `browser-conformance` (macOS, for the Safari lane), and
-  `backend-manifest` + `performance` (AMD + Apple + MCU).
+- **This box's CPU and RTX 4090** (2): `backend-manifest` + `performance`, now that
+  ADR 0178 limits them to the CPU and CUDA families. Until 2026-12-09 they sat in the
+  next group, needing AMD + Apple + MCU.
+- **Hardware this project does not have** (1): `distributed-training` (≥2 GPUs,
+  rentable). `browser-conformance` (macOS, for the Safari lane) was here too; ADR 0178
+  removed it from the required set.
 - **A second person** (3, listed above), of which `second-machine` also needs a
   second machine.
 

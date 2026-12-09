@@ -13,23 +13,25 @@ comparable quality, on CUDA. The proof target is `Qwen/Qwen3.6-27B`.
 
 1. **Land the open code work.** PR #73 (seek-backed QTEA fitting), six Dependabot PRs, and the
    failing nightly Miri test.
-2. **Record the CUDA-only scope** in an ADR amendment so v1.1's gates match the decision.
-3. **Capture and score the flagship properly.** An admitted 512×2048 capture, then perplexity
+2. **Capture and score the flagship properly.** An admitted 512×2048 capture, then perplexity
    and task quality for the three-plane candidate against the dense model and a 4-bit quant.
-4. **Make a low-plane model coherent.** Allocation work toward 1.6–2 bits per weight. This is
+3. **Make a low-plane model coherent.** Allocation work toward 1.6–2 bits per weight. This is
    the only route to a speed advantage over integer quants; at 5.2 bits per weight there is none.
-5. **Measure speculative decoding on that model**, and plain decode on a higher-bandwidth GPU.
+4. **Measure speculative decoding on that model**, and plain decode on a higher-bandwidth GPU.
    The target is 200 tok/s single-stream.
-6. **Release v1.1** once the gates in plan 0044 pass under the amended scope.
+5. **Release v1.1** once the gates in plan 0044 pass under the scope amended by ADR 0178.
 
 ## Current state
 
 ### Scope decision
 
 On 2026-11-19 the owner limited the current release to **CUDA only**; Metal, ROCm, MCU and
-other backends return later. This is **not yet recorded in an ADR**. ADR 0033 and plans 0044,
-0049, 0050 and 0051 still count a skipped hardware lane as a failure, so v1.1 cannot pass its
-own gates until an amendment is accepted.
+other backends return later. [ADR 0178](./adr/0178-cuda-only-v11-release-scope.md) records it
+(2026-12-09) and amends ADR 0033, proposed ADR 0086 and plans 0044, 0049–0053 and 0058: v1.1
+declares CPU (the reference path) and CUDA, and Metal, ROCm, MCU, native wgpu, WASI/WASM and
+browser WebGPU no longer gate it. The release-evidence tooling follows it: the `browser` gate
+is gone, and `native-backends` requires the CPU and CUDA families only. No backend code or CI
+job was removed; ADR 0178 lists those decisions as follow-ups.
 
 ### Code state (`Quitetall/tritium`, `main` at `cee301bf`)
 
@@ -82,12 +84,13 @@ the plan-level one is used.
 
 ### Decisions waiting on the owner
 
-1. An ADR amendment recording the CUDA-only scope.
-2. Acceptance of ADR 0046, which unblocks plan 0057 slices 3–6.
-3. A spend amendment to plan 0043 if the capture and scoring run on rented GPUs. The estimate
+1. Acceptance of ADR 0046, which unblocks plan 0057 slices 3–6.
+2. A spend amendment to plan 0043 if the capture and scoring run on rented GPUs. The estimate
    for the PTQ track is $40–90 over about two weeks.
-4. Review of research PR #2 (this branch line, 557 commits ahead of `main`), which holds
+3. Review of research PR #2 (this branch line, 557 commits ahead of `main`), which holds
    the ADRs written since October, up to 0177.
+4. Confirmation that "CUDA only" also defers native wgpu, WASI/WASM and Chrome/Firefox WebGPU
+   from v1.1, as ADR 0178 reads it (its open question). The release loop can run all three.
 
 ## Generated status
 
