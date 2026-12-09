@@ -9,7 +9,11 @@ Subcommands (all paths explicit; nothing is written next to the checkpoint):
 * ``ngram-rows``: gather the PLE n-gram table rows the prepared tokens hash
   to (one sequential pass over the ~41 GB table).
 * ``calibrate``: sequential (GPTQ-style) G128 ternarization with 1-3 planes
-  (optionally per layer), optional G128-block GPTQ; writes the ternary
+  (optionally per layer), optional G128-block GPTQ, optional post-fit
+  corrections (``--scale-tune``: frozen-trit Adam scale tuning against the bf16
+  outputs; ``--lowrank-rank`` / ``--lowrank-expert-rank``: activation-weighted
+  low-rank error compensation, the ``lowrank-correction`` extension; see
+  ``docs/research/qwen4-scale-tune-lowrank-2026-12-09.md``); writes the ternary
   checkpoint layer by layer.
 * ``evaluate``: stream bf16 and one or more ternary models side by side over
   held-out text: per-layer relative errors, KL(bf16 || ternary), top-1
@@ -72,6 +76,18 @@ from tritium.torch.qwen4_ptq import (
     unpack_trits_d2,
     ternary_linear_filter,
 )
+from tritium.torch.qwen4_corrections import (  # noqa: E402
+    LOWRANK_EXTENSION,
+    LOWRANK_SCHEME,
+    SCALE_TUNE_ALGORITHM,
+    SHARED,
+    CorrectionOptions,
+    InputSampler,
+    correct_stage,
+    rows_per_call,
+    snapshot_references,
+)
+from tritium.torch.ternary_corrections import ScaleTuneOptions  # noqa: E402
 
 STARTED = time.time()
 NOISE_LABEL = "bf16-nondet"
@@ -262,15 +278,63 @@ def calibrate(args) -> None:
     }
     options = layer_options[args.planes] if args.planes in layer_options else next(iter(layer_options.values()))
     log(f"fit options {options}, planes by layer {layer_planes}, stages {not args.no_stages}")
+    corrections = CorrectionOptions(
+        scale_tune=args.scale_tune,
+        tune=ScaleTuneOptions(steps=args.scale_tune_steps, lr=args.scale_tune_lr),
+        lowrank_rank=args.lowrank_rank,
+        lowrank_expert_rank=args.lowrank_expert_rank,
+        expert_tokens=args.correction_expert_tokens,
+        expert_prior_tokens=args.expert_prior_tokens,
+        expert_tie_groups=not args.expert_untied_scales,
+    )
+    if corrections.enabled:
+        log(f"corrections {corrections}")
+    samplers = {}
+
+    def load_layer(index, device, *rest):
+        layer = source.load_layer(index, device, *rest)
+        if corrections.enabled:
+            # Bounded samples of the shared expert's input and of the routed experts'
+            # hidden rows with their top-k ids, for the SwiGLU block objectives.
+            samplers[index] = InputSampler(
+                layer,
+                linears=[SHARED[0]],
+                rows_per_call=rows_per_call(args.correction_rows, runner.chunks),
+                max_rows=args.correction_rows,
+                expert_rows_per_call=rows_per_call(args.correction_expert_rows, runner.chunks),
+                max_expert_rows=args.correction_expert_rows,
+            )
+        return layer
+
     summary = []
-    pending = dict(fits=[], record={})
+    pending = dict(fits=[], record={}, tensors={}, corrections={})
 
     def rounded(value):
         return None if value is None else round(value, 5)
 
     def on_layer(index, layer, statistics):
         started = time.perf_counter()
+        references = (
+            snapshot_references(layer, statistics, device=args.reference_device)
+            if corrections.enabled
+            else None
+        )
         fits = fit_layer(layer, statistics, layer_options[layer_planes[index]])
+        if corrections.enabled:
+            samples = samplers[index].take()
+            if statistics.final:
+                samplers.pop(index).remove()
+            torch.cuda.synchronize()
+            corrected_at = time.perf_counter()
+            stage = correct_stage(layer, statistics, fits, references, samples, corrections)
+            fits = stage.fits
+            pending["tensors"].update(stage.tensors)
+            pending["corrections"].update(stage.records)
+            torch.cuda.synchronize()
+            pending["record"].setdefault("correction_seconds", []).append(
+                round(time.perf_counter() - corrected_at, 2)
+            )
+            del references, samples, stage
         torch.cuda.synchronize()
         fitted = time.perf_counter()
         pending["fits"].extend(fits)
@@ -292,7 +356,11 @@ def calibrate(args) -> None:
             for name, value in layer.state_dict().items()
             if not name.startswith(NGRAM_MODULE)
         }
+        dense.update(pending["tensors"])
         writer.write_layer(index, fits, dense)
+        prefix = LAYER_PREFIX.format(index)
+        for name, extra in pending["corrections"].items():
+            writer.layers[index].setdefault(prefix + name, {}).update(extra)
         record = dict(
             layer=index,
             type=config.layer_types[index],
@@ -307,15 +375,19 @@ def calibrate(args) -> None:
                 for item in fits
             },
         )
+        if pending["corrections"]:
+            record["corrections"] = pending["corrections"]
         summary.append(record)
         log(json.dumps(record))
         pending["fits"] = []
         pending["record"] = {}
+        pending["tensors"] = {}
+        pending["corrections"] = {}
         del fits
 
     calibrator = LayerStreamedCalibrator(
         num_layers=layers,
-        load_layer=source.load_layer,
+        load_layer=load_layer,
         forward_layer=runner.forward_layer,
         on_layer=on_layer,
         device=device,
@@ -324,6 +396,8 @@ def calibrate(args) -> None:
         expert_filter=experts_filter,
         diagonal=True,
         block=args.gptq,
+        # The corrections tune each mixer linear under its full input second moment.
+        full=corrections.enabled,
         propagate="quantized",
         stages=None if args.no_stages else [MIXER_STAGE, MLP_STAGE],
     )
@@ -371,6 +445,7 @@ def calibrate(args) -> None:
             ngram_table="not copied: read model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
             "shard_*.weight from the source checkpoint (bf16, unchanged)",
             layers_written=layers,
+            **correction_manifest(args, corrections),
             timings=dict(
                 load=round(timings.load, 1),
                 forward=round(timings.forward, 1),
@@ -381,6 +456,34 @@ def calibrate(args) -> None:
     )
     (Path(args.out) / "calibration-summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     log(f"done: load {timings.load:.1f}s forward {timings.forward:.1f}s callback {timings.callback:.1f}s")
+
+
+def correction_manifest(args, corrections: CorrectionOptions) -> dict:
+    """Manifest entries of the post-fit corrections (none when they are off)."""
+
+    out = {}
+    if corrections.scale_tune:
+        out["scale_tune"] = dict(
+            algorithm=SCALE_TUNE_ALGORITHM,
+            steps=corrections.tune.steps,
+            lr=corrections.tune.lr,
+            final_lr=corrections.tune.final_lr,
+            objectives="mixer linears: tr(E H E^T)/tr(W H W^T) with the full input second moment; "
+            "shared and routed experts: SwiGLU block output on sampled inputs, accepted per expert on "
+            "held-out samples; trits frozen, scales stay f16 G128 (no format change)",
+            expert_tie_groups=corrections.expert_tie_groups,
+            per_tensor="layers.<i>.<name>.scale_tune (before/after objective)",
+        )
+    if corrections.lowrank_rank or corrections.lowrank_expert_rank:
+        out["extensions"] = [LOWRANK_EXTENSION]
+        out["lowrank_correction"] = dict(
+            scheme=LOWRANK_SCHEME,
+            rank=corrections.lowrank_rank,
+            expert_rank=corrections.lowrank_expert_rank,
+            damp=corrections.lowrank_damp,
+            per_tensor="layers.<i>.<name>.lowrank (rank, before/after objective, bytes)",
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +796,10 @@ def oracle(args) -> None:
                 state[name] = value.to(device=device, dtype=torch.float32)
             else:
                 state[name] = value.to(device=device)
+        # The lowrank-correction extension: W = W_hat + U V.
+        for name in [name for name in state if name.endswith(".lowrank_u")]:
+            base = name[: -len(".lowrank_u")]
+            state[base] = state[base] + state.pop(name) @ state.pop(base + ".lowrank_v")
         return state
 
     checksums = {}
@@ -856,6 +963,30 @@ def main(argv=None) -> int:
         nargs="+",
         default=None,
         help="per-layer plane counts overriding --planes, e.g. 11-23=3",
+    )
+    p.add_argument("--scale-tune", action="store_true", help="frozen-trit Adam tuning of the f16 scales")
+    p.add_argument("--scale-tune-steps", type=int, default=300)
+    p.add_argument("--scale-tune-lr", type=float, default=2e-3)
+    p.add_argument(
+        "--lowrank-rank", type=int, default=0, help="rank of the mixer and shared-expert corrections (0: none)"
+    )
+    p.add_argument(
+        "--lowrank-expert-rank", type=int, default=0, help="rank of the routed-expert corrections (0: none)"
+    )
+    p.add_argument("--correction-rows", type=int, default=8192, help="sampled shared-expert input rows")
+    p.add_argument(
+        "--correction-expert-rows", type=int, default=32768, help="sampled routed hidden rows (with their ids)"
+    )
+    p.add_argument("--correction-expert-tokens", type=int, default=1024, help="sampled tokens per expert at most")
+    p.add_argument(
+        "--expert-untied-scales",
+        action="store_true",
+        help="tune every routed-expert group scale (default: one factor per plane and row)",
+    )
+    p.add_argument(
+        "--reference-device",
+        default="cuda",
+        help="where the bf16 weights the corrections fit against are held during a stage (cuda or cpu)",
     )
     p.set_defaults(func=calibrate)
 

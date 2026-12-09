@@ -18,6 +18,13 @@ extension). ``--what-if-q8`` prices the Q8_0 variant of a plain checkpoint,
 calibrate --layer-planes`` would write them), and ``--third-plane-experts N`` adds
 one plane to N individual routed experts (needs the per-expert extension).
 
+Low-rank corrections (the ``lowrank-correction`` extension, ``y = W_hat x + U (V x)``,
+bf16 ``U [rows, r]`` / ``V [r, cols]``) are priced from the manifest's
+``lowrank_correction`` ranks, or as a what-if with ``--lowrank-rank R`` (mixer
+projections and the shared expert; a Q8_0 linear carries none) and
+``--lowrank-expert-rank R`` (every routed expert), plus the executor's ``t = V x``
+scratch (decode and one prefill chunk).
+
 Example::
 
     python scripts/qwen4-resident-budget.py /mnt/2tb/models/qwen4-35b-a3b-ternary-ptq --what-if-q8 --json out.json
@@ -188,6 +195,47 @@ def budget(model_dir: Path, config: dict, manifest: dict, q8: set, third_plane_e
     return rows_out, total
 
 
+def lowrank_rows(config: dict, q8: set, rank: int, expert_rank: int, max_context: int) -> dict:
+    """Device bytes of rank-``rank`` corrections on every ternary mixer projection and
+    shared-expert linear and rank-``expert_rank`` ones on every routed expert."""
+
+    t = config.get("text_config", config)
+    h, inter, experts, top_k = t["hidden_size"], t["moe_intermediate_size"], t["num_experts"], t["num_experts_per_tok"]
+    key_width = t["linear_num_key_heads"] * t["linear_key_head_dim"]
+    value_width = t["linear_num_value_heads"] * t["linear_value_head_dim"]
+    query_width = t["num_attention_heads"] * t["head_dim"]
+    kv_width = t["num_key_value_heads"] * t["head_dim"]
+    shapes = {
+        "linear_attention": (
+            ("linear_attn.in_proj_qkv", 2 * key_width + value_width, h),
+            ("linear_attn.in_proj_z", value_width, h),
+            ("linear_attn.out_proj", h, value_width),
+        ),
+        "full_attention": (
+            ("self_attn.q_proj", 2 * query_width, h),
+            ("self_attn.k_proj", kv_width, h),
+            ("self_attn.v_proj", kv_width, h),
+            ("self_attn.o_proj", h, query_width),
+        ),
+    }
+    shared = (("mlp.shared_expert.gate_proj", inter, h), ("mlp.shared_expert.up_proj", inter, h),
+              ("mlp.shared_expert.down_proj", h, inter))
+    out = {}
+    for kind in t["layer_types"]:
+        if rank:
+            for module, rows, cols in shapes[kind] + shared:
+                if module not in q8:
+                    key = f"low-rank r={rank} " + ("shared expert" if module.startswith("mlp.") else "mixers")
+                    out[key] = out.get(key, 0) + 2 * rank * (rows + cols)
+        if expert_rank:
+            key = f"low-rank r={expert_rank} routed experts"
+            out[key] = out.get(key, 0) + experts * 2 * expert_rank * ((2 * inter + h) + (h + inter))
+    width = max(rank, expert_rank * top_k)
+    if width:
+        out["low-rank t scratch (decode + prefill chunk)"] = 4 * width * (1 + min(PREFILL_CHUNK, max_context))
+    return out
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("checkpoint", help="ternary checkpoint directory (tritium-ternary.json)")
@@ -200,6 +248,10 @@ def main(argv=None) -> int:
                         help="device memory (RTX 4090: 24,564 MiB as nvidia-smi reports it)")
     parser.add_argument("--context-reserve", type=int, default=600 * 2**20,
                         help="CUDA context, modules and allocator slack to keep free (estimate)")
+    parser.add_argument("--lowrank-rank", type=int, default=None,
+                        help="what-if: rank of mixer / shared-expert corrections (default: the manifest's)")
+    parser.add_argument("--lowrank-expert-rank", type=int, default=None,
+                        help="what-if: rank of routed-expert corrections (default: the manifest's)")
     parser.add_argument("--json", help="write the breakdown here")
     args = parser.parse_args(argv)
     directory = Path(args.checkpoint)
@@ -219,6 +271,12 @@ def main(argv=None) -> int:
     if args.what_if_q8:
         q8 |= set(MIXER_LINEARS) | set(SHARED_LINEARS)
     rows, total = budget(directory, config, manifest, q8, args.third_plane_experts, args.max_context)
+    declared = manifest.get("lowrank_correction") or {}
+    rank = declared.get("rank", 0) if args.lowrank_rank is None else args.lowrank_rank
+    expert_rank = declared.get("expert_rank", 0) if args.lowrank_expert_rank is None else args.lowrank_expert_rank
+    for key, value in lowrank_rows(config, q8, rank, expert_rank, args.max_context).items():
+        rows[key] = value
+        total += value
     width = max(len(key) for key in rows)
     for key, value in sorted(rows.items(), key=lambda item: -item[1]):
         print(f"{key:<{width}}  {value:>15,d} B  {value / 2**30:8.3f} GiB")
@@ -231,7 +289,8 @@ def main(argv=None) -> int:
         Path(args.json).write_text(json.dumps(dict(
             checkpoint=str(directory), q8_0_linears=sorted(q8), max_context=args.max_context,
             planes_by_layer=manifest.get("planes_by_layer") or manifest["planes"],
-            third_plane_experts=args.third_plane_experts, rows=rows, total=total, card=args.card_bytes,
+            third_plane_experts=args.third_plane_experts, lowrank_rank=rank, lowrank_expert_rank=expert_rank,
+            rows=rows, total=total, card=args.card_bytes,
             context_reserve=args.context_reserve, headroom=headroom,
         ), indent=1) + "\n")
     return 0

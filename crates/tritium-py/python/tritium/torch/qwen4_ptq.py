@@ -33,6 +33,11 @@ Checkpoints may carry the ``q8_0-linears`` extension (``scripts/qwen4-q8-mixers.
 ``docs/research/qwen4-q8-mixers-2026-12-05.md``): listed linears are stored as
 ``<name>.q8_0`` / ``<name>.q8_0_scales`` instead of planes; :func:`read_ternary_layer`
 returns them as :class:`Q8Linear` and :func:`dequantized_overrides` dequantizes them.
+They may also carry the ``lowrank-correction`` extension (``scripts/qwen4-ptq.py calibrate
+--lowrank-rank``, :mod:`.qwen4_corrections`): a corrected tensor gains ``<name>.lowrank_u``
+(bf16 ``[..., rows, r]``) and ``<name>.lowrank_v`` (bf16 ``[..., r, cols]``), ``W = W_hat + U V``;
+:func:`read_ternary_layer` returns it as :class:`LowRankCorrected` and
+:func:`dequantized_overrides` folds the correction in.
 
 The PLE n-gram table (160M x 128 bf16, ~41 GB) is never loaded whole: the rows
 that the calibration and evaluation tokens hash to are gathered once with
@@ -623,15 +628,30 @@ class Q8Linear:
     d: torch.Tensor
 
 
+@dataclass(frozen=True)
+class LowRankCorrected:
+    """A stored tensor (``(trits, scales)`` or :class:`Q8Linear`) with its low-rank
+    correction (the ``lowrank-correction`` extension): ``W = W_hat + U V``, ``U`` bf16
+    ``[..., rows, r]``, ``V`` bf16 ``[..., r, cols]``."""
+
+    base: object
+    u: torch.Tensor
+    v: torch.Tensor
+
+
 def dequantized_overrides(fits: Mapping[str, object], dtype=torch.bfloat16):
     """``{name: dense}`` from ``{name: (trits int8 [P, ...], scales f16 [P, ..., groups])}``
-    (or :class:`Q8Linear` values, the Q8_0 extension)."""
+    (or :class:`Q8Linear` values, the Q8_0 extension; :class:`LowRankCorrected` values fold
+    ``U V`` in, in f32, before the cast)."""
 
     from .qwen4_int8 import q8_0_dequantize_chunked
 
     out = {}
     for name, value in fits.items():
-        if isinstance(value, Q8Linear):
+        if isinstance(value, LowRankCorrected):
+            base = dequantized_overrides({name: value.base}, torch.float32)[name]
+            out[name] = (base + value.u.float() @ value.v.float()).to(dtype)
+        elif isinstance(value, Q8Linear):
             out[name] = q8_0_dequantize_chunked(value.q, value.d, dtype)
         else:
             trits, scales = value
@@ -745,4 +765,11 @@ def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
         elif name.endswith(Q8_0_SUFFIX):
             base = name[: -len(Q8_0_SUFFIX)]
             out[base[len(prefix) :]] = Q8Linear(value, tensors[base + Q8_0_SCALES_SUFFIX])
+    for name, value in tensors.items():
+        if name.endswith(".lowrank_u"):
+            base = name[: -len(".lowrank_u")]
+            key = base[len(prefix) :]
+            if key not in out or base + ".lowrank_v" not in tensors:
+                raise ValueError(f"{name}: a low-rank correction without its tensor or its V factor")
+            out[key] = LowRankCorrected(out[key], value, tensors[base + ".lowrank_v"])
     return out
