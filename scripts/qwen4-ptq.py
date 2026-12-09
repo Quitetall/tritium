@@ -62,15 +62,23 @@ from tritium.torch.qwen4_ptq import (
     Qwen4LayerSource,
     SafetensorsCheckpoint,
     TernaryCheckpointWriter,
-    dequantized_overrides,
     experts_filter,
     fit_layer,
     gather_ngram_rows,
     load_text_config,
     ngram_row_ids,
-    read_ternary_layer,
     unpack_trits_d2,
     ternary_linear_filter,
+)
+from tritium.torch.qwen4_rotation import (  # noqa: E402
+    RotatedCheckpointWriter,
+    RotationPlan,
+    dequantized_layer,
+    fit_layer_rotated,
+    qwen4_input_widths,
+    read_manifest,
+    read_rotations,
+    unrotate_chunked,
 )
 
 STARTED = time.time()
@@ -244,6 +252,20 @@ def parse_layer_planes(spec, layers: int, default: int) -> list:
     return planes
 
 
+def rotation_plan(args) -> Optional[RotationPlan]:
+    """The ``--rotate`` Hadamard rotation plan (``None`` without the flag)."""
+
+    if not args.rotate:
+        return None
+    full = lambda value: None if value in (None, 0) else value  # noqa: E731
+    return RotationPlan(
+        seed=args.rotation_seed,
+        mixer_block=full(args.rotation_mixer_block),
+        mlp_block=full(args.rotation_mlp_block),
+        sites=tuple(args.rotation_sites) if args.rotation_sites else RotationPlan.sites,
+    )
+
+
 def calibrate(args) -> None:
     device = torch.device("cuda")
     config = load_text_config(args.model)
@@ -252,7 +274,12 @@ def calibrate(args) -> None:
     ids = data["input_ids"][: args.sequences].long()
     runner = Qwen4ChunkRunner(config, ids, args.chunk, device)
     source = Qwen4LayerSource(config, checkpoint, ngram_rows=load_ngram_rows(args.ngram_rows))
-    writer = TernaryCheckpointWriter(args.out, args.model)
+    plan = rotation_plan(args)
+    writer = (
+        TernaryCheckpointWriter(args.out, args.model)
+        if plan is None
+        else RotatedCheckpointWriter(args.out, args.model, plan, qwen4_input_widths(config))
+    )
     layers = args.layers or config.num_hidden_layers
     log(f"calibration tokens {ids.numel()} ({tuple(ids.shape)}), chunks {runner.chunks}, layers {layers}")
     layer_planes = parse_layer_planes(args.layer_planes, config.num_hidden_layers, args.planes)
@@ -262,6 +289,8 @@ def calibrate(args) -> None:
     }
     options = layer_options[args.planes] if args.planes in layer_options else next(iter(layer_options.values()))
     log(f"fit options {options}, planes by layer {layer_planes}, stages {not args.no_stages}")
+    if plan is not None:
+        log(f"rotation {json.dumps(plan.describe(qwen4_input_widths(config)))}")
     summary = []
     pending = dict(fits=[], record={})
 
@@ -270,7 +299,10 @@ def calibrate(args) -> None:
 
     def on_layer(index, layer, statistics):
         started = time.perf_counter()
-        fits = fit_layer(layer, statistics, layer_options[layer_planes[index]])
+        if plan is None:
+            fits = fit_layer(layer, statistics, layer_options[layer_planes[index]])
+        else:
+            fits = fit_layer_rotated(layer, statistics, layer_options[layer_planes[index]], plan)
         torch.cuda.synchronize()
         fitted = time.perf_counter()
         pending["fits"].extend(fits)
@@ -323,7 +355,10 @@ def calibrate(args) -> None:
         linear_filter=ternary_linear_filter,
         expert_filter=experts_filter,
         diagonal=True,
-        block=args.gptq,
+        # A rotated fit needs the rotated diagonal, which depends on the input's
+        # off-diagonal second moments: G128 blocks always, full Grams for wider blocks.
+        block=args.gptq or plan is not None,
+        full=plan is not None and plan.needs_full_gram(),
         propagate="quantized",
         stages=None if args.no_stages else [MIXER_STAGE, MLP_STAGE],
     )
@@ -360,7 +395,13 @@ def calibrate(args) -> None:
                 statistic="diagonal input second moment E[x^2]"
                 + ("; G128 block second moments for GPTQ" if args.gptq else "")
                 + f"; routed experts: routed tokens shrunk toward the layer's pooled routed tokens "
-                f"({args.expert_prior_tokens:g} pseudo-tokens)",
+                f"({args.expert_prior_tokens:g} pseudo-tokens)"
+                + (
+                    ""
+                    if plan is None
+                    else "; rotated sites fit on R S R^T (full Gram for blocks wider than 128, "
+                    "else the G128 blocks)"
+                ),
             ),
             planes=args.planes if len(set(layer_planes)) == 1 else "per layer",
             planes_by_layer=layer_planes[: layers],
@@ -472,7 +513,8 @@ def evaluate(args) -> None:
         for label in ordered:
             entry = dict(ternary=index in quantized[label])
             if entry["ternary"]:
-                dense = dequantized_overrides(read_ternary_layer(directories[labels.index(label)], index))
+                # Rotated tensors (hadamard-rotation) come back folded to W.
+                dense = dequantized_layer(directories[labels.index(label)], index, device=device)
                 for name, value in dense.items():
                     parameters[name].data.copy_(value.to(device))
                 del dense
@@ -658,7 +700,8 @@ def oracle(args) -> None:
     config = load_text_config(args.model)
     checkpoint = SafetensorsCheckpoint(args.model)
     ternary = Path(args.ternary)
-    manifest = json.loads((ternary / "tritium-ternary.json").read_text())
+    # Refuses an unknown format or extension.
+    manifest = read_manifest(ternary)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     prompts = list(args.prompt or ORACLE_PROMPTS)
     sequences = [tokenizer(prompt, add_special_tokens=False)["input_ids"] for prompt in prompts]
@@ -752,7 +795,9 @@ def oracle(args) -> None:
         for index in range(config.num_hidden_layers):
             state = layer_state(index)
             if step == 0:
-                record_checksums(index, state)
+                record_checksums(index, state)  # of the stored planes, as the Rust reader sees them
+            for name, rotation in read_rotations(ternary, index, manifest).items():
+                state[name] = unrotate_chunked(rotation, state[name], device=device)
             layer = source.load_layer(index, device, state)
             del state
             hidden = [runner.forward_layer(layer, h, 0) for runner, h in zip(runners, hidden)]
@@ -856,6 +901,33 @@ def main(argv=None) -> int:
         nargs="+",
         default=None,
         help="per-layer plane counts overriding --planes, e.g. 11-23=3",
+    )
+    p.add_argument(
+        "--rotate",
+        action="store_true",
+        help="Hadamard incoherence processing: fit W R^T and record R (hadamard-rotation)",
+    )
+    p.add_argument("--rotation-seed", type=lambda text: int(text, 0), default=RotationPlan.seed)
+    p.add_argument(
+        "--rotation-mixer-block",
+        type=int,
+        default=128,
+        help="Walsh-Hadamard block of the mixer sites (0 = the input width; wider than 128 "
+        "captures full input Grams)",
+    )
+    p.add_argument(
+        "--rotation-mlp-block",
+        type=int,
+        default=128,
+        help="Walsh-Hadamard block of the MLP sites (a power of two dividing 128: the routed "
+        "experts share the site and have G128 statistics only)",
+    )
+    p.add_argument(
+        "--rotation-sites",
+        nargs="+",
+        default=None,
+        choices=("mixer_in", "mixer_out", "mlp_in", "mlp_down"),
+        help="rotate only these input sites",
     )
     p.set_defaults(func=calibrate)
 

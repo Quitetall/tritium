@@ -263,6 +263,9 @@ pub use backend::qwen4_resident::{
     Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
     Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
 };
+pub use backend::qwen4_rotation::{
+    QWEN4_ROTATION_MAX_BLOCK, Qwen4ResidentLayerRotation, Qwen4ResidentRotation,
+};
 pub use backend::qwen35_resident::{
     DFlash2Config, DFlashConfig, DFlashFetch, QWEN35_RESIDENT_MAX_CONTEXT, QWEN35_VERIFY_MAX,
     Qwen35Resident, Qwen35ResidentBasis, Qwen35ResidentGate, Qwen35ResidentLayerSpec,

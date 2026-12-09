@@ -15,7 +15,10 @@
 //!
 //! each for the plain checkpoint and for its Q8_0 variant (format extension
 //! `q8_0-linears`: mixer projections and the shared expert as int8 with an f16
-//! scale per 32 columns, the shared expert outside the expert stack).
+//! scale per 32 columns, the shared expert outside the expert stack), and for both
+//! with online input rotations (format extension `hadamard-rotation`: the stored
+//! planes are `W R^T`, the executor feeds them `R x`, the host reference runs the
+//! folded `W`).
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
@@ -27,11 +30,11 @@ use serde_json::{Value, json};
 use tritium_cpu::CpuBackend;
 use tritium_nn::{
     DenseLinear, Projection, Qwen4ExpertStore, Qwen4F32Embedding, Qwen4HyperConnection,
-    Qwen4MoeCheckpointConfig, Qwen4MoeLayer, Qwen4MoeLayerType, Qwen4MoeMixer, Qwen4MoeRouter,
-    Qwen4MoeTextConfig, Qwen4Ple, Qwen4PleNgramHasher, Qwen4PleWeights, Qwen4ResidentLoadOptions,
-    Qwen4SparseMoe, Qwen4TernaryCheckpoint, Qwen4TernaryResident, Qwen35DeltaNet,
-    Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionWeights, SwiGluExpertStore,
-    SwiGluMlp, qwen4_mixer_config,
+    Qwen4InputRotation, Qwen4MoeCheckpointConfig, Qwen4MoeLayer, Qwen4MoeLayerType, Qwen4MoeMixer,
+    Qwen4MoeRouter, Qwen4MoeTextConfig, Qwen4Ple, Qwen4PleNgramHasher, Qwen4PleWeights,
+    Qwen4ResidentLoadOptions, Qwen4SparseMoe, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
+    Qwen35DeltaNet, Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionWeights,
+    SwiGluExpertStore, SwiGluMlp, qwen4_mixer_config,
 };
 use tritium_spec::TernaryBackend;
 
@@ -563,6 +566,95 @@ fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
     (dir, source)
 }
 
+/// Declare the `hadamard-rotation` extension on a written checkpoint: every
+/// ternary linear's stored planes are now `W R^T`, with one rotation per input
+/// site (varying blocks across layers), and the host reference folds them back
+/// with `input_basis_weights`. The Q8_0 linears of the `q8` variant (mixers and
+/// the shared expert) stay unrotated; the routed experts are rotated in both.
+fn add_rotations(dir: &Path, q8: bool) {
+    let path = dir.join("tritium-ternary.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let config = tiny_config();
+    let dn = &config.delta_net;
+    let value_width = (dn.num_value_heads * dn.value_head_dim) as usize;
+    let fa = &config.full_attention;
+    let query_width = (fa.num_heads * fa.head_dim) as usize;
+    let mut layers = serde_json::Map::new();
+    for layer in 0..LAYERS {
+        let deltanet = matches!(config.layer_types[layer], Qwen4MoeLayerType::DeltaNet);
+        let mixer_in_block = if layer % 2 == 0 { H } else { 128 };
+        let down_block = if layer % 2 == 0 { 64 } else { INTER };
+        // (stem, rows, width, block, site)
+        let mut members: Vec<(&str, usize, usize, usize, u64)> = vec![
+            ("mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H, 128, 2),
+            ("mlp.experts.down_proj", EXPERTS * H, INTER, down_block, 3),
+        ];
+        if !q8 {
+            if deltanet {
+                members.extend([
+                    ("linear_attn.in_proj_qkv.weight", 0, H, mixer_in_block, 0),
+                    (
+                        "linear_attn.in_proj_z.weight",
+                        value_width,
+                        H,
+                        mixer_in_block,
+                        0,
+                    ),
+                    (
+                        "linear_attn.out_proj.weight",
+                        H,
+                        value_width,
+                        value_width,
+                        1,
+                    ),
+                ]);
+            } else {
+                members.extend([
+                    (
+                        "self_attn.q_proj.weight",
+                        2 * query_width,
+                        H,
+                        mixer_in_block,
+                        0,
+                    ),
+                    ("self_attn.k_proj.weight", 0, H, mixer_in_block, 0),
+                    ("self_attn.v_proj.weight", 0, H, mixer_in_block, 0),
+                    ("self_attn.o_proj.weight", H, query_width, 256, 1),
+                ]);
+            }
+            members.extend([
+                ("mlp.shared_expert.gate_proj.weight", INTER, H, 128, 2),
+                ("mlp.shared_expert.up_proj.weight", INTER, H, 128, 2),
+                (
+                    "mlp.shared_expert.down_proj.weight",
+                    H,
+                    INTER,
+                    down_block,
+                    3,
+                ),
+            ]);
+        }
+        let mut entries = serde_json::Map::new();
+        for (stem, rows, width, block, site) in members {
+            let seed = 0x5eed_0000_u64 + 16 * layer as u64 + site;
+            let rotation = Qwen4InputRotation::new(width, block, seed).unwrap();
+            entries.insert(
+                format!("model.language_model.layers.{layer}.{stem}"),
+                json!({"shape": [rows, width], "planes": PLANES, "rotation": rotation.record()}),
+            );
+        }
+        layers.insert(layer.to_string(), Value::Object(entries));
+    }
+    manifest["layers"] = Value::Object(layers);
+    let mut extensions: Vec<Value> = manifest["extensions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    extensions.push(json!("hadamard-rotation"));
+    manifest["extensions"] = Value::Array(extensions);
+    fs::write(&path, manifest.to_string()).unwrap();
+}
+
 fn dense(data: Vec<f32>, n_out: usize, k_in: usize) -> Projection {
     Projection::Dense(DenseLinear::new_exact(data, n_out, k_in).unwrap())
 }
@@ -592,9 +684,7 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
     let ternary = |layer: usize, stem: &str, rows: usize, cols: usize| {
         dense(
             checkpoint
-                .linear(layer, stem, rows, cols)
-                .unwrap()
-                .dequantize()
+                .input_basis_weights(layer, stem, rows, cols)
                 .unwrap(),
             rows,
             cols,
@@ -685,14 +775,10 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
         };
         let store = SwiGluExpertStore::from_dense_f32(
             &checkpoint
-                .ternary(index, "mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H)
-                .unwrap()
-                .dequantize()
+                .input_basis_weights(index, "mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H)
                 .unwrap(),
             &checkpoint
-                .ternary(index, "mlp.experts.down_proj", EXPERTS * H, INTER)
-                .unwrap()
-                .dequantize()
+                .input_basis_weights(index, "mlp.experts.down_proj", EXPERTS * H, INTER)
                 .unwrap(),
             EXPERTS,
             H,
@@ -894,13 +980,32 @@ fn q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
     parity(true);
 }
 
+#[test]
+fn rotated_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(false, true);
+}
+
+#[test]
+fn rotated_q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(true, true);
+}
+
 fn parity(q8: bool) {
+    parity_with(q8, false);
+}
+
+fn parity_with(q8: bool, rotate: bool) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 resident parity: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0x5eed, q8);
+    // Rotated runs write their own directory (tests may run in parallel).
+    let (dir, _source) = write_checkpoint(if rotate { 0x0007_5eed } else { 0x5eed }, q8);
+    if rotate {
+        add_rotations(&dir, q8);
+    }
     let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    assert_eq!(checkpoint.has_rotations(), rotate);
     let host = host_model(&checkpoint);
     let (host_logits, host_states) = host_forward(&host, &TOKENS);
 
@@ -935,7 +1040,7 @@ fn parity(q8: bool) {
         agree += usize::from(argmax(&logits) == argmax(&host_logits[position]));
     }
     eprintln!(
-        "Qwen4 resident (q8 mixers: {q8}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
+        "Qwen4 resident (q8 mixers: {q8}, rotated: {rotate}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
          {worst_logits:.3e}, greedy agreement {agree}/{}",
         TOKENS.len()
     );
@@ -997,13 +1102,31 @@ fn q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
     prefill_parity(true);
 }
 
+#[test]
+fn rotated_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(false, true);
+}
+
+#[test]
+fn rotated_q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(true, true);
+}
+
 fn prefill_parity(q8: bool) {
+    prefill_parity_with(q8, false);
+}
+
+fn prefill_parity_with(q8: bool, rotate: bool) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 batched prefill: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0xba7c, q8);
+    let (dir, _source) = write_checkpoint(if rotate { 0x0007_ba7c } else { 0xba7c }, q8);
+    if rotate {
+        add_rotations(&dir, q8);
+    }
     let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    assert_eq!(checkpoint.has_rotations(), rotate);
     let options = Qwen4ResidentLoadOptions {
         max_context: 64,
         capture_layers: false,
