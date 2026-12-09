@@ -287,6 +287,7 @@ def calibrate(args) -> None:
         expert_tokens=args.correction_expert_tokens,
         expert_prior_tokens=args.expert_prior_tokens,
         expert_tie_groups=not args.expert_untied_scales,
+        tune_experts=not args.no_expert_scale_tune,
     )
     if corrections.enabled:
         log(f"corrections {corrections}")
@@ -473,6 +474,7 @@ def correction_manifest(args, corrections: CorrectionOptions) -> dict:
             "shared and routed experts: SwiGLU block output on sampled inputs, accepted per expert on "
             "held-out samples; trits frozen, scales stay f16 G128 (no format change)",
             expert_tie_groups=corrections.expert_tie_groups,
+            tune_experts=corrections.tune_experts,
             per_tensor="layers.<i>.<name>.scale_tune (before/after objective)",
         )
         if corrections.lowrank_rank or corrections.lowrank_expert_rank:
@@ -985,6 +987,11 @@ def main(argv=None) -> int:
         "--expert-untied-scales",
         action="store_true",
         help="tune every routed-expert group scale (default: one factor per plane and row)",
+    )
+    p.add_argument(
+        "--no-expert-scale-tune",
+        action="store_true",
+        help="with --scale-tune, leave the routed experts' scales at their GPTQ values",
     )
     p.add_argument(
         "--reference-device",

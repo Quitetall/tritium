@@ -319,6 +319,19 @@ def test_corrections_stage_improves_every_tensor_and_round_trips(checkpoint, tmp
     assert corrected < baseline, (baseline, corrected)
 
 
+def test_routed_scale_tuning_can_be_left_off(checkpoint, tmp_path):
+    corrections = CorrectionOptions(
+        scale_tune=True, tune=ScaleTuneOptions(steps=20, min_tokens=8), tune_experts=False, expert_batch=2
+    )
+    config, _ = _calibrate(checkpoint, _ids(4, seed=3), tmp_path / "mixers-only", corrections)
+    manifest = json.loads((tmp_path / "mixers-only" / "tritium-ternary.json").read_text())
+    for index in range(config.num_hidden_layers):
+        records = manifest["layers"][str(index)]
+        routed = [name for name in records if ".mlp.experts." in name]
+        assert routed and not any("scale_tune" in records[name] for name in routed), records.keys()
+        assert sum("scale_tune" in record for record in records.values()) >= 4  # mixers + shared expert
+
+
 def test_sampler_keeps_bounded_evenly_spaced_rows():
     layer = torch.nn.Module()
     layer.proj = torch.nn.Linear(4, 2)

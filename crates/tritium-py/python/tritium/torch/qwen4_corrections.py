@@ -90,6 +90,9 @@ class CorrectionOptions:
     #: Tune one factor per (plane, row) of each routed expert instead of every group
     #: scale (:attr:`ScaleTuneOptions.tie_groups`): routed experts see few tokens.
     expert_tie_groups: bool = True
+    #: With :attr:`scale_tune`, also tune the routed experts (off: only the mixers and
+    #: the shared expert are tuned; the routed experts keep their GPTQ scales).
+    tune_experts: bool = True
 
     @property
     def enabled(self) -> bool:
@@ -483,7 +486,7 @@ def correct_stage(
                         tokens=int(rows.shape[0]),
                         steps=options.tune.steps,
                     )
-        if routed:
+        if routed and options.tune_experts:
             first = None
             if options.lowrank_expert_rank > 0 and statistics.experts.get(EXPERTS) is not None:
                 first = {
