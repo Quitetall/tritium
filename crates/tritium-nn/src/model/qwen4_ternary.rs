@@ -1422,6 +1422,7 @@ mod resident {
         Qwen4ResidentLinear, Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec,
         Qwen4ResidentSharedExpert, Qwen4ResidentSpec, SaltV2ResidentTensor,
     };
+    use tritium_cuda::{Qwen4ResidentIndexerSpec, Qwen4ResidentOptions, Qwen4ResidentQsaSpec};
     use tritium_format::expert_extra_planes::{
         expert_b3_lens, pack_expert_b3_into, ragged_row_planes,
     };
@@ -1438,7 +1439,9 @@ mod resident {
     /// How to build a [`Qwen4TernaryResident`].
     #[derive(Debug, Clone)]
     pub struct Qwen4ResidentLoadOptions {
-        /// Context to allocate (at most the indexer budget).
+        /// Context to allocate: capped at the indexer budget by
+        /// [`Qwen4TernaryResident::load`] (dense attention), at
+        /// `max_position_embeddings` by [`Qwen4TernaryResident::load_qsa`].
         pub max_context: usize,
         /// Record the state after every layer (parity aid).
         pub capture_layers: bool,
@@ -1676,6 +1679,13 @@ mod resident {
         },
     }
 
+    /// One attention layer's QSA indexer (`self_attn.indexer.*`).
+    struct HostIndexer {
+        qk_proj: Vec<u16>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+    }
+
     struct HostLayer {
         attn_hc: HostHyper,
         mixer: HostMixer,
@@ -1736,12 +1746,41 @@ mod resident {
         ///
         /// # Errors
         /// Any read, shape, packing or device error.
-        #[allow(clippy::too_many_lines)]
         pub fn load(
             checkpoint: &Qwen4TernaryCheckpoint,
             cuda: &CudaBackend,
             table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
             options: &Qwen4ResidentLoadOptions,
+        ) -> Result<Self, NnError> {
+            Self::load_with(checkpoint, cuda, table, options, false)
+        }
+
+        /// [`Self::load`] with QSA attention: every attention layer's indexer
+        /// (`self_attn.indexer.*`) selects the tokens each query attends to, so
+        /// `options.max_context` may exceed the indexer budget, up to
+        /// `max_position_embeddings` (device memory permitting: the KV cache is
+        /// f32, 4 KiB per token per attention layer at the 35B geometry). Contexts
+        /// within `budget + compress_ratio - 1` select every token and match
+        /// [`Self::load`]'s dense attention.
+        ///
+        /// # Errors
+        /// As [`Self::load`]; also a checkpoint without the indexer tensors.
+        pub fn load_qsa(
+            checkpoint: &Qwen4TernaryCheckpoint,
+            cuda: &CudaBackend,
+            table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
+            options: &Qwen4ResidentLoadOptions,
+        ) -> Result<Self, NnError> {
+            Self::load_with(checkpoint, cuda, table, options, true)
+        }
+
+        #[allow(clippy::too_many_lines)]
+        fn load_with(
+            checkpoint: &Qwen4TernaryCheckpoint,
+            cuda: &CudaBackend,
+            table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
+            options: &Qwen4ResidentLoadOptions,
+            qsa: bool,
         ) -> Result<Self, NnError> {
             let text = checkpoint.text();
             let h = text.hidden_size as usize;
@@ -1774,7 +1813,49 @@ mod resident {
                 .layers
                 .unwrap_or(text.layer_types.len())
                 .min(text.layer_types.len());
-            let max_context = options.max_context.min(text.indexer.budget as usize);
+            let max_context = if qsa {
+                options
+                    .max_context
+                    .min(text.max_position_embeddings as usize)
+            } else {
+                options.max_context.min(text.indexer.budget as usize)
+            };
+            let index_heads = text.indexer.n_heads as usize;
+            let index_dim = text.indexer.head_dim as usize;
+            if qsa && text.indexer.kv_heads != 1 {
+                return Err(NnError::MissingConfig(format!(
+                    "the resident QSA indexer has one key head; the config has {}",
+                    text.indexer.kv_heads
+                )));
+            }
+            let indexers = if qsa {
+                (0..layer_count)
+                    .map(|index| {
+                        if is_deltanet(text, index) {
+                            return Ok(None);
+                        }
+                        Ok(Some(HostIndexer {
+                            qk_proj: checkpoint.layer_bf16(
+                                index,
+                                "self_attn.indexer.index_qk_proj.weight",
+                                &[(index_heads + 1) * index_dim, h],
+                            )?,
+                            q_norm: checkpoint.layer_f32(
+                                index,
+                                "self_attn.indexer.q_layernorm.weight",
+                                &[index_dim],
+                            )?,
+                            k_norm: checkpoint.layer_f32(
+                                index,
+                                "self_attn.indexer.k_layernorm.weight",
+                                &[index_dim],
+                            )?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>, NnError>>()?
+            } else {
+                Vec::new()
+            };
 
             let hyper = |layer: usize, which: &str| -> Result<HostHyper, NnError> {
                 let prefix = format!("{which}.");
@@ -2123,7 +2204,28 @@ mod resident {
                 max_context,
                 capture_layers: options.capture_layers,
             };
-            let executor = cuda.build_qwen4_resident(&spec).map_err(backend_error)?;
+            let qsa_spec = qsa.then(|| Qwen4ResidentQsaSpec {
+                heads: index_heads,
+                head_dim: index_dim,
+                budget: text.indexer.budget as usize,
+                compress_ratio: text.indexer.compress_ratio as usize,
+                indexers: indexers
+                    .iter()
+                    .map(|indexer| {
+                        indexer.as_ref().map(|indexer| Qwen4ResidentIndexerSpec {
+                            qk_proj: &indexer.qk_proj,
+                            q_norm: &indexer.q_norm,
+                            k_norm: &indexer.k_norm,
+                        })
+                    })
+                    .collect(),
+            });
+            let build = Qwen4ResidentOptions {
+                qsa: qsa_spec.as_ref(),
+            };
+            let executor = cuda
+                .build_qwen4_resident_with(&spec, &build)
+                .map_err(backend_error)?;
             let ple_dim = ple_config.map_or(0, |config| config.embed_dim as usize);
             Ok(Self {
                 executor,
@@ -2719,6 +2821,68 @@ mod expert_extra_planes_tests {
                 .linear(0, "mlp.shared_expert.down_proj.weight", H, INTER)
                 .unwrap()
                 .dequantize()
+                .unwrap()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `expert-extra-planes` with `q8_0-linears`: the shared expert's down
+    /// projection at Q8_0 beside routed stacks with extra planes. Each reads as
+    /// it would alone.
+    #[test]
+    fn extra_planes_compose_with_q8_linears() {
+        let dir = scratch("q8");
+        let shared = "model.language_model.layers.0.mlp.shared_expert.down_proj.weight";
+        let codes: Vec<u8> = (0..H * INTER)
+            .map(|i| ((i * 37 % 255) as u8).wrapping_sub(127))
+            .collect();
+        let q8_scales: Vec<f32> = (0..H * INTER / 32)
+            .map(|i| 0.001 * (i % 7 + 1) as f32)
+            .collect();
+        write(&dir, |manifest, tensors| {
+            manifest["extensions"] =
+                json!([QWEN4_Q8_EXTENSION, QWEN4_EXPERT_EXTRA_PLANES_EXTENSION]);
+            tensors.retain(|tensor| !tensor.0.starts_with(shared));
+            tensors.push((
+                format!("{shared}.q8_0"),
+                "I8",
+                vec![H, INTER],
+                codes.clone(),
+            ));
+            tensors.push((
+                format!("{shared}.q8_0_scales"),
+                "F16",
+                vec![H, INTER / 32],
+                q8_scales
+                    .iter()
+                    .flat_map(|&s| half::f16::from_f32(s).to_bits().to_le_bytes())
+                    .collect(),
+            ));
+        });
+        let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+        assert!(checkpoint.is_q8(0, "mlp.shared_expert.down_proj.weight"));
+        let dense = checkpoint
+            .dequantize_linear(0, "mlp.shared_expert.down_proj.weight", H, INTER)
+            .unwrap();
+        for (index, (&got, &code)) in dense.iter().zip(&codes).enumerate().step_by(97) {
+            let scale = half::f16::from_f32(q8_scales[index / 32]).to_f32();
+            assert_eq!(
+                got,
+                f32::from(code.cast_signed()) * scale,
+                "q8 value {index}"
+            );
+        }
+        let extra = checkpoint.expert_extra_planes(0).unwrap().unwrap();
+        assert_eq!(extra.slots.experts(), HOT);
+        let base = checkpoint
+            .ternary(0, "mlp.experts.down_proj", EXPERTS * H, INTER)
+            .unwrap();
+        assert_eq!(
+            checkpoint
+                .dequantize_linear(0, "mlp.experts.down_proj", EXPERTS * H, INTER)
+                .unwrap(),
+            extra
+                .dequantize_stack(&base, extra.projection("mlp.experts.down_proj").unwrap())
                 .unwrap()
         );
         std::fs::remove_dir_all(&dir).unwrap();
