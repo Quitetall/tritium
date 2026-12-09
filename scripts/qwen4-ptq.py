@@ -10,7 +10,9 @@ Subcommands (all paths explicit; nothing is written next to the checkpoint):
   to (one sequential pass over the ~41 GB table).
 * ``calibrate``: sequential (GPTQ-style) G128 ternarization with 1-3 planes
   (optionally per layer), optional G128-block GPTQ; writes the ternary
-  checkpoint layer by layer.
+  checkpoint layer by layer. ``--extra-plane-experts`` gives listed routed
+  experts extra planes, fitted jointly (the ``expert-extra-planes`` extension,
+  ``docs/research/qwen4-expert-extra-planes-2026-12-09.md``).
 * ``evaluate``: stream bf16 and one or more ternary models side by side over
   held-out text: per-layer relative errors, KL(bf16 || ternary), top-1
   agreement, perplexity.
@@ -51,6 +53,8 @@ use_pure_python_tritium()
 
 from tritium.torch.layer_streamed_calibration import LayerStreamedCalibrator  # noqa: E402
 from tritium.torch.qwen4_ptq import (
+    EXTRA_PLANE_SLOTS,
+    EXTRA_PLANE_SUFFIX,
     GPTQ_ALGORITHM,
     LANGUAGE_PREFIX,
     LAYER_PREFIX,
@@ -63,8 +67,10 @@ from tritium.torch.qwen4_ptq import (
     SafetensorsCheckpoint,
     TernaryCheckpointWriter,
     dequantized_overrides,
+    expert_extra_planes_manifest,
     experts_filter,
-    fit_layer,
+    fit_layer_expert_extra_planes,
+    fold_extra_planes,
     gather_ngram_rows,
     load_text_config,
     ngram_row_ids,
@@ -244,6 +250,34 @@ def parse_layer_planes(spec, layers: int, default: int) -> list:
     return planes
 
 
+def parse_extra_plane_experts(specs, layers: int, experts: int) -> list:
+    """``--extra-plane-experts`` -> one ascending expert list per layer.
+
+    Each spec is a plan JSON from ``qwen4-expert-usage.py plan`` (its
+    ``experts_by_layer``, or ``chosen``) or an inline ``LAYER:E,E,...``; specs add up.
+    """
+
+    chosen = [set() for _ in range(layers)]
+    for spec in specs or []:
+        path = Path(spec)
+        if path.suffix == ".json" or path.exists():
+            plan = json.loads(path.read_text())
+            by_layer = plan.get("experts_by_layer")
+            if by_layer is None:
+                by_layer = [plan["chosen"].get(str(layer), []) for layer in range(layers)]
+            if len(by_layer) > layers:
+                raise SystemExit(f"--extra-plane-experts {spec}: {len(by_layer)} layers, the model has {layers}")
+            items = [(layer, list(ids)) for layer, ids in enumerate(by_layer)]
+        else:
+            layer, _, ids = spec.partition(":")
+            items = [(int(layer), [int(expert) for expert in ids.split(",") if expert])]
+        for layer, ids in items:
+            if not 0 <= layer < layers or any(not 0 <= expert < experts for expert in ids):
+                raise SystemExit(f"--extra-plane-experts {spec}: layer or expert out of range")
+            chosen[layer].update(int(expert) for expert in ids)
+    return [sorted(ids) for ids in chosen]
+
+
 def calibrate(args) -> None:
     device = torch.device("cuda")
     config = load_text_config(args.model)
@@ -262,15 +296,32 @@ def calibrate(args) -> None:
     }
     options = layer_options[args.planes] if args.planes in layer_options else next(iter(layer_options.values()))
     log(f"fit options {options}, planes by layer {layer_planes}, stages {not args.no_stages}")
+    extra_by_layer = parse_extra_plane_experts(
+        args.extra_plane_experts, config.num_hidden_layers, config.num_experts
+    )
+    for index, experts in enumerate(extra_by_layer):
+        if experts and layer_planes[index] + args.extra_planes > 3:
+            raise SystemExit(
+                f"layer {index} has {layer_planes[index]} planes: {args.extra_planes} extra would exceed 3"
+            )
+    if any(extra_by_layer):
+        log(
+            f"expert extra planes: {args.extra_planes} on {sum(map(len, extra_by_layer))} experts, "
+            f"per layer {[len(experts) for experts in extra_by_layer]}"
+        )
     summary = []
-    pending = dict(fits=[], record={})
+    pending = dict(fits=[], record={}, slots=None)
 
     def rounded(value):
         return None if value is None else round(value, 5)
 
     def on_layer(index, layer, statistics):
         started = time.perf_counter()
-        fits = fit_layer(layer, statistics, layer_options[layer_planes[index]])
+        fits, slots = fit_layer_expert_extra_planes(
+            layer, statistics, layer_options[layer_planes[index]], extra_by_layer[index], args.extra_planes
+        )
+        if slots is not None:
+            pending["slots"] = slots
         torch.cuda.synchronize()
         fitted = time.perf_counter()
         pending["fits"].extend(fits)
@@ -292,6 +343,8 @@ def calibrate(args) -> None:
             for name, value in layer.state_dict().items()
             if not name.startswith(NGRAM_MODULE)
         }
+        if pending["slots"] is not None:
+            dense[EXTRA_PLANE_SLOTS] = pending["slots"]
         writer.write_layer(index, fits, dense)
         record = dict(
             layer=index,
@@ -311,6 +364,7 @@ def calibrate(args) -> None:
         log(json.dumps(record))
         pending["fits"] = []
         pending["record"] = {}
+        pending["slots"] = None
         del fits
 
     calibrator = LayerStreamedCalibrator(
@@ -348,8 +402,12 @@ def calibrate(args) -> None:
 
         save_file(preserved, str(Path(args.out) / "preserved.safetensors"))
     timings = calibrator.timings
+    extension = (
+        expert_extra_planes_manifest(args.extra_planes, extra_by_layer) if any(extra_by_layer) else {}
+    )
     writer.write_manifest(
         dict(
+            **extension,
             calibration=dict(
                 tokens=int(ids.numel()),
                 sequences=int(ids.shape[0]),
@@ -693,12 +751,19 @@ def oracle(args) -> None:
                 state[name] = value.to(device=device, dtype=torch.float32)
             else:
                 state[name] = value.to(device=device)
+        # The expert-extra-planes extension: each slot's planes join its expert.
+        slots = state.pop(EXTRA_PLANE_SLOTS, None)
+        for name in [name for name in state if name.endswith(EXTRA_PLANE_SUFFIX)]:
+            stack = name[: -len(EXTRA_PLANE_SUFFIX)]
+            state[stack] = fold_extra_planes(state[stack], state.pop(name), slots)
         return state
 
     checksums = {}
 
     def record_checksums(index: int, state: dict) -> None:
         for name in manifest["layers"][str(index)]:
+            if name.endswith(EXTRA_PLANE_SUFFIX):  # folded into its stack's checksum
+                continue
             relative = name[len(LAYER_PREFIX.format(index)) :]
             value = state[relative].double()
             checksums[name] = dict(
@@ -857,6 +922,14 @@ def main(argv=None) -> int:
         default=None,
         help="per-layer plane counts overriding --planes, e.g. 11-23=3",
     )
+    p.add_argument(
+        "--extra-plane-experts",
+        nargs="+",
+        default=None,
+        help="routed experts that get extra planes: a qwen4-expert-usage.py plan JSON "
+        "(experts_by_layer) or LAYER:E,E,... specs",
+    )
+    p.add_argument("--extra-planes", type=int, default=1, choices=(1, 2), help="extra planes per listed expert")
     p.set_defaults(func=calibrate)
 
     p = sub.add_parser("evaluate")

@@ -16,6 +16,12 @@
 //! each for the plain checkpoint and for its Q8_0 variant (format extension
 //! `q8_0-linears`: mixer projections and the shared expert as int8 with an f16
 //! scale per 32 columns, the shared expert outside the expert stack).
+//!
+//! The `expert_extra_planes` tests (ignored by default: they need the GPU and
+//! fail without one) repeat the host-reference and batched-prefill gates on a
+//! copy with the `expert-extra-planes` extension, selected experts at three
+//! planes: `cargo test -p tritium-nn --features cuda --test qwen4_resident --
+//! --ignored expert_extra_planes`.
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
@@ -683,16 +689,13 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
                 .unwrap(),
             ),
         };
+        // `dequantize_linear` folds in any expert extra planes.
         let store = SwiGluExpertStore::from_dense_f32(
             &checkpoint
-                .ternary(index, "mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H)
-                .unwrap()
-                .dequantize()
+                .dequantize_linear(index, "mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H)
                 .unwrap(),
             &checkpoint
-                .ternary(index, "mlp.experts.down_proj", EXPERTS * H, INTER)
-                .unwrap()
-                .dequantize()
+                .dequantize_linear(index, "mlp.experts.down_proj", EXPERTS * H, INTER)
                 .unwrap(),
             EXPERTS,
             H,
@@ -900,7 +903,12 @@ fn parity(q8: bool) {
         return;
     };
     let (dir, _source) = write_checkpoint(0x5eed, q8);
-    let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    parity_of(&cuda, &dir, q8);
+}
+
+/// [`parity`] on the checkpoint at `dir`.
+fn parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path, q8: bool) {
+    let checkpoint = Qwen4TernaryCheckpoint::open(dir, None).unwrap();
     let host = host_model(&checkpoint);
     let (host_logits, host_states) = host_forward(&host, &TOKENS);
 
@@ -910,7 +918,7 @@ fn parity(q8: bool) {
         capture_layers: true,
         layers: None,
     };
-    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, cuda, None, &options).unwrap();
     let mut worst_layer = 0.0f64;
     let mut worst_logits = 0.0f64;
     let mut agree = 0usize;
@@ -947,7 +955,7 @@ fn parity(q8: bool) {
         capture_layers: false,
         layers: None,
     };
-    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, cuda, None, &options).unwrap();
     let mut graphed = Vec::new();
     for &token in &TOKENS {
         graphed.push(resident.step_logits(token).unwrap());
@@ -1003,13 +1011,18 @@ fn prefill_parity(q8: bool) {
         return;
     };
     let (dir, _source) = write_checkpoint(0xba7c, q8);
-    let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    prefill_parity_of(&cuda, &dir);
+}
+
+/// [`prefill_parity`] on the checkpoint at `dir`.
+fn prefill_parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path) {
+    let checkpoint = Qwen4TernaryCheckpoint::open(dir, None).unwrap();
     let options = Qwen4ResidentLoadOptions {
         max_context: 64,
         capture_layers: false,
         layers: None,
     };
-    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, cuda, None, &options).unwrap();
     assert!(
         resident.executor().batched_prefill(),
         "batched prefill unavailable"
@@ -1062,4 +1075,186 @@ fn prefill_parity(q8: bool) {
     let generated = resident.generate(&TOKENS, 9).unwrap();
     let chain: Vec<u32> = want.iter().map(|row| argmax(row) as u32).collect();
     assert_eq!(generated, chain, "batched generate differs");
+}
+
+// ------------------------------------------------- expert extra planes
+
+/// Experts given one extra plane per layer: a few, none, every one, and two at
+/// the stack's ends.
+const EXTRA_PLANE_EXPERTS: [&[u32]; LAYERS] = [
+    &[1, 5, 6, 11],
+    &[],
+    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    &[0, 15],
+];
+
+/// Read back a safetensors file this test wrote.
+fn read_writer(path: &Path) -> Writer {
+    let bytes = fs::read(path).unwrap();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+    let data = &bytes[8 + header_len..];
+    let mut writer = Writer::default();
+    for (name, entry) in header.as_object().unwrap() {
+        let dtype = match entry["dtype"].as_str().unwrap() {
+            "U8" => "U8",
+            "F16" => "F16",
+            "BF16" => "BF16",
+            "I8" => "I8",
+            "I64" => "I64",
+            other => panic!("unexpected dtype {other}"),
+        };
+        let shape: Vec<usize> = entry["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dim| dim.as_u64().unwrap() as usize)
+            .collect();
+        let offsets = entry["data_offsets"].as_array().unwrap();
+        let (begin, end) = (
+            offsets[0].as_u64().unwrap() as usize,
+            offsets[1].as_u64().unwrap() as usize,
+        );
+        writer.add(name, dtype, &shape, data[begin..end].to_vec());
+    }
+    writer
+}
+
+/// Copy the checkpoint at `dir` to `<dir>-extra` with one extra plane for the
+/// experts of [`EXTRA_PLANE_EXPERTS`] (the `expert-extra-planes` extension): the
+/// slot map and, per projection, `[1, n, rows, cols / 4]` codes with scales a
+/// third of the stack's second plane, like the fit's refinement plane.
+fn add_extra_planes(dir: &Path, seed: u64) -> PathBuf {
+    let out = dir.with_file_name(format!(
+        "{}-extra",
+        dir.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::create_dir_all(&out).unwrap();
+    fs::copy(
+        dir.join("preserved.safetensors"),
+        out.join("preserved.safetensors"),
+    )
+    .unwrap();
+    let mut rng = Rng(seed);
+    for (layer, hot) in EXTRA_PLANE_EXPERTS.iter().enumerate() {
+        let name = format!("layer-{layer:02}.safetensors");
+        let mut w = read_writer(&dir.join(&name));
+        if !hot.is_empty() {
+            let p = format!("model.language_model.layers.{layer}.mlp.experts");
+            let mut slots = [-1i32; EXPERTS];
+            for (slot, &expert) in hot.iter().enumerate() {
+                slots[expert as usize] = slot as i32;
+            }
+            w.add(
+                &format!("{p}.extra_plane_slots"),
+                "I32",
+                &[EXPERTS],
+                slots.iter().flat_map(|slot| slot.to_le_bytes()).collect(),
+            );
+            for (stem, rows, cols) in [("gate_up_proj", 2 * INTER, H), ("down_proj", H, INTER)] {
+                let n = hot.len();
+                let trits = (0..n * rows * cols / 4)
+                    .map(|_| {
+                        (0..4).fold(0u8, |byte, pair| {
+                            byte | ((rng.below(3) as u8) << (pair * 2))
+                        })
+                    })
+                    .collect();
+                let scale = 2.0 / (cols as f32).sqrt();
+                let scales = (0..n * rows * cols / 128)
+                    .flat_map(|_| {
+                        f16::from_f32(scale * 0.08 * (0.75 + rng.next()))
+                            .to_bits()
+                            .to_le_bytes()
+                    })
+                    .collect();
+                w.add(
+                    &format!("{p}.{stem}.extra_plane.trits_d2"),
+                    "U8",
+                    &[1, n, rows, cols / 4],
+                    trits,
+                );
+                w.add(
+                    &format!("{p}.{stem}.extra_plane.scales"),
+                    "F16",
+                    &[1, n, rows, cols / 128],
+                    scales,
+                );
+            }
+        }
+        w.write(&out.join(name));
+    }
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("tritium-ternary.json")).unwrap()).unwrap();
+    let mut extensions = manifest["extensions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    extensions.push(json!("expert-extra-planes"));
+    manifest["extensions"] = json!(extensions);
+    manifest["expert_extra_planes"] = json!({
+        "planes": 1,
+        "experts_by_layer": EXTRA_PLANE_EXPERTS,
+    });
+    fs::write(out.join("tritium-ternary.json"), manifest.to_string()).unwrap();
+    out
+}
+
+/// The extra planes must matter to the host reference, or the device gates below
+/// would pass with them ignored.
+fn assert_extra_planes_matter(dir: &Path, extra: &Path) {
+    let plain = Qwen4TernaryCheckpoint::open(dir, None).unwrap();
+    let with_extra = Qwen4TernaryCheckpoint::open(extra, None).unwrap();
+    assert_eq!(with_extra.extra_plane_experts(0), EXTRA_PLANE_EXPERTS[0]);
+    let (plain_logits, _) = host_forward(&host_model(&plain), &TOKENS[..6]);
+    let (extra_logits, _) = host_forward(&host_model(&with_extra), &TOKENS[..6]);
+    let shift = plain_logits
+        .iter()
+        .zip(&extra_logits)
+        .map(|(plain, extra)| relative_l2(plain, extra))
+        .fold(0.0f64, f64::max);
+    eprintln!("expert extra planes move the host logits by rel L2 {shift:.3e}");
+    assert!(
+        shift > 1e-2,
+        "extra planes barely change the host model ({shift:.3e}): the gate would not see them"
+    );
+}
+
+fn extra_planes_parity(q8: bool) {
+    let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
+    let (dir, _source) = write_checkpoint(0xe7a5, q8);
+    let extra = add_extra_planes(&dir, 0x3e7a);
+    assert_extra_planes_matter(&dir, &extra);
+    parity_of(&cuda, &extra, q8);
+}
+
+fn extra_planes_prefill_parity(q8: bool) {
+    let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
+    let (dir, _source) = write_checkpoint(0xe7a6, q8);
+    let extra = add_extra_planes(&dir, 0x3e7b);
+    prefill_parity_of(&cuda, &extra);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity(false);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn q8_mixers_expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity(true);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity(false);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn q8_mixers_expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity(true);
 }

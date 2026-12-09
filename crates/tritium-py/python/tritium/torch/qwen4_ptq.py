@@ -34,6 +34,19 @@ Checkpoints may carry the ``q8_0-linears`` extension (``scripts/qwen4-q8-mixers.
 ``<name>.q8_0`` / ``<name>.q8_0_scales`` instead of planes; :func:`read_ternary_layer`
 returns them as :class:`Q8Linear` and :func:`dequantized_overrides` dequantizes them.
 
+Checkpoints may carry the ``expert-extra-planes`` extension
+(``docs/research/qwen4-expert-extra-planes-2026-12-09.md``): selected routed experts
+of a layer have ``X`` more planes than the layer's stack, fitted jointly at
+``P + X`` planes by :func:`fit_layer_expert_extra_planes`. The stack keeps its
+``[P, E, ...]`` shape (those experts hold the first ``P`` planes of the joint
+fit); ``mlp.experts.<param>.extra_plane.trits_d2`` / ``.scales`` hold the other
+``X`` planes, ``[X, n, ...]``, one entry per slot, and the int32
+``mlp.experts.extra_plane_slots`` ``[E]`` maps expert -> slot (``-1``: none). The
+expert's weight is its stack planes then its slot's, accumulated in f32 in that
+order. :func:`read_ternary_layer` returns such a stack as
+:class:`ExpertExtraPlanes`; readers refuse extensions they do not know
+(:func:`check_extensions`).
+
 The PLE n-gram table (160M x 128 bf16, ~41 GB) is never loaded whole: the rows
 that the calibration and evaluation tokens hash to are gathered once with
 :func:`gather_ngram_rows` and served by :class:`CompactRowEmbedding`.
@@ -52,6 +65,7 @@ the checkpoint's name, so fused experts stay ``[E, 2I, H]`` / ``[E, H, I]``.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import re
@@ -100,6 +114,12 @@ TERNARY_LINEARS = (
 FIT_ALGORITHM = "tritium.salt-v2-joint-diagonal-catq-relays-1@1"
 CHECKPOINT_FORMAT = "tritium.qwen4-ternary-ptq-safetensors-v2"
 GPTQ_ALGORITHM = "tritium.g128-block-gptq-act-order-refit-best-of-1"
+Q8_LINEARS_EXTENSION = "q8_0-linears"
+EXPERT_EXTRA_PLANES_EXTENSION = "expert-extra-planes"
+KNOWN_EXTENSIONS = (Q8_LINEARS_EXTENSION, EXPERT_EXTRA_PLANES_EXTENSION)
+EXTRA_PLANE_SUFFIX = ".extra_plane"
+EXTRA_PLANE_SLOTS = EXPERTS_MODULE + ".extra_plane_slots"
+NO_EXTRA_PLANE = -1
 
 
 def MIXER_STAGE(name: str) -> bool:
@@ -615,6 +635,154 @@ def fit_layer(
     return fits
 
 
+def _fit_expert_subset(weight, diagonal, block_sum, pooled_block, counts, index, options: FitOptions):
+    """Fit experts ``index`` (ascending) of ``weight [E, R, C]`` at ``options.planes`` planes, in
+    batches, as :func:`fit_layer` fits the whole stack, and write their dequantization back.
+
+    Returns ``(fit over index or None, [diag num, diag den, block num, block den], wins)``.
+    """
+
+    batch_size = options.gptq_expert_batch if options.gptq else options.expert_batch
+    parts = []
+    terms = [0.0, 0.0, 0.0, 0.0]
+    wins = []
+    for start in range(0, len(index), batch_size):
+        chosen = index[start : start + batch_size]
+        rows = torch.tensor(chosen, dtype=torch.long, device=weight.device)
+        w = weight[rows]
+        d_batch = diagonal[rows.to(diagonal.device)]
+        blocks = None
+        if block_sum is not None:
+            n = counts[rows.to(counts.device)].double()[:, None, None, None]
+            tau = options.expert_prior_tokens
+            blocks = (block_sum[rows.to(block_sum.device)] + tau * pooled_block) / (n + tau)
+            blocks = 0.5 * (blocks + blocks.transpose(-1, -2))
+        part, dequantized, won = _fit_matrix_batch(w, d_batch, blocks, options)
+        d = d_batch.double().unsqueeze(-2)
+        terms[0] += float((((w.double() - dequantized.double()) ** 2) * d).sum())
+        terms[1] += float(((w.double() ** 2) * d).sum())
+        if blocks is not None:
+            numerator, denominator = _block_terms(w, dequantized, blocks)
+            terms[2] += numerator
+            terms[3] += denominator
+        if won is not None:
+            wins.append(won * len(chosen))
+        weight[rows] = dequantized.to(weight.dtype)
+        parts.append(part)
+        del dequantized, d, w, blocks
+    return (_cat_fits(parts) if parts else None), terms, wins
+
+
+def _scatter_expert_fits(planes: int, experts: int, pieces) -> MultiPlaneFit:
+    """One ``[planes, E, ...]`` stack fit from ``[(ascending expert ids, fit), ...]`` covering
+    every expert once; a fit with more planes contributes its first ``planes``."""
+
+    first = next(fit for _, fit in pieces if fit is not None)
+    device = first.trits.device
+
+    def empty(like, leading):
+        return torch.empty(leading + tuple(like.shape[len(leading) :]), dtype=like.dtype, device=device)
+
+    trits = empty(first.trits, (planes, experts))
+    scales = empty(first.scales, (planes, experts))
+    objective = empty(first.objective, (experts,))
+    group_objective = empty(first.group_objective, (experts,))
+    for index, fit in pieces:
+        if fit is None:
+            continue
+        rows = torch.tensor(index, dtype=torch.long, device=device)
+        trits[:, rows] = fit.trits[:planes].to(device)
+        scales[:, rows] = fit.scales[:planes].to(device)
+        objective[rows] = fit.objective.to(device)
+        group_objective[rows] = fit.group_objective.to(device)
+    return MultiPlaneFit(trits=trits, scales=scales, objective=objective, group_objective=group_objective)
+
+
+def fit_layer_expert_extra_planes(
+    layer: nn.Module,
+    statistics: LayerStatistics,
+    options: FitOptions,
+    extra_experts: Sequence[int],
+    extra_planes: int = 1,
+) -> Tuple[List[TensorFit], Optional[torch.Tensor]]:
+    """:func:`fit_layer`, with routed experts ``extra_experts`` fitted jointly at
+    ``options.planes + extra_planes`` planes (the ``expert-extra-planes`` extension).
+
+    Every other tensor is fitted exactly as :func:`fit_layer` fits it. An expert with extra
+    planes is one joint ``P + X``-plane fit (diagonal fit, then GPTQ refinement over all
+    ``P + X`` planes) -- not a ``P``-plane fit plus a residual plane. Its first ``P`` planes
+    (largest scales first, the fit's canonical order) go into the stack's TensorFit
+    ``mlp.experts.<param>``, its last ``X`` into ``mlp.experts.<param>.extra_plane``
+    (``[X, n, ...]``, experts in ascending order). The module's weights become the
+    dequantization, as :func:`fit_layer` leaves them, so propagation sees the extra planes.
+
+    Returns ``(fits, slots)``: ``slots`` is the int32 expert -> slot map
+    (:func:`extra_plane_slots`) to store as ``mlp.experts.extra_plane_slots``, or ``None``
+    when nothing got extra planes (no listed experts, or a stage without experts).
+    """
+
+    if not extra_experts or not statistics.experts:
+        return fit_layer(layer, statistics, options), None
+    planes = options.planes
+    if extra_planes < 1 or planes + extra_planes > 3:
+        raise ValueError(f"{planes} planes + {extra_planes} extra planes: need 1..3 in all")
+    fits = fit_layer(layer, dataclasses.replace(statistics, experts={}), options)
+    joint = dataclasses.replace(options, planes=planes + extra_planes)
+    modules = dict(layer.named_modules())
+    slots = None
+    for path, expert_stats in statistics.experts.items():
+        module = modules[path]
+        experts = getattr(module, EXPERT_PARAMETERS[0]).shape[0]
+        slots = extra_plane_slots(experts, extra_experts)
+        hot = slot_experts(slots)
+        hot_set = set(hot)
+        cold = [expert for expert in range(experts) if expert not in hot_set]
+        for parameter, stats in (("gate_up_proj", expert_stats.gate_up), ("down_proj", expert_stats.down)):
+            weight = getattr(module, parameter)
+            counts = stats.counts
+            diagonal = shrink_expert_statistics(
+                stats.diagonal_sum, counts, prior_tokens=options.expert_prior_tokens
+            )
+            block_sum = stats.block_sum
+            pooled_block = None
+            if block_sum is not None:
+                pooled_block = block_sum.sum(dim=0) / counts.sum().double()
+            cold_fit, cold_terms, cold_wins = _fit_expert_subset(
+                weight, diagonal, block_sum, pooled_block, counts, cold, options
+            )
+            hot_fit, hot_terms, hot_wins = _fit_expert_subset(
+                weight, diagonal, block_sum, pooled_block, counts, hot, joint
+            )
+            terms = [a + b for a, b in zip(cold_terms, hot_terms)]
+            has_blocks = block_sum is not None
+            wins = cold_wins + hot_wins
+            fits.append(
+                TensorFit(
+                    f"{path}.{parameter}",
+                    _scatter_expert_fits(planes, experts, [(cold, cold_fit), (hot, hot_fit)]),
+                    terms[0] / max(terms[1], 1e-300),
+                    terms[2] / max(terms[3], 1e-300) if has_blocks else None,
+                    sum(wins) / experts if wins else None,
+                )
+            )
+            # The extra planes' record carries the errors of the experts that have them.
+            fits.append(
+                TensorFit(
+                    f"{path}.{parameter}{EXTRA_PLANE_SUFFIX}",
+                    MultiPlaneFit(
+                        trits=hot_fit.trits[planes:],
+                        scales=hot_fit.scales[planes:],
+                        objective=hot_fit.objective,
+                        group_objective=hot_fit.group_objective,
+                    ),
+                    hot_terms[0] / max(hot_terms[1], 1e-300),
+                    hot_terms[2] / max(hot_terms[3], 1e-300) if has_blocks else None,
+                    sum(hot_wins) / len(hot) if hot_wins else None,
+                )
+            )
+    return fits, slots
+
+
 @dataclass(frozen=True)
 class Q8Linear:
     """A linear stored as ggml-style Q8_0 (:mod:`.qwen4_int8`): int8 ``q`` and f16 ``d`` per 32 columns."""
@@ -633,6 +801,8 @@ def dequantized_overrides(fits: Mapping[str, object], dtype=torch.bfloat16):
     for name, value in fits.items():
         if isinstance(value, Q8Linear):
             out[name] = q8_0_dequantize_chunked(value.q, value.d, dtype)
+        elif isinstance(value, ExpertExtraPlanes):
+            out[name] = value.dequantize().to(dtype)
         else:
             trits, scales = value
             out[name] = dequantize_planes(trits, scales).to(dtype)
@@ -641,6 +811,87 @@ def dequantized_overrides(fits: Mapping[str, object], dtype=torch.bfloat16):
 
 # ---------------------------------------------------------------------------
 # Checkpoint format
+
+
+def check_extensions(manifest: Mapping[str, object]) -> Tuple[str, ...]:
+    """The manifest's format extensions; raises ``ValueError`` on one this reader does not know."""
+
+    extensions = tuple(manifest.get("extensions") or ())
+    unknown = [name for name in extensions if name not in KNOWN_EXTENSIONS]
+    if unknown:
+        raise ValueError(f"unsupported ternary checkpoint extensions {unknown} (known: {list(KNOWN_EXTENSIONS)})")
+    return extensions
+
+
+def extra_plane_slots(experts: int, extra_experts: Iterable[int]) -> torch.Tensor:
+    """The int32 ``[experts]`` expert -> slot map giving ``extra_experts`` slots in ascending order."""
+
+    chosen = sorted(int(expert) for expert in extra_experts)
+    if len(set(chosen)) != len(chosen) or any(not 0 <= expert < experts for expert in chosen):
+        raise ValueError(f"extra-plane experts {chosen} must be distinct and below {experts}")
+    slots = torch.full((experts,), NO_EXTRA_PLANE, dtype=torch.int32)
+    for slot, expert in enumerate(chosen):
+        slots[expert] = slot
+    return slots
+
+
+def slot_experts(slots: torch.Tensor) -> List[int]:
+    """The expert in each slot of an expert -> slot map; raises ``ValueError`` unless the
+    non-negative entries are exactly ``0..n`` once each."""
+
+    values = [int(value) for value in slots.reshape(-1).tolist()]
+    present = [(slot, expert) for expert, slot in enumerate(values) if slot != NO_EXTRA_PLANE]
+    if sorted(slot for slot, _ in present) != list(range(len(present))):
+        raise ValueError(f"malformed extra-plane slot map {values}")
+    return [expert for _, expert in sorted(present)]
+
+
+def fold_extra_planes(stack: torch.Tensor, extra: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Dense f32 stack ``[E, ...]`` (its ``P`` planes) plus dense f32 extra planes ``[n, ...]``
+    into each slot's expert: the same bits as dequantizing that expert's ``P + X`` planes in
+    order (the stack's sum is never -0, so adding the extra planes' own f32 sum is exact)."""
+
+    experts = slot_experts(slots)
+    if len(experts) != extra.shape[0] or slots.numel() != stack.shape[0]:
+        raise ValueError(f"{len(experts)} slots for {extra.shape[0]} extra-plane entries")
+    out = stack.clone()
+    if experts:
+        rows = torch.tensor(experts, dtype=torch.long, device=stack.device)
+        out[rows] = out[rows] + extra.to(device=stack.device, dtype=stack.dtype)
+    return out
+
+
+@dataclass(frozen=True)
+class ExpertExtraPlanes:
+    """A routed-expert stack with per-expert extra planes (``expert-extra-planes``)."""
+
+    trits: torch.Tensor  # int8 [P, E, rows, columns]
+    scales: torch.Tensor  # f16 [P, E, rows, groups]
+    extra_trits: torch.Tensor  # int8 [X, n, rows, columns]
+    extra_scales: torch.Tensor  # f16 [X, n, rows, groups]
+    slots: torch.Tensor  # int32 [E]
+
+    def experts(self) -> List[int]:
+        return slot_experts(self.slots)
+
+    def expert_planes(self, expert: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Expert ``expert``'s planes, ``P`` or ``P + X`` (stack then slot), as ``(trits, scales)``."""
+
+        trits, scales = self.trits[:, expert], self.scales[:, expert]
+        slot = int(self.slots[expert])
+        if slot != NO_EXTRA_PLANE:
+            trits = torch.cat([trits, self.extra_trits[:, slot]])
+            scales = torch.cat([scales, self.extra_scales[:, slot]])
+        return trits, scales
+
+    def dequantize(self) -> torch.Tensor:
+        """Dense f32 ``[E, rows, columns]``."""
+
+        return fold_extra_planes(
+            dequantize_planes(self.trits, self.scales),
+            dequantize_planes(self.extra_trits, self.extra_scales),
+            self.slots,
+        )
 
 
 def pack_trits_d2(trits: torch.Tensor) -> torch.Tensor:
@@ -727,6 +978,22 @@ class TernaryCheckpointWriter:
         (self.directory / "tritium-ternary.json").write_text(json.dumps(manifest, indent=1) + "\n")
 
 
+def expert_extra_planes_manifest(extra_planes: int, experts_by_layer: Sequence[Sequence[int]]) -> dict:
+    """Manifest fields of the ``expert-extra-planes`` extension, for :meth:`TernaryCheckpointWriter.write_manifest`
+    (merge ``extensions`` with any others the checkpoint declares)."""
+
+    return dict(
+        extensions=[EXPERT_EXTRA_PLANES_EXTENSION],
+        expert_extra_planes=dict(
+            planes=int(extra_planes),
+            experts_by_layer=[sorted(int(expert) for expert in experts) for experts in experts_by_layer],
+            layout="per layer: mlp.experts.extra_plane_slots int32 [E] (expert -> slot, -1 none); "
+            "mlp.experts.<gate_up_proj|down_proj>.extra_plane.trits_d2 / .scales [X, n, rows, cols/4 | cols/128]; "
+            "an expert with a slot is its stack planes then its slot's, accumulated in f32 in that order",
+        ),
+    )
+
+
 def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
     """``{layer-relative name: (trits int8, scales f16)}`` for one written layer; linears of
     the Q8_0 extension (``<name>.q8_0`` / ``<name>.q8_0_scales``) come back as :class:`Q8Linear`."""
@@ -745,4 +1012,35 @@ def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
         elif name.endswith(Q8_0_SUFFIX):
             base = name[: -len(Q8_0_SUFFIX)]
             out[base[len(prefix) :]] = Q8Linear(value, tensors[base + Q8_0_SCALES_SUFFIX])
+    _fold_extra_plane_entries(directory, index, out, tensors.get(prefix + EXTRA_PLANE_SLOTS))
     return out
+
+
+def _fold_extra_plane_entries(directory: Pathish, index: int, out: Dict[str, object], slots) -> None:
+    """Replace a stack and its ``.extra_plane`` entry of ``out`` by one :class:`ExpertExtraPlanes`,
+    after checking them against the manifest (when the directory has one)."""
+
+    names = [f"{EXPERTS_MODULE}.{parameter}" for parameter in EXPERT_PARAMETERS]
+    present = [name for name in names if name + EXTRA_PLANE_SUFFIX in out]
+    path = Path(directory) / "tritium-ternary.json"
+    manifest = json.loads(path.read_text()) if path.exists() else None
+    declared = manifest is not None and EXPERT_EXTRA_PLANES_EXTENSION in check_extensions(manifest)
+    if not present and slots is None:
+        return
+    if manifest is not None and not declared:
+        raise ValueError(f"layer {index} stores expert extra planes; the manifest lacks {EXPERT_EXTRA_PLANES_EXTENSION}")
+    if slots is None or len(present) != len(names):
+        raise ValueError(f"layer {index}: expert extra planes need the slot map and both projections")
+    experts = slot_experts(slots)
+    if declared:
+        listed = manifest["expert_extra_planes"]["experts_by_layer"][index]
+        if sorted(experts) != sorted(listed):
+            raise ValueError(f"layer {index}: slot map experts {sorted(experts)} vs manifest {listed}")
+    for name in names:
+        trits, scales = out[name]
+        extra_trits, extra_scales = out.pop(name + EXTRA_PLANE_SUFFIX)
+        if extra_trits.shape[1] != len(experts) or extra_trits.shape[2:] != trits.shape[2:]:
+            raise ValueError(f"layer {index}: {name} extra planes {tuple(extra_trits.shape)} vs stack {tuple(trits.shape)}")
+        if trits.shape[0] + extra_trits.shape[0] > 3:
+            raise ValueError(f"layer {index}: {name} would have more than 3 planes")
+        out[name] = ExpertExtraPlanes(trits, scales, extra_trits, extra_scales, slots)

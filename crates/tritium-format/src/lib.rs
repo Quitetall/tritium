@@ -44,6 +44,7 @@ mod additive_tensor;
 mod artifact;
 mod codec_bundle;
 mod entropy_transport;
+pub mod expert_extra_planes;
 mod gguf;
 mod gguf_write;
 mod i2s;
