@@ -6,6 +6,9 @@ the bf16 model's."""
 
 from __future__ import annotations
 
+import argparse
+import functools
+import importlib.util
 import json
 import sys
 import types
@@ -18,6 +21,7 @@ pytest.importorskip("safetensors")
 modeling = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
 
 _ROOT = Path(__file__).resolve().parents[1] / "python" / "tritium"
+_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "qwen4-ptq.py"
 
 
 def _pure_python_tritium() -> None:
@@ -39,12 +43,16 @@ from safetensors.torch import save_file  # noqa: E402
 
 from tritium.torch.layer_streamed_calibration import LayerStreamedCalibrator  # noqa: E402
 from tritium.torch.qwen4_corrections import (  # noqa: E402
+    LOWRANK_EXTENSION,
+    LOWRANK_MAX_EXPERT_RANK,
+    LOWRANK_MAX_RANK,
     LOWRANK_U_SUFFIX,
     LOWRANK_V_SUFFIX,
     SHARED,
     CorrectionOptions,
     InputSampler,
     correct_stage,
+    declare_extensions,
     snapshot_references,
 )
 from tritium.torch.qwen4_ptq import (  # noqa: E402
@@ -70,6 +78,19 @@ from tritium.torch.ternary_corrections import ScaleTuneOptions  # noqa: E402
 
 DEVICE = torch.device("cpu")
 SHARDS = 2
+
+
+@functools.lru_cache(maxsize=None)
+def _script():
+    """``scripts/qwen4-ptq.py`` loaded by path (its ``calibrate`` needs CUDA; its manifest
+    and oracle helpers do not)."""
+
+    spec = importlib.util.spec_from_file_location("qwen4_ptq_script_under_test", _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
 TINY = dict(
     vocab_size=256,
     hidden_size=256,
@@ -240,7 +261,7 @@ def _calibrate(directory, ids, out, corrections: CorrectionOptions):
         dense.update(pending["tensors"])
         writer.write_layer(index, pending["fits"], dense)
         for name, record in pending["records"].items():
-            writer.layers[index][LANGUAGE_PREFIX + f"layers.{index}." + name].update(record)
+            writer.layers[index].setdefault(LANGUAGE_PREFIX + f"layers.{index}." + name, {}).update(record)
         for item in pending["fits"]:
             module_name, _, parameter = item.name.rpartition(".")
             applied[(index, item.name)] = getattr(layer.get_submodule(module_name), parameter).detach().clone()
@@ -263,7 +284,11 @@ def _calibrate(directory, ids, out, corrections: CorrectionOptions):
     )
     embed = source.dense(LANGUAGE_PREFIX + "embed_tokens.weight", DEVICE)
     calibrator.run([runner.embed(embed, chunk) for chunk in range(runner.chunks)])
-    writer.write_manifest({"extensions": ["lowrank-correction"]} if corrections.lowrank_rank else {})
+    # The script's manifest path: its correction entries, the extension merged in.
+    script = _script()
+    script.write_manifest_with_extensions(
+        writer, corrections.extensions, script.correction_manifest(None, corrections)
+    )
     return config, applied
 
 
@@ -281,6 +306,10 @@ def test_corrections_stage_improves_every_tensor_and_round_trips(checkpoint, tmp
     _, baseline_applied = _calibrate(checkpoint, calibration, tmp_path / "baseline", CorrectionOptions())
 
     manifest = json.loads((tmp_path / "corrected" / "tritium-ternary.json").read_text())
+    assert manifest["extensions"] == [LOWRANK_EXTENSION]
+    assert manifest["lowrank_correction"]["rank"] == 8 and manifest["scale_tune"]["order"]
+    baseline_manifest = json.loads((tmp_path / "baseline" / "tritium-ternary.json").read_text())
+    assert "extensions" not in baseline_manifest and "lowrank_correction" not in baseline_manifest
     tuned = lowrank = 0
     for index in range(config.num_hidden_layers):
         records = manifest["layers"][str(index)]
@@ -350,3 +379,76 @@ def test_sampler_keeps_bounded_evenly_spaced_rows():
 
 def test_correction_tensors_are_named_beside_their_weight():
     assert LOWRANK_U_SUFFIX == ".lowrank_u" and LOWRANK_V_SUFFIX == ".lowrank_v"
+
+
+def test_ranks_the_readers_refuse_are_refused_before_calibrating():
+    CorrectionOptions(lowrank_rank=LOWRANK_MAX_RANK, lowrank_expert_rank=LOWRANK_MAX_EXPERT_RANK)
+    for bad in (dict(lowrank_rank=LOWRANK_MAX_RANK + 1), dict(lowrank_expert_rank=LOWRANK_MAX_EXPERT_RANK + 1),
+                dict(lowrank_rank=-1)):
+        with pytest.raises(ValueError):
+            CorrectionOptions(**bad)
+    parse = _script().rank_argument(LOWRANK_MAX_RANK)
+    assert parse("0") == 0 and parse(str(LOWRANK_MAX_RANK)) == LOWRANK_MAX_RANK
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse(str(LOWRANK_MAX_RANK + 1))
+
+
+def test_manifest_entries_and_extension_merge():
+    script = _script()
+    off = CorrectionOptions()
+    tune = CorrectionOptions(scale_tune=True)
+    lowrank = CorrectionOptions(lowrank_rank=32)
+    both = CorrectionOptions(scale_tune=True, lowrank_rank=32, lowrank_expert_rank=4, tune_experts=False)
+    assert script.correction_manifest(None, off) == {} and off.extensions == []
+    assert set(script.correction_manifest(None, tune)) == {"scale_tune"} and tune.extensions == []
+    assert "order" not in script.correction_manifest(None, tune)["scale_tune"]
+    assert set(script.correction_manifest(None, lowrank)) == {"lowrank_correction"}
+    entries = script.correction_manifest(None, both)
+    assert entries["scale_tune"]["order"] and entries["scale_tune"]["tune_experts"] is False
+    assert (entries["lowrank_correction"]["rank"], entries["lowrank_correction"]["expert_rank"]) == (32, 4)
+    assert both.extensions == [LOWRANK_EXTENSION]
+    # The extension is never a keyword of the manifest dict(...), so another feature's
+    # `**{"extensions": [...]}` beside the correction entries does not collide; it is merged.
+    other = {"extensions": ["expert-extra-planes"]}
+    for options in (off, tune, lowrank, both):
+        extra = dict(**other, layers_written=40, **script.correction_manifest(None, options))
+        written = {}
+        writer = types.SimpleNamespace(write_manifest=written.update)
+        script.write_manifest_with_extensions(writer, options.extensions, extra)
+        assert written["extensions"] == ["expert-extra-planes"] + options.extensions
+    assert declare_extensions({}, []) == {}
+    assert declare_extensions({"extensions": ["a"]}, ["a", "b"]) == {"extensions": ["a", "b"]}
+
+
+def test_routed_samples_only_for_routed_tuning():
+    assert CorrectionOptions(scale_tune=True).samples_routed
+    assert not CorrectionOptions(scale_tune=True, tune_experts=False).samples_routed
+    assert not CorrectionOptions(lowrank_rank=8, lowrank_expert_rank=4).samples_routed
+
+
+def test_oracle_checksums_cover_w_hat_and_the_factors_separately():
+    script = _script()
+    generator = torch.Generator().manual_seed(5)
+    w_hat = torch.randn(4, 6, generator=generator)
+    u = torch.randn(4, 2, generator=generator).bfloat16().float()
+    v = torch.randn(2, 6, generator=generator).bfloat16().float()
+    experts = torch.randn(3, 4, 6, generator=generator)
+    state = {
+        "proj.weight": w_hat.clone(),
+        "proj.weight" + LOWRANK_U_SUFFIX: u,
+        "proj.weight" + LOWRANK_V_SUFFIX: v,
+        "mlp.experts.down_proj": experts.clone(),
+        "mlp.experts.down_proj" + LOWRANK_U_SUFFIX: torch.ones(3, 4, 1),
+        "mlp.experts.down_proj" + LOWRANK_V_SUFFIX: torch.ones(3, 1, 6),
+        "plain.weight": w_hat.clone(),
+    }
+    corrected = script.oracle_checksums(state, "proj.weight")
+    # W_hat's checksum, as the Rust oracle test dequantizes it, and the factors beside it.
+    assert {k: corrected[k] for k in ("shape", "sum", "sum_squares", "first8")} == script.tensor_checksum(w_hat)
+    assert corrected["lowrank"] == dict(rank=2, u=script.tensor_checksum(u), v=script.tensor_checksum(v))
+    assert "lowrank" not in script.oracle_checksums(state, "plain.weight")
+    assert script.oracle_checksums(state, "mlp.experts.down_proj")["lowrank"]["u"]["shape"] == [3, 4, 1]
+    script.fold_lowrank_corrections(state)
+    assert set(state) == {"proj.weight", "mlp.experts.down_proj", "plain.weight"}
+    assert torch.allclose(state["proj.weight"], w_hat + u @ v)
+    assert torch.equal(state["mlp.experts.down_proj"], experts + 1.0)

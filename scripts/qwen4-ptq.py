@@ -78,13 +78,17 @@ from tritium.torch.qwen4_ptq import (
 )
 from tritium.torch.qwen4_corrections import (  # noqa: E402
     JOINT_ORDER,
-    LOWRANK_EXTENSION,
+    LOWRANK_MAX_EXPERT_RANK,
+    LOWRANK_MAX_RANK,
     LOWRANK_SCHEME,
+    LOWRANK_U_SUFFIX,
+    LOWRANK_V_SUFFIX,
     SCALE_TUNE_ALGORITHM,
     SHARED,
     CorrectionOptions,
     InputSampler,
     correct_stage,
+    declare_extensions,
     rows_per_call,
     snapshot_references,
 )
@@ -296,15 +300,16 @@ def calibrate(args) -> None:
     def load_layer(index, device, *rest):
         layer = source.load_layer(index, device, *rest)
         if corrections.enabled:
-            # Bounded samples of the shared expert's input and of the routed experts'
-            # hidden rows with their top-k ids, for the SwiGLU block objectives.
+            # Bounded samples of the shared expert's input and, for the routed block
+            # tuning only, of the routed experts' hidden rows with their top-k ids.
+            expert_rows = args.correction_expert_rows if corrections.samples_routed else 0
             samplers[index] = InputSampler(
                 layer,
                 linears=[SHARED[0]],
                 rows_per_call=rows_per_call(args.correction_rows, runner.chunks),
                 max_rows=args.correction_rows,
-                expert_rows_per_call=rows_per_call(args.correction_expert_rows, runner.chunks),
-                max_expert_rows=args.correction_expert_rows,
+                expert_rows_per_call=rows_per_call(expert_rows, runner.chunks) if expert_rows else 0,
+                max_expert_rows=expert_rows,
             )
         return layer
 
@@ -424,7 +429,9 @@ def calibrate(args) -> None:
 
         save_file(preserved, str(Path(args.out) / "preserved.safetensors"))
     timings = calibrator.timings
-    writer.write_manifest(
+    write_manifest_with_extensions(
+        writer,
+        corrections.extensions,
         dict(
             calibration=dict(
                 tokens=int(ids.numel()),
@@ -454,14 +461,25 @@ def calibrate(args) -> None:
                 callback=round(timings.callback, 1),
                 total=round(time.time() - STARTED, 1),
             ),
-        )
+        ),
     )
     (Path(args.out) / "calibration-summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     log(f"done: load {timings.load:.1f}s forward {timings.forward:.1f}s callback {timings.callback:.1f}s")
 
 
+def write_manifest_with_extensions(writer, extensions, extra: dict) -> None:
+    """``writer.write_manifest(extra)`` with ``extensions`` added to ``extra["extensions"]``.
+    The list is merged, not set: another feature may list its own extension in ``extra``,
+    and two ``extensions=`` keywords in one ``dict(...)`` would raise only after the whole
+    calibration."""
+
+    writer.write_manifest(declare_extensions(extra, extensions))
+
+
 def correction_manifest(args, corrections: CorrectionOptions) -> dict:
-    """Manifest entries of the post-fit corrections (none when they are off)."""
+    """Manifest entries of the post-fit corrections (none when they are off). The
+    ``lowrank-correction`` extension itself is declared by
+    :func:`write_manifest_with_extensions` (``corrections.extensions``)."""
 
     out = {}
     if corrections.scale_tune:
@@ -477,10 +495,9 @@ def correction_manifest(args, corrections: CorrectionOptions) -> dict:
             tune_experts=corrections.tune_experts,
             per_tensor="layers.<i>.<name>.scale_tune (before/after objective)",
         )
-        if corrections.lowrank_rank or corrections.lowrank_expert_rank:
+        if corrections.lowrank:
             out["scale_tune"]["order"] = JOINT_ORDER
-    if corrections.lowrank_rank or corrections.lowrank_expert_rank:
-        out["extensions"] = [LOWRANK_EXTENSION]
+    if corrections.lowrank:
         out["lowrank_correction"] = dict(
             scheme=LOWRANK_SCHEME,
             rank=corrections.lowrank_rank,
@@ -751,6 +768,41 @@ def _topk(logprobs: torch.Tensor, k: int) -> dict:
     return dict(ids=ids.tolist(), logprobs=[[float(v) for v in row] for row in values.double()])
 
 
+def tensor_checksum(value: torch.Tensor) -> dict:
+    """The oracle's checksum of one tensor: shape, f64 sum and sum of squares of its
+    values, and its first 8 values (what ``qwen4_ternary_oracle.rs`` compares)."""
+
+    double = value.double()
+    return dict(
+        shape=list(value.shape),
+        sum=float(double.sum()),
+        sum_squares=float((double * double).sum()),
+        first8=[float(v) for v in value.reshape(-1)[:8]],
+    )
+
+
+def oracle_checksums(state: dict, name: str) -> dict:
+    """Checksum of the dequantized ``W_hat`` of ``name`` in a decoded layer state; a
+    ``lowrank-correction`` adds ``lowrank`` with the checksums of its ``U`` and ``V``.
+    ``W_hat`` and the factors are checked separately because the folded
+    ``W_hat + U V`` depends on the matmul's summation order."""
+
+    out = tensor_checksum(state[name])
+    if name + LOWRANK_U_SUFFIX in state:
+        u, v = state[name + LOWRANK_U_SUFFIX], state[name + LOWRANK_V_SUFFIX]
+        out["lowrank"] = dict(rank=int(u.shape[-1]), u=tensor_checksum(u), v=tensor_checksum(v))
+    return out
+
+
+def fold_lowrank_corrections(state: dict) -> None:
+    """Fold each ``<name>.lowrank_u`` / ``.lowrank_v`` pair of a decoded layer state into
+    ``<name>`` in place: ``W = W_hat + U V`` (batched over stacked experts)."""
+
+    for name in [name for name in state if name.endswith(LOWRANK_U_SUFFIX)]:
+        base = name[: -len(LOWRANK_U_SUFFIX)]
+        state[base] = state[base] + state.pop(name) @ state.pop(base + LOWRANK_V_SUFFIX)
+
+
 @torch.no_grad()
 def oracle(args) -> None:
     from safetensors.torch import load_file
@@ -801,10 +853,9 @@ def oracle(args) -> None:
                 state[name] = value.to(device=device, dtype=torch.float32)
             else:
                 state[name] = value.to(device=device)
-        # The lowrank-correction extension: W = W_hat + U V.
-        for name in [name for name in state if name.endswith(".lowrank_u")]:
-            base = name[: -len(".lowrank_u")]
-            state[base] = state[base] + state.pop(name) @ state.pop(base + ".lowrank_v")
+        # lowrank-correction factors stay separate here (f32 copies of the bf16
+        # values): the checksums describe W_hat and U / V, and the forward folds
+        # them in (fold_lowrank_corrections).
         return state
 
     checksums = {}
@@ -812,13 +863,7 @@ def oracle(args) -> None:
     def record_checksums(index: int, state: dict) -> None:
         for name in manifest["layers"][str(index)]:
             relative = name[len(LAYER_PREFIX.format(index)) :]
-            value = state[relative].double()
-            checksums[name] = dict(
-                shape=list(value.shape),
-                sum=float(value.sum()),
-                sum_squares=float((value * value).sum()),
-                first8=[float(v) for v in state[relative].reshape(-1)[:8]],
-            )
+            checksums[name] = oracle_checksums(state, relative)
 
     source = Qwen4LayerSource(config, checkpoint, dtype=torch.float32)
     readers = {index: ShardRowReader(checkpoint, index) for index in ple_layers(config)}
@@ -865,6 +910,7 @@ def oracle(args) -> None:
             state = layer_state(index)
             if step == 0:
                 record_checksums(index, state)
+            fold_lowrank_corrections(state)
             layer = source.load_layer(index, device, state)
             del state
             hidden = [runner.forward_layer(layer, h, 0) for runner, h in zip(runners, hidden)]
@@ -928,6 +974,19 @@ def oracle(args) -> None:
         log(f"{result['prompt']!r} -> {result['generated_text']!r}")
 
 
+def rank_argument(limit: int):
+    """argparse ``type`` of a correction rank in ``0..=limit``: a rank the readers refuse
+    fails at parse time, not after the calibration."""
+
+    def parse(text: str) -> int:
+        value = int(text)
+        if not 0 <= value <= limit:
+            raise argparse.ArgumentTypeError(f"rank {value} outside 0..={limit}")
+        return value
+
+    return parse
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -973,10 +1032,17 @@ def main(argv=None) -> int:
     p.add_argument("--scale-tune-steps", type=int, default=300)
     p.add_argument("--scale-tune-lr", type=float, default=2e-3)
     p.add_argument(
-        "--lowrank-rank", type=int, default=0, help="rank of the mixer and shared-expert corrections (0: none)"
+        "--lowrank-rank",
+        type=rank_argument(LOWRANK_MAX_RANK),
+        default=0,
+        help=f"rank of the mixer and shared-expert corrections (0: none; at most {LOWRANK_MAX_RANK})",
     )
     p.add_argument(
-        "--lowrank-expert-rank", type=int, default=0, help="rank of the routed-expert corrections (0: none)"
+        "--lowrank-expert-rank",
+        type=rank_argument(LOWRANK_MAX_EXPERT_RANK),
+        default=0,
+        help=f"rank of the routed-expert corrections (0: none; at most {LOWRANK_MAX_EXPERT_RANK}, "
+        "~110 MiB of VRAM per unit of rank)",
     )
     p.add_argument("--correction-rows", type=int, default=8192, help="sampled shared-expert input rows")
     p.add_argument(

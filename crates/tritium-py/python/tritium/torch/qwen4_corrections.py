@@ -17,9 +17,13 @@ does, per stage, after the GPTQ fit (:func:`.qwen4_ptq.fit_layer`):
    layers calibrate on the corrected model.
 
 With both enabled, each tensor alternates instead: (B), then (A) tuned against
-``W - U V`` (the corrected output), then (B) refitted to what is left
-(:func:`.ternary_corrections.tune_and_correct_linear`). Tuning first and
-correcting the rest ends worse than the correction alone at moderate ranks.
+``W - U V`` (the corrected output), then (B) refitted to what is left. Tuning first
+and correcting the rest ends worse per tensor than the correction alone at moderate
+ranks. Only the mixer linears
+(:func:`.ternary_corrections.tune_and_correct_linear`) keep the better of the two
+corrections, so only they are never worse than (B) alone on their objective; the
+shared and routed experts' block tuning is accepted on held-out block error with
+the first corrections applied, and their refit is unconditional.
 
 The trits never change and the scales stay f16 G128, so (A) needs no format
 change. (B) adds the ``lowrank-correction`` checkpoint extension
@@ -64,6 +68,12 @@ LOWRANK_SCHEME = (
     "fitted as the activation-weighted truncated SVD of W - W_hat (EoRA: full input second moment, "
     "damped; LQER: diagonal E[x^2] for the routed experts)"
 )
+#: Largest correction rank the readers accept (Rust ``QWEN4_LOWRANK_MAX_RANK`` and the
+#: resident executor's ``QWEN4_RESIDENT_LOWRANK_MAX_RANK``).
+LOWRANK_MAX_RANK = 256
+#: Largest routed-expert correction rank: each unit of rank costs ~110 MiB of VRAM over
+#: the 40 layers' 256 experts (see docs/research/qwen4-scale-tune-lowrank-2026-12-09.md).
+LOWRANK_MAX_EXPERT_RANK = 8
 JOINT_ORDER = "lowrank, scale tune against W - U V, lowrank refit"
 SCALE_TUNE_ALGORITHM = "tritium.frozen-trit-adam-scale-tune-1"
 
@@ -94,9 +104,49 @@ class CorrectionOptions:
     #: the shared expert are tuned; the routed experts keep their GPTQ scales).
     tune_experts: bool = True
 
+    def __post_init__(self) -> None:
+        # Refused here, before a multi-hour calibration writes what a reader refuses.
+        if not 0 <= self.lowrank_rank <= LOWRANK_MAX_RANK:
+            raise ValueError(f"lowrank_rank {self.lowrank_rank} outside 0..={LOWRANK_MAX_RANK}")
+        if not 0 <= self.lowrank_expert_rank <= LOWRANK_MAX_EXPERT_RANK:
+            raise ValueError(
+                f"lowrank_expert_rank {self.lowrank_expert_rank} outside 0..={LOWRANK_MAX_EXPERT_RANK}"
+            )
+
     @property
     def enabled(self) -> bool:
         return self.scale_tune or self.lowrank_rank > 0 or self.lowrank_expert_rank > 0
+
+    @property
+    def lowrank(self) -> bool:
+        """Whether any correction is written (the ``lowrank-correction`` extension)."""
+
+        return self.lowrank_rank > 0 or self.lowrank_expert_rank > 0
+
+    @property
+    def samples_routed(self) -> bool:
+        """Whether the stage needs sampled routed tokens (only the routed block tuning
+        does; routed LQER uses the calibrator's statistics)."""
+
+        return self.scale_tune and self.tune_experts
+
+    @property
+    def extensions(self) -> List[str]:
+        """The checkpoint extensions these corrections need declared."""
+
+        return [LOWRANK_EXTENSION] if self.lowrank else []
+
+
+def declare_extensions(manifest: Mapping[str, object], names: Sequence[str]) -> Dict[str, object]:
+    """``manifest`` with ``names`` added to its ``extensions`` list, keeping the ones
+    already listed (another feature may declare its own) and their order."""
+
+    out = dict(manifest)
+    listed = list(out.get("extensions") or ())
+    listed += [name for name in names if name not in listed]
+    if listed:
+        out["extensions"] = listed
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -710,6 +760,8 @@ __all__ = [
     "InputSampler",
     "JOINT_ORDER",
     "LOWRANK_EXTENSION",
+    "LOWRANK_MAX_EXPERT_RANK",
+    "LOWRANK_MAX_RANK",
     "LOWRANK_SCHEME",
     "LOWRANK_U_SUFFIX",
     "LOWRANK_V_SUFFIX",
@@ -718,6 +770,7 @@ __all__ = [
     "SHARED",
     "StageCorrections",
     "correct_stage",
+    "declare_extensions",
     "rows_per_call",
     "snapshot_references",
     "stage_modules",
