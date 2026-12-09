@@ -34,8 +34,9 @@
 //! while the context fits its budget, so dense attention is exact there:
 //! [`CudaBackend::build_qwen4_resident`] allocates at most
 //! [`QWEN4_RESIDENT_MAX_CONTEXT`] positions and runs dense attention. Past the
-//! budget, [`CudaBackend::build_qwen4_resident_qsa`] adds each attention layer's
-//! QSA indexer (`q4r_qsa_*` kernels: indexer queries, pooled block keys, block
+//! budget, [`CudaBackend::build_qwen4_resident_qsa`] (the builder
+//! [`CudaBackend::build_qwen4_resident_with`] with [`Qwen4ResidentOptions::qsa`])
+//! adds each attention layer's QSA indexer (`q4r_qsa_*` kernels: indexer queries, pooled block keys, block
 //! scores, an exact top-k and attention over the selection) for contexts up to
 //! [`QWEN4_RESIDENT_QSA_MAX_CONTEXT`].
 
@@ -309,6 +310,17 @@ impl Qwen4ResidentQsaSpec<'_> {
     const fn max_selected(&self) -> usize {
         self.budget + self.compress_ratio - 1
     }
+}
+
+/// The optional parts of a resident build that are not weights, for
+/// [`CudaBackend::build_qwen4_resident_with`]. The default is the dense
+/// executor of [`CudaBackend::build_qwen4_resident`]. (Weight-borne extensions
+/// travel in the [`Qwen4ResidentSpec`] itself.)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Qwen4ResidentOptions<'s, 'a> {
+    /// QSA (indexed) attention past the indexer budget: `None` runs dense
+    /// attention with the context capped at [`QWEN4_RESIDENT_MAX_CONTEXT`].
+    pub qsa: Option<&'s Qwen4ResidentQsaSpec<'a>>,
 }
 
 /// Everything the executor needs, borrowed for the build.
@@ -820,7 +832,7 @@ impl CudaBackend {
         &self,
         spec: &Qwen4ResidentSpec<'_>,
     ) -> Result<Qwen4Resident, BackendError> {
-        self.build_qwen4_resident_with(spec, None)
+        self.build_qwen4_resident_with(spec, &Qwen4ResidentOptions::default())
     }
 
     /// Build a device-resident Qwen4-MoE decoder whose attention layers run QSA
@@ -839,15 +851,22 @@ impl CudaBackend {
         spec: &Qwen4ResidentSpec<'_>,
         qsa: &Qwen4ResidentQsaSpec<'_>,
     ) -> Result<Qwen4Resident, BackendError> {
-        self.build_qwen4_resident_with(spec, Some(qsa))
+        self.build_qwen4_resident_with(spec, &Qwen4ResidentOptions { qsa: Some(qsa) })
     }
 
+    /// Build a device-resident Qwen4-MoE decoder with `options`: the one
+    /// builder behind [`Self::build_qwen4_resident`] and
+    /// [`Self::build_qwen4_resident_qsa`], for any combination of the options.
+    ///
+    /// # Errors
+    /// As the builders of the options it is given.
     #[allow(clippy::too_many_lines)]
-    fn build_qwen4_resident_with(
+    pub fn build_qwen4_resident_with(
         &self,
         spec: &Qwen4ResidentSpec<'_>,
-        qsa: Option<&Qwen4ResidentQsaSpec<'_>>,
+        options: &Qwen4ResidentOptions<'_, '_>,
     ) -> Result<Qwen4Resident, BackendError> {
+        let qsa = options.qsa;
         let h = spec.hidden;
         let c = spec.hc_count;
         let r = spec.lowrank;

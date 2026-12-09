@@ -1077,7 +1077,7 @@ mod resident {
         Qwen4ResidentLinear, Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec,
         Qwen4ResidentSharedExpert, Qwen4ResidentSpec, SaltV2ResidentTensor,
     };
-    use tritium_cuda::{Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec};
+    use tritium_cuda::{Qwen4ResidentIndexerSpec, Qwen4ResidentOptions, Qwen4ResidentQsaSpec};
     use tritium_format::multiplane_d2::pack_d2_planes_b3_into;
 
     /// Whether decoder layer `index` is a DeltaNet layer.
@@ -1756,28 +1756,28 @@ mod resident {
                 max_context,
                 capture_layers: options.capture_layers,
             };
-            let executor = if qsa {
-                let qsa_spec = Qwen4ResidentQsaSpec {
-                    heads: index_heads,
-                    head_dim: index_dim,
-                    budget: text.indexer.budget as usize,
-                    compress_ratio: text.indexer.compress_ratio as usize,
-                    indexers: indexers
-                        .iter()
-                        .map(|indexer| {
-                            indexer.as_ref().map(|indexer| Qwen4ResidentIndexerSpec {
-                                qk_proj: &indexer.qk_proj,
-                                q_norm: &indexer.q_norm,
-                                k_norm: &indexer.k_norm,
-                            })
+            let qsa_spec = qsa.then(|| Qwen4ResidentQsaSpec {
+                heads: index_heads,
+                head_dim: index_dim,
+                budget: text.indexer.budget as usize,
+                compress_ratio: text.indexer.compress_ratio as usize,
+                indexers: indexers
+                    .iter()
+                    .map(|indexer| {
+                        indexer.as_ref().map(|indexer| Qwen4ResidentIndexerSpec {
+                            qk_proj: &indexer.qk_proj,
+                            q_norm: &indexer.q_norm,
+                            k_norm: &indexer.k_norm,
                         })
-                        .collect(),
-                };
-                cuda.build_qwen4_resident_qsa(&spec, &qsa_spec)
-            } else {
-                cuda.build_qwen4_resident(&spec)
-            }
-            .map_err(backend_error)?;
+                    })
+                    .collect(),
+            });
+            let build = Qwen4ResidentOptions {
+                qsa: qsa_spec.as_ref(),
+            };
+            let executor = cuda
+                .build_qwen4_resident_with(&spec, &build)
+                .map_err(backend_error)?;
             let ple_dim = ple_config.map_or(0, |config| config.embed_dim as usize);
             Ok(Self {
                 executor,

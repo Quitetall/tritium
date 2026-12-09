@@ -1099,9 +1099,10 @@ fn prefill_parity(q8: bool) {
 /// The real indexer budget; the tiny config's 64 keeps the dense tests short.
 const QSA_BUDGET: usize = 2048;
 
-/// A checkpoint whose config carries the real indexer budget.
-fn write_qsa_checkpoint(seed: u64) -> Qwen4TernaryCheckpoint {
-    let (dir, source) = write_checkpoint(seed, false);
+/// A checkpoint whose config carries the real indexer budget (`q8`: its Q8_0
+/// variant, the `q8_0-linears` extension).
+fn write_qsa_checkpoint(seed: u64, q8: bool) -> Qwen4TernaryCheckpoint {
+    let (dir, source) = write_checkpoint(seed, q8);
     let path = source.join("config.json");
     let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     config["text_config"]["indexer_budget"] = json!(QSA_BUDGET);
@@ -1193,13 +1194,26 @@ fn qsa_contexts() -> Vec<usize> {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0001, false, &qsa_contexts());
+}
+
+/// QSA with the `q8_0-linears` extension: the Q8_0 mixers and shared expert
+/// feed the indexer and attention exactly as the ternary ones do, so the same
+/// gate holds past the budget (one 4k sequence).
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_q8_mixers_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0004, true, &[4096]);
+}
+
+fn qsa_parity(seed: u64, q8: bool, contexts: &[usize]) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 QSA parity: no CUDA device");
         return;
     };
-    let checkpoint = write_qsa_checkpoint(0x95a_0001);
+    let checkpoint = write_qsa_checkpoint(seed, q8);
     let dense_limit = QSA_BUDGET + 3;
-    for context in qsa_contexts() {
+    for &context in contexts {
         let tokens = qsa_tokens(context);
         let runner = qsa_host_runner(&checkpoint);
         let mut cache = runner.new_cache(context).unwrap();
@@ -1274,7 +1288,7 @@ fn qsa_batched_prefill_is_bit_identical_to_token_by_token() {
         eprintln!("skipping Qwen4 QSA batched prefill: no CUDA device");
         return;
     };
-    let checkpoint = write_qsa_checkpoint(0x95a_0002);
+    let checkpoint = write_qsa_checkpoint(0x95a_0002, false);
     let tokens = qsa_tokens(4096);
     let options = Qwen4ResidentLoadOptions {
         max_context: tokens.len() + 16,
@@ -1336,7 +1350,7 @@ fn qsa_resident_within_the_dense_limit_matches_the_dense_executor() {
         eprintln!("skipping Qwen4 QSA dense regime: no CUDA device");
         return;
     };
-    let checkpoint = write_qsa_checkpoint(0x95a_0003);
+    let checkpoint = write_qsa_checkpoint(0x95a_0003, false);
     let tokens = qsa_tokens(QSA_BUDGET);
     let options = Qwen4ResidentLoadOptions {
         max_context: QSA_BUDGET,
