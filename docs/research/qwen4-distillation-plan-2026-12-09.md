@@ -29,53 +29,81 @@ again.
     same fit].
 * **Recommendation.**
   1. Spend nothing until the go/no-go measurements in §10 pass: task
-     benchmarks after the cheap levers, a free local pilot and a ~$10
-     throughput smoke test.
+     benchmarks after the cheap levers, a free local pilot against a
+     matched baseline, and a ~$9-15 smoke test of training and generation
+     throughput.
   2. If they pass, run **Option S**: a block-wise stage, then end-to-end
      distillation of the continuous parameters on 300M tokens on 8×H100.
-     That is ~111 GPU-h: $442-895 on demand, ~$222 preemptible [E]. The
-     chance of reaching top-1 ≥ 90% is about even [E].
+     That is ~111 GPU-h if self-generation reaches 12,000 tok/s per node:
+     $442-895 on demand, ~$222 preemptible [E]. At 3,000 tok/s it is
+     186 GPU-h, $742-1,500 [E]. The chance of reaching top-1 ≥ 90% is about
+     1 in 4 to 1 in 3 [E]: the 90% threshold (KL 0.089) sits in the lower
+     fifth of S's expected KL range. S still goes first: it is the cheaper
+     test of the trainer, and M can start from its checkpoint [E design].
   3. If S stops short of 90%, run **Option M**: S plus straight-through
      training of the routed-expert trits, 1B tokens on 8×H200. That is
      ~238 GPU-h, $1,257-1,934 [E], with about a 3-in-4 chance of ≥ 90% [E].
   4. Run **Option F** (the floor) only if Q8-level quality is wanted and low
      odds are acceptable: 2-5B tokens, $1.8-7.5k on demand [E], with about a
      1-in-3 chance of KL ≤ 0.05 [E].
-* **Compute is the cheap part.** No trainer exists for this architecture.
-  Training through the reference eager modules multiplies every bill by
-  3.5-8x (§6). Building an efficient trainer (≈1-2 weeks of engineering [E])
-  is the real cost.
-* **Format.** S, M and F change tensor values only, so the resident executor
-  needs no format or kernel change. The Python evaluator needs one additive
-  flag (§11). Low-rank residual adapters (an F variant) would need a format
+* **Compute is cheap only with an efficient trainer and a batching
+  generator.** No trainer exists for this architecture, and the only engine
+  that runs it, the custom llama.cpp worktree, has never been measured at
+  batched decode (§6). The pessimistic case, training through the reference
+  eager modules and generating at single-stream speed (1,200 tok/s per
+  node), multiplies the GPU-hours by 5.5-8.5x (§7). Slow generation alone
+  triples S (111 → 336 GPU-h at 1,200 tok/s). Building an efficient
+  trainer (≈1-2 weeks of engineering [E]) is the real cost; the §10 smoke
+  test measures both rates before a node is rented.
+* **Format.** S, M and F change tensor values only: no kernel change and no
+  new tensor kind. They need one additive manifest extension,
+  `distilled-dense`, that marks the bf16 tensors training changed. Both
+  readers must learn it (§11). The Rust loader refuses every extension it
+  does not know [M, `Qwen4TernaryCheckpoint::open`, test
+  `unknown_extensions_are_refused`]; it needs only to accept the name,
+  because it already reads every bf16 tensor from the checkpoint's own files.
+  The Python evaluators need to read those tensors from the checkpoint.
+  Low-rank residual adapters (an F variant) would need a further format
   extension and a kernel, and would compete with the third plane for the
   6.90 GiB of headroom [M].
 
 ## 1. What training has to fix
 
 All rows are [M], from the error-floor study (pass A-D). "Routing part" is
-normal-routing KL minus forced-routing KL.
+normal-routing KL minus forced-routing KL. "Mean stream error" is the
+per-layer stream relative error against the reference, averaged over the
+40 layers (`per_layer` in `passA.json` to `passD.json`). The p2 and p3
+partial rows put every family (experts, mixers, shared expert) at that
+plane count in the named layers and keep the other layers bf16.
 
-| configuration | KL normal | KL routing forced | routing part | top-1 normal |
-|---|---|---|---|---|
-| q2: experts + mixer + shared at 2 planes | 0.2457 | 0.1627 | 0.083 | 82.88% |
-| q2 experts + Q8_0 mixer/shared | 0.1434 | 0.0736 | 0.070 | 87.53% |
-| only routed experts ternary | 0.1431 | 0.0728 | 0.070 | 87.64% |
-| p2 in layers 0-3 only | 0.0853 | 0.0138 | 0.072 | 91.64% |
-| p2 in layers 11-23 only | 0.1311 | 0.0608 | 0.070 | 88.06% |
-| p3 in layers 11-23 only | 0.0591 | 0.0108 | 0.048 | 92.62% |
-| Python Q8_0 of all PTQ tensors | 0.0430 | 0.00085 | 0.042 | 94.22% |
-| bf16 rerun (the floor) | 0.0395 | 0.00047 | 0.039 | 94.43% |
+| configuration | KL normal | KL routing forced | routing part | mean stream error | top-1 normal |
+|---|---|---|---|---|---|
+| q2: experts + mixer + shared at 2 planes | 0.2457 | 0.1627 | 0.083 | 0.290 | 82.88% |
+| q2 experts + Q8_0 mixer/shared | 0.1434 | 0.0736 | 0.070 | 0.191 | 87.53% |
+| only routed experts ternary | 0.1431 | 0.0728 | 0.070 | 0.190 | 87.64% |
+| p2 in layers 0-3 only | 0.0853 | 0.0138 | 0.072 | 0.180 | 91.64% |
+| p2 in layers 11-23 only | 0.1311 | 0.0608 | 0.070 | 0.195 | 88.06% |
+| p3 in layers 11-23 only | 0.0591 | 0.0108 | 0.048 | 0.117 | 92.62% |
+| Python Q8_0 of all PTQ tensors | 0.0430 | 0.00085 | 0.042 | 0.096 | 94.22% |
+| bf16 rerun (the floor) | 0.0395 | 0.00047 | 0.039 | 0.090 | 94.43% |
 
 What the table says:
 
-1. **The routing part does not scale with weight error.** It is ≈0.07
-   whenever the stream carries a moderate perturbation, whether the forced
-   (weight-error) KL is 0.014 or 0.074. It falls toward the 0.039 floor only
-   when the perturbation is tiny (p3, Q8_0). Example: p2 in layers 0-3 has a
-   fifth of the weight error of q2+Q8 but the same routing part. So PTQ gains
-   that leave a moderate stream error in every layer will not move it [E,
-   inference from these rows].
+1. **The routing part tracks the stream perturbation, not the forced
+   (weight-error) KL.**
+   * It is ≈0.07 for every configuration whose mean stream error is
+     0.18-0.20, whether the forced KL is 0.014 or 0.074. It falls only with
+     the stream error: 0.048 at 0.117 (p3 in 11-23), 0.042 at 0.096 (Q8_0),
+     0.039 at 0.090 (the floor). q2, at 0.290, has 0.083 [M].
+   * Two rows with nearly the same forced KL show it. p2 in layers 0-3
+     (0.0138) has a routing part of 0.072, p3 in layers 11-23 (0.0108) has
+     0.048. The p2 error enters at layer 0 and stays in the stream that every
+     later router sees: mean stream error 0.180 against 0.117, mean top-8 flip
+     rate 0.58 against 0.42 (bf16 rerun: 0.34) [M].
+   * So PTQ gains that cut the forced KL but leave a moderate stream error in
+     every layer will not move the routing part. Lowering the stream error
+     itself, which hidden matching targets (§3), should [E, inference from
+     these rows].
 2. **Reaching 0.089 from 0.1434 needs both parts to shrink.** For example,
    weight part 0.074 → ~0.035 and routing part 0.070 → ~0.055 [E]. Routing
    training can recover at most 0.070 − 0.039 = 0.031 (the floor is
@@ -87,7 +115,7 @@ What the table says:
 4. **Why training and not more PTQ.** Every PTQ objective here is local: one
    G128 block, one layer. Neither the routing response nor the cross-layer
    accumulation appears in any of them. The stream error grows from 0.099 at
-   layer 0 to 0.448 at layer 23 [M]. The continuous parameters can already
+   layer 0 to 0.449 at layer 23 [M]. The continuous parameters can already
    compensate: forcing the HC gating to its bf16 values made KL worse
    (0.163 → 0.194), because the gating computed on the quantized stream
    partly corrects it [M]. Trained end to end, they can learn more of that.
@@ -118,7 +146,7 @@ counts come from the safetensors headers of `/mnt/2tb/models/qwen4-35b-a3b`
 * routed experts: 33.02 B, of which 32.21 B are in the 40 decoder layers and
   the rest in MTP;
 * mixers (ternarized linears): 1.279 B;
-* shared expert: 0.129 B;
+* shared expert: 0.126 B in the 40 decoder layers (0.129 B with MTP's);
 * PLE n-gram table: 20.48 B;
 * `embed_tokens` and `lm_head`: 0.509 B each;
 * hyper-connections: 0.343 B;
@@ -152,8 +180,8 @@ counts come from the safetensors headers of `/mnt/2tb/models/qwen4-35b-a3b`
   fp32 one.
 * **Low-rank residual (F, optional).** `y = W_tern x + B (A x)` per expert.
   * Size: at r = 16, an expert carries 16 × (1024 + 2048 + 2048 + 512) =
-    89,856 parameters. Over 10,240 experts that is 0.92 B parameters, or
-    1.84 GB (1.71 GiB) in bf16 [E]. It fits in the 6.90 GiB of headroom [M]
+    90,112 parameters. Over 10,240 experts that is 0.92 B parameters, or
+    1.85 GB (1.72 GiB) in bf16 [E]. It fits in the 6.90 GiB of headroom [M]
     but takes about a quarter of it.
   * Runtime: a rank-16 GEMV per active expert reads about +58 MB per token
     (8 experts × 40 layers × 180 KB) [E].
@@ -223,16 +251,23 @@ L = KL(p_T ‖ p_S)                                   full vocabulary, T = 1
 
 Sources:
 
-1. **Self-generated by the teacher** (bf16, or the Q8_0 GGUF, which sits at
-   the floor: KL 0.0430 against 0.0395 [M]).
+1. **Self-generated by the teacher** (bf16, or the Q8_0 GGUF, which sits
+   near the floor: llama.cpp Q8_0 KL 0.0516 against the 0.0398 floor on the
+   half window; Python Q8_0 0.0430 against 0.0395 [M]). The engine and its
+   rate are in §6.
    * Prompts: Open-PerfectBlend prompts from the calibration rows only, plus
      WikiText-style prefixes.
    * Sampling: T = 1.0, top-p 1.0 so that the whole distribution is covered;
      reasoning on and off through the chat template; 1-4k tokens per sample.
-   * Expert-balanced selection, after MoEQuant's EBSS [S]: generate about
-     twice the needed sequences, score each by how much it raises coverage of
+   * Expert-balanced selection, after MoEQuant's EBSS [S], on prompts rather
+     than completions: run the teacher's prefill over about twice the needed
+     prompts, score each by how much its routing raises coverage of
      under-used experts per layer (counts from
-     `qwen4-expert-usage.py collect`), and keep the better half [E design].
+     `qwen4-expert-usage.py collect`), and generate from the better half
+     [E design]. Prefill of short prompts costs little next to decode.
+     Selecting completions instead (generate twice, keep half) is the
+     stronger variant, but it doubles generation time and is not in the
+     §7 costs.
    * Why: 25 (layer, expert) pairs received no routed token in the 294,912
      calibration tokens [M], and training cannot reach an expert no token
      routes to. EBSS + AGQ added +4.5 HumanEval points on Mixtral-8x7B at
@@ -258,7 +293,8 @@ sets, removed by 13-gram deduplication before training [E design].
 
 All rows are [E]. L generates no data: bf16 generation is infeasible locally
 (9-20 minutes of HDD I/O per decode step [M-derived, task-bench doc]), and
-llama.cpp Q8_0 decodes at an assumed ~20 tok/s.
+llama.cpp Q8_0 on the 4090, with experts offloaded to the CPU, decodes at an
+assumed ~20 tok/s [task-bench doc].
 
 * **Sequence length.** The QSA indexer budget is 2,048 [M, config], so
   4,096-token sequences exercise the sparse-attention path. A 5% long slice
@@ -393,6 +429,36 @@ The optimized tier is 43% of the Megatron-class rate, plausible for a
 hand-built FSDP2 trainer [E]. Its MFU assumption is the main uncertainty in
 every cost below; the §10 smoke test measures it before any node is rented.
 
+**Self-generation (decode).** No production serving engine supports Qwen4:
+no vLLM or TensorRT-LLM support is known (§9, risk 1).
+
+* **Engine [E design].** The repo's custom llama.cpp worktree serving the
+  Q8_0 GGUF. The three text shards are 49.4 GB [M, file sizes in
+  `/mnt/2tb/models/qwen4-35b-a3b-q8_0-gguf`], so one copy fits on each
+  80 GB H100 with room for KV cache and DeltaNet state. A node runs eight
+  independent `llama-server` instances with parallel slots: data-parallel,
+  no sharding. The fallback is batched decode on the trainer's own
+  EP-sharded bf16 teacher.
+* **Measured anchor.** The only GPU decode rate measured for this
+  architecture is the resident executor's 144 tok/s single-stream on the
+  4090, running the ternary student [M, task-bench doc]. llama.cpp's
+  batched decode of Qwen4 on an H100 has never been measured.
+* **Optimized-engine reference.** TensorRT-LLM serves GPT-OSS-20B (3.6 B
+  active parameters [S, model card], close to Qwen4's 3.3 B) at 11,403
+  output tok/s per H100 in FP8 at 1,024/1,024 tokens, and 8,617 at
+  1,024/8,192 [S, TensorRT-LLM perf overview].
+* **Rates used in §7 [E].**
+  * Optimistic, with the optimized training tier: 12,000 tok/s per node,
+    1,500 per GPU. That is 13-17% of the TensorRT-LLM rate above, a margin
+    for a non-TensorRT engine and a new architecture.
+  * Pessimistic, with the eager training tier: 1,200 tok/s per node,
+    150 per GPU. That is single-stream-class decode with no batching gain,
+    about the measured 144 tok/s.
+* **Gate.** The §10 smoke test measures the batched rate on the same
+  rented H100. Below 3,000 tok/s per node (375 per GPU), cut the
+  self-generated share to 10% and fill with PerfectBlend before renting a
+  node. At 1,200 tok/s that keeps S at 169 GPU-h instead of 336 [E].
+
 **MI300X.**
 
 * Specs: 192 GB HBM3, 5.3 TB/s, 1,307 TF dense BF16 [S]. fla supports ROCm
@@ -427,26 +493,53 @@ SXM at $2.69-8.07, H200 at $3.59-8.14 and B200 at $5.98-14.38
 
 ### Cost formula [E]
 
-* Node-hours = (training + self-generation + block stage 2 h + setup 1 h +
-  evaluations) × 1.5, for debugging and failed runs.
-* Self-generation runs at 12,000 tok/s per 8-GPU node (≈1,500 tok/s per GPU
-  of batched decode for a 3.3B-active model).
-* Price range:
-  * low: the cheapest listed 8-GPU on-demand rate (Together $3.99 for H100,
-    RunPod Secure $5.29 for H200, Nebius $8.50 for B200);
-  * high: CoreWeave;
-  * preemptible: Together.
+GPU-h = 8 × 1.5 × (training + self-generation + block stage 2 h + setup 1 h
++ evaluations). The 1.5 covers debugging and failed runs.
+
+* Training hours = tokens / (8 × the §6 rate per GPU).
+* Self-generation hours = self-generated tokens / the §6 generation rate per
+  node: 12,000 tok/s in the optimized columns, 1,200 tok/s in the
+  pessimistic ones.
+* Evaluation hours are allowances for KL and task runs on the node.
+
+| option | training tokens | rate per GPU, optimized / eager | self-generated tokens | evaluation hours |
+|---|---|---|---|---|
+| S | 300 M | H100: 3,300 / 400 | 90 M | 1 |
+| M | 1 B | H200: 3,650 / 420 | 250 M | 1.5 |
+| F, 2 B | 2 B | B200: 6,700 / 700 (H200 row: 3,650 / 420) | 200 M | 2 |
+| F, 5 B | 5 B | B200: 6,700 / 700 | 500 M | 3 |
+
+Worked example, S optimized: 8 × 1.5 × (3.16 + 2.08 + 2 + 1 + 1) = 111.
+
+Price range:
+
+* low: the cheapest listed 8-GPU on-demand rate (Together $3.99 for H100,
+  RunPod Secure $5.29 for H200, Nebius $8.50 for B200);
+* high: CoreWeave;
+* preemptible: Together.
 
 ### Options
 
-| option | what it trains | tokens | hardware | training time, optimized / eager | GPU-h, optimized / eager | $ on demand, optimized | $ preemptible, optimized | $ on demand, eager | expected KL / top-1 [E] |
+"Optimized" is the optimized training tier with 12,000 tok/s generation.
+"Pessimistic" is the eager training tier with 1,200 tok/s generation.
+
+| option | what it trains | tokens | hardware | training time, optimized / eager | GPU-h, optimized / pessimistic | $ on demand, optimized | $ preemptible, optimized | $ on demand, pessimistic | expected KL / top-1 [E] |
 |---|---|---|---|---|---|---|---|---|---|
 | **L** (local) | per layer: trits (STE), scales, router, HC | 1.2 M per layer, 2 epochs | 1× RTX 4090 | 7-14 h, card to itself | – | $0 | – | – | 0.115-0.13 / ~88% |
-| **S** | L's block stage, then end-to-end training of the continuous set | 300 M | 8×H100 | 3.2 h / 26 h | 111 / 386 | $442-895 | $222 | $1,538-3,111 | 0.085-0.105 / 89-90.5%; P(≥ 90%) ≈ 1/2 |
-| **M** | S + STE on the routed-expert trits | 1 B | 8×H200 | 9.5 h / 83 h | 238 / 1,116 | $1,257-1,934 | $713 | $5,901-9,080 | 0.065-0.085 / 90.5-92.5%; P(≥ 90%) ≈ 3/4 |
-| **F**, 2 B | M + Q8 STE on mixers and shared, deterministic teacher; init from p3x33 or with a low-rank residual (owner's choice) | 2 B | 8×B200 | 10.4 h / 99 h | 240 / 1,306 | $2,039-3,450 | $1,116 | $11.1-18.8k | 0.05-0.065 (2 planes); 0.045-0.055 (3-plane init); P(KL ≤ 0.05) ≈ 1/3 |
-| **F**, 5 B | as above | 5 B | 8×B200 | 26 h / 248 h | 522 / 3,187 | $4,436-7,504 | $2,427 | $27.1-45.8k | as above, if the curve has not flattened by 2 B |
-| F, 2 B, on H200 | as above | 2 B | 8×H200 | 19 h / 165 h | 344 / 2,100 | $1,819-2,799 | $1,032 | $11.1-17.1k | as above |
+| **S** | L's block stage, then end-to-end training of the continuous set | 300 M | 8×H100 | 3.2 h / 26 h | 111 / 610 | $442-895 | $222 | $2,436-4,927 | 0.085-0.105 / 89.0-90.3%; P(≥ 90%) ≈ 1/4-1/3 |
+| **M** | S + STE on the routed-expert trits | 1 B | 8×H200 | 9.5 h / 83 h | 238 / 1,741 | $1,257-1,934 | $713 | $9.2-14.2k | 0.065-0.085 / 90.3-91.9%; P(≥ 90%) ≈ 3/4 |
+| **F**, 2 B | M + Q8 STE on mixers and shared, deterministic teacher; init from p3x33 or with a low-rank residual (owner's choice) | 2 B | 8×B200 | 10.4 h / 99 h | 240 / 1,806 | $2,039-3,450 | $1,116 | $15.4-26.0k | 0.05-0.065 (2 planes); 0.045-0.055 (3-plane init); P(KL ≤ 0.05) ≈ 1/3 |
+| **F**, 5 B | as above | 5 B | 8×B200 | 26 h / 248 h | 522 / 4,437 | $4,436-7,504 | $2,427 | $37.7-63.8k | as above, if the curve has not flattened by 2 B |
+| F, 2 B, on H200 | as above | 2 B | 8×H200 | 19 h / 165 h | 344 / 2,600 | $1,819-2,799 | $1,032 | $13.8-21.2k | as above |
+
+Pessimistic / optimized GPU-h: S 5.5x, M 7.3x, F 2 B 7.5x, F 5 B 8.5x,
+F 2 B on H200 7.6x. Generation alone is a large lever. With optimized
+training, S needs 186 GPU-h at 3,000 tok/s per node ($742-1,500) and 336 at
+1,200 ($1,340-2,711); M needs 446 and 863. The §6 gate caps that.
+
+Top-1 ranges are the §0 fit applied to the KL ranges. S's P(≥ 90%) is below
+even because the 90% threshold (KL 0.089) sits in the lower fifth of its
+KL range.
 
 The expected outcomes are judgment calls [E]. They rest on the §1
 decomposition and on the size of the gaps in the literature [S]:
@@ -531,13 +624,18 @@ of S and M; on a rented node it takes ~2 h [E].
 
 1. **No trainer exists.** This is the main risk. The architecture is new:
    4-stream hyper-connections, the PLE n-gram table, Gated DeltaNet, the QSA
-   indexer and 256-expert MoE. No Megatron or vLLM support is known, and the
-   reference modules need `transformers` at commit 6259c23 [M].
+   indexer and 256-expert MoE. No Megatron, vLLM or TensorRT-LLM support is
+   known, and the reference modules need `transformers` at commit 6259c23
+   [M]. Self-generation therefore depends on the custom llama.cpp worktree,
+   whose batched decode on an H100 is unmeasured (§6).
    Mitigation: build on the reference modules plus fla kernels, and check
    them against the existing reference forward and KL tools before renting
    anything.
-2. **Throughput lands at the eager tier.** Costs then grow 3.5-8x (§7).
-   Mitigation: the 1×H100 smoke gate in §10.
+2. **Throughput lands at the eager tier, or generation does not batch.**
+   With both, GPU-hours grow 5.5-8.5x (the pessimistic column, §7). Slow
+   generation alone takes S from 111 to 336 GPU-h at 1,200 tok/s per node.
+   Mitigation: the 1×H100 smoke gate in §10 measures both rates; the §6 gate
+   cuts the self-generated share if generation is slow.
 3. **Noisy targets.**
    * 32% of tokens have near-tied teacher routers [M], and teacher
      nondeterminism sets a 0.039 floor [M].
@@ -560,7 +658,9 @@ of S and M; on a rented node it takes ~2 h [E].
 8. **Export mismatch.** f16 scale rounding and plane canonicalization can
    move the result. Check it with the oracle test
    (`qwen4_ternary_oracle.rs`) and the resident parity tests (GPU) before
-   reporting.
+   reporting. Both load the checkpoint through `Qwen4TernaryCheckpoint::open`,
+   which refuses the `distilled-dense` extension until the §11 loader change
+   lands.
 9. **VRAM competition.** The third plane (sibling `qwen4-expert-planes`) and
    a low-rank residual compete for the same 6.90 GiB [M]. Decide them
    together; S and M use no extra VRAM.
@@ -607,29 +707,84 @@ of S and M; on a rented node it takes ~2 h [E].
      within 1 pass [E thresholds].
 
    **GO** to step 2 otherwise.
-2. **Local pilot** (free; 2-4 h with the 4090 to itself): block-wise
-   distillation of layers 11-23 only, all other layers bf16. This is the
-   error study's partial protocol, so the baselines are measured: p2 in
-   11-23 gives 0.1311 normal / 0.0608 forced, p3 in 11-23 gives 0.0591 /
-   0.0108 [M].
-   * (a) **GO** for S if the 2-plane pilot reaches forced KL ≤ 0.042 (−30%)
-     and normal KL ≤ 0.105 [E thresholds].
+2. **Local pilot** (free; 2-4 h with the 4090 to itself, plus ~30 minutes
+   for the baseline): block-wise distillation of the routed experts of
+   layers 11-23 only. Other layers keep bf16 experts. The mixers and shared
+   expert are Q8_0 in every layer and frozen, as the error-floor script's
+   `q8_families` applies them.
+   * **Matched baseline first.** The error study's p2 and p3 partial rows
+     (0.1311 / 0.0608 and 0.0591 / 0.0108 [M]) put the mixers and shared
+     expert of layers 11-23 at 2 or 3 planes too, so they are not this
+     pilot's starting point. In the full model, moving only those to Q8_0
+     cut forced KL 55% (0.1627 → 0.0736) and normal KL 42% (0.2457 → 0.1434)
+     [M]. The same cut in 11-23 predicts ~0.027 forced and ~0.076-0.097
+     normal before any training [E: ratio; or forced plus the 0.070 routing
+     part]. Against the old rows, the pilot would pass its gate untrained.
+     Measure the matched baseline (configs below) and judge the pilot
+     relative to it.
+   * (a) **GO** for S if the 2-plane pilot cuts forced KL by ≥ 30% and
+     normal KL by ≥ 20% from the matched p2 baseline [E thresholds; the same
+     relative cuts the old 0.042 / 0.105 gates asked of 0.0608 / 0.1311].
    * (b) Repeat the pilot with an r = 16 residual on layers 11-23
-     (+46 MB per layer) and compare it per byte with p3 (+177 MB per
-     layer). This decides whether F uses a low-rank residual or the third
-     plane.
-   * **NO-GO** for S if the forced KL improves by less than 15%: block-wise
-     training is not moving the weight error. Go straight to the M smoke
-     test, or stop.
-3. **Trainer smoke test** on one H100 rented by the hour (~2 h, ≈$10 [E:
-   2 × $4.39-4.89]).
-   * Numerics: a 2-layer truncated model against the reference.
-   * Throughput: one layer, forward and backward, on one GPU.
+     (+46 MB per layer) and compare it per byte with p3 experts (+177 MB per
+     layer), against the matched p3 baseline. This decides whether F uses a
+     low-rank residual or the third plane.
+   * **NO-GO** for S if forced KL improves by less than 15% from the matched
+     baseline: block-wise training is not moving the weight error. Go
+     straight to the M smoke test, or stop.
+   * **Evaluating the pilot.** The pilot checkpoint goes through the same
+     configs with `ternary` pointed at it. `qwen4-error-floor.py` takes only
+     trits from a checkpoint and every other tensor from the bf16 source, so
+     it first needs the §11 dense-tensor read for the trained router, HC
+     weights and norms.
+   * **Baseline configs** (GPU; `qwen4-error-floor.py` from branch
+     `agent/qwen4-error-floor`, commit dc559427; ~25-30 minutes [E from M:
+     passes with 6-8 configs took 26-37 minutes]). The configs parse with the
+     script's `Config` class on the CPU [M]:
 
-   **GO** if the projection is ≥ 2,000 tok/s per GPU, which is within 40% of
-   the optimized tier. Otherwise fix the kernels before renting a node.
-4. **S pilot:** the first 50 M tokens of S on 8×H100 (~0.5 h of training at
-   the optimized rate; ~1.5 node-hours with setup, ~$50 [E]).
+     ```json
+     [
+      {"label": "p2e-q8ms-l11-23", "ternary": "/mnt/2tb/models/qwen4-35b-a3b-ternary-ptq", "layers": "11-23", "families": ["experts"], "q8_families": ["mixer", "shared"]},
+      {"label": "p2e-q8ms-l11-23-forced", "ternary": "/mnt/2tb/models/qwen4-35b-a3b-ternary-ptq", "layers": "11-23", "families": ["experts"], "q8_families": ["mixer", "shared"], "route": "forced"},
+      {"label": "p3e-q8ms-l11-23", "ternary": "/mnt/2tb/models/qwen4-35b-a3b-ternary-ptq-mixed-p3-l11-23", "layers": "11-23", "families": ["experts"], "q8_families": ["mixer", "shared"]},
+      {"label": "p3e-q8ms-l11-23-forced", "ternary": "/mnt/2tb/models/qwen4-35b-a3b-ternary-ptq-mixed-p3-l11-23", "layers": "11-23", "families": ["experts"], "q8_families": ["mixer", "shared"], "route": "forced"},
+      {"label": "bf16-rerun"}
+     ]
+     ```
+
+     ```sh
+     D=/mnt/4tb/tmp/tritium-qwen4-ptq/data
+     timeout 14400 /mnt/4tb/tmp/tritium-qwen4-ptq/venv/bin/python \
+       /mnt/4tb/tmp/tritium-worktrees/qwen4-error-floor/scripts/qwen4-error-floor.py \
+       --model /mnt/2tb/models/qwen4-35b-a3b --tokens $D/evaluation.pt \
+       --ngram-rows $D/ngram-rows.pt --configs passE-configs.json \
+       --report passE.json --stream-device cpu
+     ```
+3. **Smoke test** on one H100 rented by the hour (~2-3 h, ≈$9-15 [E:
+   2-3 h × $4.39-4.89]).
+   * Numerics: a 2-layer truncated model against the reference.
+   * Training throughput: one layer, forward and backward, on one GPU.
+   * Generation throughput: llama.cpp's `llama-batched-bench` on the Q8_0
+     GGUF at 1 to 64 parallel sequences (§6). Uploading the 49.4 GB GGUF
+     takes ~1.1 h at 100 Mb/s [E]; start it before the instance runs, or
+     pull it from the hub if published.
+
+   **GO** if the training projection is ≥ 2,000 tok/s per GPU, which is
+   within 40% of the optimized tier. Otherwise fix the kernels before
+   renting a node. If generation is below 375 tok/s per GPU, apply the §6
+   gate.
+4. **S pilot:** the first 50 M tokens of S on 8×H100, with S's own stages
+   [E, at Together's $31.92 per 8×H100 node-hour]:
+   * setup 1 h; block stage 2 h; 15 M self-generated tokens (30%), 0.35 h at
+     12,000 tok/s per node or 3.5 h at 1,200; training 0.53 h; evaluation
+     0.25 h;
+   * total 4.1-7.3 node-hours, **$132-231**;
+   * with the block stage run locally first (§8, 7-14 h, free) and the
+     19-26 GB student uploaded: 2.1-5.3 node-hours, $68-168;
+   * block stage local and corpus only (no self-generated tokens, which the
+     pilot then does not test): 1.8 node-hours, $57;
+   * plus the 106 GB bf16 download to the node (from the hub if published,
+     otherwise uploaded).
    * **GO** if KL against the deterministic reference (65,536 evaluation
      tokens) falls ≥ 15% from the starting checkpoint and the flip rate
      falls.
@@ -643,7 +798,8 @@ of S and M; on a rented node it takes ~2 h [E].
 
 ## 11. Code this plan needs (none of it is written)
 
-All of it is additive and in new files; no shared function is refactored.
+All of it is additive. Most of it is in new files; the two reader changes
+below add a branch to existing code and refactor nothing.
 
 * **`crates/tritium-py/python/tritium/torch/qwen4_distill.py`** (new):
   * fake-quant routed experts: grouped GEMM over dequantized 2-plane weights,
@@ -660,23 +816,39 @@ All of it is additive and in new files; no shared function is refactored.
     trained trits and scales.
   * Put the trained bf16 tensors (router, HC, norms) in the layer files and
     `preserved.safetensors`.
-  * Add a manifest extension, `"distilled-dense"`, that lists the bf16
-    tensors that differ from the source.
-* **Evaluator.**
+  * Add the manifest extension `"distilled-dense"` to `extensions`, and a
+    list `distilled_dense` of the bf16 tensors that differ from the source.
+* **Rust loader** (`crates/tritium-nn/src/model/qwen4_ternary.rs`).
+  * The problem: `Qwen4TernaryCheckpoint::open` accepts only `q8_0-linears`
+    and returns `MissingConfig("… unsupported extensions …")` for anything
+    else [M, code; test `unknown_extensions_are_refused`]. Unchanged, it
+    refuses every distilled checkpoint: the resident executor, the oracle
+    test and the parity tests (§9, risk 8) all load through it.
+  * The fix: a constant `QWEN4_DISTILLED_DENSE_EXTENSION` accepted beside
+    `QWEN4_Q8_EXTENSION`. Nothing else changes, because the loader already
+    reads the router, HC weights and norms from the checkpoint's own layer
+    files and `preserved.safetensors` (for example
+    `layer_bf16(index, "mlp.gate.weight", …)`) [M, code]. Trained values are
+    used as written.
+* **Python evaluators.**
   * The problem: `qwen4-ptq.py evaluate` takes every non-ternary tensor from
     the bf16 source (`Qwen4LayerSource`), and `read_ternary_layer` returns
-    only trits and Q8 [M, code]. Trained router, HC and norm values would be
-    silently ignored.
-  * The fix: read those tensors from the checkpoint when the extension is
-    present.
-  * The Rust loader already reads bf16 tensors from the checkpoint's own
-    layer files and `preserved.safetensors` [M, `qwen4_ternary.rs` module
-    doc], so the resident executor needs no change.
+    only trits and Q8 [M, code]. `qwen4-error-floor.py` likewise takes only
+    trits from a checkpoint [M, code]. Neither checks `extensions`, so
+    trained router, HC and norm values would be silently ignored.
+  * The fix: refuse unknown extensions, and when `distilled-dense` is
+    present read the listed tensors from the checkpoint.
+    `qwen4-ptq.py oracle` already loads every tensor in the checkpoint's
+    layer files [M, code] and needs only the extension check.
 * **Tests.** CPU tests on a tiny random Qwen4, as the task-bench tests do:
   * the STE forward equals `dequantize_planes` of the assigned codes;
   * the scale gradient matches finite differences;
   * export round-trips through `read_ternary_layer`;
-  * readers refuse the new extension when they do not know it.
+  * the Rust loader opens a `distilled-dense` checkpoint and returns the
+    checkpoint's router, not the source's; `unknown_extensions_are_refused`
+    still passes for other names;
+  * the Python evaluators refuse unknown extensions and read the listed
+    tensors from the checkpoint.
 
 ## Sources
 
@@ -709,6 +881,13 @@ Training throughput anchors:
   https://docs.nvidia.com/nemo/megatron-bridge/latest/performance-summary-archive.html
 * flash-linear-attention (Gated DeltaNet kernels, NVIDIA/AMD):
   https://github.com/fla-org/flash-linear-attention
+
+Generation throughput anchors (read 2026-12-09):
+
+* TensorRT-LLM perf overview (GPT-OSS-20B on H100, FP8, output tokens/s per
+  GPU): https://nvidia.github.io/TensorRT-LLM/developer-guide/perf-overview.html
+* GPT-OSS-20B model card (21 B parameters, 3.6 B active):
+  https://huggingface.co/openai/gpt-oss-20b
 
 Methods:
 
