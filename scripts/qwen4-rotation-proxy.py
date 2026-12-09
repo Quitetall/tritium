@@ -396,6 +396,47 @@ def capture(args) -> None:
             args.out,
         )
         log(f"saved {sorted(grams)} to {args.out}")
+        if args.summary:
+            summary = input_variance_summary(args.layer, int(ids.numel()), shared.sites, experts)
+            Path(args.summary).write_text(json.dumps(summary, indent=1) + "\n")
+            log(f"input variance spread written to {args.summary}")
+
+
+def _spread(diagonal: torch.Tensor) -> Dict[str, object]:
+    """Max, median and max/median of one input's per-channel second moments ``E[x_i^2]``."""
+
+    d = diagonal.double().flatten()
+    median = float(d.median())
+    return dict(
+        width=int(d.numel()),
+        max=float(d.max()),
+        median=median,
+        max_over_median=float(d.max()) / median if median > 0 else None,
+    )
+
+
+def input_variance_summary(layer: int, tokens: int, sites, experts) -> dict:
+    """The outlier statistic quoted in the rotation doc: per input site, the max/median of
+    the diagonal of ``S = E[x x^T]`` (routed experts: pooled over all routed tokens)."""
+
+    out = {}
+    for site in sites:
+        entry = _spread(site.statistics.full_gram().diagonal())
+        entry["modules"] = list(site.modules)
+        out[site.modules[0]] = entry
+    for parameter, stats in (("gate_up_proj", experts.gate_up), ("down_proj", experts.down)):
+        total = float(stats.counts.sum())
+        pooled = torch.diagonal(stats.block_sum.sum(dim=0), dim1=-2, dim2=-1).reshape(-1) / max(total, 1.0)
+        entry = _spread(pooled)
+        entry["modules"] = [f"mlp.experts.{parameter} (pooled over routed tokens)"]
+        out[f"mlp.experts.{parameter}"] = entry
+    return dict(
+        kind="input-variance",
+        layer=layer,
+        tokens=tokens,
+        statistic="max / median over input channels of E[x_i^2] (the diagonal of the captured S)",
+        sites=out,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +533,7 @@ def main(argv=None) -> int:
     p.add_argument("--experts", type=int, nargs="+", default=[0, 101, 202])
     p.add_argument("--ngram-rows", default=None, help="qwen4-ptq.py ngram-rows output (layers past the PLE layer)")
     p.add_argument("--out", required=True)
+    p.add_argument("--summary", default=None, help="also write the per-site input-variance spread (JSON)")
     p.add_argument("--threads", type=int, default=12)
     p.set_defaults(func=capture)
     p = sub.add_parser("table")

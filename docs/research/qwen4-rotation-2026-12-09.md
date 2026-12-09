@@ -3,9 +3,12 @@
 The ternary code fits one scale per 128-column group. Real Qwen4 weights and
 activations have outlier channels: a few input columns whose weights or
 activation variance are many times the median. Over 4,096 calibration
-tokens, the max/median input variance in layer 0 is 134 for `in_proj_qkv`,
-603 for `out_proj` and 4,114 for the shared expert's `down_proj`. In
-layer 3 it is 16-64. One outlier sets its
+tokens, the max/median input variance (the diagonal of `S = E[x xᵀ]`) in
+layer 0 is 134 for `in_proj_qkv`, 603 for `out_proj` and 4,114 for the
+shared expert's `down_proj`. In layer 3 it is 16-64. The routed experts'
+`down_proj` input, pooled over routed tokens, is much flatter: 5.2 in
+layer 0 and 3.9 in layer 3. These come from `qwen4-rotation-proxy.py capture
+--summary` (see Evidence). One outlier sets its
 group's scale and the other 127 weights of every row in that group round
 badly. QuIP#/QuaRot-style incoherence processing removes this. For
 `y = W x`, the checkpoint stores `Q(W R^T)` and the executor feeds it `R x`
@@ -42,8 +45,11 @@ stored row `w'` maps back to the input basis as `R^T w' = D (H w')`, which is
 
 **Sites.** Every ternary linear that reads the same activation shares one
 rotation, so the executor rotates that activation once. Each `(layer, site)`
-gets its own seed: `splitmix64_mix(base_seed ^ (layer << 8) ^ site)`, with
-base `0x51A70D1EC0DE0001`.
+gets its own seed, the first SplitMix64 output of the state
+`base_seed ^ (layer << 8) ^ site`:
+`splitmix64_mix(((base_seed ^ (layer << 8) ^ site) + 0x9E3779B97F4A7C15) mod 2⁶⁴)`,
+with base `0x51A70D1EC0DE0001` and `site` the row index in the table
+below. Readers use each tensor's recorded seed, not this rule.
 
 | site | linears | input width (Qwen4) | default block |
 |---|---|---|---|
@@ -109,28 +115,54 @@ and adds:
 
 Tensor names, dtypes and bytes are those of the base format. The planes hold
 `W Rᵀ`. A reader that ignored the extension would compute a wrong `W x`, so
-readers must refuse unknown extensions, kinds and sign generators. Both
-readers do:
+readers must refuse what they do not know.
 
-* Python: `qwen4_rotation.read_manifest`, `read_rotations`,
-  `dequantized_layer`.
-* Rust: `Qwen4TernaryCheckpoint::open`, `rotation`, `input_basis_weights`.
+* **Rust** (`Qwen4TernaryCheckpoint::open`, `rotation`,
+  `input_basis_weights`) refuses every extension other than `q8_0-linears`
+  and `hadamard-rotation`.
+* **Python** (`qwen4_rotation.read_manifest`, `read_rotations`,
+  `dequantized_layer`) is a layer on top of the base reader
+  `read_ternary_layer`. On a checkpoint that declares `hadamard-rotation` it
+  refuses every extension outside `KNOWN_EXTENSIONS` (`hadamard-rotation`,
+  `q8_0-linears`), because their composition with the rotation is not
+  defined. A checkpoint with neither the extension nor rotation records is
+  the base format, and its other extensions stay the base reader's business,
+  as before this change.
 
-They also refuse:
+Both readers also refuse:
 
 * rotation records when the extension is not declared;
 * a rotation record on a Q8_0 linear;
+* unknown rotation kinds and sign generators;
 * a recorded width other than the tensor's column count.
 
-The extension composes with `q8_0-linears`. `scripts/qwen4-q8-mixers.py`
-rewrites a linear's manifest entry, which drops its rotation record, and
-builds the Q8_0 weights from the bf16 source. Q8_0 linears therefore stay in
-the input basis, and the executor feeds them the unrotated activation.
+**Calibrations in progress.** The base writer writes the manifest after the
+last layer. `RotatedCheckpointWriter` also writes it when it starts and
+after every layer, marked `"in_progress": true` until the final write. A
+rotated layer file is therefore never on disk without its records, and
+evaluating a calibration that is still running (`evaluate --ternary-layers`)
+folds the rotations or refuses; it never reads `W Rᵀ` as `W`. The Python
+reader refuses a layer file that a rotated manifest does not list yet. A
+directory with layer files and no manifest is an unrotated run in progress
+and reads as the base format. `calibrate` without `--rotate` first removes a
+previous run's manifest from its output directory.
 
-`qwen4-ptq.py evaluate` reads rotated checkpoints through `dequantized_layer`,
-which folds each rotation on the GPU in row chunks. `oracle` records its
-dequantization checksums from the stored planes, which is what the Rust
-reader's `linear()` returns, and folds the rotations before the forward.
+**Python readers.** Every Python reader of ternary layers goes through
+`dequantized_layer`, which folds each rotation on the GPU in row chunks:
+`qwen4-ptq.py evaluate`, `qwen4-task-bench.py mmlu` and
+`qwen4-expert-usage.py`. `oracle` records its dequantization checksums from
+the stored planes, which is what the Rust reader's `linear()` returns, and
+folds the rotations (`read_rotations`) before the forward.
+
+**With `q8_0-linears`.** `scripts/qwen4-q8-mixers.py` reads the manifest
+with `read_manifest` and builds the Q8_0 weights from the bf16 source. It
+rewrites each converted linear's manifest entry, which drops the rotation
+record; the old record is kept as `replaced_rotation`. Its
+`replaced_relative_error` is measured after folding the replaced planes back
+to `W`. It also takes the converted linears out of the manifest's rotation
+plan: out of `sites`, and marked unrotated in the width audit. Q8_0 linears
+therefore stay in the input basis, and the executor feeds them the unrotated
+activation.
 
 ## Executor
 
@@ -306,10 +338,11 @@ The unweighted error tells a different story for `full`:
   0, 21 and 39: mixers 0.79, shared expert 0.77, routed experts 0.93 at
   P = 2. The gain grows with the plane count, so rotation and extra planes
   stack.
-* In log terms, rotation at P = 2 is worth about a third of an extra plane
-  on the mixers and the shared expert (the unrotated P3/P2 ratio there is
-  about 0.34-0.37). On the routed experts it is worth under a tenth of a
-  plane. It costs no checkpoint bytes.
+* In log terms (`ln(h128/none at P = 2) / ln(none P3/P2)`), rotation at
+  P = 2 is worth about 0.38 of an extra plane on the mixers and half a plane
+  on the shared expert. The unrotated P3/P2 ratios are 0.370 and 0.404. On
+  the routed experts (P3/P2 0.376) it is worth under a tenth of a plane
+  (0.095). It costs no checkpoint bytes.
 * **128-wide beats full-width.** A full-width rotation spreads outliers more
   (lower `rel_fro` on the mixers and routed experts), but its output error is
   higher: 0.78 vs 0.69 on the mixers. On the routed experts it is worse than
@@ -358,15 +391,25 @@ CUDA_VISIBLE_DEVICES= python scripts/qwen4-rotation-proxy.py synthetic --out syn
 CUDA_VISIBLE_DEVICES= python scripts/qwen4-rotation-proxy.py real --model /mnt/2tb/models/qwen4-35b-a3b \
     --layers 0 21 39 --experts 0 101 202 --rows 128 --threads 8 --out real-identity.json
 CUDA_VISIBLE_DEVICES= python scripts/qwen4-rotation-proxy.py capture --model /mnt/2tb/models/qwen4-35b-a3b \
-    --tokens calibration.pt --layer 0 --sequences 4 --length 1024 --out stats-layer0.pt --threads 8
+    --tokens calibration.pt --layer 0 --sequences 4 --length 1024 --out stats-layer0.pt \
+    --summary input-variance-layer0.json --threads 8
 CUDA_VISIBLE_DEVICES= python scripts/qwen4-rotation-proxy.py capture --model /mnt/2tb/models/qwen4-35b-a3b \
     --tokens calibration.pt --ngram-rows ngram-rows.pt --layer 3 --sequences 4 --length 1024 \
-    --out stats-layer3.pt --threads 8
+    --out stats-layer3.pt --summary input-variance-layer3.json --threads 8
 CUDA_VISIBLE_DEVICES= python scripts/qwen4-rotation-proxy.py real --model /mnt/2tb/models/qwen4-35b-a3b \
     --layers 0 3 --experts 0 101 --rows 48 --stats stats-layer0.pt stats-layer3.pt --threads 8 \
     --out real-captured.json
 python scripts/qwen4-rotation-proxy.py table synthetic.json real-identity.json real-captured.json
 ```
+
+**Evidence.** `/mnt/4tb/artifacts/Tritium/keep/qwen4-rotation/` holds
+`synthetic.json`, `real-identity-deep.json` (layers 0, 21 and 39),
+`real-captured.json`, their Markdown tables, and
+`input-variance-layer0.json` / `input-variance-layer3.json` (the max/median
+input variance per site quoted at the top). The captured `stats-layer*.pt`
+files were deleted. The two `capture` commands above regenerate them and
+the summaries; the kept summaries were made that way on 2026-12-09 with
+`--experts 0`, which does not affect them.
 
 <details><summary>Per-matrix results, captured S (all planes)</summary>
 
@@ -513,7 +556,9 @@ python scripts/qwen4-rotation-proxy.py table synthetic.json real-identity.json r
 
 CPU, passing:
 
-* `crates/tritium-py/tests/test_qwen4_rotation.py`, 18 tests:
+* `crates/tritium-py/tests/test_qwen4_rotation.py`, 25 tests (run with
+  `pytest --noconftest`; the source-tree conftest needs the compiled
+  extension):
   * the SplitMix64 sign stream, pinned and shared with Rust;
   * `R` is the signed block Sylvester matrix, orthogonal, and its round trip
     is exact;
@@ -524,7 +569,21 @@ CPU, passing:
   * records round-trip, and unknown kinds and generators are refused;
   * rotated fit → writer → reader round trip on a tiny layer;
   * rotation lowers the fit error of an outlier layer;
-  * plain checkpoints read as before, and unknown extensions are refused.
+  * plain checkpoints read as before, and unknown extensions are refused;
+  * `mlp_in` or `mlp_down` alone rotates one expert projection and fits the
+    other exactly as `fit_layer` does;
+  * rotation records without the declared extension are refused;
+  * a rotated calibration in progress is folded or refused, never misread;
+  * unrotated layers read as before without a manifest or with other
+    extensions, and an extension that does not compose with rotation is
+    refused on a rotated checkpoint;
+  * the recorded seed derivation matches `derive_seed`;
+  * `qwen4-q8-mixers.py` on a rotated checkpoint measures the replaced
+    error in the input basis and updates the rotation plan.
+* `scripts/tests/test_qwen4_rotation_readers.py`, 2 tests on a tiny random
+  Qwen4: `qwen4-task-bench.py mmlu` and `qwen4-expert-usage.py collect` fold
+  a rotated layer and reproduce the bf16 reference exactly (KL 0, identical
+  routing), while the same planes read as `W` do not.
 * `tritium-nn` `model::qwen4_rotation::tests`:
   * signs equal the Python writer's;
   * orthogonality, and host transform against the explicit matrix;
@@ -540,13 +599,30 @@ CPU, passing:
 GPU, compiled with `--no-run` and not run, in
 `tritium-nn/tests/qwen4_resident.rs`. The synthetic checkpoint gets rotation
 records on every ternary site, with blocks varying per layer (64, 128, 256,
-512, full). The host reference runs the folded `W`.
+512, full), except that layer 1 leaves `mlp_down` and layer 2 leaves
+`mlp_in` unrotated (one-site plans). The host reference runs the folded `W`.
 
 * `rotated_resident_matches_the_host_reference_per_layer_and_per_token`
 * `rotated_q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token`
   (routed experts rotated, Q8_0 mixers and shared expert unrotated)
 * `rotated_batched_prefill_is_bit_identical_to_token_by_token`
 * `rotated_q8_mixers_batched_prefill_is_bit_identical_to_token_by_token`
+
+## Merging with the sibling branches
+
+* `agent/qwen4-scale-tune` adds `lowrank-correction`, folded by its
+  `read_ternary_layer` / `dequantized_overrides`. On unrotated checkpoints it
+  passes through `dequantized_layer` unchanged. A rotated checkpoint that
+  also carries it is refused until the basis of `U V` is defined (fitted to
+  the residual of `W Rᵀ`, it would fold back together with the planes); then
+  add it to `KNOWN_EXTENSIONS` and to the Rust allow-list, with a test.
+* `agent/qwen4-qsa` (in progress) also turns `build_qwen4_resident` into a
+  wrapper and edits the attention projection launches. Expect a textual
+  conflict in `qwen4_resident.rs`. There is no rotated + QSA entry point yet;
+  the resolution is one builder that takes both the per-layer rotations and
+  the QSA option.
+* `agent/qwen4-expert-planes` (in progress) edits the same extension
+  allow-list line in `Qwen4TernaryCheckpoint::open`; keep every extension.
 
 ## GPU follow-ups
 
@@ -589,7 +665,24 @@ TRITIUM_QWEN4_TERNARY=/mnt/2tb/models/qwen4-35b-a3b-ternary-ptq-rot \
 TRITIUM_QWEN4_ORACLE=/mnt/4tb/artifacts/Tritium/keep/qwen4-rot/oracle/oracle.json \
   cargo test -p tritium-nn --release --features cuda --test qwen4_ternary_oracle -- \
   --ignored --nocapture --test-threads=1
+
+# 4. Task accuracy (after 3): MMLU cap-50 in 4 shards, as in
+#    docs/research/qwen4-task-bench-2026-12-05.md (items and PLE rows prepared
+#    there, $T = its data directory). Estimate 30-40 min per shard: one
+#    pass over the bf16 weights (9-20 min of HDD reads) and four streams.
+for k in 0 1 2 3; do
+  python scripts/qwen4-task-bench.py mmlu --tokens $T/mmlu-s$k/mmlu-tokens.pt \
+    --ngram-rows $T/mmlu-all/mmlu-ngram-rows.pt \
+    --ternary /mnt/2tb/models/qwen4-35b-a3b-ternary-ptq /mnt/2tb/models/qwen4-35b-a3b-ternary-ptq-rot \
+    --label p2-gptq p2-gptq-rot --report /mnt/4tb/artifacts/Tritium/keep/qwen4-rot/mmlu-s$k.json
+done
+python scripts/qwen4-task-bench.py mmlu-merge --reports /mnt/4tb/artifacts/Tritium/keep/qwen4-rot/mmlu-s?.json \
+    --out /mnt/4tb/artifacts/Tritium/keep/qwen4-rot/mmlu.json
 ```
 
 `--rotation-mixer-block`, `--rotation-mlp-block` and `--rotation-sites` select
 the plan. The default is 128-wide blocks at all four sites (see the results).
+`--rotation-sites` takes any subset. `mlp_in` and `mlp_down` are independent,
+so a routed expert can have `gate_up` rotated and `down` not. A projection
+whose site is not in the plan gets the same trits and scales as `fit_layer`
+gives it without `--rotate`.

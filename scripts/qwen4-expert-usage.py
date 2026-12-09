@@ -95,10 +95,9 @@ def collect(args) -> None:
         Qwen4ChunkRunner,
         Qwen4LayerSource,
         SafetensorsCheckpoint,
-        dequantized_overrides,
         load_text_config,
-        read_ternary_layer,
     )
+    from tritium.torch.qwen4_rotation import dequantized_layer
 
     if args.deterministic:
         import os
@@ -152,7 +151,8 @@ def collect(args) -> None:
         parameters = dict(layer.named_parameters())
         for label, directory in zip(labels, [None] + directories):
             if directory is not None:
-                dense = dequantized_overrides(read_ternary_layer(directory, index))
+                # Folds hadamard-rotation tensors back to W (and refuses what it cannot read).
+                dense = dequantized_layer(directory, index, device=device)
                 for name, value in dense.items():
                     parameters[name].data.copy_(value.to(device))
                 del dense

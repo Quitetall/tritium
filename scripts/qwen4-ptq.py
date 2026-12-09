@@ -71,6 +71,7 @@ from tritium.torch.qwen4_ptq import (
     ternary_linear_filter,
 )
 from tritium.torch.qwen4_rotation import (  # noqa: E402
+    MANIFEST_NAME,
     RotatedCheckpointWriter,
     RotationPlan,
     dequantized_layer,
@@ -275,6 +276,12 @@ def calibrate(args) -> None:
     runner = Qwen4ChunkRunner(config, ids, args.chunk, device)
     source = Qwen4LayerSource(config, checkpoint, ngram_rows=load_ngram_rows(args.ngram_rows))
     plan = rotation_plan(args)
+    stale = Path(args.out) / MANIFEST_NAME
+    if plan is None and stale.exists():
+        # A previous run's manifest (possibly with rotation records) must not describe
+        # the layers this run writes while it runs; the final manifest replaces it.
+        log(f"removing the previous run's {stale}")
+        stale.unlink()
     writer = (
         TernaryCheckpointWriter(args.out, args.model)
         if plan is None
@@ -700,7 +707,8 @@ def oracle(args) -> None:
     config = load_text_config(args.model)
     checkpoint = SafetensorsCheckpoint(args.model)
     ternary = Path(args.ternary)
-    # Refuses an unknown format or extension.
+    # Refuses an unknown format, rotation records without the extension, and extensions
+    # that do not compose with the rotation on a rotated checkpoint.
     manifest = read_manifest(ternary)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     prompts = list(args.prompt or ORACLE_PROMPTS)
@@ -927,7 +935,7 @@ def main(argv=None) -> int:
         nargs="+",
         default=None,
         choices=("mixer_in", "mixer_out", "mlp_in", "mlp_down"),
-        help="rotate only these input sites",
+        help="rotate only these input sites (any subset; the others are fitted unrotated)",
     )
     p.set_defaults(func=calibrate)
 

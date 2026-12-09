@@ -39,7 +39,10 @@ at least as good as full-width rotations for the G128 fitter.
 the manifest lists the extension, a ``rotation`` summary, and each rotated tensor's
 entry carries ``rotation = {kind, block, seed, sign_generator, ...}``. Tensor bytes
 and names are unchanged; they hold the planes of ``W R^T``. Readers must refuse an
-extension, kind or sign generator they do not know.
+extension, kind or sign generator they do not know: :func:`read_manifest`,
+:func:`read_rotations` and :func:`dequantized_layer` refuse rotation records without
+the declared extension, and extensions whose composition with the rotation is not
+defined (:data:`KNOWN_EXTENSIONS`) on a rotated checkpoint.
 """
 
 from __future__ import annotations
@@ -54,7 +57,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import torch
 from torch import nn
 
-from .gpu_ternary_fit import GROUP_SIZE, MultiPlaneFit
+from .gpu_ternary_fit import GROUP_SIZE, MultiPlaneFit, shrink_expert_statistics
 from .layer_streamed_calibration import LayerStatistics
 from .qwen4_ptq import (
     CHECKPOINT_FORMAT,
@@ -79,7 +82,10 @@ ROTATION_EXTENSION = "hadamard-rotation"
 ROTATION_KIND = "hadamard"
 #: ``D[i] = -1`` iff the top bit of the ``i``-th SplitMix64 output of the seed is set.
 SIGN_GENERATOR = "splitmix64-msb"
-#: Extensions this module's readers understand (the Q8_0 one is orthogonal to rotation).
+#: Extensions a rotated checkpoint may carry: those whose composition with the rotation
+#: is defined (a Q8_0 linear carries no rotation record and reads the unrotated input).
+#: A sibling extension joins this set only once its composition with the rotation is
+#: defined and tested; until then a rotated checkpoint that carries it is refused.
 KNOWN_EXTENSIONS = frozenset({ROTATION_EXTENSION, "q8_0-linears"})
 
 ROTATION_SCHEME = (
@@ -121,8 +127,18 @@ def splitmix64_signs(seed: int, width: int) -> torch.Tensor:
     return torch.tensor(_signs_cached(int(seed), int(width)), dtype=torch.int8)
 
 
+#: How :func:`derive_seed` derives a site's seed (written into the manifest's plan).
+SEED_DERIVATION = (
+    "per (layer, site): the first SplitMix64 output of state base_seed ^ ((layer & 0xFFFFFF) << 8) "
+    "^ (site_index & 0xFF), i.e. splitmix64_mix(((base_seed ^ (layer << 8) ^ site_index) + "
+    "0x9E3779B97F4A7C15) mod 2^64); site_index is the site's position in mixer_in, mixer_out, "
+    "mlp_in, mlp_down. Readers use the per-tensor recorded seeds, not this rule"
+)
+
+
 def derive_seed(base_seed: int, layer: int, site: int) -> int:
-    """The sign seed of input site ``site`` of layer ``layer`` (one SplitMix64 output)."""
+    """The sign seed of input site ``site`` of layer ``layer``: the first SplitMix64 output
+    of the state ``base_seed ^ (layer << 8) ^ site`` (see :data:`SEED_DERIVATION`)."""
 
     state = (base_seed ^ ((layer & 0xFFFFFF) << 8) ^ (site & 0xFF)) & _MASK64
     return _splitmix64_mix((state + _GOLDEN) & _MASK64)
@@ -401,7 +417,8 @@ class RotationPlan:
     mixer block (exact from the full Gram the calibrator captures for ordinary
     linears) is available; the MLP block must divide 128 because the routed
     experts share those sites and have no full Gram. ``sites`` restricts the
-    rotation to the named sites.
+    rotation to the named sites; any subset works (``mlp_in`` and ``mlp_down`` are
+    independent, so a routed expert may have one projection rotated and not the other).
     """
 
     seed: int = 0x51A7_0D1E_C0DE_0001
@@ -452,7 +469,7 @@ class RotationPlan:
             kind=ROTATION_KIND,
             sign_generator=SIGN_GENERATOR,
             base_seed=self.seed,
-            seed_derivation="per (layer, site): splitmix64 mix of base_seed ^ (layer << 8) ^ site_index",
+            seed_derivation=SEED_DERIVATION,
             sites={site: list(modules) for site, modules in SITES if site in self.sites},
             mixer_block=self.mixer_block or "input width",
             mlp_block=self.mlp_block or "input width",
@@ -498,7 +515,9 @@ def fit_layer_rotated(
     rotation is group-local, the site's full Gram (``full=True``). Each fitted
     module weight is replaced by ``Q(W R^T) R``, the quantized weight in the input
     basis, so propagation through the layer stays the reference forward.
-    Unrotated sites and experts go through :func:`~.qwen4_ptq.fit_layer` unchanged.
+    Unrotated sites and experts go through :func:`~.qwen4_ptq.fit_layer` unchanged;
+    an expert projection whose site is not in the plan, next to one whose site is, is
+    fitted with fit_layer's arithmetic (:func:`_fit_expert_parameter`).
     """
 
     modules = dict(layer.named_modules())
@@ -565,60 +584,103 @@ def fit_layer_rotated(
             ("gate_up_proj", expert_stats.gate_up, gate_up_rotation),
             ("down_proj", expert_stats.down, down_rotation),
         ):
-            if rotation is None:
-                raise ValueError(f"{path}: rotate both expert projections or neither")
-            if stats.block_sum is None:
-                raise ValueError(f"{path}.{parameter}: a rotated expert fit needs block statistics")
+            # ``mlp_in`` and ``mlp_down`` are independent sites: a projection whose site
+            # is not in the plan is fitted exactly as fit_layer fits it.
             weight = getattr(module, parameter)
-            counts = stats.counts
-            total = counts.sum().double()
-            if float(total) <= 0:
-                raise ValueError(f"{path}: no routed calibration tokens in this layer")
-            pooled = stats.block_sum.sum(dim=0) / total
-            tau = options.expert_prior_tokens
-            batch_size = options.gptq_expert_batch if options.gptq else options.expert_batch
-            parts = []
-            terms = [0.0, 0.0, 0.0, 0.0]
-            wins = []
-            for start in range(0, weight.shape[0], batch_size):
-                stop = min(weight.shape[0], start + batch_size)
-                n = counts[start:stop].double()[:, None, None, None]
-                blocks = (stats.block_sum[start:stop] + tau * pooled) / (n + tau)
-                blocks = rotation.transform_blocks(0.5 * (blocks + blocks.transpose(-1, -2)))
-                diagonal = _diagonal_of_blocks(blocks)
-                rotated = rotation.rotate_weight(weight[start:stop].detach().double()).float()
-                part, dequantized, won = _fit_matrix_batch(rotated, diagonal, blocks, options)
-                d = diagonal.unsqueeze(-2)
-                w = rotated.double()
-                terms[0] += float((((w - dequantized.double()) ** 2) * d).sum())
-                terms[1] += float(((w**2) * d).sum())
-                numerator, denominator = _block_terms(rotated, dequantized, blocks)
-                terms[2] += numerator
-                terms[3] += denominator
-                if won is not None:
-                    wins.append(won * (stop - start))
-                weight[start:stop] = rotation.unrotate_weight(dequantized.double()).to(weight.dtype)
-                parts.append(part)
-                del dequantized, d, w, blocks, rotated
-            fits.append(
-                RotatedTensorFit(
-                    f"{path}.{parameter}",
-                    _cat_fits(parts),
-                    terms[0] / max(terms[1], 1e-300),
-                    terms[2] / max(terms[3], 1e-300),
-                    sum(wins) / weight.shape[0] if wins else None,
-                    rotation=rotation,
-                )
-            )
+            fits.append(_fit_expert_parameter(f"{path}.{parameter}", weight, stats, options, rotation))
     return fits
+
+
+def _fit_expert_parameter(
+    name: str,
+    weight: torch.Tensor,
+    stats,
+    options: FitOptions,
+    rotation: Optional[HadamardRotation],
+) -> TensorFit:
+    """Fit one routed-expert projection ``[E, rows, cols]`` in place.
+
+    With ``rotation`` the experts are fitted as ``W R^T`` on the rotated, shrunk G128
+    blocks (the rotated diagonal is the diagonal of those blocks) and the weight is
+    replaced by ``Q(W R^T) R``. Without, this is the per-projection body of
+    :func:`~.qwen4_ptq.fit_layer` (same statistics, same arithmetic, same result).
+    """
+
+    counts = stats.counts
+    tau = options.expert_prior_tokens
+    block_sum = stats.block_sum
+    if rotation is None:
+        diagonal_all = shrink_expert_statistics(stats.diagonal_sum, counts, prior_tokens=tau)
+        pooled = None if block_sum is None else block_sum.sum(dim=0) / counts.sum().double()
+    else:
+        if block_sum is None:
+            raise ValueError(f"{name}: a rotated expert fit needs block statistics")
+        total = counts.sum().double()
+        if float(total) <= 0:
+            raise ValueError(f"{name}: no routed calibration tokens in this layer")
+        pooled = block_sum.sum(dim=0) / total
+    batch_size = options.gptq_expert_batch if options.gptq else options.expert_batch
+    parts = []
+    terms = [0.0, 0.0, 0.0, 0.0]
+    wins = []
+    for start in range(0, weight.shape[0], batch_size):
+        stop = min(weight.shape[0], start + batch_size)
+        blocks = None
+        if block_sum is not None:
+            n = counts[start:stop].double()[:, None, None, None]
+            blocks = (block_sum[start:stop] + tau * pooled) / (n + tau)
+            blocks = 0.5 * (blocks + blocks.transpose(-1, -2))
+        if rotation is None:
+            diagonal = diagonal_all[start:stop]
+            target = weight[start:stop]
+        else:
+            blocks = rotation.transform_blocks(blocks)
+            diagonal = _diagonal_of_blocks(blocks)
+            target = rotation.rotate_weight(weight[start:stop].detach().double()).float()
+        part, dequantized, won = _fit_matrix_batch(target, diagonal, blocks, options)
+        d = diagonal.double().unsqueeze(-2)
+        w = target.double()
+        terms[0] += float((((w - dequantized.double()) ** 2) * d).sum())
+        terms[1] += float(((w**2) * d).sum())
+        if blocks is not None:
+            numerator, denominator = _block_terms(target, dequantized, blocks)
+            terms[2] += numerator
+            terms[3] += denominator
+        if won is not None:
+            wins.append(won * (stop - start))
+        if rotation is None:
+            weight[start:stop] = dequantized.to(weight.dtype)
+        else:
+            weight[start:stop] = rotation.unrotate_weight(dequantized.double()).to(weight.dtype)
+        parts.append(part)
+        del dequantized, d, w, blocks, target
+    relative_error = terms[0] / max(terms[1], 1e-300)
+    block_error = terms[2] / max(terms[3], 1e-300) if block_sum is not None else None
+    win = sum(wins) / weight.shape[0] if wins else None
+    if rotation is None:
+        return TensorFit(name, _cat_fits(parts), relative_error, block_error, win)
+    return RotatedTensorFit(name, _cat_fits(parts), relative_error, block_error, win, rotation=rotation)
 
 
 # ---------------------------------------------------------------------------
 # Checkpoint extension
 
 
+#: The checkpoint manifest's file name.
+MANIFEST_NAME = "tritium-ternary.json"
+
+
 class RotatedCheckpointWriter(TernaryCheckpointWriter):
-    """:class:`~.qwen4_ptq.TernaryCheckpointWriter` plus the ``hadamard-rotation`` records."""
+    """:class:`~.qwen4_ptq.TernaryCheckpointWriter` plus the ``hadamard-rotation`` records.
+
+    The base writer writes the manifest once, after the last layer. This writer also
+    writes it when it is created and after every layer, marked ``"in_progress": true``
+    until the final :meth:`write_manifest`. A rotated layer file is therefore never on
+    disk without a manifest that declares the extension, so reading a calibration that
+    is still running (``evaluate --ternary-layers``) folds the rotations or refuses; it
+    never reads ``W R^T`` as ``W``. A layer file missing from the manifest (the writer
+    stopped between the two writes) is refused by :func:`read_rotations`.
+    """
 
     def __init__(
         self,
@@ -630,6 +692,7 @@ class RotatedCheckpointWriter(TernaryCheckpointWriter):
         super().__init__(directory, source)
         self.plan = plan
         self.input_widths = None if input_widths is None else dict(input_widths)
+        self._write_progress()
 
     def write_layer(self, index: int, fits: Sequence[TensorFit], dense: Mapping[str, torch.Tensor]) -> None:
         super().write_layer(index, fits, dense)
@@ -638,6 +701,10 @@ class RotatedCheckpointWriter(TernaryCheckpointWriter):
             rotation = getattr(item, "rotation", None)
             if rotation is not None:
                 self.layers[index][prefix + item.name]["rotation"] = rotation.record()
+        self._write_progress()
+
+    def _write_progress(self) -> None:
+        self.write_manifest(dict(in_progress=True))
 
     def write_manifest(self, extra: Mapping[str, object]) -> None:
         extra = dict(extra)
@@ -646,27 +713,84 @@ class RotatedCheckpointWriter(TernaryCheckpointWriter):
         super().write_manifest(extra)
 
 
-def read_manifest(directory: Pathish) -> dict:
-    """The checkpoint manifest, refusing a format or extension this module does not read."""
+def check_manifest(manifest: Mapping[str, object], where: object = "manifest") -> None:
+    """Refuse a manifest that a rotation-aware reader could misread.
 
-    manifest = json.loads((Path(directory) / "tritium-ternary.json").read_text())
+    * a format other than :data:`~.qwen4_ptq.CHECKPOINT_FORMAT`;
+    * a ``rotation`` record on any tensor while ``hadamard-rotation`` is not declared
+      (its planes hold ``W R^T``; reading them as ``W`` would be silently wrong);
+    * ``hadamard-rotation`` together with an extension outside :data:`KNOWN_EXTENSIONS`,
+      whose composition with the rotation is not defined.
+
+    A manifest without ``hadamard-rotation`` and without rotation records is the base
+    format. Its other extensions are left to the base reader
+    (:func:`~.qwen4_ptq.read_ternary_layer`), exactly as without this module.
+    """
+
     if manifest.get("format") != CHECKPOINT_FORMAT:
-        raise ValueError(f"{directory}: format {manifest.get('format')!r}, expected {CHECKPOINT_FORMAT}")
-    unknown = set(manifest.get("extensions", ())) - KNOWN_EXTENSIONS
-    if unknown:
-        raise ValueError(f"{directory}: unsupported extensions {sorted(unknown)}")
+        raise ValueError(f"{where}: format {manifest.get('format')!r}, expected {CHECKPOINT_FORMAT}")
+    extensions = manifest.get("extensions", [])
+    if not isinstance(extensions, (list, tuple)):
+        raise ValueError(f"{where}: extensions must be a list, got {extensions!r}")
+    if ROTATION_EXTENSION in extensions:
+        unknown = set(extensions) - KNOWN_EXTENSIONS
+        if unknown:
+            raise ValueError(
+                f"{where}: unsupported extensions {sorted(unknown)} alongside {ROTATION_EXTENSION} "
+                "(their composition with the rotation is not defined)"
+            )
+        return
+    for entries in (manifest.get("layers") or {}).values():
+        for name, entry in entries.items():
+            if isinstance(entry, Mapping) and "rotation" in entry:
+                raise ValueError(
+                    f"{where}: {name} has a rotation record but the manifest does not declare {ROTATION_EXTENSION}"
+                )
+
+
+def read_manifest(directory: Pathish, *, required: bool = True) -> Optional[dict]:
+    """The checkpoint manifest, checked by :func:`check_manifest`.
+
+    Without one: ``FileNotFoundError``, or ``None`` when not ``required``. The base
+    writer writes the manifest after the last layer, so an unrotated calibration that is
+    still running has none; :class:`RotatedCheckpointWriter` writes one before its first
+    layer, so a missing manifest means no rotation.
+    """
+
+    path = Path(directory) / MANIFEST_NAME
+    if not path.exists():
+        if required:
+            raise FileNotFoundError(f"{path}: no checkpoint manifest")
+        return None
+    manifest = json.loads(path.read_text())
+    check_manifest(manifest, directory)
     return manifest
 
 
 def read_rotations(directory: Pathish, index: int, manifest: Optional[dict] = None) -> Dict[str, HadamardRotation]:
-    """``{layer-relative tensor name: rotation}`` of layer ``index`` (empty without the extension)."""
+    """``{layer-relative tensor name: rotation}`` of layer ``index``.
 
-    manifest = read_manifest(directory) if manifest is None else manifest
+    Empty for a checkpoint without the extension. Refuses what :func:`check_manifest`
+    refuses (also for a caller-supplied ``manifest``), a layer missing from a rotated
+    checkpoint's manifest, a rotation record on a Q8_0 linear, and any record kind,
+    sign generator or width this reader does not know.
+    """
+
+    if manifest is None:
+        manifest = read_manifest(directory)
+    else:
+        check_manifest(manifest, directory)
     if ROTATION_EXTENSION not in manifest.get("extensions", ()):
         return {}
+    entries = (manifest.get("layers") or {}).get(str(index))
+    if entries is None:
+        raise ValueError(
+            f"{directory}: layer {index} is not in the manifest of a rotated checkpoint "
+            "(its calibration has not recorded it yet)"
+        )
     prefix = LAYER_PREFIX.format(index)
     out = {}
-    for name, entry in manifest["layers"].get(str(index), {}).items():
+    for name, entry in entries.items():
         record = entry.get("rotation")
         if record is None:
             continue
@@ -705,12 +829,16 @@ def dequantized_layer(
     """``{name: dense weight}`` of layer ``index`` in the input basis (rotations undone).
 
     Same contract as ``dequantized_overrides(read_ternary_layer(directory, index))``,
-    which it equals for a checkpoint without rotation. Rotated tensors are undone in
-    f32 on ``device`` (default: where they were read) and returned there.
+    which it equals for a checkpoint without rotation, including a directory with no
+    manifest yet (an unrotated calibration still running). Rotated tensors are undone
+    in f32 on ``device`` (default: where they were read) and returned there. Every
+    reader of ternary layers that needs the weights in the input basis should come
+    through here (or :func:`read_rotations`), not ``read_ternary_layer`` alone.
     """
 
-    manifest = read_manifest(directory) if manifest is None else manifest
-    rotations = read_rotations(directory, index, manifest)
+    if manifest is None:
+        manifest = read_manifest(directory, required=False)
+    rotations = {} if manifest is None else read_rotations(directory, index, manifest)
     stored = read_ternary_layer(directory, index)
     plain = {name: value for name, value in stored.items() if name not in rotations}
     dense = dequantized_overrides(plain, dtype)

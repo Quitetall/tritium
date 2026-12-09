@@ -372,3 +372,192 @@ def test_plain_checkpoints_read_as_before_and_unknown_extensions_are_refused(tmp
     (tmp_path / "tritium-ternary.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="Q8_0"):
         qr.read_rotations(tmp_path, 2)
+
+
+@pytest.mark.parametrize("site,rotated,plain", [
+    ("mlp_in", "mlp.experts.gate_up_proj", "mlp.experts.down_proj"),
+    ("mlp_down", "mlp.experts.down_proj", "mlp.experts.gate_up_proj"),
+])
+def test_one_mlp_site_rotates_one_expert_projection_and_fits_the_other_as_before(tmp_path, site, rotated, plain):
+    options = FitOptions(planes=1, gptq=True)
+    layer = _tiny_layer(5)
+    statistics = _capture(layer, 6)
+    plan = qr.RotationPlan(seed=77, sites=(site,))
+    fits = {item.name: item for item in qr.fit_layer_rotated(layer, statistics, options, plan)}
+    assert fits[rotated].rotation is not None and fits[rotated].rotation.block == 128
+    assert getattr(fits[plain], "rotation", None) is None
+    # The unrotated projection is exactly what fit_layer produces.
+    reference_layer = _tiny_layer(5)
+    reference = {item.name: item for item in fit_layer(reference_layer, _capture(reference_layer, 6), options)}
+    assert torch.equal(fits[plain].fit.trits, reference[plain].fit.trits)
+    assert torch.equal(fits[plain].fit.scales, reference[plain].fit.scales)
+    assert fits[plain].relative_error == reference[plain].relative_error
+    assert fits[plain].block_relative_error == reference[plain].block_relative_error
+    state, reference_state = layer.state_dict(), reference_layer.state_dict()
+    assert torch.equal(state[plain], reference_state[plain])
+    # Through the checkpoint: the rotated projection folds back, the other reads as stored.
+    writer = qr.RotatedCheckpointWriter(tmp_path, "source-dir", plan)
+    writer.write_layer(2, list(fits.values()), state)
+    writer.write_manifest(dict(planes=1))
+    assert sorted(qr.read_rotations(tmp_path, 2)) == sorted(
+        name for name, item in fits.items() if getattr(item, "rotation", None) is not None
+    )
+    dense = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
+    for name in (rotated, plain):
+        assert torch.allclose(dense[name], state[name], rtol=0, atol=1e-5 * float(state[name].abs().max())), name
+
+
+def _write_rotated(tmp_path, *, final: bool = True):
+    layer = _tiny_layer(13)
+    statistics = _capture(layer, 14)
+    plan = qr.RotationPlan(seed=99)
+    fits = qr.fit_layer_rotated(layer, statistics, FitOptions(planes=1, gptq=False), plan)
+    writer = qr.RotatedCheckpointWriter(tmp_path, "source-dir", plan)
+    writer.write_layer(2, fits, layer.state_dict())
+    if final:
+        writer.write_manifest(dict(planes=1))
+    return layer.state_dict()
+
+
+def test_rotation_records_without_the_declared_extension_are_refused(tmp_path):
+    _write_rotated(tmp_path)
+    path = tmp_path / qr.MANIFEST_NAME
+    manifest = json.loads(path.read_text())
+    del manifest["extensions"]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="does not declare"):
+        qr.read_manifest(tmp_path)
+    with pytest.raises(ValueError, match="does not declare"):
+        qr.read_rotations(tmp_path, 2, manifest)  # a caller-supplied manifest is checked too
+    with pytest.raises(ValueError, match="does not declare"):
+        qr.dequantized_layer(tmp_path, 2)
+    manifest["extensions"] = ["q8_0-linears"]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="does not declare"):
+        qr.dequantized_layer(tmp_path, 2)
+
+
+def test_a_rotated_calibration_in_progress_is_folded_or_refused_never_misread(tmp_path):
+    plan = qr.RotationPlan(seed=99)
+    qr.RotatedCheckpointWriter(tmp_path, "source-dir", plan)
+    # The manifest declares the extension before any layer file exists.
+    manifest = qr.read_manifest(tmp_path)
+    assert manifest["in_progress"] is True and qr.ROTATION_EXTENSION in manifest["extensions"]
+    assert manifest["layers"] == {}
+    with pytest.raises(ValueError, match="not in the manifest"):
+        qr.read_rotations(tmp_path, 2)
+
+    state = _write_rotated(tmp_path, final=False)
+    manifest = qr.read_manifest(tmp_path)
+    assert manifest["in_progress"] is True and "2" in manifest["layers"]
+    dense = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
+    name = "linear_attn.in_proj_qkv.weight"
+    assert torch.allclose(dense[name], state[name], rtol=0, atol=1e-5 * float(state[name].abs().max()))
+    # A layer file the manifest does not list yet (the writer stopped between the two writes).
+    (tmp_path / "layer-03.safetensors").write_bytes((tmp_path / "layer-02.safetensors").read_bytes())
+    with pytest.raises(ValueError, match="not in the manifest"):
+        qr.dequantized_layer(tmp_path, 3)
+
+
+def test_unrotated_layers_read_as_before_without_a_manifest_or_with_other_extensions(tmp_path):
+    layer = _tiny_layer(11)
+    fits = fit_layer(layer, _capture(layer, 12), FitOptions(planes=1, gptq=False))
+    writer = TernaryCheckpointWriter(tmp_path, "source-dir")
+    writer.write_layer(2, fits, layer.state_dict())
+    # The base writer writes its manifest last: a calibration still running has none.
+    assert qr.read_manifest(tmp_path, required=False) is None
+    with pytest.raises(FileNotFoundError):
+        qr.read_manifest(tmp_path)
+    plain = dequantized_overrides(read_ternary_layer(tmp_path, 2), torch.float32)
+    dense = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
+    assert sorted(plain) == sorted(dense) and all(torch.equal(plain[n], dense[n]) for n in plain)
+    # Without the rotation, other extensions are the base reader's business.
+    writer.write_manifest(dict(planes=1, extensions=["lowrank-correction"]))
+    dense = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
+    assert all(torch.equal(plain[n], dense[n]) for n in plain)
+    # With it, an extension whose composition with the rotation is undefined is refused.
+    writer.write_manifest(dict(planes=1, extensions=["lowrank-correction", qr.ROTATION_EXTENSION]))
+    with pytest.raises(ValueError, match="lowrank-correction"):
+        qr.dequantized_layer(tmp_path, 2)
+
+
+def test_seed_derivation_matches_the_recorded_rule():
+    base, layer, site = 0x51A70D1EC0DE0001, 7, 2
+    state = (base ^ (layer << 8) ^ site) & ((1 << 64) - 1)
+    assert qr.derive_seed(base, layer, site) == qr._splitmix64_mix((state + 0x9E3779B97F4A7C15) & ((1 << 64) - 1))
+    assert "0x9E3779B97F4A7C15" in qr.RotationPlan().describe()["seed_derivation"]
+
+
+def test_q8_mixers_on_a_rotated_checkpoint_measures_and_records_in_the_input_basis(tmp_path):
+    import subprocess
+
+    from safetensors.torch import load_file, save_file
+    from tritium.torch.gpu_ternary_fit import fit_planes_diagonal
+    from tritium.torch.qwen4_ptq import CHECKPOINT_FORMAT, TERNARY_LINEARS, pack_trits_d2
+
+    root = Path(__file__).resolve().parents[3]
+    generator = torch.Generator().manual_seed(21)
+    prefix = "model.language_model.layers.0."
+    source = tmp_path / "source"
+    source.mkdir()
+    bf16 = {
+        prefix + "linear_attn.in_proj_z.weight": (torch.randn(64, 256, generator=generator) * 0.05).bfloat16(),
+        prefix + "mlp.shared_expert.down_proj.weight": (torch.randn(256, 128, generator=generator) * 0.05).bfloat16(),
+    }
+    bf16[prefix + "linear_attn.in_proj_z.weight"][:, 9] *= 20  # an outlier column
+    save_file(bf16, str(source / "model-00001.safetensors"))
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps(dict(weight_map={name: "model-00001.safetensors" for name in bf16}))
+    )
+    plan = qr.RotationPlan(seed=5)
+    ternary = tmp_path / "ternary"
+    ternary.mkdir()
+    tensors, entries = {}, {}
+    for name, value in bf16.items():
+        stem = name[len(prefix) :]
+        rotation = plan.rotation(0, stem, value.shape[1])
+        rotated = rotation.rotate_weight(value.double()).float()
+        fit = fit_planes_diagonal(rotated, torch.ones(value.shape[1]), planes=2)
+        tensors[name + ".trits_d2"] = pack_trits_d2(fit.trits)
+        tensors[name + ".scales"] = fit.scales.half()
+        entries[name] = dict(
+            shape=list(value.shape), planes=2, trit_bytes=1, scale_bytes=1, rotation=rotation.record()
+        )
+    save_file(tensors, str(ternary / "layer-00.safetensors"))
+    save_file({"lm_head.weight": torch.zeros(2, 2).bfloat16()}, str(ternary / "preserved.safetensors"))
+    widths = {"linear_attn.in_proj_z": 256, "mlp.shared_expert.down_proj": 128, "mlp.experts.down_proj": 128}
+    manifest = dict(
+        format=CHECKPOINT_FORMAT,
+        source=str(source),
+        group_size=128,
+        ternary_linears=list(TERNARY_LINEARS),
+        layers={"0": entries},
+        layers_written=1,
+        extensions=[qr.ROTATION_EXTENSION],
+        rotation=plan.describe(widths),
+    )
+    (ternary / qr.MANIFEST_NAME).write_text(json.dumps(manifest))
+    out = tmp_path / "q8"
+    subprocess.run(
+        [sys.executable, str(root / "scripts" / "qwen4-q8-mixers.py"), "--ternary", str(ternary), "--source",
+         str(source), "--out", str(out), "--threads", "1"],
+        check=True,
+        capture_output=True,
+        timeout=300,
+    )
+    new = qr.read_manifest(out)
+    assert new["extensions"] == ["hadamard-rotation", "q8_0-linears"]
+    for name in bf16:
+        record = new["layers"]["0"][name]
+        assert record["format"] == "q8_0" and "rotation" not in record
+        assert record["replaced_rotation"]["seed"] == entries[name]["rotation"]["seed"]
+        # The 2-plane fit of W R^T, folded back, is a good fit of W (not the ~1.4 of comparing W R^T with W).
+        assert record["replaced_relative_error"] < 0.4, record
+    assert qr.read_rotations(out, 0) == {}
+    sites = new["rotation"]["sites"]
+    assert "linear_attn.in_proj_z" not in sites.get("mixer_in", [])
+    assert "mlp.shared_expert.down_proj" not in sites["mlp_down"] and "mlp.experts.down_proj" in sites["mlp_down"]
+    audit = new["rotation"]["input_widths"]
+    assert audit["linear_attn.in_proj_z"]["rotated"] is False and audit["mlp.experts.down_proj"]["rotated"] is True
+    written = load_file(str(out / "layer-00.safetensors"))
+    assert all(name + ".trits_d2" not in written for name in bf16)

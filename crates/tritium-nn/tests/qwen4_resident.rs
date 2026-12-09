@@ -570,7 +570,8 @@ fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
 /// ternary linear's stored planes are now `W R^T`, with one rotation per input
 /// site (varying blocks across layers), and the host reference folds them back
 /// with `input_basis_weights`. The Q8_0 linears of the `q8` variant (mixers and
-/// the shared expert) stay unrotated; the routed experts are rotated in both.
+/// the shared expert) stay unrotated; the routed experts are rotated in both,
+/// except that layer 1 leaves `mlp_down` and layer 2 leaves `mlp_in` unrotated.
 fn add_rotations(dir: &Path, q8: bool) {
     let path = dir.join("tritium-ternary.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -634,6 +635,9 @@ fn add_rotations(dir: &Path, q8: bool) {
                 ),
             ]);
         }
+        // The MLP sites are independent (`--rotation-sites mlp_in` or `mlp_down`):
+        // layer 1 rotates only the expert input, layer 2 only the expert down input.
+        members.retain(|&(_, _, _, _, site)| !matches!((layer, site), (1, 3) | (2, 2)));
         let mut entries = serde_json::Map::new();
         for (stem, rows, width, block, site) in members {
             let seed = 0x5eed_0000_u64 + 16 * layer as u64 + site;
