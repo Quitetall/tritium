@@ -29,23 +29,32 @@ Measured on CPU, on real layers 0 (DeltaNet) and 3 (attention) of the existing
 again; see [below](#both-alternate-do-not-stack).
 
 * **Best cheap configuration: joint, rank 32, on the mixers and the shared
-  expert.**
+  expert, with the routed experts left at their GPTQ scales.**
   * It adds 73 MiB of VRAM.
   * It lowers the layer-local update error by 9.5 % (layer 0) and 7.9 % (layer 3).
   * EoRA alone gets 6.4 % and 6.6 %. (A) alone, at zero bytes, gets 4.9 % and
     2.9 %.
   * Per tensor, joint 32 lowers error by 19 % on the mixers and 34 % on the
     shared-expert linears (geometric means).
-  * The calibration stage runs it with `--scale-tune --lowrank-rank 32`.
-* **Stacking (A) then (B) is a mistake from rank ~32 up.** It is worse than (B)
-  alone. The alternation fixes this: never worse on the calibration objective,
-  and better held out on 38 of 39 (tensor, rank) pairs.
+  * The calibration stage runs this configuration with
+    `--scale-tune --lowrank-rank 32 --no-expert-scale-tune`. Without
+    `--no-expert-scale-tune` it also tunes the routed experts, which the
+    layer-level numbers above do not include (see the next bullets); that is the
+    A/B variant in the GPU follow-ups.
+* **Stacking (A) then (B) loses to (B) alone per tensor from rank ~16-32 up**
+  (geometric means at r=32: mixers -15.7 % against -16.6 %, shared -31.6 %
+  against -32.6 %). At the layer level it still beats (B) alone (-9.1 % against
+  -6.4 % on layer 0, -7.4 % against -6.6 % on layer 3), so the per-tensor and
+  layer-level measures disagree on stacking; the proxy does not separate why. The
+  alternation beats both at every level measured: held out it beats (B) alone on
+  38 of 39 (tensor, rank) pairs, and on the mixer linears it is never worse than
+  (B) alone on the calibration objective.
 * **(A) generalises unevenly.**
   * On layer 3 it raises held-out error on `o_proj` (+3.4 %) and the shared gate /
     up, while its calibration objective falls by up to 17 %. The exact optimum of
     the scales does the same.
   * The routed experts' tied tuning helps layer 0 (-8.4 %) and is neutral to
-    slightly harmful on layer 3 (+0.4 %).
+    slightly harmful on layer 3 (+0.4 %), so the recommended run leaves it off.
   * The real run uses 18x more calibration tokens than the proxy, which should
     help, but only the GPU evaluation can settle this.
 * **Routed-expert LQER is not worth its VRAM.** It lowers block error by about
@@ -57,7 +66,7 @@ again; see [below](#both-alternate-do-not-stack).
 * **A rough guess at the KL payoff.** Assume KL tracks the layer-local error as it
   did for Q8_0 (KL 0.246 → 0.143 for -47 % / -36 %). Then joint 32 would recover
   about a fifth of that gap, landing near KL 0.225. This is a heuristic, not a
-  measurement; step 5 of the GPU follow-ups measures it.
+  measurement; step 4 of the GPU follow-ups measures it.
 
 ## (A) Scale tuning
 
@@ -93,8 +102,10 @@ algorithm. `qwen4_corrections.py` runs it as a calibration stage.
     expert's sample is small. `--expert-untied-scales` turns this off.
   * `--no-expert-scale-tune` leaves the routed experts at their GPTQ scales and
     tunes only the mixers and the shared expert. The manifest records
-    `tune_experts`. The proxy finds routed tuning mixed (see below), so this
-    switch is the A/B for the GPU evaluation.
+    `tune_experts`. This is the configuration the proxy measured at the layer
+    level, and the recommended one. The proxy finds routed tuning mixed (see
+    below), so turning it on is the A/B variant for the GPU evaluation. With it
+    off, the stage does not sample routed tokens at all.
 * The stage runs after GPTQ in each calibrator stage (mixer, then MLP). The
   corrected weights are written back into the resident layer, so later stages and
   layers calibrate on the corrected model.
@@ -125,23 +136,33 @@ Ranks are nested truncations of one SVD, so the error falls monotonically with `
 
 ### Both: alternate, do not stack
 
-Running (A) first and then fitting (B) to what is left gives a **worse** result than
-(B) alone once the rank is moderate (from about rank 32 on the real layers below).
-Tuning the scales removes error that the correction would have removed anyway, and
-what remains is harder to capture with a low-rank correction.
+Running (A) first and then fitting (B) to what is left gives a **worse** per-tensor
+result than (B) alone once the rank is moderate (from about rank 16-32 on the real
+layers below; at the layer level the stacked order still beats (B) alone, see the
+layer table). Tuning the scales removes error that the correction would have removed
+anyway, and what remains is harder to capture with a low-rank correction.
 
-So when both are on, the stage alternates for each tensor:
+So when both are on, the stage alternates. For each **mixer linear**
+(`tune_and_correct_linear`):
 
 1. Fit `U0 V0` to the GPTQ residual.
-2. Tune the scales against `W - U0 V0`. A row (or expert) keeps its new scales only
-   if that objective falls.
+2. Tune the scales against `W - U0 V0`. A row keeps its new scales only if that
+   objective falls.
 3. Refit `U V` to the new residual, and keep whichever of the two corrections is
    better.
 
-Each step lowers the calibration objective, so the result is never worse than (B)
-alone. The code is `tune_and_correct_linear` for the mixer linears. For the shared
-and routed experts, block tuning takes the first-pass corrections as offsets. The
-records carry `order`.
+Each step lowers the calibration objective, so for the mixer linears the result is
+never worse than (B) alone on that objective.
+
+The **shared and routed experts** have no such guarantee. Their block tuning takes
+the first-pass corrections as fixed offsets, and keeps the tuned scales only if the
+held-out block error falls (per block for the shared expert, per expert for the
+routed experts). The correction is then refitted to the tuned planes
+unconditionally (the (B) pass for the shared expert, `_lowrank_routed` for the
+routed experts). Nothing compares the result with GPTQ + `U0 V0` under the
+per-linear objective, so a tensor can end worse than (B) alone. The proxy measured
+the shared expert's joint 32 at or below EoRA 32 on both layers. The records carry
+`order`.
 
 ### Format: the `lowrank-correction` extension
 
@@ -157,14 +178,35 @@ records carry `order`.
 * Readers refuse anything they do not understand:
   * Rust `Qwen4TernaryCheckpoint::open` refuses any extension other than
     `q8_0-linears` and `lowrank-correction`.
-  * A layer file that carries `.lowrank_u` without the extension declared is
-    refused, so a correction is never silently dropped.
-  * A `U` without its `V`, a wrong shape, or a rank above 256 is refused.
+  * `Qwen4TernaryCheckpoint::linear` returns `W_hat` alone. The correction comes
+    from `lowrank` / `lowrank_experts` (one stem) or `layer_lowrank` (every
+    correction of a layer, which the resident loader uses).
+  * `layer_lowrank` lists every `.lowrank_u` / `.lowrank_v` in the layer file. It
+    refuses the layer if the manifest does not declare the extension, or if a
+    correction sits on a projection the layer does not correct (another mixer
+    kind's, or an unknown stem). So the resident executor never drops a correction
+    silently. `lowrank` refuses an undeclared correction of the stem it is asked
+    for.
+  * A `U` without its `V` (or the reverse), a wrong shape, or a rank above 256 is
+    refused.
+  * The writer refuses ranks the readers would refuse before it calibrates:
+    `--lowrank-rank` at most 256, `--lowrank-expert-rank` at most 8
+    (`CorrectionOptions` checks the same).
+  * The Python reader (`read_ternary_layer`) does not read the manifest; it folds
+    every correction it finds and refuses a `U` without its tensor or its `V`.
+* The format is recorded as a proposed ADR:
+  [`docs/adr/0178-qwen4-lowrank-correction-extension.md`](../adr/0178-qwen4-lowrank-correction-extension.md).
 * `scripts/qwen4-q8-mixers.py` drops the corrections of the linears it replaces
   with Q8_0 and records `dropped_lowrank_rank`. The expert corrections stay.
 * The Python readers fold the correction in: `read_ternary_layer` returns a
-  `LowRankCorrected` entry, and `qwen4-ptq.py evaluate` / `oracle` use
-  `W_hat + U V`.
+  `LowRankCorrected` entry, and `qwen4-ptq.py evaluate` / `oracle` run the forward
+  with `W_hat + U V`.
+* The oracle's `dequantized_checksums` describe `W_hat` alone, as before; a
+  corrected tensor's entry adds `lowrank` with the rank and the checksums of `U`
+  and `V`. The folded weight is not checksummed, because its low bits depend on
+  the matmul's summation order. `qwen4_ternary_oracle.rs` checks both parts and
+  fails if the checkpoint and the oracle disagree on which tensors carry a
+  correction.
 
 ### Host reference and resident executor
 
@@ -183,18 +225,21 @@ records carry `order`.
   * Routed experts use the stacked `[E, ...]` factors, indexed by each slot's
     routed expert id. The shared expert's corrections target its slot (`top_k`),
     whether it sits in the stack or runs at Q8_0.
-* **Decode and prefill are bit-identical.** Each decode launch is the batched
-  prefill `RowsOp` instantiated for one token. No output's arithmetic depends on
-  the chunk size.
+* **Decode and prefill are designed to be bit-identical** (not yet run on the
+  GPU). Each decode launch is the batched prefill `RowsOp` instantiated for one
+  token, and no output's arithmetic depends on the chunk size. The two prefill
+  parity tests that check this are compiled only (step 1 of the GPU follow-ups).
 * **Loading.** `Qwen4TernaryResident::load` uploads every correction of a layer
-  (`Qwen4ResidentLayerSpec::lowrank_corrections`). The build refuses:
+  that `layer_lowrank` returns (`Qwen4ResidentLayerSpec::lowrank_corrections`).
+  The loader refuses undeclared corrections and corrections on a projection the
+  layer does not correct (see the format section). The executor build refuses:
   * two corrections of one target;
   * a correction of the wrong geometry;
   * a correction that no projection of the layer takes, such as an attention
     target on a DeltaNet layer.
 * **VRAM by default.** EoRA is on for the mixers and the shared expert whenever the
   manifest has a nonzero `rank`. The routed experts are optional
-  (`--lowrank-expert-rank`, at most 8 is the intended range). Their cost is shown
+  (`--lowrank-expert-rank`, at most 8, enforced by the writer). Their cost is shown
   below and by `scripts/qwen4-resident-budget.py`.
 
 ## Tests (CPU)
@@ -202,8 +247,9 @@ records carry `order`.
 | Test | What it shows |
 |---|---|
 | `crates/tritium-py/tests/test_ternary_corrections.py` (9 tests) | Synthetic linear, 512 columns, 2-plane GPTQ fit, correlated inputs. **(A)** lowers the calibration objective from 5.465e-3 to 5.150e-3 (-5.8 %), within 0.04 % of the exact unrounded optimum (5.148e-3). Held-out output error drops from 5.577e-3 to 5.258e-3 (-5.7 %). A row is never accepted worse (checked with a deliberately overshooting learning rate). SwiGLU block tuning with tied and untied scales lowers held-out block error on a ragged 3-expert batch. **(B)** Held-out output error falls strictly with rank (EoRA / LQER: r0 5.86e-3 / 5.86e-3, r4 4.24e-3 / 4.48e-3, r16 2.13e-3 / 2.51e-3, r64 3.4e-4 / 5.2e-4). EoRA beats LQER at every rank on correlated inputs. Full rank is exact. `U (V x)` equals the folded dense weight. Batched expert fits equal one-at-a-time fits, and the randomized SVD is within 5 % of exact. **Alternating** (B, A, B), synthetic 64x512: every step lowers the objective. At rank 4 / 16 it reaches 3.91e-3 / 1.61e-3 on calibration, against 4.28e-3 / 1.80e-3 for (B) alone and 4.01e-3 / 1.72e-3 for (A) then (B). Held out it also beats (B) alone (4.13e-3 vs 4.51e-3 at rank 4). |
-| `crates/tritium-py/tests/test_qwen4_corrections.py` (4 tests) | A tiny synthetic `Qwen4MoeForCausalLM` (H=256, 2 layers, 4 experts top-2, PLE) is calibrated on CPU through the real `LayerStreamedCalibrator` + `correct_stage` + `TernaryCheckpointWriter`. Every scale-tune and low-rank record improves its objective. `read_ternary_layer` reads back exactly the propagated weights. The corrected model's logits are closer to bf16 than the uncorrected model's. With `tune_experts=False` the routed experts get no scale-tune record while the mixers and shared expert are still tuned. |
-| `crates/tritium-nn/src/model/qwen4_ternary/lowrank.rs` (3 unit tests) | Reading, `apply` == `fold_into`, stacked experts, and refusal of undeclared corrections, unknown extensions and malformed factors. `cargo test -p tritium-nn --lib qwen4_ternary`: 7 passed, including these 3. |
+| `crates/tritium-py/tests/test_qwen4_corrections.py` (8 tests) | A tiny synthetic `Qwen4MoeForCausalLM` (H=256, 2 layers, 4 experts top-2, PLE) is calibrated on CPU through the real `LayerStreamedCalibrator` + `correct_stage` + `TernaryCheckpointWriter`, and the manifest is written through the script's `correction_manifest` / `write_manifest_with_extensions`. Every scale-tune and low-rank record improves its objective. `read_ternary_layer` reads back exactly the propagated weights. The corrected model's logits are closer to bf16 than the uncorrected model's. With `tune_experts=False` the routed experts get no scale-tune record while the mixers and shared expert are still tuned. The script's manifest entries for four option sets, and the extension merging beside another feature's `extensions`. Ranks above 256 (above 8 for the routed experts) are refused by `CorrectionOptions` and by the argument parser. The oracle's checksums cover `W_hat` and `U` / `V` separately, and its fold is `W_hat + U V`. |
+| `crates/tritium-nn/src/model/qwen4_ternary/lowrank.rs` (4 unit tests) | Reading, `apply` == `fold_into`, stacked experts, and refusal of undeclared corrections (by `lowrank`, `lowrank_stems` and `layer_lowrank`), unknown extensions and malformed factors. `layer_lowrank` (the resident loader's path) reads each correction at its projection's real geometry and refuses a correction on an attention stem in a DeltaNet layer, on an unknown stem, or a `V` without its `U`. `cargo test -p tritium-nn --lib qwen4_ternary`: 8 passed, including these 4. |
+| `crates/tritium-nn/tests/qwen4_ternary_oracle.rs` (ignored, real checkpoint) | `dequantization_reproduces_the_oracle_checksums` also checks each correction's `U` / `V` checksums against the oracle's `lowrank` entries. **Compiled (`--no-run`), not yet run** (step 5 of the GPU follow-ups). |
 | `crates/tritium-nn/tests/qwen4_resident.rs` (4 new GPU tests) | Rank-8 corrections on every projection, plain and Q8_0 mixers. The resident executor must match the host reference per layer and per token, and batched prefill must be bit-identical to token-by-token decode. They skip at runtime without a CUDA device. **Compiled (`--no-run`), not yet run.** |
 
 Commands (CPU only; the `--noconftest` avoids the native-extension conftest):
@@ -211,7 +257,7 @@ Commands (CPU only; the `--noconftest` avoids the native-extension conftest):
 ```
 CUDA_VISIBLE_DEVICES= python -m pytest -q --noconftest \
     crates/tritium-py/tests/test_ternary_corrections.py \
-    crates/tritium-py/tests/test_qwen4_corrections.py      # 13 passed, ~2 min
+    crates/tritium-py/tests/test_qwen4_corrections.py      # 17 passed, ~2 min idle (11 min on a loaded host)
 ```
 
 ## CPU proxy on real layers
@@ -345,9 +391,11 @@ Geometric mean over the tensors, change in held-out error from GPTQ:
   the SwiGLU nonlinearity. Followed by EoRA it loses to EoRA alone; the alternation
   wins.
 * **Layer 3.** Block tuning raises held-out block error by 1.6 %, although it
-  passed its own check on the 25 % of calibration rows it holds out. The
-  alternation's keep-the-better step rejected the tuned scales here, so joint 32
-  equals EoRA 32.
+  passed its own check on the 25 % of calibration rows it holds out. In the
+  alternation, the same held-out check (now with the first EoRA corrections
+  applied) rejected the tuned scales, so joint 32 equals EoRA 32. That is the
+  block tuning's acceptance test (`_tune_block` in the stage), not a
+  keep-the-better comparison, which only the mixer linears have.
 
 ### Routed experts (held-out routed tokens)
 
@@ -423,7 +471,7 @@ context reserve):
 | + EoRA r=32 + routed LQER r=4 | 16.191 GiB | 7.211 GiB | 513 MiB |
 | + EoRA r=32 + routed LQER r=8 | 16.621 GiB | 6.782 GiB | 953 MiB |
 | Q8_0 mixers + shared expert (for comparison) | 16.506 GiB | 6.896 GiB | 836 MiB |
-| Q8_0 mixers + shared + routed LQER r=4 | 16.936 GiB | 6.466 GiB | 1.27 GiB |
+| Q8_0 mixers + shared + routed LQER r=4 | 16.936 GiB | 6.466 GiB | 1,276 MiB |
 
 The routed-expert corrections cost 110 MiB per unit of rank (r=4: 440 MiB; r=8:
 880 MiB). That is why they are off by default.
@@ -432,8 +480,9 @@ Decode reads are small. Every token reads all mixer and shared-expert factors
 (76.7 MB at r=32, about 0.08 ms at 1 TB/s), but only its 8 routed experts' factors.
 
 Launch count matters more. Each correction adds two kernel launches per projection
-per token. At r=32 on mixers and shared that is about 2 x (3 or 4 + 3) x 40 ≈ 560
-extra graph nodes per decode token, or ~0.5-1 ms at ~1-2 us per node. Expert
+per token. At r=32 on mixers and shared that is 2 x (3 + 3) x 30 DeltaNet layers +
+2 x (4 + 3) x 10 attention layers = 500 extra graph nodes per decode token, or
+~0.5-1 ms at ~1-2 us per node. Expert
 corrections add 4 more per layer. If the GPU measurement shows this matters, merge
 the down-projections that share an input (qkv with z, gate with up, and routed with
 shared) into one launch.
@@ -442,7 +491,9 @@ shared) into one launch.
 
 None of these commands has been run. Run each one detached:
 `systemd-run --user --unit=... timeout ...`. The time estimates are for the 4090
-when nothing else is using it.
+when nothing else is using it. Steps 2-5 run the recommended configuration (routed
+experts at their GPTQ scales, as the proxy measured it); the variants after them
+are the A/B runs.
 
 ```text
 PY=/mnt/4tb/tmp/tritium-qwen4-ptq/venv/bin/python
@@ -457,58 +508,95 @@ M=/mnt/2tb/models
 cargo test --locked -p tritium-nn --features cuda --test qwen4_resident lowrank -- --test-threads=1 --nocapture
 cargo test --locked -p tritium-nn --features cuda --test qwen4_resident -- --test-threads=1
 # 2. Pilot: 4 layers with both corrections; read the per-tensor records
-#    (~20 min: ~185 s per layer for capture + fit, plus ~1-2 min of corrections).
+#    (~15 min: ~185 s per layer for capture + fit, plus an estimated <1 min of
+#    corrections per layer without the routed tuning).
 $PY scripts/qwen4-ptq.py calibrate --model $M/qwen4-35b-a3b --tokens $D/calibration.pt \
     --ngram-rows $D/ngram-rows.pt --out $M/qwen4-35b-a3b-ternary-ptq-joint-pilot \
-    --planes 2 --gptq --scale-tune --lowrank-rank 32 --layers 4
-# 3. Full calibration (~3-3.5 h). The baseline 2-plane GPTQ run took 7,413 s. The
-#    corrections add roughly 1.5-2 min per layer: the routed-expert block tuning,
-#    16 batches x 300 Adam steps, dominates.
+    --planes 2 --gptq --scale-tune --lowrank-rank 32 --no-expert-scale-tune --layers 4
+# 3. Full calibration (~2.5 h, estimate). The baseline 2-plane GPTQ run took
+#    7,413 s; the mixer and shared-expert corrections add an estimated <1 min per
+#    layer.
 $PY scripts/qwen4-ptq.py calibrate --model $M/qwen4-35b-a3b --tokens $D/calibration.pt \
     --ngram-rows $D/ngram-rows.pt --out $M/qwen4-35b-a3b-ternary-ptq-joint32 \
-    --planes 2 --gptq --scale-tune --lowrank-rank 32
-# 4. Q8_0 mixers + shared expert on top (CPU). This keeps the tuned routed experts
-#    and drops the mixer corrections.
-$PY scripts/qwen4-q8-mixers.py --ternary $M/qwen4-35b-a3b-ternary-ptq-joint32 \
-    --source $M/qwen4-35b-a3b --out $M/qwen4-35b-a3b-ternary-ptq-joint32-q8mixers
-# 5. KL / top-1 against bf16 (~21 min per checkpoint, ~40 min for both).
+    --planes 2 --gptq --scale-tune --lowrank-rank 32 --no-expert-scale-tune
+# 4. KL / top-1 against bf16 (~21 min).
 $PY scripts/qwen4-ptq.py evaluate --model $M/qwen4-35b-a3b --tokens $D/evaluation.pt \
-    --ngram-rows $D/ngram-rows.pt \
-    --ternary $M/qwen4-35b-a3b-ternary-ptq-joint32 $M/qwen4-35b-a3b-ternary-ptq-joint32-q8mixers \
-    --label joint32 joint32-q8mixers --report $K/joint32-eval.json
-# 6. Oracle on the corrected checkpoint (~7 min; it folds U V in), then the
-#    resident oracle test. Besides parity, the test reports decode and prefill
-#    rates, which is where the cost of the extra launches shows (~10 min).
+    --ngram-rows $D/ngram-rows.pt --ternary $M/qwen4-35b-a3b-ternary-ptq-joint32 \
+    --label joint32 --report $K/joint32-eval.json
+# 5. Oracle on the corrected checkpoint (~7 min), then the resident oracle test
+#    (~10 min). The oracle checksums W_hat and the U / V factors separately and
+#    folds U V into the forward; the test checks both checksums against the
+#    checkpoint, then parity. It also reports decode and prefill rates, which is
+#    where the cost of the extra launches shows.
 $PY scripts/qwen4-ptq.py oracle --model $M/qwen4-35b-a3b --ternary $M/qwen4-35b-a3b-ternary-ptq-joint32 \
     --out $K/oracle-joint32
 TRITIUM_QWEN4_TERNARY=$M/qwen4-35b-a3b-ternary-ptq-joint32 TRITIUM_QWEN4_ORACLE=$K/oracle-joint32/oracle.json \
     cargo test -p tritium-nn --release --features cuda --test qwen4_ternary_oracle -- --ignored --nocapture --test-threads=1
+# Variant R: routed-expert scale tuning on as well (~3-3.5 h: the routed block
+#    tuning, 16 batches x 300 Adam steps per layer, adds roughly 1-1.5 min per
+#    layer), then Q8_0 mixers + shared expert on top (CPU; keeps the tuned routed
+#    experts and drops the mixer and shared corrections), then both evaluated
+#    (~40 min).
+$PY scripts/qwen4-ptq.py calibrate --model $M/qwen4-35b-a3b --tokens $D/calibration.pt \
+    --ngram-rows $D/ngram-rows.pt --out $M/qwen4-35b-a3b-ternary-ptq-joint32-routed \
+    --planes 2 --gptq --scale-tune --lowrank-rank 32
+$PY scripts/qwen4-q8-mixers.py --ternary $M/qwen4-35b-a3b-ternary-ptq-joint32-routed \
+    --source $M/qwen4-35b-a3b --out $M/qwen4-35b-a3b-ternary-ptq-joint32-routed-q8mixers
+$PY scripts/qwen4-ptq.py evaluate --model $M/qwen4-35b-a3b --tokens $D/evaluation.pt \
+    --ngram-rows $D/ngram-rows.pt \
+    --ternary $M/qwen4-35b-a3b-ternary-ptq-joint32-routed $M/qwen4-35b-a3b-ternary-ptq-joint32-routed-q8mixers \
+    --label joint32-routed joint32-routed-q8mixers --report $K/joint32-routed-eval.json
 ```
 
-Total: about 4.5-5 h of GPU time, most of it step 3. Steps 1 and 2 are the
-cheap go/no-go checks.
+Total: about 3.5 h of GPU time for steps 1-5, most of it step 3. Steps 1 and 2 are
+the cheap go/no-go checks. Variant R adds about 4 h.
 
 * Compare the result with 2-plane GPTQ: KL 0.246, top-1 82.9 %.
 * Compare it with Q8_0 mixers + shared expert: KL 0.143, top-1 87.5 %.
-* Routed LQER (`--lowrank-expert-rank 4`) is only worth a separate run if step 5
+* Variant R decides whether the routed tuning stays: the proxy saw -8.4 % on
+  layer 0's most-routed experts and +0.4 % on layer 3's.
+* Routed LQER (`--lowrank-expert-rank 4`) is only worth a separate run if step 4
   shows the routed experts dominate. The proxy says it buys little for 440 MiB.
-* If step 5 falls short of the proxy, the scale tuning is the first suspect,
-  because the proxy saw it fail to generalise on layer 3. Two cheaper variants
-  separate the effects; each is another ~3 h calibration and ~21 min evaluation:
-  * rerun step 3 with `--no-expert-scale-tune`;
-  * rerun step 3 without `--scale-tune`, which gives EoRA alone.
+* If step 4 falls short of the proxy, the scale tuning is the first suspect,
+  because the proxy saw it fail to generalise on layer 3. Rerun step 3 without
+  `--scale-tune` (EoRA alone; ~2.3 h calibration and ~21 min evaluation) to
+  separate the effects.
 
 Disk: each checkpoint is about 20 GB. The corrections add 73 MB at r=32. The
 Q8_0 derivative is about 21 GB.
 
+## Merging with sibling branches
+
+`agent/qwen4-expert-planes` adds the `expert-extra-planes` extension from the same
+base. Two things need care when the branches merge; neither shows up as a textual
+conflict by itself:
+
+* **The manifest's `extensions` list.** This branch never passes `extensions=` as a
+  keyword of the manifest `dict(...)`. `calibrate` writes the manifest through
+  `write_manifest_with_extensions`, which merges `corrections.extensions` into
+  whatever list the other entries carry. Keep the sibling's `**extension` inside
+  the `dict(...)` and this wrapper around it. Two `extensions=` keywords in one
+  `dict(...)` raise a `TypeError` at manifest-write time, after the whole
+  calibration.
+* **The sibling's Python extension check.** That branch adds `KNOWN_EXTENSIONS`
+  and `check_extensions` to `qwen4_ptq.py` and calls the check from
+  `read_ternary_layer` and `oracle`. Add `"lowrank-correction"` to
+  `KNOWN_EXTENSIONS` in the merge, or `evaluate`, task-bench and expert-usage raise
+  on every corrected checkpoint. Also confirm the oracle's `layer_state` keeps the
+  `.lowrank_u` / `.lowrank_v` entries for `record_checksums` and
+  `fold_lowrank_corrections`.
+* Both branches edit the known-extension check in `Qwen4TernaryCheckpoint::open`
+  (a textual conflict). The merged check must accept all three names and still
+  set the `lowrank` flag this branch reads.
+
 ## Not done
 
 * **Nothing has run on the GPU.** That covers the resident parity tests, a real
-  calibration with the corrections, and the KL / top-1 evaluation; steps 1-6 above
+  calibration with the corrections, and the KL / top-1 evaluation; steps 1-5 above
   do all three. Until then the only real-model evidence is the CPU proxy, on 2 of 40
   layers.
 * **Decode cost is not measured.** Each correction adds two launches per corrected
-  projection (about 560 graph nodes per decode token at r=32). Merging the
+  projection (500 graph nodes per decode token at r=32). Merging the
   down-projections that share an input is not implemented.
 * **The mixer scale-tune acceptance is in-sample.**
   * A row keeps its tuned scales if the objective on the full calibration second
@@ -526,3 +614,13 @@ Q8_0 derivative is about 21 GB.
     experts per layer only.
 * **`scripts/qwen4-q8-mixers.py` on a corrected checkpoint** (dropping the replaced
   linears' corrections) has not been run end to end on a real checkpoint.
+* **No CPU test runs the script's `calibrate` itself**: it needs CUDA. The
+  end-to-end CPU test repeats its per-layer wiring (sampler, `correct_stage`, the
+  record merge) and writes the manifest through the script's own
+  `correction_manifest` and `write_manifest_with_extensions`. The sampler sizing
+  (`rows_per_call` over the real chunk count) and the rest of the script path first
+  run in step 2.
+* **The shared and routed experts have no keep-the-better step** in the
+  alternation (see [above](#both-alternate-do-not-stack)). Adding one would compare
+  the refitted result with GPTQ + `U0 V0` under the block objective on held-out
+  samples.
