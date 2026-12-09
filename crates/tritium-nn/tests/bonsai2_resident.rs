@@ -297,7 +297,10 @@ fn speculative_verification_reproduces_greedy_decode() {
 /// the same 16 positions run once as decode steps (the row-stream GEMV) and once
 /// as one verification (tensor cores), with each small-row kernel. Reports the
 /// largest logit and top-5 log-probability gaps per kernel and requires the same
-/// greedy token at every row.
+/// greedy token at every row. The int8 kernel's v2 (`imma2`, switched on the
+/// loaded model like the others) must reproduce the int8 kernel's verification
+/// logits bit for bit: this is its whole-model check, through fused groups and
+/// the unsplit language head.
 #[test]
 #[ignore = "needs the Ternary Bonsai 2 27B GGUF, a recorded llama.cpp oracle and a CUDA device"]
 fn verification_logits_track_decode_steps() {
@@ -328,7 +331,8 @@ fn verification_logits_track_decode_steps() {
         .iter()
         .map(|&token| resident.step_logits(token).unwrap())
         .collect();
-    for kernel in ["int8", "f16"] {
+    let mut int8_logits: Vec<Vec<f32>> = Vec::new();
+    for kernel in ["int8", "f16", "imma2"] {
         // SAFETY: run with `--test-threads=1`; read on this thread only.
         unsafe { std::env::set_var("TRITIUM_SALT_MMA_SMALL", kernel) };
         resident.reset().unwrap();
@@ -339,6 +343,23 @@ fn verification_logits_track_decode_steps() {
         let (mut logit_gap, mut logprob_gap) = (0.0f32, 0.0f64);
         for (row, step) in steps.iter().enumerate() {
             let verified = resident.verification_logits(row).unwrap();
+            match kernel {
+                "int8" => int8_logits.push(verified.clone()),
+                "imma2" => {
+                    let int8 = &int8_logits[row];
+                    let differ = verified
+                        .iter()
+                        .zip(int8)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(
+                        differ, 0,
+                        "imma2: verification row {row} differs from int8 in {differ} logits \
+                         (v2 must be bit-identical to v1)"
+                    );
+                }
+                _ => {}
+            }
             assert_eq!(
                 greedy[row],
                 argmax(step),
