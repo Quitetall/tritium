@@ -263,6 +263,10 @@ pub use backend::qwen4_resident::{
     Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
     Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
 };
+// QSA (indexed attention) past the indexer budget.
+pub use backend::qwen4_resident::{
+    QWEN4_RESIDENT_QSA_MAX_CONTEXT, Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec,
+};
 pub use backend::qwen35_resident::{
     DFlash2Config, DFlashConfig, DFlashFetch, QWEN35_RESIDENT_MAX_CONTEXT, QWEN35_VERIFY_MAX,
     Qwen35Resident, Qwen35ResidentBasis, Qwen35ResidentGate, Qwen35ResidentLayerSpec,

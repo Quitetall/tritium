@@ -62,6 +62,10 @@ pub use layers::{
     Qwen35FullAttentionWeights, Relu2Mlp, SaltLinear, SignedBlockHadamard, SwiGluExpertStore,
     SwiGluMlp, TensorLoader, TernaryLinear, TokenEmbedding, TransformerBlock,
 };
+pub use layers::{
+    Qwen4QsaGeometry, Qwen4QsaIndexer, Qwen4QsaIndexerCache, Qwen4QsaSelection,
+    qwen4_qsa_attention, qwen4_qsa_block_scores, qwen4_qsa_select, qwen4_qsa_top_blocks,
+};
 #[cfg(all(feature = "host-qtea", feature = "cuda"))]
 pub use model::CudaQteaModelLimits;
 #[cfg(all(feature = "host-qtea", feature = "tokenizer"))]

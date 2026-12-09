@@ -19,8 +19,12 @@
 //! `indexed_attention` layers: a token indexer picks at most `indexer_budget`
 //! tokens (from whole compressed blocks, plus the incomplete tail) for each query.
 //! While the whole context fits in that budget every token is selected, so dense
-//! causal attention is the same function. This runner implements only that regime
-//! and refuses a cache longer than the budget (2048 tokens for the checkpoint).
+//! causal attention is the same function. Without indexers this runner implements
+//! only that regime and refuses a cache longer than the budget (2048 tokens for the
+//! checkpoint); [`Qwen4MoeTextRunner::with_qsa_indexers`] binds each attention
+//! layer's [`Qwen4QsaIndexer`] and lifts that limit: the indexer selects the tokens
+//! and the attention runs over them, falling back to the dense path itself for
+//! every chunk in which each query still selects every earlier token.
 //!
 //! **Positions.** Text-only input gives the temporal, height and width M-RoPE axes
 //! the same position, which makes interleaved M-RoPE identical to plain partial
@@ -33,8 +37,8 @@ use tritium_spec::TernaryBackend;
 use crate::error::NnError;
 use crate::layers::{
     ExpertStore, HostQ8Linear, Projection, Qwen4HyperConnection, Qwen4Ple, Qwen4PleCache,
-    Qwen4SparseMoe, Qwen35DeltaNet, Qwen35DeltaNetCache, Qwen35FullAttention,
-    Qwen35FullAttentionCache,
+    Qwen4QsaIndexer, Qwen4QsaIndexerCache, Qwen4SparseMoe, Qwen35DeltaNet, Qwen35DeltaNetCache,
+    Qwen35FullAttention, Qwen35FullAttentionCache,
 };
 use crate::qwen4_moe_config::{Qwen4MoeLayerType, Qwen4MoeTextConfig};
 use crate::qwen35_config::{Qwen35LayerType, Qwen35TextConfig};
@@ -216,6 +220,8 @@ pub struct Qwen4MoeCache {
     identity: Arc<RunnerIdentity>,
     layers: Vec<LayerCache>,
     ple: Vec<Option<Qwen4PleCache>>,
+    /// Each attention layer's QSA indexer state (empty without indexers).
+    indexers: Vec<Option<Qwen4QsaIndexerCache>>,
     len: usize,
     max_context: usize,
     poisoned: bool,
@@ -249,6 +255,8 @@ pub struct Qwen4MoeTextRunner {
     backend: Box<dyn TernaryBackend>,
     identity: Arc<RunnerIdentity>,
     dense_context_limit: usize,
+    /// Each attention layer's QSA indexer (empty: dense attention only).
+    indexers: Vec<Option<Qwen4QsaIndexer>>,
 }
 
 impl Qwen4MoeTextRunner {
@@ -333,7 +341,50 @@ impl Qwen4MoeTextRunner {
             backend,
             identity: Arc::new(RunnerIdentity),
             dense_context_limit: config.indexer.budget as usize,
+            indexers: Vec::new(),
         })
+    }
+
+    /// Bind one QSA indexer per decoder layer: `Some` on exactly the attention
+    /// layers, each of the config's indexer geometry. Caches made afterwards may
+    /// exceed the indexer budget, up to `max_position_embeddings`.
+    ///
+    /// # Errors
+    /// [`NnError::MissingConfig`] when the list does not match the layer kinds or
+    /// an indexer's geometry disagrees with the config.
+    pub fn with_qsa_indexers(
+        mut self,
+        indexers: Vec<Option<Qwen4QsaIndexer>>,
+    ) -> Result<Self, NnError> {
+        let geometry = crate::layers::Qwen4QsaGeometry::from_config(&self.config)?;
+        if indexers.len() != self.weights.layers.len() {
+            return Err(NnError::MissingConfig(format!(
+                "{} QSA indexers for {} decoder layers",
+                indexers.len(),
+                self.weights.layers.len()
+            )));
+        }
+        for (index, (indexer, layer)) in indexers.iter().zip(&self.weights.layers).enumerate() {
+            let attention = matches!(layer.mixer, Qwen4MoeMixer::Attention(_));
+            match indexer {
+                Some(indexer) if attention && *indexer.geometry() == geometry => {}
+                None if !attention => {}
+                _ => {
+                    return Err(NnError::MissingConfig(format!(
+                        "decoder layer {index}: a QSA indexer of the config's geometry is \
+                         required on every attention layer and only there"
+                    )));
+                }
+            }
+        }
+        self.indexers = indexers;
+        Ok(self)
+    }
+
+    /// Whether QSA indexers are bound (contexts past the budget are allowed).
+    #[must_use]
+    pub fn has_qsa_indexers(&self) -> bool {
+        !self.indexers.is_empty()
     }
 
     /// The bound config.
@@ -351,11 +402,18 @@ impl Qwen4MoeTextRunner {
     /// A fresh cache for up to `max_context` tokens.
     ///
     /// # Errors
-    /// [`NnError::MissingConfig`] when `max_context` exceeds the QSA budget: past
-    /// it the indexer selects a subset of tokens, which this runner does not
-    /// implement. Propagates cache allocation errors.
+    /// [`NnError::MissingConfig`] when `max_context` exceeds the QSA budget and
+    /// no indexers are bound (past it the indexer selects a subset of tokens), or
+    /// exceeds `max_position_embeddings`. Propagates cache allocation errors.
     pub fn new_cache(&self, max_context: usize) -> Result<Qwen4MoeCache, NnError> {
-        if max_context == 0 || max_context > self.dense_context_limit {
+        if self.has_qsa_indexers() {
+            let limit = self.config.max_position_embeddings as usize;
+            if max_context == 0 || max_context > limit {
+                return Err(NnError::MissingConfig(format!(
+                    "Qwen4 QSA cache of {max_context} tokens must be in 1..={limit}"
+                )));
+            }
+        } else if max_context == 0 || max_context > self.dense_context_limit {
             return Err(NnError::MissingConfig(format!(
                 "Qwen4 indexed attention is implemented densely, which equals QSA only while the \
                  context fits the indexer budget of {} tokens; requested a {max_context}-token cache",
@@ -373,10 +431,21 @@ impl Qwen4MoeTextRunner {
             });
             ple.push(layer.ple.as_ref().map(Qwen4Ple::new_cache));
         }
+        let indexers = self
+            .indexers
+            .iter()
+            .map(|indexer| {
+                indexer
+                    .as_ref()
+                    .map(|indexer| indexer.new_cache(max_context))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Qwen4MoeCache {
             identity: Arc::clone(&self.identity),
             layers,
             ple,
+            indexers,
             len: 0,
             max_context,
             poisoned: false,
@@ -480,12 +549,13 @@ impl Qwen4MoeTextRunner {
         let mut u = vec![0.0f32; m * hidden];
         let mut y = vec![0.0f32; m * hidden];
         let mut inject = vec![0.0f32; m * hc];
-        for ((layer, layer_cache), ple_cache) in self
+        for (index, ((layer, layer_cache), ple_cache)) in self
             .weights
             .layers
             .iter()
             .zip(cache.layers.iter_mut())
             .zip(cache.ple.iter_mut())
+            .enumerate()
         {
             if let (Some(ple), Some(ple_cache)) = (&layer.ple, ple_cache.as_mut()) {
                 ple.forward(backend, tokens, &mut x, ple_cache)?;
@@ -499,7 +569,24 @@ impl Qwen4MoeTextRunner {
                     mixer.forward(backend, &u, m, state, &mut y)?;
                 }
                 (Qwen4MoeMixer::Attention(mixer), LayerCache::Attention(state)) => {
-                    mixer.forward(backend, &u, &positions, state, &mut y)?;
+                    match (
+                        self.indexers.get(index).and_then(Option::as_ref),
+                        cache.indexers.get_mut(index).and_then(Option::as_mut),
+                    ) {
+                        (Some(indexer), Some(indexer_cache)) => {
+                            let selections =
+                                indexer.forward(backend, &u, &positions, indexer_cache)?;
+                            mixer.forward_selected(
+                                backend,
+                                &u,
+                                &positions,
+                                state,
+                                &selections,
+                                &mut y,
+                            )?;
+                        }
+                        _ => mixer.forward(backend, &u, &positions, state, &mut y)?,
+                    }
                 }
                 _ => {
                     return Err(NnError::Backend(

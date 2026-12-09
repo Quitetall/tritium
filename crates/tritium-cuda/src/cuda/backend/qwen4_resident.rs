@@ -31,9 +31,13 @@
 //! against the host `Qwen4MoeTextRunner`, not on equality.
 //!
 //! **Attention.** The checkpoint's indexed (QSA) attention selects every token
-//! while the context fits its budget, so dense attention is exact there; the
-//! executor allocates at most [`QWEN4_RESIDENT_MAX_CONTEXT`] positions and the
-//! caller is expected to cap the context at the indexer budget.
+//! while the context fits its budget, so dense attention is exact there:
+//! [`CudaBackend::build_qwen4_resident`] allocates at most
+//! [`QWEN4_RESIDENT_MAX_CONTEXT`] positions and runs dense attention. Past the
+//! budget, [`CudaBackend::build_qwen4_resident_qsa`] adds each attention layer's
+//! QSA indexer (`q4r_qsa_*` kernels: indexer queries, pooled block keys, block
+//! scores, an exact top-k and attention over the selection) for contexts up to
+//! [`QWEN4_RESIDENT_QSA_MAX_CONTEXT`].
 
 use std::sync::Arc;
 
@@ -42,9 +46,15 @@ use super::salt_v2_runtime::{
 };
 use super::*;
 
+mod qsa_probe;
+
 /// Largest context the executor allocates KV for: the checkpoint's QSA indexer
 /// budget, past which dense attention is no longer the model's attention.
 pub const QWEN4_RESIDENT_MAX_CONTEXT: usize = 2048;
+
+/// Largest context [`CudaBackend::build_qwen4_resident_qsa`] accepts (the
+/// checkpoint's `max_position_embeddings`); device memory is the practical limit.
+pub const QWEN4_RESIDENT_QSA_MAX_CONTEXT: usize = 1 << 20;
 
 /// Columns per Q8_0 scale.
 pub const QWEN4_Q8_BLOCK: usize = 32;
@@ -256,6 +266,49 @@ pub struct Qwen4ResidentPleSpec<'a> {
     pub kernel: usize,
     /// Conv dilation (`ngram_size`).
     pub dilation: usize,
+}
+
+/// One attention layer's QSA indexer (`self_attn.indexer.*`, kept in bf16 by the
+/// exporter).
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen4ResidentIndexerSpec<'a> {
+    /// `index_qk_proj.weight`, bf16 bits `[(heads + 1) * head_dim, H]`: the query
+    /// heads' rows, then the key's.
+    pub qk_proj: &'a [u16],
+    /// `q_layernorm.weight`, `[head_dim]`, zero-centred.
+    pub q_norm: &'a [f32],
+    /// `k_layernorm.weight`, `[head_dim]`, zero-centred.
+    pub k_norm: &'a [f32],
+}
+
+/// The QSA indexers of a model (see `tritium-nn`'s `Qwen4QsaIndexer` for the
+/// algorithm): each query keeps the `budget / compress_ratio` highest-scoring
+/// complete blocks of `compress_ratio` tokens plus its own unfinished block.
+#[derive(Debug)]
+pub struct Qwen4ResidentQsaSpec<'a> {
+    /// Indexer query heads.
+    pub heads: usize,
+    /// Indexer head width (a multiple of 32, at least the attention rotary width;
+    /// the indexer rotates the same prefix with the same frequencies).
+    pub head_dim: usize,
+    /// Tokens a query keeps (`indexer_budget`), a multiple of `compress_ratio`.
+    pub budget: usize,
+    /// Tokens per block (`indexer_compress_ratio`).
+    pub compress_ratio: usize,
+    /// One entry per decoder layer: `Some` on exactly the attention layers.
+    pub indexers: Vec<Option<Qwen4ResidentIndexerSpec<'a>>>,
+}
+
+impl Qwen4ResidentQsaSpec<'_> {
+    /// Blocks a query keeps.
+    const fn block_budget(&self) -> usize {
+        self.budget / self.compress_ratio
+    }
+
+    /// Most tokens one query attends to: `budget + compress_ratio - 1`.
+    const fn max_selected(&self) -> usize {
+        self.budget + self.compress_ratio - 1
+    }
 }
 
 /// Everything the executor needs, borrowed for the build.
@@ -542,6 +595,52 @@ struct Prefill {
     cached: Option<(usize, Vec<Op>)>,
 }
 
+/// QSA scratch for a number of query rows (one for decode, a chunk for the
+/// batched prefill), shared by every attention layer.
+struct QsaBuffers {
+    /// `[rows, (heads + 1) * head_dim]`: the `index_qk_proj` output.
+    qk: CudaSlice<f32>,
+    /// `[rows, heads * head_dim]`: the indexer query heads, normed and rotated.
+    query: CudaSlice<f32>,
+    /// `[rows, max_context / compress_ratio]`: block scores.
+    scores: CudaSlice<f32>,
+    /// `[rows, budget + compress_ratio - 1]`: each row's selected tokens.
+    selected: CudaSlice<i32>,
+}
+
+/// One attention layer's QSA weights and state: the pooled block keys
+/// `[max_context / compress_ratio, head_dim]` and the raw keys of the unfinished
+/// block `[compress_ratio, head_dim]`. Neither needs a reset: a block is written
+/// when its last token arrives, before any query can select it, and a tail slot
+/// before the block that reads it completes.
+struct QsaLayer {
+    qk_proj: CudaSlice<u16>,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    blocks: CudaSlice<f32>,
+    tail: CudaSlice<f32>,
+}
+
+/// The `q4r_qsa_*` kernels.
+#[derive(Clone, Copy)]
+struct QsaKernels {
+    query: sys::CUfunction,
+    compress: sys::CUfunction,
+    tail: sys::CUfunction,
+    scores: sys::CUfunction,
+    topk: sys::CUfunction,
+    attention: sys::CUfunction,
+}
+
+/// Block threads of `q4r_qsa_scores_rows` (a warp per block key).
+const QSA_SCORE_THREADS: u32 = 256;
+/// Most blocks of `q4r_qsa_scores_rows` per query row (grid-stride beyond).
+const QSA_SCORE_BLOCKS: usize = 64;
+/// Block threads of `q4r_qsa_topk_rows`.
+const QSA_TOPK_THREADS: u32 = 1024;
+/// Dynamic shared memory a QSA kernel may take without an opt-in.
+const QSA_SHARED_LIMIT: usize = 48 * 1024;
+
 /// Owned device state that the ops point into. Never reallocated.
 struct Buffers {
     ctrl: CudaSlice<i32>,
@@ -641,6 +740,8 @@ pub struct Qwen4Resident {
     _final_params: Vec<CudaSlice<f32>>,
     _ple: Vec<CudaSlice<u16>>,
     _ple_params: Vec<CudaSlice<f32>>,
+    /// QSA scratch (decode, then the batched prefill's), when built with QSA.
+    _qsa: Vec<QsaBuffers>,
     buffers: Buffers,
     /// Every state buffer `reset` zeroes.
     resettable: Vec<(sys::CUdeviceptr, usize)>,
@@ -715,10 +816,37 @@ impl CudaBackend {
     /// # Errors
     /// Rejects inconsistent geometry, a tensor the executor cannot run, a context
     /// above [`QWEN4_RESIDENT_MAX_CONTEXT`], or a device allocation failure.
-    #[allow(clippy::too_many_lines)]
     pub fn build_qwen4_resident(
         &self,
         spec: &Qwen4ResidentSpec<'_>,
+    ) -> Result<Qwen4Resident, BackendError> {
+        self.build_qwen4_resident_with(spec, None)
+    }
+
+    /// Build a device-resident Qwen4-MoE decoder whose attention layers run QSA
+    /// (indexed attention): each query attends to the tokens its layer's indexer
+    /// selects, so the context may exceed the indexer budget. Queries whose
+    /// complete blocks all fit the budget select every earlier token and run the
+    /// dense attention arithmetic of [`Self::build_qwen4_resident`].
+    ///
+    /// # Errors
+    /// As [`Self::build_qwen4_resident`], with the context bounded by
+    /// [`QWEN4_RESIDENT_QSA_MAX_CONTEXT`] instead, and rejecting an indexer
+    /// geometry the kernels cannot run or indexers that do not sit on exactly the
+    /// attention layers.
+    pub fn build_qwen4_resident_qsa(
+        &self,
+        spec: &Qwen4ResidentSpec<'_>,
+        qsa: &Qwen4ResidentQsaSpec<'_>,
+    ) -> Result<Qwen4Resident, BackendError> {
+        self.build_qwen4_resident_with(spec, Some(qsa))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_qwen4_resident_with(
+        &self,
+        spec: &Qwen4ResidentSpec<'_>,
+        qsa: Option<&Qwen4ResidentQsaSpec<'_>>,
     ) -> Result<Qwen4Resident, BackendError> {
         let h = spec.hidden;
         let c = spec.hc_count;
@@ -734,9 +862,14 @@ impl CudaBackend {
         let query_width = spec.attention_heads * spec.attention_head_dim;
         let kv_width = spec.attention_kv_heads * spec.attention_head_dim;
         let ple_dim = spec.ple.as_ref().map_or(0, |ple| ple.embed_dim);
-        if spec.max_context == 0 || spec.max_context > QWEN4_RESIDENT_MAX_CONTEXT {
+        let context_limit = if qsa.is_some() {
+            QWEN4_RESIDENT_QSA_MAX_CONTEXT
+        } else {
+            QWEN4_RESIDENT_MAX_CONTEXT
+        };
+        if spec.max_context == 0 || spec.max_context > context_limit {
             return Err(invalid(format!(
-                "resident Qwen4 context {} must be in 1..={QWEN4_RESIDENT_MAX_CONTEXT}",
+                "resident Qwen4 context {} must be in 1..={context_limit}",
                 spec.max_context
             )));
         }
@@ -776,6 +909,32 @@ impl CudaBackend {
                 || ple.dilation == 0)
         {
             return Err(invalid("resident Qwen4 PLE geometry is inconsistent"));
+        }
+        if let Some(qsa) = qsa
+            && (qsa.heads == 0
+                || qsa.head_dim == 0
+                || !qsa.head_dim.is_multiple_of(32)
+                || qsa.head_dim > 1024
+                || qsa.head_dim < spec.attention_rotary_dim
+                || qsa.compress_ratio == 0
+                || qsa.budget == 0
+                || !qsa.budget.is_multiple_of(qsa.compress_ratio)
+                || qsa.heads * qsa.head_dim * 4 > QSA_SHARED_LIMIT
+                || qsa.max_selected() * 4 > QSA_SHARED_LIMIT
+                || qsa.indexers.len() != spec.layers.len()
+                || qsa
+                    .indexers
+                    .iter()
+                    .zip(&spec.layers)
+                    .any(|(indexer, layer)| {
+                        indexer.is_some()
+                            != matches!(layer.mixer, Qwen4ResidentMixerSpec::Attention { .. })
+                    }))
+        {
+            return Err(invalid(
+                "resident Qwen4 QSA geometry is inconsistent (or its indexers do not sit on \
+                 exactly the attention layers)",
+            ));
         }
 
         let stream = &self.stream;
@@ -904,6 +1063,17 @@ impl CudaBackend {
         let k_stream_rows = kernels.raw(self.func_salt_v2_stream_rows.clone());
         let k_experts_rows = kernels.raw(self.func_salt_v2_stream_rows_experts.clone());
         let k_recurrent_rows = kernels.raw(self.func_deltanet_rows128.clone());
+        let qsa_kernels = match qsa {
+            Some(_) => Some(QsaKernels {
+                query: kernels.raw(resolve(&module, "q4r_qsa_query_rows")?),
+                compress: kernels.raw(resolve(&module, "q4r_qsa_compress_rows")?),
+                tail: kernels.raw(resolve(&module, "q4r_qsa_tail_rows")?),
+                scores: kernels.raw(resolve(&module, "q4r_qsa_scores_rows")?),
+                topk: kernels.raw(resolve(&module, "q4r_qsa_topk_rows")?),
+                attention: kernels.raw(resolve(&module, "q4r_qsa_attention_rows")?),
+            }),
+            None => None,
+        };
 
         // Activations.
         let slots = top_k + 1;
@@ -1040,6 +1210,40 @@ impl CudaBackend {
             })
         } else {
             None
+        };
+        // QSA scratch: one query row for decode, a chunk for the batched prefill.
+        let qsa_buffers = match qsa {
+            Some(qsa) => {
+                let max_blocks = spec.max_context / qsa.compress_ratio;
+                let scratch = |rows: usize| -> Result<QsaBuffers, BackendError> {
+                    let selected = rows * qsa.max_selected();
+                    Ok(QsaBuffers {
+                        qk: zeros(
+                            rows * (qsa.heads + 1) * qsa.head_dim,
+                            "allocate Qwen4 QSA index_qk",
+                        )?,
+                        query: zeros(rows * qsa.heads * qsa.head_dim, "allocate Qwen4 QSA query")?,
+                        scores: zeros(rows * max_blocks, "allocate Qwen4 QSA block scores")?,
+                        selected: stream
+                            .alloc_zeros::<i32>(selected.max(1))
+                            .map_err(|error| {
+                                alloc_or_backend(
+                                    "allocate Qwen4 QSA selection",
+                                    &error,
+                                    4 * selected,
+                                )
+                            })?,
+                    })
+                };
+                let decode = scratch(1)?;
+                let prefill = if rows_buffers.is_some() {
+                    Some(scratch(chunk)?)
+                } else {
+                    None
+                };
+                Some((decode, prefill))
+            }
+            None => None,
         };
         let mut rows_ops: Vec<RowsOp> = Vec::new();
         let fused_inject = !spec.capture_layers;
@@ -1511,6 +1715,173 @@ impl CudaBackend {
         };
         let elementwise_rows = |per_row: usize| -> RowsFn<(u32, u32, u32)> {
             Box::new(move |m| (per_rows(m * per_row, ELEMENTWISE_THREADS as usize), 1, 1))
+        };
+        // One QSA attention layer over a chunk of query rows (positions in
+        // `ctrl[4 * t]`; decode instantiates the one-row chunk): the indexer
+        // projection of the attention input, its queries, the blocks the rows
+        // complete, the unfinished block's raw keys, block scores, the top-k
+        // selection, then attention from `query` over the selection into
+        // `attended`. Runs after the attention prep has written the rows' keys and
+        // values.
+        let qsa_attention_ops = |layer: &QsaLayer,
+                                 scratch: &QsaBuffers,
+                                 ctrl: sys::CUdeviceptr,
+                                 input: sys::CUdeviceptr,
+                                 query: sys::CUdeviceptr,
+                                 key_cache: sys::CUdeviceptr,
+                                 value_cache: sys::CUdeviceptr,
+                                 attended: sys::CUdeviceptr|
+         -> Result<Vec<RowsOp>, BackendError> {
+            let (Some(qsa), Some(kq)) = (qsa, qsa_kernels) else {
+                return Err(invalid("resident Qwen4 QSA ops need a QSA build"));
+            };
+            let ptr = |buffer: sys::CUdeviceptr| fixed(Arg::Ptr(buffer));
+            let int =
+                |value: usize, name: &str| to_i32(value, name).map(|value| fixed(Arg::I32(value)));
+            let d = qsa.head_dim;
+            let ratio = qsa.compress_ratio;
+            let qk_width = (qsa.heads + 1) * d;
+            let max_blocks = spec.max_context / ratio;
+            let heads_u = to_u32(qsa.heads, "QSA heads")?;
+            let lanes = to_u32(d, "QSA head dim")?;
+            let lane_bytes = lanes * 4;
+            let query_bytes = to_u32(qsa.heads * d * 4, "QSA query bytes")?;
+            let score_blocks = to_u32(
+                max_blocks
+                    .div_ceil(QSA_SCORE_THREADS as usize / 32)
+                    .clamp(1, QSA_SCORE_BLOCKS),
+                "QSA score blocks",
+            )?;
+            let attention_heads = to_u32(spec.attention_heads, "heads")?;
+            let attention_threads = to_u32(spec.attention_head_dim, "head dim")?;
+            let selected_bytes = to_u32(qsa.max_selected() * 4, "QSA selection bytes")?;
+            let mut ops = Vec::new();
+            gemv_rows(
+                &mut ops,
+                dptr(&layer.qk_proj, stream),
+                input,
+                h,
+                dptr(&scratch.qk, stream),
+                qk_width,
+                h,
+                0,
+                0,
+                qk_width,
+                0,
+                Qwen4ResidentPhase::AttentionProjection,
+            )?;
+            ops.push(RowsOp {
+                function: kq.query,
+                grid: Box::new(move |m| (heads_u, per_rows(m, 1), 1)),
+                block: (lanes, 1, 1),
+                shared: Box::new(move |_| lane_bytes),
+                args: vec![
+                    ptr(dptr(&scratch.qk, stream)),
+                    ptr(dptr(&layer.q_norm, stream)),
+                    ptr(dptr(&buffers.inv_freq, stream)),
+                    ptr(dptr(&scratch.query, stream)),
+                    ptr(ctrl),
+                    int(qsa.heads, "QSA heads")?,
+                    int(d, "QSA head dim")?,
+                    int(spec.attention_rotary_dim, "rotary dim")?,
+                    fixed(Arg::F32(eps)),
+                ],
+                phase: Qwen4ResidentPhase::AttentionCore,
+            });
+            ops.push(RowsOp {
+                function: kq.compress,
+                grid: Box::new(move |m| (per_rows(m, 1), 1, 1)),
+                block: (lanes, 1, 1),
+                shared: Box::new(move |_| lane_bytes),
+                args: vec![
+                    ptr(dptr(&scratch.qk, stream)),
+                    ptr(dptr(&layer.k_norm, stream)),
+                    ptr(dptr(&buffers.inv_freq, stream)),
+                    ptr(dptr(&layer.tail, stream)),
+                    ptr(dptr(&layer.blocks, stream)),
+                    ptr(ctrl),
+                    int(qsa.heads, "QSA heads")?,
+                    int(d, "QSA head dim")?,
+                    int(spec.attention_rotary_dim, "rotary dim")?,
+                    int(ratio, "QSA compress ratio")?,
+                    fixed(Arg::F32(eps)),
+                ],
+                phase: Qwen4ResidentPhase::AttentionCore,
+            });
+            ops.push(RowsOp {
+                function: kq.tail,
+                grid: Box::new(move |m| (per_rows(m, 1), 1, 1)),
+                block: (lanes, 1, 1),
+                shared: Box::new(|_| 0),
+                args: vec![
+                    ptr(dptr(&scratch.qk, stream)),
+                    ptr(dptr(&layer.tail, stream)),
+                    ptr(ctrl),
+                    rows_i32(1),
+                    int(qsa.heads, "QSA heads")?,
+                    int(d, "QSA head dim")?,
+                    int(ratio, "QSA compress ratio")?,
+                ],
+                phase: Qwen4ResidentPhase::AttentionCore,
+            });
+            ops.push(RowsOp {
+                function: kq.scores,
+                grid: Box::new(move |m| (score_blocks, per_rows(m, 1), 1)),
+                block: (QSA_SCORE_THREADS, 1, 1),
+                shared: Box::new(move |_| query_bytes),
+                args: vec![
+                    ptr(dptr(&scratch.query, stream)),
+                    ptr(dptr(&layer.blocks, stream)),
+                    ptr(dptr(&scratch.scores, stream)),
+                    ptr(ctrl),
+                    int(qsa.heads, "QSA heads")?,
+                    int(d, "QSA head dim")?,
+                    int(ratio, "QSA compress ratio")?,
+                    int(qsa.block_budget(), "QSA block budget")?,
+                    int(max_blocks, "QSA score stride")?,
+                    fixed(Arg::F32((d as f32).sqrt())),
+                ],
+                phase: Qwen4ResidentPhase::AttentionCore,
+            });
+            ops.push(RowsOp {
+                function: kq.topk,
+                grid: Box::new(move |m| (per_rows(m, 1), 1, 1)),
+                block: (QSA_TOPK_THREADS, 1, 1),
+                shared: Box::new(|_| 0),
+                args: vec![
+                    ptr(dptr(&scratch.scores, stream)),
+                    ptr(dptr(&scratch.selected, stream)),
+                    ptr(ctrl),
+                    int(ratio, "QSA compress ratio")?,
+                    int(qsa.block_budget(), "QSA block budget")?,
+                    int(max_blocks, "QSA score stride")?,
+                    int(qsa.max_selected(), "QSA selection stride")?,
+                ],
+                phase: Qwen4ResidentPhase::AttentionCore,
+            });
+            ops.push(RowsOp {
+                function: kq.attention,
+                grid: Box::new(move |m| (attention_heads, per_rows(m, 1), 1)),
+                block: (attention_threads, 1, 1),
+                shared: Box::new(move |_| selected_bytes),
+                args: vec![
+                    ptr(query),
+                    ptr(key_cache),
+                    ptr(value_cache),
+                    ptr(attended),
+                    ptr(ctrl),
+                    ptr(dptr(&scratch.selected, stream)),
+                    int(spec.attention_heads, "heads")?,
+                    int(spec.attention_kv_heads, "kv heads")?,
+                    int(spec.attention_head_dim, "head dim")?,
+                    fixed(Arg::F32(1.0 / (spec.attention_head_dim as f32).sqrt())),
+                    int(ratio, "QSA compress ratio")?,
+                    int(qsa.block_budget(), "QSA block budget")?,
+                    int(qsa.max_selected(), "QSA selection stride")?,
+                ],
+                phase: Qwen4ResidentPhase::AttentionCore,
+            });
+            Ok(ops)
         };
 
         // Stream init.
@@ -2012,24 +2383,64 @@ impl CudaBackend {
                         ],
                         Qwen4ResidentPhase::AttentionCore,
                     );
-                    planner.launch(
-                        k_attention,
-                        (to_u32(spec.attention_heads, "heads")?, 1, 1),
-                        (threads, 1, 1),
-                        to_u32(spec.max_context * 4, "attention scores")?,
-                        vec![
-                            planner.ptr(&buffers.query),
-                            planner.ptr(&key_cache),
-                            planner.ptr(&value_cache),
-                            planner.ptr(&buffers.attended),
-                            planner.ptr(&buffers.ctrl),
-                            Arg::I32(to_i32(spec.attention_heads, "heads")?),
-                            Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?),
-                            Arg::I32(to_i32(head_dim, "head dim")?),
-                            Arg::F32(1.0 / (head_dim as f32).sqrt()),
-                        ],
-                        Qwen4ResidentPhase::AttentionCore,
-                    );
+                    // With QSA, this layer's indexer weights and state.
+                    let qsa_layer = match (qsa, &qsa_buffers) {
+                        (Some(qsa), Some(_)) => {
+                            let indexer = qsa.indexers[index].as_ref().ok_or_else(|| {
+                                invalid(format!("resident Qwen4 layer {index} has no QSA indexer"))
+                            })?;
+                            let d = qsa.head_dim;
+                            Some(QsaLayer {
+                                qk_proj: upload_bf16(
+                                    &[(indexer.qk_proj, (qsa.heads + 1) * d * h)],
+                                    "QSA index_qk_proj",
+                                )?,
+                                q_norm: upload_f32(indexer.q_norm, d, "QSA q_layernorm")?,
+                                k_norm: upload_f32(indexer.k_norm, d, "QSA k_layernorm")?,
+                                blocks: zeros(
+                                    spec.max_context / qsa.compress_ratio * d,
+                                    "allocate Qwen4 QSA block keys",
+                                )?,
+                                tail: zeros(
+                                    qsa.compress_ratio * d,
+                                    "allocate Qwen4 QSA tail keys",
+                                )?,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let (Some(layer_qsa), Some((scratch, _))) = (&qsa_layer, &qsa_buffers) {
+                        let ops = qsa_attention_ops(
+                            layer_qsa,
+                            scratch,
+                            dptr(&buffers.ctrl, stream),
+                            mixed,
+                            dptr(&buffers.query, stream),
+                            dptr(&key_cache, stream),
+                            dptr(&value_cache, stream),
+                            dptr(&buffers.attended, stream),
+                        )?;
+                        planner.ops.extend(ops.iter().map(|op| op.instantiate(1)));
+                    } else {
+                        planner.launch(
+                            k_attention,
+                            (to_u32(spec.attention_heads, "heads")?, 1, 1),
+                            (threads, 1, 1),
+                            to_u32(spec.max_context * 4, "attention scores")?,
+                            vec![
+                                planner.ptr(&buffers.query),
+                                planner.ptr(&key_cache),
+                                planner.ptr(&value_cache),
+                                planner.ptr(&buffers.attended),
+                                planner.ptr(&buffers.ctrl),
+                                Arg::I32(to_i32(spec.attention_heads, "heads")?),
+                                Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?),
+                                Arg::I32(to_i32(head_dim, "head dim")?),
+                                Arg::F32(1.0 / (head_dim as f32).sqrt()),
+                            ],
+                            Qwen4ResidentPhase::AttentionCore,
+                        );
+                    }
                     planner.launch(
                         k_sigmoid_mul,
                         (blocks(query_width, ELEMENTWISE_THREADS)?, 1, 1),
@@ -2088,26 +2499,41 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::AttentionCore,
                         });
-                        let heads_u = to_u32(spec.attention_heads, "heads")?;
-                        let score_bytes = to_u32(spec.max_context * 4, "attention scores")?;
-                        rows_ops.push(RowsOp {
-                            function: k_attention_rows,
-                            grid: Box::new(move |m| (heads_u, per_rows(m, 1), 1)),
-                            block: (threads, 1, 1),
-                            shared: Box::new(move |_| score_bytes),
-                            args: vec![
-                                fixed(Arg::Ptr(dptr(&rb.query, stream))),
-                                fixed(Arg::Ptr(dptr(&key_cache, stream))),
-                                fixed(Arg::Ptr(dptr(&value_cache, stream))),
-                                fixed(Arg::Ptr(dptr(&rb.attended, stream))),
-                                fixed(Arg::Ptr(dptr(&rb.ctrl, stream))),
-                                fixed(Arg::I32(to_i32(spec.attention_heads, "heads")?)),
-                                fixed(Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?)),
-                                fixed(Arg::I32(to_i32(head_dim, "head dim")?)),
-                                fixed(Arg::F32(1.0 / (head_dim as f32).sqrt())),
-                            ],
-                            phase: Qwen4ResidentPhase::AttentionCore,
-                        });
+                        if let (Some(layer_qsa), Some((_, Some(scratch)))) =
+                            (&qsa_layer, &qsa_buffers)
+                        {
+                            rows_ops.extend(qsa_attention_ops(
+                                layer_qsa,
+                                scratch,
+                                dptr(&rb.ctrl, stream),
+                                dptr(&rb.mixed, stream),
+                                dptr(&rb.query, stream),
+                                dptr(&key_cache, stream),
+                                dptr(&value_cache, stream),
+                                dptr(&rb.attended, stream),
+                            )?);
+                        } else {
+                            let heads_u = to_u32(spec.attention_heads, "heads")?;
+                            let score_bytes = to_u32(spec.max_context * 4, "attention scores")?;
+                            rows_ops.push(RowsOp {
+                                function: k_attention_rows,
+                                grid: Box::new(move |m| (heads_u, per_rows(m, 1), 1)),
+                                block: (threads, 1, 1),
+                                shared: Box::new(move |_| score_bytes),
+                                args: vec![
+                                    fixed(Arg::Ptr(dptr(&rb.query, stream))),
+                                    fixed(Arg::Ptr(dptr(&key_cache, stream))),
+                                    fixed(Arg::Ptr(dptr(&value_cache, stream))),
+                                    fixed(Arg::Ptr(dptr(&rb.attended, stream))),
+                                    fixed(Arg::Ptr(dptr(&rb.ctrl, stream))),
+                                    fixed(Arg::I32(to_i32(spec.attention_heads, "heads")?)),
+                                    fixed(Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?)),
+                                    fixed(Arg::I32(to_i32(head_dim, "head dim")?)),
+                                    fixed(Arg::F32(1.0 / (head_dim as f32).sqrt())),
+                                ],
+                                phase: Qwen4ResidentPhase::AttentionCore,
+                            });
+                        }
                         rows_ops.push(RowsOp {
                             function: k_sigmoid_mul,
                             grid: elementwise_rows(query_width),
@@ -2129,6 +2555,11 @@ impl CudaBackend {
                     }
                     params.extend([qn, kn]);
                     states.extend([key_cache, value_cache]);
+                    if let Some(layer_qsa) = qsa_layer {
+                        gemvs.push(layer_qsa.qk_proj);
+                        params.extend([layer_qsa.q_norm, layer_qsa.k_norm]);
+                        states.extend([layer_qsa.blocks, layer_qsa.tail]);
+                    }
                     for linear in [q, k, v, o] {
                         keep(linear);
                     }
@@ -2584,6 +3015,11 @@ impl CudaBackend {
                 all.extend(ple_conv_state);
                 all
             },
+            _qsa: qsa_buffers.map_or_else(Vec::new, |(decode, prefill)| {
+                let mut all = vec![decode];
+                all.extend(prefill);
+                all
+            }),
             buffers,
             resettable,
             body,

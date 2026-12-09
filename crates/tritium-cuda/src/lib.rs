@@ -102,6 +102,9 @@ pub use cuda::{
     Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
     Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
 };
+// QSA (indexed attention) for the resident Qwen4 executor past the indexer budget.
+#[cfg(feature = "cuda")]
+pub use cuda::{QWEN4_RESIDENT_QSA_MAX_CONTEXT, Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec};
 
 // plan 0043 Stage 6: direct encoded D2/B3/S34 execution with explicit allocation
 // evidence. `FastAliasesExact` remains visible so callers cannot mistake the
