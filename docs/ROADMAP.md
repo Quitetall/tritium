@@ -79,12 +79,12 @@ the plan-level one is used.
 | 0054 | Frontier-methods integration (ADR 0035) | in progress; empirical gates open |
 | 0055 | One schema, one core | no status line; schema and format slices merged as #55 and #56 |
 | 0056 | First-principles ternary | interim research note; no status line |
-| 0057 | Qwen3.6 official source identity | proposed; awaits owner acceptance of ADR 0046. The plan and ADR are uncommitted in the working checkout. |
+| 0057 | Qwen3.6 official source identity | proposed; awaits owner acceptance of ADR 0183. The plan and ADR are uncommitted in the working checkout. |
 | 0058 | Browser full-model assets | proposed (implements proposed ADR 0086) |
 
 ### Decisions waiting on the owner
 
-1. Acceptance of ADR 0046, which unblocks plan 0057 slices 3–6.
+1. Acceptance of ADR 0183, which unblocks plan 0057 slices 3–6.
 2. A spend amendment to plan 0043 if the capture and scoring run on rented GPUs. The estimate
    for the PTQ track is $40–90 over about two weeks.
 3. Review of research PR #2 (this branch line, 557 commits ahead of `main`), which holds

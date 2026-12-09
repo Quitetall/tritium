@@ -650,13 +650,13 @@ were loaded.
 The production measurement producer is still missing. The Qwen runtime now has
 an internal paired-sampling seam that can collect final hidden rows and selected
 DeltaNet recurrent states at frozen token positions; fixture tests exercise it.
-Proposed [ADR 0049](adr/0049-qwen36-gdn-sensitivity-metric.md) now defines
+Proposed [ADR 0185](adr/0185-qwen36-gdn-sensitivity-metric.md) now defines
 absolute RMS output/state metrics, fixed sample positions and state-layer
 selection, but it is still `PROPOSED`; the v2 receipt schema and verifier are
 not implemented. Therefore no accepted metric contract or source-bound
 measurement producer exists yet. No eight-probe measurement has run against the
 approved calibration pack, and no measurement receipt has been produced. Do not
-start those probes until ADR 0049 is accepted, the v2 verifier and producer are
+start those probes until ADR 0185 is accepted, the v2 verifier and producer are
 implemented and independently checked, and campaign authorization is explicit.
 No probe execution or flagship campaign was started for this software change.
 
@@ -728,7 +728,7 @@ update set. Focused tests reject wrong-parent and missing-restart inputs; the
 admitted-child fixture now uses this resolver instead of manually matching
 candidate IDs. Additional tests prove candidate-list reordering is harmless and
 substituting an unscored fit is rejected. This adds no receipt fields or
-wire-version changes, and enforces ADR 0050's exact child-candidate binding.
+wire-version changes, and enforces ADR 0186's exact child-candidate binding.
 
 The admitted-session API now composes the visitor with the frozen spec, a
 verified parent execution, an activation source, and a parent-bound scale-fit

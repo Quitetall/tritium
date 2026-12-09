@@ -5,7 +5,8 @@ Evidence class: host implementation tests; not release qualification
 Parent: ADR 0033 / plans 0043 and 0051
 Contract: private research commit
 `5bf90a94de0e17bbc8eb9c53be72f51cd21b0484`,
-`adr/0033-qwen-weight-state-isolation-2026-10-09.md`.
+`adr/0033-qwen-weight-state-isolation-2026-10-09.md`; here
+[ADR 0181](../adr/0181-qwen-weight-state-isolation-2026-10-09.md).
 
 ## Finding and change
 

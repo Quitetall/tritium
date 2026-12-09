@@ -1,8 +1,14 @@
-# ADR 0033 implementation amendment — Qwen loaded-package execution binding
+# ADR 0182 — Qwen loaded-package execution binding (implementation amendment to ADR 0033)
+
+> **Renumbered 2026-12-09.** Formerly `0033-qwen-loaded-package-execution-binding-2026-10-09.md`.
+> ADR 0033 stays with the record committed first under that number,
+> [`0033-v11-full-public-release.md`](./0033-v11-full-public-release.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Date: 2026-10-09
 Status: implementation contract; empirical release gates remain unproven
-Parent: ADR 0033; plan 0043; Qwen weight-state isolation amendment
+Parent: ADR 0033; plan 0043; Qwen weight-state isolation amendment (ADR 0181)
 
 ## Problem
 
