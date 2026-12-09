@@ -828,8 +828,9 @@ impl Qwen4TernaryCheckpoint {
     ///
     /// # Errors
     /// A slot map that disagrees with the manifest, extra-plane tensors of the
-    /// wrong geometry, or extra-plane tensors in a checkpoint that does not declare
-    /// the extension.
+    /// wrong geometry or missing for experts the manifest lists, or a slot map or
+    /// extra-plane tensors in a layer the manifest gives no extra-plane experts
+    /// (including a checkpoint that does not declare the extension).
     pub fn expert_extra_planes(
         &self,
         layer: usize,
@@ -839,10 +840,17 @@ impl Qwen4TernaryCheckpoint {
         let slots_name = format!("{prefix}{EXTRA_PLANE_SLOTS_TENSOR}");
         let listed = self.extra_plane_experts(layer);
         if listed.is_empty() {
-            if file.entries.contains_key(&slots_name) {
+            // The stack planes of an expert with extra planes come from a joint
+            // fit: reading them alone would run a degraded expert.
+            let stray = std::iter::once(slots_name)
+                .chain(EXPERT_STEMS.iter().flat_map(|stem| {
+                    ["trits_d2", "scales"]
+                        .map(|part| format!("{prefix}{stem}{EXTRA_PLANE_SUFFIX}.{part}"))
+                }))
+                .find(|name| file.entries.contains_key(name));
+            if let Some(name) = stray {
                 return Err(NnError::MissingConfig(format!(
-                    "layer {layer} stores {EXTRA_PLANE_SLOTS_TENSOR} but the manifest gives it no \
-                     extra-plane experts"
+                    "layer {layer} stores {name} but the manifest gives it no extra-plane experts"
                 )));
             }
             return Ok(None);
@@ -2745,12 +2753,31 @@ mod expert_extra_planes_tests {
         }
         // Refused when the layer's extra planes are read (and so by the resident
         // load and `dequantize_linear`).
-        let at_read: [(&str, Edit); 4] = [
+        let at_read: [(&str, Edit); 7] = [
             ("slot map disagrees with the manifest", |manifest, _| {
                 manifest["expert_extra_planes"]["experts_by_layer"] = json!([[1, 2]]);
             }),
             ("slot map without manifest experts", |manifest, _| {
                 manifest["expert_extra_planes"]["experts_by_layer"] = json!([[]]);
+            }),
+            (
+                "manifest experts without stored extra planes",
+                |_, tensors| {
+                    tensors.retain(|tensor| !tensor.0.contains(".extra_plane"));
+                },
+            ),
+            (
+                "extra planes without a slot map or manifest experts",
+                |manifest, tensors| {
+                    manifest["expert_extra_planes"]["experts_by_layer"] = json!([[]]);
+                    tensors.retain(|tensor| !tensor.0.ends_with("extra_plane_slots"));
+                },
+            ),
+            ("extra planes without the extension", |manifest, tensors| {
+                let fields = manifest.as_object_mut().unwrap();
+                fields.remove("extensions");
+                fields.remove("expert_extra_planes");
+                tensors.retain(|tensor| !tensor.0.ends_with("extra_plane_slots"));
             }),
             ("extra planes of the wrong shape", |_, tensors| {
                 for tensor in tensors.iter_mut() {

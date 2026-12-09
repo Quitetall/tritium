@@ -66,6 +66,8 @@ from tritium.torch.qwen4_ptq import (
     Qwen4LayerSource,
     SafetensorsCheckpoint,
     TernaryCheckpointWriter,
+    check_extensions,
+    check_layer_extra_planes,
     dequantized_overrides,
     expert_extra_planes_manifest,
     experts_filter,
@@ -717,6 +719,7 @@ def oracle(args) -> None:
     checkpoint = SafetensorsCheckpoint(args.model)
     ternary = Path(args.ternary)
     manifest = json.loads((ternary / "tritium-ternary.json").read_text())
+    check_extensions(manifest)  # an extension this oracle does not read would go unseen
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     prompts = list(args.prompt or ORACLE_PROMPTS)
     sequences = [tokenizer(prompt, add_special_tokens=False)["input_ids"] for prompt in prompts]
@@ -745,17 +748,26 @@ def oracle(args) -> None:
             elif name.endswith(".trits_d2"):
                 base = name[: -len(".trits_d2")]
                 trits = unpack_trits_d2(value.to(device))
-                state[base] = dequantize_planes(trits, tensors[base + ".scales"].to(device))
+                scales = tensors[base + ".scales"].to(device)
+                if base.endswith(EXTRA_PLANE_SUFFIX):  # folded below, a plane at a time
+                    state[base] = (trits, scales)
+                    continue
+                state[base] = dequantize_planes(trits, scales)
                 del trits
             elif value.is_floating_point():
                 state[name] = value.to(device=device, dtype=torch.float32)
             else:
                 state[name] = value.to(device=device)
-        # The expert-extra-planes extension: each slot's planes join its expert.
+        # The expert-extra-planes extension, checked against the manifest as
+        # read_ternary_layer checks it: each slot's planes join its expert.
         slots = state.pop(EXTRA_PLANE_SLOTS, None)
-        for name in [name for name in state if name.endswith(EXTRA_PLANE_SUFFIX)]:
-            stack = name[: -len(EXTRA_PLANE_SUFFIX)]
-            state[stack] = fold_extra_planes(state[stack], state.pop(name), slots)
+        extra = {
+            name[: -len(EXTRA_PLANE_SUFFIX)]: state.pop(name)
+            for name in [name for name in state if name.endswith(EXTRA_PLANE_SUFFIX)]
+        }
+        check_layer_extra_planes(manifest, index, slots, extra)
+        for stack, (trits, scales) in extra.items():
+            state[stack] = fold_extra_planes(state[stack], trits, scales, slots)
         return state
 
     checksums = {}

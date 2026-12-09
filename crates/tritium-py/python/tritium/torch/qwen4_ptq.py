@@ -45,7 +45,8 @@ fit); ``mlp.experts.<param>.extra_plane.trits_d2`` / ``.scales`` hold the other
 expert's weight is its stack planes then its slot's, accumulated in f32 in that
 order. :func:`read_ternary_layer` returns such a stack as
 :class:`ExpertExtraPlanes`; readers refuse extensions they do not know
-(:func:`check_extensions`).
+(:func:`check_extensions`) and extra planes that disagree with the manifest
+(:func:`check_layer_extra_planes`).
 
 The PLE n-gram table (160M x 128 bf16, ~41 GB) is never loaded whole: the rows
 that the calibration and evaluation tokens hash to are gathered once with
@@ -846,18 +847,24 @@ def slot_experts(slots: torch.Tensor) -> List[int]:
     return [expert for _, expert in sorted(present)]
 
 
-def fold_extra_planes(stack: torch.Tensor, extra: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
-    """Dense f32 stack ``[E, ...]`` (its ``P`` planes) plus dense f32 extra planes ``[n, ...]``
-    into each slot's expert: the same bits as dequantizing that expert's ``P + X`` planes in
-    order (the stack's sum is never -0, so adding the extra planes' own f32 sum is exact)."""
+def fold_extra_planes(
+    stack: torch.Tensor, extra_trits: torch.Tensor, extra_scales: torch.Tensor, slots: torch.Tensor
+) -> torch.Tensor:
+    """Dense f32 stack ``[E, ...]`` (:func:`dequantize_planes` of its ``P`` planes) with each
+    slot's ``X`` extra planes (int8 ``[X, n, ...]``, f16 ``[X, n, ..., groups]``) added to its
+    expert one plane at a time, in plane order: the same bits as :func:`dequantize_planes` of
+    that expert's ``P + X`` planes. (That loop accumulates from +0, so its sum is never -0, and
+    one plane dequantized alone is exactly the term it adds, up to the sign of a zero.)"""
 
     experts = slot_experts(slots)
-    if len(experts) != extra.shape[0] or slots.numel() != stack.shape[0]:
-        raise ValueError(f"{len(experts)} slots for {extra.shape[0]} extra-plane entries")
+    if len(experts) != extra_trits.shape[1] or slots.numel() != stack.shape[0]:
+        raise ValueError(f"{len(experts)} slots for {extra_trits.shape[1]} extra-plane entries")
     out = stack.clone()
     if experts:
         rows = torch.tensor(experts, dtype=torch.long, device=stack.device)
-        out[rows] = out[rows] + extra.to(device=stack.device, dtype=stack.dtype)
+        for plane in range(extra_trits.shape[0]):
+            term = dequantize_planes(extra_trits[plane : plane + 1], extra_scales[plane : plane + 1])
+            out[rows] = out[rows] + term.to(device=stack.device, dtype=stack.dtype)
     return out
 
 
@@ -888,9 +895,7 @@ class ExpertExtraPlanes:
         """Dense f32 ``[E, rows, columns]``."""
 
         return fold_extra_planes(
-            dequantize_planes(self.trits, self.scales),
-            dequantize_planes(self.extra_trits, self.extra_scales),
-            self.slots,
+            dequantize_planes(self.trits, self.scales), self.extra_trits, self.extra_scales, self.slots
         )
 
 
@@ -1016,30 +1021,76 @@ def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
     return out
 
 
+def manifest_extra_plane_experts(manifest: Optional[Mapping[str, object]], index: int) -> Tuple[int, List[int]]:
+    """``(X, experts)`` the manifest's ``expert-extra-planes`` gives decoder layer ``index``:
+    ``(0, [])`` without a manifest or the extension. Raises ``ValueError`` on an unknown
+    extension, on ``expert_extra_planes`` without the extension, or on a malformed spec."""
+
+    if manifest is None:
+        return 0, []
+    if EXPERT_EXTRA_PLANES_EXTENSION not in check_extensions(manifest):
+        if manifest.get("expert_extra_planes") is not None:
+            raise ValueError(f"manifest has expert_extra_planes without the {EXPERT_EXTRA_PLANES_EXTENSION} extension")
+        return 0, []
+    spec = manifest.get("expert_extra_planes")
+    by_layer = spec.get("experts_by_layer") if isinstance(spec, Mapping) else None
+    planes = spec.get("planes") if isinstance(spec, Mapping) else None
+    valid_planes = type(planes) is int and planes in (1, 2)
+    if not valid_planes or not isinstance(by_layer, list) or not 0 <= index < len(by_layer):
+        raise ValueError(f"manifest expert_extra_planes {spec!r} gives no plane count (1 or 2) or no layer {index}")
+    return planes, sorted(int(expert) for expert in by_layer[index])
+
+
+def check_layer_extra_planes(
+    manifest: Optional[Mapping[str, object]],
+    index: int,
+    slots: Optional[torch.Tensor],
+    extra: Mapping[str, Tuple[torch.Tensor, torch.Tensor]],
+) -> List[int]:
+    """Check decoder layer ``index``'s stored expert extra planes against ``manifest`` (``None``:
+    a directory without one, checked for structure only). ``slots`` is the stored slot map or
+    ``None``; ``extra`` maps each stack name (``mlp.experts.<param>``) to its stored
+    ``.extra_plane`` ``(trits [X, n, ...], scales)``. Returns the experts in slot order.
+
+    Raises ``ValueError`` unless the layer stores either nothing or the slot map and both
+    projections' extra planes, and, with a manifest, the extension is declared, the slot map's
+    experts are the manifest's list for the layer and every projection has its ``X`` planes;
+    a layer the manifest lists experts for must store them."""
+
+    names = sorted(f"{EXPERTS_MODULE}.{parameter}" for parameter in EXPERT_PARAMETERS)
+    planes, listed = manifest_extra_plane_experts(manifest, index)
+    if not extra and slots is None:
+        if listed:
+            raise ValueError(f"layer {index}: the manifest gives experts {listed} extra planes; the layer stores none")
+        return []
+    if manifest is not None and not planes:
+        raise ValueError(f"layer {index} stores expert extra planes; the manifest lacks {EXPERT_EXTRA_PLANES_EXTENSION}")
+    if slots is None or sorted(extra) != names:
+        raise ValueError(f"layer {index}: expert extra planes need the slot map and both projections, not {sorted(extra)}")
+    experts = slot_experts(slots)
+    if manifest is not None and sorted(experts) != listed:
+        raise ValueError(f"layer {index}: slot map experts {sorted(experts)} vs manifest {listed}")
+    for name, (trits, _) in extra.items():
+        if trits.shape[1] != len(experts) or (manifest is not None and trits.shape[0] != planes):
+            raise ValueError(
+                f"layer {index}: {name} extra planes {tuple(trits.shape)} for {len(experts)} slots "
+                f"(manifest: {planes} planes)"
+            )
+    return experts
+
+
 def _fold_extra_plane_entries(directory: Pathish, index: int, out: Dict[str, object], slots) -> None:
     """Replace a stack and its ``.extra_plane`` entry of ``out`` by one :class:`ExpertExtraPlanes`,
-    after checking them against the manifest (when the directory has one)."""
+    after :func:`check_layer_extra_planes` (against the directory's manifest, when it has one)."""
 
-    names = [f"{EXPERTS_MODULE}.{parameter}" for parameter in EXPERT_PARAMETERS]
-    present = [name for name in names if name + EXTRA_PLANE_SUFFIX in out]
     path = Path(directory) / "tritium-ternary.json"
     manifest = json.loads(path.read_text()) if path.exists() else None
-    declared = manifest is not None and EXPERT_EXTRA_PLANES_EXTENSION in check_extensions(manifest)
-    if not present and slots is None:
-        return
-    if manifest is not None and not declared:
-        raise ValueError(f"layer {index} stores expert extra planes; the manifest lacks {EXPERT_EXTRA_PLANES_EXTENSION}")
-    if slots is None or len(present) != len(names):
-        raise ValueError(f"layer {index}: expert extra planes need the slot map and both projections")
-    experts = slot_experts(slots)
-    if declared:
-        listed = manifest["expert_extra_planes"]["experts_by_layer"][index]
-        if sorted(experts) != sorted(listed):
-            raise ValueError(f"layer {index}: slot map experts {sorted(experts)} vs manifest {listed}")
-    for name in names:
+    stacks = [f"{EXPERTS_MODULE}.{parameter}" for parameter in EXPERT_PARAMETERS]
+    extra = {name: out.pop(name + EXTRA_PLANE_SUFFIX) for name in stacks if name + EXTRA_PLANE_SUFFIX in out}
+    check_layer_extra_planes(manifest, index, slots, extra)
+    for name, (extra_trits, extra_scales) in extra.items():
         trits, scales = out[name]
-        extra_trits, extra_scales = out.pop(name + EXTRA_PLANE_SUFFIX)
-        if extra_trits.shape[1] != len(experts) or extra_trits.shape[2:] != trits.shape[2:]:
+        if extra_trits.shape[2:] != trits.shape[2:]:
             raise ValueError(f"layer {index}: {name} extra planes {tuple(extra_trits.shape)} vs stack {tuple(trits.shape)}")
         if trits.shape[0] + extra_trits.shape[0] > 3:
             raise ValueError(f"layer {index}: {name} would have more than 3 planes")

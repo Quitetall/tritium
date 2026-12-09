@@ -163,7 +163,9 @@ def _random_planes(generator, planes, *shape):
     return trits, scales
 
 
-def _write_checkpoint(tmp_path, *, extension=True, listed=HOT, extra_names=("gate_up_proj", "down_proj")):
+def _write_checkpoint(
+    tmp_path, *, extension=True, listed=HOT, extra_names=("gate_up_proj", "down_proj"), slot_map=True
+):
     generator = torch.Generator().manual_seed(9)
     writer = ptq.TernaryCheckpointWriter(tmp_path, tmp_path / "source")
     fits = []
@@ -178,7 +180,10 @@ def _write_checkpoint(tmp_path, *, extension=True, listed=HOT, extra_names=("gat
             extra = ptq.MultiPlaneFit(extra_trits, extra_scales, torch.zeros(len(HOT)), torch.zeros(len(HOT), rows, 1))
             fits.append(ptq.TensorFit(f"mlp.experts.{parameter}.extra_plane", extra, 0.05))
     slots = ptq.extra_plane_slots(EXPERTS, HOT)
-    writer.write_layer(0, fits, {ptq.EXTRA_PLANE_SLOTS: slots, "mlp.gate.weight": torch.zeros(EXPERTS, HIDDEN)})
+    dense = {"mlp.gate.weight": torch.zeros(EXPERTS, HIDDEN)}
+    if slot_map:
+        dense[ptq.EXTRA_PLANE_SLOTS] = slots
+    writer.write_layer(0, fits, dense)
     fields = ptq.expert_extra_planes_manifest(1, [listed]) if extension else {}
     writer.write_manifest(dict(planes=2, **fields))
     return planes, slots
@@ -216,16 +221,41 @@ def test_format_round_trips_and_dequantizes_as_merged_planes(tmp_path):
     assert ptq.slot_experts(torch.tensor([1, -1, 0], dtype=torch.int32)) == [2, 0]
 
 
+def _edit_manifest(tmp_path, edit):
+    path = tmp_path / "tritium-ternary.json"
+    manifest = json.loads(path.read_text())
+    edit(manifest)
+    path.write_text(json.dumps(manifest))
+
+
 @pytest.mark.parametrize(
     "case",
-    ["unknown extension", "undeclared", "manifest disagrees", "one projection", "duplicate slot"],
+    [
+        "unknown extension",
+        "undeclared",
+        "spec without the extension",
+        "manifest disagrees",
+        "listed but not stored",
+        "plane count disagrees",
+        "one projection",
+        "duplicate slot",
+    ],
 )
 def test_readers_refuse_malformed_or_unknown(tmp_path, case):
     if case == "unknown extension":
         _write_checkpoint(tmp_path)
-        manifest = json.loads((tmp_path / "tritium-ternary.json").read_text())
-        manifest["extensions"].append("expert-extra-planes-v2")
-        (tmp_path / "tritium-ternary.json").write_text(json.dumps(manifest))
+        _edit_manifest(tmp_path, lambda manifest: manifest["extensions"].append("expert-extra-planes-v2"))
+    elif case == "spec without the extension":
+        # Refused even for a layer that stores no extra planes, as the Rust reader does.
+        _write_checkpoint(tmp_path, extra_names=(), slot_map=False)
+        _edit_manifest(tmp_path, lambda manifest: manifest.update(extensions=[]))
+    elif case == "listed but not stored":
+        # The manifest lists hot experts; the layer stores only the stacks, whose
+        # planes for those experts are the first planes of a joint 3-plane fit.
+        _write_checkpoint(tmp_path, extra_names=(), slot_map=False)
+    elif case == "plane count disagrees":
+        _write_checkpoint(tmp_path)
+        _edit_manifest(tmp_path, lambda manifest: manifest["expert_extra_planes"].update(planes=2))
     elif case == "undeclared":
         _write_checkpoint(tmp_path, extension=False)
     elif case == "manifest disagrees":
@@ -251,6 +281,48 @@ def test_readers_refuse_malformed_or_unknown(tmp_path, case):
         ptq.extra_plane_slots(EXPERTS, [1, 1])
     with pytest.raises(ValueError):
         ptq.slot_experts(torch.tensor([0, 2], dtype=torch.int32))
+
+
+def test_two_extra_planes_dequantize_in_plane_order(tmp_path):
+    """``P = 1``, ``X = 2``: a hot expert is its stack plane then its slot's two, summed in f32 in
+    that order. The scales are spread so far apart (2^4, 2^-10, 2^-18) that the order of the
+    additions shows in the bits: stack + (sum of the extra planes) would differ."""
+
+    generator = torch.Generator().manual_seed(13)
+    writer = ptq.TernaryCheckpointWriter(tmp_path, tmp_path / "source")
+    fits, planes = [], {}
+    magnitude = torch.tensor([2.0**4, 2.0**-10, 2.0**-18]).reshape(3, 1, 1, 1)
+    for parameter, rows, cols in (("gate_up_proj", 2 * INTER, HIDDEN), ("down_proj", HIDDEN, INTER)):
+        trits = torch.randint(-1, 2, (3, EXPERTS, rows, cols), generator=generator, dtype=torch.int8)
+        unit = torch.rand((3, EXPERTS, rows, cols // 128), generator=generator) * 1.5 + 0.5
+        scales = (unit * magnitude).half()
+        planes[parameter] = (trits, scales)
+        groups = torch.zeros(EXPERTS, rows, cols // 128)
+        stack = ptq.MultiPlaneFit(trits[:1], scales[:1], torch.zeros(EXPERTS), groups)
+        extra = ptq.MultiPlaneFit(trits[1:, HOT], scales[1:, HOT], torch.zeros(len(HOT)), groups[HOT])
+        fits.append(ptq.TensorFit(f"mlp.experts.{parameter}", stack, 0.1))
+        fits.append(ptq.TensorFit(f"mlp.experts.{parameter}.extra_plane", extra, 0.05))
+    writer.write_layer(0, fits, {ptq.EXTRA_PLANE_SLOTS: ptq.extra_plane_slots(EXPERTS, HOT)})
+    writer.write_manifest(dict(planes=1, **ptq.expert_extra_planes_manifest(2, [HOT])))
+
+    read = ptq.read_ternary_layer(tmp_path, 0)
+    dense = ptq.dequantized_overrides(read, torch.float32)
+    cold = [expert for expert in range(EXPERTS) if expert not in HOT]
+    for parameter, (trits, scales) in planes.items():
+        value = read[f"mlp.experts.{parameter}"]
+        assert isinstance(value, ptq.ExpertExtraPlanes) and tuple(value.extra_trits.shape[:2]) == (2, len(HOT))
+        for expert in range(EXPERTS):
+            # Slot offsets: each hot expert gets back its own planes 1 and 2.
+            t, s = value.expert_planes(expert)
+            want = 3 if expert in HOT else 1
+            assert torch.equal(t, trits[:want, expert]) and torch.equal(s, scales[:want, expert])
+        merged = dequantize_planes(trits[:, HOT], scales[:, HOT])
+        assert torch.equal(dense[f"mlp.experts.{parameter}"][HOT], merged)
+        regrouped = dequantize_planes(trits[:1, HOT], scales[:1, HOT]) + dequantize_planes(
+            trits[1:, HOT], scales[1:, HOT]
+        )
+        assert not torch.equal(regrouped, merged), "the scales no longer make the order observable"
+        assert torch.equal(dense[f"mlp.experts.{parameter}"][cold], dequantize_planes(trits[:1, cold], scales[:1, cold]))
 
 
 def test_planner_top_per_layer_budget_and_manifest(tmp_path):

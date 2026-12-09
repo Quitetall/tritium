@@ -21,7 +21,9 @@
 //! fail without one) repeat the host-reference and batched-prefill gates on a
 //! copy with the `expert-extra-planes` extension, selected experts at three
 //! planes: `cargo test -p tritium-nn --features cuda --test qwen4_resident --
-//! --ignored expert_extra_planes`.
+//! --ignored expert_extra_planes`. Their premise, that the extra planes move the
+//! host reference well past the parity tolerance, is checked without a device by
+//! `expert_extra_planes_move_the_host_reference`.
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
@@ -1220,11 +1222,24 @@ fn assert_extra_planes_matter(dir: &Path, extra: &Path) {
     );
 }
 
+/// The premise of the extra-plane device gates, checked on the host alone: it
+/// needs no device, so it is not ignored and runs in any `--features cuda` test
+/// run. Its own seeds (the device gates write their checkpoints concurrently).
+#[test]
+fn expert_extra_planes_move_the_host_reference() {
+    for q8 in [false, true] {
+        let (dir, _source) = write_checkpoint(0xe7a7, q8);
+        let extra = add_extra_planes(&dir, 0x3e7c);
+        assert_extra_planes_matter(&dir, &extra);
+    }
+}
+
 fn extra_planes_parity(q8: bool) {
-    let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
     let (dir, _source) = write_checkpoint(0xe7a5, q8);
     let extra = add_extra_planes(&dir, 0x3e7a);
+    // The host premise first, so a failure of it is not read as a device one.
     assert_extra_planes_matter(&dir, &extra);
+    let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
     parity_of(&cuda, &extra, q8);
 }
 

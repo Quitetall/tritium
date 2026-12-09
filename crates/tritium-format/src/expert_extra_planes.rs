@@ -4,7 +4,8 @@
 //!
 //! **Why.** A layer's routed experts are stored as one multi-plane D2 stack with a
 //! single plane count `P` ([`crate::multiplane_d2`]). A third plane cuts an
-//! expert's weight error about 7x, but giving it to every expert of a layer costs
+//! expert's weight error energy about 7x (and, on layers 11-23 with routing
+//! forced, the model's KL 5.6x), but giving it to every expert of a layer costs
 //! one plane of all 256 experts. Traffic is skewed, so a plane spent on the experts
 //! the router uses most buys more quality per byte.
 //!
@@ -521,7 +522,9 @@ pub fn ragged_row_planes(stack: ExpertStackShape, map: &ExpertSlotMap) -> Vec<u8
 /// `planes - 1` per tile, four tiles per byte, least significant first; the
 /// trailing partial byte's codes ride in `terminal_map_value`) followed by one
 /// little-endian u32 plane-rank prefix per 256-tile block after the first. This is
-/// the index `upload_salt_v2` builds from the same tiles.
+/// meant to be the index `upload_salt_v2` builds from the same tiles: the CPU test
+/// checks it against a restatement of that builder, and the GPU-only test
+/// `salt_v2_ragged_upload` (tritium-cuda) against the upload itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RaggedB3Index {
     /// Allocation-map bytes, then the rank prefixes.
@@ -747,7 +750,10 @@ mod tests {
         let mut expected_payload = Vec::new();
         let mut expected_scales = Vec::new();
         let mut rebuilt = vec![0.0f32; 280 * 512];
-        // The index `upload_salt_v2` builds from the tiles.
+        // The index `upload_salt_v2` builds from the tiles, restated from its
+        // builder in tritium-cuda's `salt_v2_reader_upload.rs` (which stages device
+        // buffers as it goes, so it cannot run here). The GPU test
+        // `salt_v2_ragged_upload` compares against the real upload.
         let map_bytes = tensor.tiles().len() * 2 / 8;
         let mut expected_index = vec![0u8; map_bytes];
         let mut expected_terminal = 0u32;
@@ -829,6 +835,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `P = 1`, `X = 2`, slots out of expert order: an expert with a slot is its
+    /// stack plane then its slot's two, exactly the 3-plane tensor the stack and
+    /// extra planes were split from (same codes, scales and f32 dequantization).
+    #[test]
+    fn two_extra_planes_are_the_experts_last_planes() {
+        let (experts, rows, cols) = (4, 6, 256);
+        let stack = ExpertStackShape::new(experts, rows, cols, 1, 2).unwrap();
+        let map = ExpertSlotMap::from_slots(&[1, -1, 0, -1]).unwrap();
+        let full = MultiplaneD2Shape::new(3, experts * rows, cols).unwrap();
+        let mut state = 17u64;
+        let (trits, scales) = random_d2(full, &mut state);
+        let (row_bytes, groups) = (full.d2_row_bytes(), full.groups_per_row());
+        // Expert `expert`'s rows of plane `plane` of the full tensor.
+        let rows_of = |plane: usize, expert: usize| {
+            let at = plane * full.rows + expert * rows;
+            (
+                &trits[at * row_bytes..(at + rows) * row_bytes],
+                &scales[at * groups..(at + rows) * groups],
+            )
+        };
+        // The split: plane 0 of every expert is the stack; planes 1 and 2 of the
+        // experts with slots, in slot order, are the extra planes.
+        let (mut base_trits, mut base_scales) = (Vec::new(), Vec::new());
+        for expert in 0..experts {
+            let (t, s) = rows_of(0, expert);
+            base_trits.extend_from_slice(t);
+            base_scales.extend_from_slice(s);
+        }
+        let (mut extra_trits, mut extra_scales) = (Vec::new(), Vec::new());
+        for plane in 1..3 {
+            for &expert in map.experts() {
+                let (t, s) = rows_of(plane, expert as usize);
+                extra_trits.extend_from_slice(t);
+                extra_scales.extend_from_slice(s);
+            }
+        }
+        let base = (base_trits.as_slice(), base_scales.as_slice());
+        let extra = (extra_trits.as_slice(), extra_scales.as_slice());
+
+        let dense_full = dequantize_d2_planes(full, &trits, &scales).unwrap();
+        let dense_base = dequantize_d2_planes(stack.base().unwrap(), base.0, base.1).unwrap();
+        let dense = dequantize_expert_stack(stack, &map, base, extra).unwrap();
+        let per_expert = rows * cols;
+        for expert in 0..experts {
+            let planes = stack.expert_planes(&map, expert);
+            assert_eq!(planes, if map.slot(expert).is_some() { 3 } else { 1 });
+            let (want_trits, want_scales): (Vec<u8>, Vec<u16>) = (0..planes)
+                .map(|plane| rows_of(plane, expert))
+                .fold((Vec::new(), Vec::new()), |(mut t, mut s), (pt, ps)| {
+                    t.extend_from_slice(pt);
+                    s.extend_from_slice(ps);
+                    (t, s)
+                });
+            let (shape, merged_trits, merged_scales) =
+                merged_expert_d2(stack, &map, base, extra, expert).unwrap();
+            assert_eq!(shape.planes, planes);
+            assert_eq!(merged_trits, want_trits, "expert {expert} codes");
+            assert_eq!(merged_scales, want_scales, "expert {expert} scales");
+            let range = expert * per_expert..(expert + 1) * per_expert;
+            let reference = if planes == 3 {
+                &dense_full
+            } else {
+                &dense_base
+            };
+            assert_eq!(dense[range.clone()], reference[range], "expert {expert}");
+            assert_eq!(
+                expert_b3_lens(stack, &map, expert),
+                (rows * planes * MULTIPLANE_B3_TILE_BYTES, rows * planes * 2)
+            );
+        }
+        let want_rows: Vec<u8> = [3u8, 1, 3, 1]
+            .iter()
+            .flat_map(|&planes| std::iter::repeat_n(planes, rows))
+            .collect();
+        assert_eq!(ragged_row_planes(stack, &map), want_rows);
     }
 
     #[test]

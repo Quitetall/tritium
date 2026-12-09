@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B: a third plane on selected routed experts (2026-12-09)
 
 Follow-up to `qwen4-expert-planes-2026-12-05.md`. That note found that a
-third ternary plane cuts an expert's error about 7x (5.6x under forced
-routing). It also found that the format, the fitter and the resident
+third ternary plane cuts an expert's weight error energy about 7x; in the
+error study (layers 11-23 with routing forced) it cut the model's KL 5.6x.
+It also found that the format, the fitter and the resident
 executor could only give a third plane to a whole layer. This change adds
 per-expert plane counts, so the third plane can go to the (layer, expert)
 pairs that carry the most routed traffic.
@@ -56,11 +57,26 @@ plane order, which is exactly a `P + X`-plane D2 tensor
 Such an expert's stack planes are the first `P` planes of a joint
 `P + X`-plane fit, not a `P`-plane fit. A reader that ignored the extension
 would therefore run those experts with degraded weights. That is why every
-reader refuses unknown extensions and refuses extra-plane tensors whose
-extension is not declared:
+reader refuses unknown extensions, and refuses extra planes that disagree with
+the manifest:
 
-* the Rust reader `Qwen4TernaryCheckpoint::open` / `expert_extra_planes`;
-* the Python reader `read_ternary_layer` / `check_extensions`.
+* a slot map or extra-plane tensors in a layer the manifest lists no experts
+  for, including a checkpoint that does not declare the extension;
+* a layer the manifest lists experts for that does not store their planes;
+* a slot map whose experts are not the manifest's list, extra planes whose
+  count is not the manifest's `X`, one projection without the other, and
+  `expert_extra_planes` without the extension.
+
+The readers are the Rust `Qwen4TernaryCheckpoint::open` /
+`expert_extra_planes`, and the Python `read_ternary_layer` and the
+`qwen4-ptq.py oracle` subcommand, both through `check_extensions` and
+`check_layer_extra_planes`.
+
+All of them dequantize a hot expert plane by plane in that order, so `X = 2`
+(on a 1-plane stack) gives the same f32 bits as the `P + X`-plane tensor.
+Python's `fold_extra_planes` adds the slot's planes to the dequantized stack
+one at a time; adding their sum instead would change the rounding when the
+scales are far apart.
 
 `scripts/qwen4-q8-mixers.py` copies these tensors unchanged and keeps the
 manifest's extensions, so a Q8-mixers derivative keeps the extra planes.
@@ -107,8 +123,11 @@ The pieces involved:
 
 * `tritium_format::expert_extra_planes::pack_expert_b3_into` packs the bytes.
 * `RaggedB3Index` builds the allocation map, the terminal map bits and the
-  u32 rank prefixes. They are byte-identical to what `upload_salt_v2` builds
-  from the same tiles; the CPU test checks this against a `SaltV2Tensor`.
+  u32 rank prefixes. These should be byte-identical to what `upload_salt_v2`
+  builds from the same tiles. The CPU test checks them against a restatement
+  of that builder over a `SaltV2Tensor`, because the builder in
+  `salt_v2_reader_upload.rs` stages device buffers as it goes. The GPU test
+  `salt_v2_ragged_upload` compares against the real upload.
 * `CudaBackend::upload_salt_v2_b3_row_planes` uploads it. This is a new
   file, `backend/salt_v2_ragged_upload.rs`.
 
@@ -215,20 +234,34 @@ CPU, run and passing (with `CUDA_VISIBLE_DEVICES=""`):
 
 * `cargo test -p tritium-format --lib expert_extra_planes`: the slot map; the
   ragged pack, index and plan against the SALT V2 tensor of the same tiles;
-  host dequantization; malformed inputs.
+  host dequantization; `P = 1`, `X = 2` with slots out of expert order (each
+  hot expert's merged planes are exactly the 3-plane tensor it was split
+  from); malformed inputs.
 * `cargo test -p tritium-nn --lib expert_extra_planes_tests`: the reader
   round trip, and folding equal to stack plus slot. Also refusals:
   * an unknown extension;
   * the spec without the extension;
   * planes over 3;
   * a slot map that disagrees with the manifest;
+  * manifest experts whose planes are not stored;
+  * extra-plane tensors without a slot map, with or without the extension;
   * stray slot tensors, bad shapes, and duplicate slots.
+* `cargo test -p tritium-nn --features cuda --test qwen4_resident --
+  expert_extra_planes_move_the_host_reference`: the premise of the GPU gates
+  below, on the host only (no device). The synthetic extra planes must move the
+  host logits by more than 1e-2 relative L2; the parity tolerance is 1e-3.
+  Measured: 2.79e-2 (ternary mixers) and 2.09e-2 (Q8 mixers) at this test's
+  seeds; 2.00e-2 and 2.08e-2 at the device parity gates' seeds (checked once
+  with the seeds swapped in).
 * `pytest --noconftest crates/tritium-py/tests/test_qwen4_expert_extra_planes.py`:
   * the joint fit (hot experts equal the joint 3-plane fit split 2 + 1, cold
     experts equal `fit_layer`, with and without GPTQ, and the third plane
     halves the hot experts' error or better);
   * the format round trip and merged dequantization;
-  * reader refusals;
+  * `P = 1`, `X = 2` with scales spread 2^4 / 2^-10 / 2^-18, so that the
+    order of the f32 additions shows in the bits;
+  * reader refusals, including manifest experts without stored planes and a
+    plane count that differs from the manifest's;
   * the planner (`--top-per-layer`, the budget, `--manifest`, and
     `calibrate`'s plan parser);
   * exact budget pricing and the sweep.
@@ -277,6 +310,38 @@ TRITIUM_QWEN4_ORACLE=$K/x64-oracle/oracle.json \
 ```
 
 Wrap each step in `systemd-run --user --unit=… timeout …`.
+
+## Merging with the sibling branches
+
+`agent/qwen4-rotation` and `agent/qwen4-scale-tune` start from the same base
+and touch the same files, so the merges will conflict (`git merge-tree`:
+`qwen4_ternary.rs`, `tests/qwen4_resident.rs`, `scripts/qwen4-ptq.py`, and
+`model/mod.rs` with both, plus `qwen4_ptq.py` and `lib.rs` with scale-tune).
+`agent/qwen4-qsa` (at `c45e2be4`) conflicts in `qwen4_ternary.rs` and
+`tests/qwen4_resident.rs` only where both add imports, header lines and tests
+in the same place; keep both. Most hunks are additions side by side: the extension allow-list in
+`Qwen4TernaryCheckpoint::open` and `KNOWN_EXTENSIONS` must take the union, and
+`model/mod.rs` and `lib.rs` re-export both. Two interactions need more than conflict-marker
+resolution:
+
+* **Scale-tune's routed-expert corrections.** Its `calibrate` passes the
+  `fit_layer` fits to `correct_stage`. Here `on_layer` calls
+  `fit_layer_expert_extra_planes`, whose routed stack fit holds only the first
+  `P` planes of each hot expert, and whose module weights hold the `P + X`
+  dequantization. `_tune_routed` and `_lowrank_routed` would fit against, and
+  write back, the `P`-plane stack alone, dropping the extra plane from the
+  propagated weights. Mixer and shared-expert corrections are unaffected.
+  Until `correct_stage` learns the extra planes, `calibrate` should refuse
+  `--extra-plane-experts` together with routed-expert tuning or
+  `--lowrank-expert-rank`.
+* **Oracle folds.** In `layer_state`, fold the extra planes before applying a
+  low-rank correction (`W = W_hat + U V`, where `W_hat` is the `P + X`
+  dequantization), and keep `check_layer_extra_planes` on that path.
+
+After each merge, run the CPU tests above, plus a test that loads one
+checkpoint carrying both extensions (rotation + extra planes, and low-rank
+mixers + extra planes). For rotation, that is the synthetic resident
+checkpoint with `add_extra_planes` applied to a rotated one.
 
 The caveat from 2026-12-05 still applies: experts are fitted on the ternary
 mixer's output, while the deployed mixer is Q8.
