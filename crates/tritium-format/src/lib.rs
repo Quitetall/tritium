@@ -50,6 +50,7 @@ mod i2s;
 mod i2s_int8;
 mod le_cursor;
 mod legacy_salt_import;
+pub mod multiplane_d2;
 mod pq2_0_salt_v2;
 mod q2_0;
 pub mod qtea;

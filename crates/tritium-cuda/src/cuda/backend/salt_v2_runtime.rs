@@ -80,6 +80,155 @@ pub(super) fn launch_salt_v2_stream_multi_on(
     }
 }
 
+/// Shape of one grouped expert row-stream launch (`salt_v2_stream_f32_experts`).
+///
+/// The stacked tensor holds `expert_count` experts of `rows_per_expert` rows each;
+/// the launch runs `slots` selected experts. Slot `s` reads its activation at
+/// `(s / slot_group) * activation_stride`: stride 0 makes every slot read one
+/// input (gate_up at decode), `slot_group` 1 with stride `k` gives each slot its
+/// own input row (down).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SaltExpertLaunch {
+    pub(super) slots: u32,
+    pub(super) rows_per_expert: u32,
+    pub(super) expert_count: u32,
+    pub(super) slot_group: u32,
+    pub(super) activation_stride: u32,
+    pub(super) k: u32,
+    pub(super) table_bytes: u32,
+}
+
+impl SaltExpertLaunch {
+    /// Validate a grouped launch over `tensor` split into experts of
+    /// `rows_per_expert` rows, and size it.
+    ///
+    /// # Errors
+    /// Rejects a tensor the row-stream kernel cannot serve, a row count that is not
+    /// a whole number of experts, a zero slot group, or a shape past the u32 ABI.
+    pub(super) fn new(
+        tensor: &SaltV2ResidentTensor,
+        rows_per_expert: usize,
+        slots: usize,
+        slot_group: usize,
+        activation_stride: usize,
+    ) -> Result<Self, BackendError> {
+        let invalid = |message: &str| BackendError::InvalidInput(message.into());
+        let narrow = |value: usize, name: &str| {
+            u32::try_from(value).map_err(|_| {
+                BackendError::InvalidInput(format!("{name} exceeds the u32 kernel ABI"))
+            })
+        };
+        let table_bytes =
+            salt_v2_stream_dispatch(tensor.columns, tensor.scale_group_size, tensor.codec_tag)
+                .ok_or_else(|| invalid("row-stream GEMV cannot serve this SALT V2 tensor"))?;
+        if rows_per_expert == 0 || !tensor.rows.is_multiple_of(rows_per_expert) {
+            return Err(invalid(
+                "stacked expert tensor rows are not a whole number of experts",
+            ));
+        }
+        if slot_group == 0 {
+            return Err(invalid("expert slot group must be nonzero"));
+        }
+        let outputs = slots
+            .checked_mul(rows_per_expert)
+            .ok_or_else(|| invalid("expert outputs overflow"))?;
+        narrow(outputs, "expert outputs")?;
+        narrow(tensor.rows, "SALT V2 rows")?;
+        Ok(Self {
+            slots: narrow(slots, "expert slots")?,
+            rows_per_expert: narrow(rows_per_expert, "rows per expert")?,
+            expert_count: narrow(tensor.rows / rows_per_expert, "expert count")?,
+            slot_group: narrow(slot_group, "expert slot group")?,
+            activation_stride: narrow(activation_stride, "expert activation stride")?,
+            k: narrow(tensor.columns, "SALT V2 columns")?,
+            table_bytes,
+        })
+    }
+
+    /// Output elements: `[slots, rows_per_expert]`.
+    pub(super) fn outputs(self) -> usize {
+        self.slots as usize * self.rows_per_expert as usize
+    }
+
+    /// Activation elements the launch reads: up to the end of the last slot's input.
+    pub(super) fn activation_len(self) -> usize {
+        if self.slots == 0 {
+            return 0;
+        }
+        ((self.slots - 1) / self.slot_group) as usize * self.activation_stride as usize
+            + self.k as usize
+    }
+}
+
+/// Launch the grouped expert row-stream GEMV: `layout.slots` experts chosen by the
+/// device array `expert_ids`, read from the stacked tensor described by
+/// `descriptor` (one [`salt_stream_descriptor`]; its output and first-row words are
+/// ignored), into `output` as `[slots, rows_per_expert]`.
+///
+/// One warp per output row, `SALT_V2_STREAM_WARPS` warps per block, exactly as
+/// `salt_v2_stream_f32`; every output is bit-identical to that kernel on the same
+/// row of the stacked tensor.
+///
+/// # Errors
+/// Rejects buffers too small for `layout`, or returns a driver failure.
+pub(super) fn launch_salt_v2_stream_experts_on(
+    stream: &CudaStream,
+    function: &CudaFunction,
+    descriptor: &CudaSlice<u64>,
+    expert_ids: &CudaSlice<u32>,
+    layout: SaltExpertLaunch,
+    input: &CudaSlice<f32>,
+    output: &mut CudaSlice<f32>,
+) -> Result<(), BackendError> {
+    if descriptor.len() < SALT_STREAM_DESCRIPTOR_WORDS
+        || expert_ids.len() < layout.slots as usize
+        || input.len() < layout.activation_len()
+    {
+        return Err(BackendError::InvalidInput(
+            "grouped expert launch buffers are too small for its shape".into(),
+        ));
+    }
+    if output.len() < layout.outputs() {
+        return Err(BackendError::ShapeMismatch {
+            expected: layout.outputs(),
+            got: output.len(),
+        });
+    }
+    if layout.slots == 0 {
+        return Ok(());
+    }
+    let total_rows = layout.slots * layout.rows_per_expert;
+    let cfg = LaunchConfig {
+        grid_dim: (total_rows.div_ceil(SALT_V2_STREAM_WARPS), 1, 1),
+        block_dim: (SALT_V2_STREAM_WARPS * 32, 1, 1),
+        shared_mem_bytes: SALT_V2_B3_TABLE_BYTES + layout.table_bytes * SALT_V2_STREAM_WARPS,
+    };
+    let mut launch = stream.launch_builder(function);
+    launch
+        .arg(input)
+        .arg(descriptor)
+        .arg(expert_ids)
+        .arg(output)
+        .arg(&layout.slots)
+        .arg(&layout.rows_per_expert)
+        .arg(&layout.expert_count)
+        .arg(&layout.slot_group)
+        .arg(&layout.activation_stride)
+        .arg(&layout.k)
+        .arg(&layout.table_bytes);
+    // SAFETY: the descriptor was built from a validated resident tensor whose rows
+    // are `expert_count * rows_per_expert`; the kernel bounds-checks every expert
+    // id against `expert_count`, reads at most `activation_len` inputs and writes
+    // each of the `outputs` elements once, all checked above.
+    #[allow(unsafe_code)]
+    unsafe {
+        launch
+            .launch(cfg)
+            .map(|_| ())
+            .map_err(|error| driver_err("launch SALT V2 grouped expert row-stream", &error))
+    }
+}
+
 /// Device scratch for the tensor-core SALT V2 GEMM, sized once for up to
 /// [`SALT_V2_MMA_ROWS_MAX`] activation rows of width `max_k` and fused groups of
 /// up to `max_total_rows` rows.

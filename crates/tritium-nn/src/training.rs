@@ -1587,6 +1587,11 @@ fn extract_dense(
                 "{name} is already host SALT V2; a latent fp32 master is required"
             )));
         }
+        Projection::HostQ8(_) => {
+            return Err(unsupported(&format!(
+                "{name} is a Q8_0 matrix; a latent fp32 master is required"
+            )));
+        }
         #[cfg(feature = "host-qtea")]
         Projection::HostQtea(_) => {
             return Err(unsupported(&format!(
