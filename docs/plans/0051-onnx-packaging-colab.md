@@ -1,5 +1,10 @@
 # 0051 — Whole-model ONNX, release packages and Colab
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> v1.1's backend-specific artifacts are CPU and CUDA only. No ROCm or Metal artifact exists or
+> is required, so the capability labels in slice 4 have nothing to cover for those backends,
+> and a deferred backend's missing lane is not a v1.1 failure. The text below is unchanged.
+
 Status: **IN PROGRESS** (2026-07-20)
 
 - **Decision:** [ADR 0033](../adr/0033-v11-full-public-release.md)

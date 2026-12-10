@@ -858,7 +858,7 @@ ALU — not this GPU at these shapes. The entropy argument stays correct as
 *storage* (a TQ1_0 file is ~18% smaller on disk); it just doesn't convert to
 decode speed here.
 
-### v1.x round 11 — f16 KV cache (ADR 0020 rung 1): +33–40% at long context
+### v1.x round 11 — f16 KV cache (ADR 0179 rung 1): +33–40% at long context
 
 Eight `_h` twin kernels (append ×3, rope_kv fused, decode split pair, batch
 attention, tree split pair) whose ONLY delta is the KV element type — stores
@@ -971,7 +971,7 @@ the ulp level, so near-tie argmaxes can flip at long horizons (measured:
 still agree for 10/10 on four of six probe prompts, 5/10 and 2/10 on two).
 The serve gates encode this honestly instead of pretending exactness.
 
-### v1.x round 15 — ternary KV ("KVTQ", ADR 0020 rung 3): REJECTED by measurement
+### v1.x round 15 — ternary KV ("KVTQ", ADR 0179 rung 3): REJECTED by measurement
 
 `TRITIUM_KV=t2`: appends quantize K and V to {-s, 0, +s} per 64-dim group
 (s = 1.5·group-absmean ≈ the MSE-optimal 3-level quantizer for Gaussian

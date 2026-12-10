@@ -295,7 +295,7 @@ peer-reviewed mechanism and honest ratios.
   verified 3-0): at a *matched* 2-bit KV budget on Llama-3.1-8B, **RoPE-aware non-uniform bit
   allocation** raises NIAH from 70.6→97.4 (fp16 99.6) and LongBench-EN 36.87→53.31 vs uniform
   allocation. Structure-aware allocation, not more bits, is what makes ~2-bit KV viable —
-  directly applicable to ADR 0020's KV ladder rungs (the rejected uniform ternary-KV rung t2 is
+  directly applicable to ADR 0179's KV ladder rungs (the rejected uniform ternary-KV rung t2 is
   consistent with this: uniformity, not bit count, was plausibly the failure).
 - **DF-SSM** ([arXiv 2606.10932](https://arxiv.org/abs/2606.10932); medium confidence): proposes
   **binarizing the SSM hidden state itself** (K×K binary field per state element, σ-δ error
@@ -390,7 +390,7 @@ threshold requires its own preregistration, per plan 0043.
 | 9 | Tokens-per-parameter-byte budget planning for refined-track/drafter training | 0043 / BLUT | planning |
 | 10 | O-P product-distortion frame + matched-bytes restatement into plan 0042 paper; MoTE architecture cite (recipe only — its iso-memory number is refuted) | 0042 | paper |
 | 11 | **Re-target ADR 0024 from 2:4 to 6:8 via SlideSparse sliding-window decomposition** (peer-reviewed, 1.33× measured, ternary-tolerance evidence from Sparse-BitNet); plan-0039 trainer hook targets 6:8 masks; checkpoint gate unchanged | ADR 0024 / plan 0039 | method |
-| 12 | Structure-aware (RoPE-aware, non-uniform) bit allocation as the design frame for any future KV rung; note the rejected uniform t2 rung is consistent with Block-GTQ's uniformity-is-the-failure finding | ADR 0020 | design note |
+| 12 | Structure-aware (RoPE-aware, non-uniform) bit allocation as the design frame for any future KV rung; note the rejected uniform t2 rung is consistent with Block-GTQ's uniformity-is-the-failure finding | ADR 0179 | design note |
 | 13 | Watch: llama.cpp PR #25707 merge (→ BENCHMARKS.md competitor line), GDN-2 adoption, zero-ratio collapse in refined track, DF-SSM binary-state idea for GDN state memory, SharQ dual-GEMM pattern + Blackwell sparse-NVFP4 (E2M1 represents {−1,0,+1} exactly) for an eventual SM100/SM120 kernel target | — | watch |
 
 ## Consequences

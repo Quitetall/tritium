@@ -5,7 +5,8 @@ Evidence class: local software tests; no final 27B or GPU qualification
 Parent: ADR 0033 / plan 0051
 Contract: private research amendment
 `258a1bb041abd7ee4d82447ca006da4d9edbbca4`,
-`adr/0033-native-cache-observations-2026-10-09.md`.
+`adr/0033-native-cache-observations-2026-10-09.md`; here
+[ADR 0180](../adr/0180-native-cache-observations-2026-10-09.md).
 MTP worker contract extension:
 `ca741c2514ff78e8d58bbe1f971f03b22f887f1c` in the same amendment.
 
