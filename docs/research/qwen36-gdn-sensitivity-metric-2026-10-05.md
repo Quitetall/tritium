@@ -1,10 +1,10 @@
 # Qwen3.6 GDN sensitivity metric review
 
-**Status:** research review of proposed [ADR 0049](../adr/0049-qwen36-gdn-sensitivity-metric.md); not an accepted protocol amendment.
+**Status:** research review of proposed [ADR 0185](../adr/0185-qwen36-gdn-sensitivity-metric.md); not an accepted protocol amendment.
 
 ## Current finding
 
-The exact metric is already specified in ADR 0049, which I missed in the first
+The exact metric is already specified in ADR 0185, which I missed in the first
 version of this note. That ADR proposes absolute RMS error for both the
 final-normalized hidden vector and the selected recurrent state, pooled across
 the 512 calibration sequences and all vector elements at each frozen position.
@@ -30,7 +30,7 @@ chosen numerical contract.
 
 ## Remaining work before measurement
 
-ADR 0049 remains **PROPOSED**. Its own acceptance gates require owner acceptance,
+ADR 0185 remains **PROPOSED**. Its own acceptance gates require owner acceptance,
 a versioned v2 receipt and independent verifier that names the metric, exact
 sample positions and recurrent observation layer, synthetic hand-calculated
 tests, and a tiny deterministic pairing/restoration test. Only after those
@@ -43,7 +43,7 @@ about Qwen quality or runtime.
 
 ## Sources and repository contracts
 
-- [ADR 0049 — Reproducible Qwen36 recurrence-sensitivity measurements](../adr/0049-qwen36-gdn-sensitivity-metric.md)
+- [ADR 0185 — Reproducible Qwen36 recurrence-sensitivity measurements](../adr/0185-qwen36-gdn-sensitivity-metric.md)
 - [Plan 0043, amendment A1.2](../plans/0043-salt-v2-sota-campaign.md#amendment-1--frontier-methods-candidates-and-preflight-gate-2026-07-30)
 - [Plan 0054, workstream D](../plans/0054-frontier-methods-integration.md#workstream-d--gdn-sensitivity-preflight-gate-pre-stage-8)
 - [Release-candidate status](../release-candidate.md#gdnsensitivity-receipt-verifier-alignment-2026-10-05)
