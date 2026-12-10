@@ -1,5 +1,11 @@
 # 0050 — Compiled browser training session
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> browser WebGPU training is deferred from v1.1. The physical Chrome, Firefox and Safari lanes
+> below no longer block v1.1, and the package must not claim WebGPU training support without
+> them. No release gate requires `browser-conformance` any more; the browser verifier still
+> requires all three engines when a receipt is registered. The text below is unchanged.
+
 Status: **IN PROGRESS** (2026-07-20)
 
 - **Decision:** [ADR 0033](../adr/0033-v11-full-public-release.md)

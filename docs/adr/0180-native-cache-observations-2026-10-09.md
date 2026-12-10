@@ -1,4 +1,13 @@
-# ADR 0033 implementation amendment — native cache observations
+# ADR 0180 — Native cache observations (implementation amendment to ADR 0033)
+
+> **Renumbered 2026-12-09.** Formerly `0033-native-cache-observations-2026-10-09.md`.
+> ADR 0033 stays with the record committed first under that number,
+> [`0033-v11-full-public-release.md`](./0033-v11-full-public-release.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged. ADR 0033 also carries a shorter section with
+> the same decision, "Implementation amendment: native cache observations (2026-10-09)";
+> this record is the fuller text (MTP reference transactions, the per-snapshot budget
+> arithmetic, migration and rollback).
 
 Date: 2026-10-09
 Status: implementation contract; empirical qualification remains unproven

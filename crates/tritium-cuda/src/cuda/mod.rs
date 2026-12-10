@@ -861,7 +861,7 @@ pub struct CudaDecodeModel {
     layers: Vec<ResidentLayer>,
     // Per-layer KV arenas, model-side for disjoint borrows. Stored as BYTES
     // (`max_ctx * kv_width * kv_elem`): elements are f32 (kv_elem = 4) or,
-    // under the ADR 0020 f16 rung, __half (kv_elem = 2) — the dtype-selected
+    // under the ADR 0179 f16 rung, __half (kv_elem = 2) — the dtype-selected
     // kernels interpret them; host code only ever slices by byte offsets.
     kv_k: Vec<CudaSlice<u8>>,
     kv_v: Vec<CudaSlice<u8>>,

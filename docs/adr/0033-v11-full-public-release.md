@@ -1,5 +1,11 @@
 # ADR 0033 — Tritium v1.1 full public release: ternary research platform
 
+> **Amended by [ADR 0178](./0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> v1.1 declares two backends, CPU (the reference path) and CUDA. Metal, ROCm and MCU are
+> deferred, and so are native wgpu, WASI/WASM and browser WebGPU training; their evidence no
+> longer gates v1.1. Where §6, §8 and the release gate below name those targets or "every
+> declared backend", read them through ADR 0178. The text below is unchanged.
+
 Status: **ACCEPTED** (2026-07-30; backend-neutral packed-VJP amendment)
 
 - **Decider:** Brian Lam

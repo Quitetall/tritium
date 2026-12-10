@@ -1,5 +1,11 @@
 # 0053 — Audited model zoo, community and v1.1 release
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> v1.1 declares CPU and CUDA only. Browser WebGPU training is deferred, so no release gate
+> requires `browser-conformance` and the three-browser admission described below is not a
+> v1.1 requirement; a registered browser receipt is still validated as described. Every
+> "declared backend" requirement here means CPU and CUDA. The text below is unchanged.
+
 Status: **IN PROGRESS** (2026-10-04; documentation and receipt scaffolding underway, release gates open)
 
 ### Evidence refresh — 2026-10-05
