@@ -261,6 +261,18 @@ fn multi_row_stream_is_bit_identical_to_the_per_row_kernel() {
     }
 }
 
+/// `got` equals `want` bit for bit (NaN payloads included).
+fn assert_bit_identical(got: &[f32], want: &[f32], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length");
+    for (index, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            w.to_bits(),
+            "{label}: output {index}: {g} vs {w}"
+        );
+    }
+}
+
 /// The tensor-core GEMM (`salt_v2_mma_rows*`) is fast tier under RFC 0001: every
 /// output within 1e-4 of the row-stream kernel relative to its row's peak (it
 /// carries ~22 significant bits per product, so the measured error is far
@@ -292,6 +304,12 @@ fn tensor_core_gemm_is_within_the_fast_tier_and_batch_invariant() {
             let reference = cuda.salt_v2_forward_rows_probe(&resident, act, m).unwrap();
             let got = cuda.salt_v2_forward_mma_probe(&resident, act, m).unwrap();
             assert_eq!(got.len(), reference.len(), "{label} m {m}: length");
+            if m <= 16 {
+                let v2 = cuda
+                    .salt_v2_forward_mma_imma2_probe(&resident, act, m)
+                    .unwrap();
+                assert_bit_identical(&v2, &got, &format!("{label} m {m}: imma2 vs int8"));
+            }
             for (want, have) in reference.chunks(rows).zip(got.chunks(rows)) {
                 let peak = want
                     .iter()
@@ -357,11 +375,12 @@ fn spiky_activation(batch: usize, columns: usize) -> Vec<f32> {
 
 /// The int8 tensor-core GEMM (`salt_v2_imma_rows16_f32`, every `m <= 16` by
 /// default) against an f64 reference, for every m from 1 to 16 over ragged,
-/// three-plane, rank-crossing and multi-split shapes, on smooth and on spiky
+/// three-plane, rank-crossing, multi-split and unsplit shapes, on smooth and on spiky
 /// activations. Its error is reported next to the f16 kernel's on the same
 /// inputs; it must stay within the fast tier's 1e-5 of each row's peak (the f16
 /// kernel is held to 1e-4 against the GEMV), and an activation row's outputs
-/// must not depend on how many rows share the launch.
+/// must not depend on how many rows share the launch. Its v2
+/// (`TRITIUM_SALT_MMA_SMALL=imma2`) must match it bit for bit at every m.
 #[test]
 fn int8_tensor_core_gemm_matches_an_f64_reference_for_every_small_m() {
     let Ok(cuda) = CudaBackend::new(0) else {
@@ -369,13 +388,16 @@ fn int8_tensor_core_gemm_matches_an_f64_reference_for_every_small_m() {
         return;
     };
     type Planes = fn(usize) -> usize;
-    let shapes: [(&str, usize, usize, Planes); 5] = [
+    let shapes: [(&str, usize, usize, Planes); 6] = [
         ("ragged", 32, 1024, |tile| tile % 3 + 1),
         ("crossing", 128, 768, |tile| (tile * 7) % 3 + 1),
         ("deep", 16, 4096, |_| 3),
         ("single", 48, 2560, |_| 1),
         // Few row blocks over a long K: the launch splits K (see salt_v2_mma_splits).
         ("split", 16, 17408, |tile| tile % 2 + 1),
+        // One tile: a single K-split, so the GEMM writes the outputs itself
+        // instead of through the reduce (as the language head does).
+        ("one-tile", 32, 256, |tile| tile % 3 + 1),
     ];
     for (label, rows, columns, planes) in shapes {
         let host = tensor(rows, columns, planes);
@@ -390,6 +412,10 @@ fn int8_tensor_core_gemm_matches_an_f64_reference_for_every_small_m() {
             for m in 1..=16usize {
                 let act = &full[..m * columns];
                 let int8 = cuda.salt_v2_forward_mma_probe(&resident, act, m).unwrap();
+                let v2 = cuda
+                    .salt_v2_forward_mma_imma2_probe(&resident, act, m)
+                    .unwrap();
+                assert_bit_identical(&v2, &int8, &format!("{label} {kind} m {m}: imma2 vs int8"));
                 let f16 = cuda
                     .salt_v2_forward_mma_f16_probe(&resident, act, m)
                     .unwrap();
@@ -447,14 +473,136 @@ fn int8_tensor_core_gemm_propagates_non_finite_activations() {
     let mut act = activation(3, 512);
     act[512 + 300] = f32::NAN;
     act[2 * 512 + 7] = f32::INFINITY;
-    let out = cuda.salt_v2_forward_mma_probe(&resident, &act, 3).unwrap();
-    assert!(out[..16].iter().all(|v| v.is_finite()), "row 0 is clean");
-    assert!(
-        out[16..32].iter().all(|v| v.is_nan()),
-        "row 1 carries its NaN"
+    let int8 = cuda.salt_v2_forward_mma_probe(&resident, &act, 3).unwrap();
+    let v2 = cuda
+        .salt_v2_forward_mma_imma2_probe(&resident, &act, 3)
+        .unwrap();
+    assert_bit_identical(&v2, &int8, "non-finite: imma2 vs int8");
+    for (kernel, out) in [("int8", &int8), ("imma2", &v2)] {
+        assert!(
+            out[..16].iter().all(|v| v.is_finite()),
+            "{kernel}: row 0 is clean"
+        );
+        assert!(
+            out[16..32].iter().all(|v| v.is_nan()),
+            "{kernel}: row 1 carries its NaN"
+        );
+        assert!(
+            out[32..].iter().all(|v| !v.is_finite()),
+            "{kernel}: row 2 carries its infinity"
+        );
+    }
+}
+
+/// A/B timing of the small-m tensor-core kernels at Bonsai 2's projection
+/// shapes: the int8 kernel (v1, the default), its v2
+/// (`TRITIUM_SALT_MMA_SMALL=imma2`) and the f16 kernel, for m in {1, 2, 4, 8,
+/// 16}, on single-plane weights (Bonsai 2) and on 1.28 planes per tile (the
+/// Qwen3.6 bundle's mean). A timed launch is one whole projection: the
+/// activation split where the kernel has one, the GEMM and the K-split reduce.
+///
+/// A verification streams every layer's weights from DRAM once, so each case
+/// rotates through enough resident copies of its weights (at least
+/// `TRITIUM_IMMA2_BENCH_STREAM_MB`, default 192 MB, against the RTX 4090's 72 MB
+/// L2) that no launch finds them in L2. `TRITIUM_IMMA2_BENCH_STREAM_MB=1` keeps
+/// one copy: the L2-resident figure. Each repeat runs the three kernels in a
+/// rotated order, so clock or thermal drift over a case does not favour one.
+/// Reports the minimum and median over repeats of the mean microseconds per
+/// launch, and checks v2 against v1 bit for bit on every case. Run it alone on
+/// an otherwise idle GPU (`research/evidence/bonsai-imma-v2/README.md`):
+///
+/// ```text
+/// cargo test --release --locked -p tritium-cuda --features cuda --test salt_v2_stream \
+///     -- --ignored --nocapture --exact imma2_ab_bench_at_bonsai_shapes
+/// ```
+///
+/// `TRITIUM_IMMA2_BENCH_LAUNCHES` (default 200) and `TRITIUM_IMMA2_BENCH_REPEATS`
+/// (default 7) set the launches per timing and the repeats.
+#[test]
+#[ignore = "GPU timing probe (a few minutes); run on an idle GPU"]
+fn imma2_ab_bench_at_bonsai_shapes() {
+    let Ok(cuda) = CudaBackend::new(0) else {
+        eprintln!("skipping the imma2 A/B bench: no CUDA device");
+        return;
+    };
+    let setting = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(default)
+    };
+    let launches = setting("TRITIUM_IMMA2_BENCH_LAUNCHES", 200);
+    let repeats = setting("TRITIUM_IMMA2_BENCH_REPEATS", 7);
+    let stream_bytes = setting("TRITIUM_IMMA2_BENCH_STREAM_MB", 192) as f64 * 1e6;
+    // Bonsai 2 (27B): fused DeltaNet qkv|z|b|a, DeltaNet out, fused MLP gate|up,
+    // MLP down, fused attention q|k|v.
+    let shapes: [(&str, usize, usize); 5] = [
+        ("dn-in", 16384, 5120),
+        ("dn-out", 5120, 6144),
+        ("gate+up", 34816, 5120),
+        ("down", 5120, 17408),
+        ("attn-in", 14336, 5120),
+    ];
+    let single: fn(usize) -> usize = |_| 1;
+    // 9 of every 32 tiles carry a second plane: 1.28 planes per tile.
+    let mixed: fn(usize) -> usize = |tile| if tile % 32 < 9 { 2 } else { 1 };
+    let kernels = ["int8", "imma2", "f16"];
+    eprintln!(
+        "launches per timing {launches}, repeats {repeats}, weights streamed over at least \
+         {:.0} MB; us per projection, min / median",
+        stream_bytes / 1e6
     );
-    assert!(
-        out[32..].iter().all(|v| !v.is_finite()),
-        "row 2 carries its infinity"
-    );
+    for (planes_label, planes) in [("1.00 planes", single), ("1.28 planes", mixed)] {
+        for (label, rows, columns) in shapes {
+            let host = tensor(rows, columns, planes);
+            let plane_tiles: usize = (0..rows * columns / 256).map(planes).sum();
+            // B3 payload (52 bytes) and two f16 scales per plane-tile.
+            let weight_bytes = plane_tiles as f64 * 56.0;
+            let copies: Vec<_> = (0..(stream_bytes / weight_bytes).ceil().max(1.0) as usize)
+                .map(|_| cuda.upload_salt_v2(&host, SaltV2Codec::B3).unwrap())
+                .collect();
+            drop(host);
+            let full = activation(16, columns);
+            for m in [1usize, 2, 4, 8, 16] {
+                let act = &full[..m * columns];
+                let mut times: Vec<Vec<f64>> = vec![Vec::with_capacity(repeats); kernels.len()];
+                let mut outputs: Vec<Vec<f32>> = vec![Vec::new(); kernels.len()];
+                for repeat in 0..repeats {
+                    for turn in 0..kernels.len() {
+                        let index = (repeat + turn) % kernels.len();
+                        let (got, micros) = cuda
+                            .salt_v2_mma_timing_probe(&copies, act, m, kernels[index], launches)
+                            .unwrap();
+                        times[index].push(micros);
+                        outputs[index] = got;
+                    }
+                }
+                let mut line = format!(
+                    "{label:8} {rows:5}x{columns:<5} {planes_label} x{} m={m:2}:",
+                    copies.len()
+                );
+                let mut medians = Vec::new();
+                for (kernel, samples) in kernels.iter().zip(&mut times) {
+                    samples.sort_by(f64::total_cmp);
+                    let (min, median) = (samples[0], samples[samples.len() / 2]);
+                    line.push_str(&format!(
+                        "  {kernel} {min:6.1} / {median:6.1} ({:4.0} GB/s)",
+                        weight_bytes / (min * 1e3)
+                    ));
+                    medians.push(median);
+                }
+                line.push_str(&format!(
+                    "  imma2 speedup {:.2}x (medians)",
+                    medians[0] / medians[1]
+                ));
+                eprintln!("{line}");
+                assert_bit_identical(
+                    &outputs[1],
+                    &outputs[0],
+                    &format!("{label} {planes_label} m {m}: imma2 vs int8"),
+                );
+            }
+        }
+    }
 }
