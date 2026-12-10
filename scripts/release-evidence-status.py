@@ -187,6 +187,10 @@ MAX_RECEIPT_BYTES = 32 * 1024 * 1024
 
 # This policy is code, not registry input: a partial or adversarial registry cannot
 # remove release gates. New receipt schemas become useful only after a validator lands.
+# ADR 0178 scopes v1.1 to CPU and CUDA: `native-backends` requires the declared
+# families only (FAMILIES in the backend and performance verifiers), and browser
+# WebGPU training is deferred, so `browser-conformance` is still validated when
+# registered but no longer gates readiness.
 GATES = (
     ("qwen-source-admission", ("source-admission", "official-source-identity")),
     (
@@ -204,7 +208,6 @@ GATES = (
     ),
     ("native-backends", ("backend-manifest", "cuda-training", "performance")),
     ("estimators-refinement", ("estimator-validation", "refinement", "baseline-ablation")),
-    ("browser", ("browser-conformance",)),
     ("onnx", ("onnx-inference",)),
     (
         "packages",

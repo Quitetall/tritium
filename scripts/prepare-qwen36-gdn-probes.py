@@ -177,7 +177,7 @@ def _family_and_class(name: str, config: dict[str, Any]) -> tuple[str, str, int]
 
 
 def _state_observation_layer(family: str, layer: int, layer_types: list[Any]) -> int:
-    """Resolve the recurrent-state observation layer under ADR 0049's rule."""
+    """Resolve the recurrent-state observation layer under ADR 0185's rule."""
 
     if family == "deltanet":
         return layer
