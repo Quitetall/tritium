@@ -12,8 +12,13 @@ Subcommands:
   ``{label: {counts: [L][E], mass: [L][E], tokens}}`` plus skew metrics.
 * ``plan`` (CPU): from a usage JSON (or ``--uniform``) and a byte budget, pick
   the (layer, expert) pairs that get a third ternary plane, by routed traffic
-  (each costs the same: one B3 plane of gate_up + down, 691,384 resident bytes),
-  and report the traffic-weighted coverage, per layer.
+  (each costs the same: one extra B3 plane of gate_up + down in the ragged
+  resident stack, 688,128 bytes), and report the traffic-weighted coverage, per
+  layer. ``--top-per-layer N`` instead takes each layer's N most-routed experts.
+  ``--manifest`` skips layers already at 3 planes. The output's
+  ``experts_by_layer`` is what ``qwen4-ptq.py calibrate --extra-plane-experts``
+  reads (the ``expert-extra-planes`` extension,
+  ``docs/research/qwen4-expert-extra-planes-2026-12-09.md``).
 
 The calibration run stores only per-layer min/median routed-token counts
 (``calibration-summary.json``), not per-expert counts, so ``collect`` has to run
@@ -45,9 +50,24 @@ for _name, _path in (("tritium", _ROOT), ("tritium.torch", _ROOT / "torch")):
         _module.__path__ = [str(_path)]
         sys.modules[_name] = _module
 
-#: Resident bytes of one extra B3 plane on one routed expert of Qwen4-35B-A3B
-#: (gate_up [1024, 2048] + down [2048, 512]; ``scripts/qwen4-resident-budget.py``).
-THIRD_PLANE_BYTES = 691_384
+#: Resident bytes of one B3 plane-tile (256 coefficients): 52 payload bytes and
+#: two f16 scales. An extra plane in the ragged expert stack adds exactly this per
+#: tile; the allocation map and rank prefixes are per tile, so they do not grow.
+B3_PLANE_TILE_BYTES = 56
+
+
+def extra_plane_bytes(hidden: int = 2048, inter: int = 512, planes: int = 1) -> int:
+    """Resident bytes of ``planes`` extra planes on one routed expert (gate_up
+    ``[2I, H]`` + down ``[H, I]``) in the ragged stack."""
+
+    tiles = 2 * inter * (hidden // 256) + hidden * (inter // 256)
+    return planes * tiles * B3_PLANE_TILE_BYTES
+
+
+#: One extra plane on one routed expert of Qwen4-35B-A3B (gate_up [1024, 2048] +
+#: down [2048, 512]): 12,288 plane-tiles. (The 691,384 of the earlier plan priced
+#: a separate tensor with its own allocation map.)
+THIRD_PLANE_BYTES = extra_plane_bytes()
 STARTED = time.time()
 
 
@@ -203,8 +223,20 @@ def plan(args) -> None:
         source = f"{args.usage} [{args.stream}]"
     layers = len(counts)
     experts = len(counts[0])
-    budget = int(args.budget_gib * 2**30) if args.budget_gib is not None else args.budget_bytes
-    slots = budget // args.plane_bytes
+    # Layers whose stack already has 3 planes cannot take an extra one.
+    eligible = [True] * layers
+    if args.manifest:
+        manifest = json.loads(Path(args.manifest).read_text())
+        by_layer = manifest.get("planes_by_layer") or [manifest["planes"]] * layers
+        eligible = [int(planes) + args.extra_planes <= 3 for planes in by_layer[:layers]]
+        eligible += [True] * (layers - len(eligible))
+    plane_bytes = args.plane_bytes * args.extra_planes
+    if args.top_per_layer is not None:
+        budget = None
+        slots = None
+    else:
+        budget = int(args.budget_gib * 2**30) if args.budget_gib is not None else args.budget_bytes
+        slots = budget // plane_bytes
     totals = [sum(row) for row in counts]
     # Every layer carries the same routed traffic (tokens x top_k), so each
     # (layer, expert)'s share of all routed traffic is its count / grand total; a
@@ -216,28 +248,57 @@ def plan(args) -> None:
         weights = json.loads(Path(args.layer_weights).read_text())
     grand = sum(weight * total for weight, total in zip(weights, totals))
     pairs = sorted(
-        ((weights[layer] * counts[layer][expert] / grand, layer, expert) for layer in range(layers) for expert in range(experts)),
+        (
+            (weights[layer] * counts[layer][expert] / grand, layer, expert)
+            for layer in range(layers)
+            if eligible[layer]
+            for expert in range(experts)
+        ),
         reverse=True,
     )
-    chosen = pairs[: min(slots, len(pairs))]
+    if args.top_per_layer is not None:
+        # Each eligible layer's N most-routed experts (ties to the lower expert id).
+        chosen = []
+        for layer in range(layers):
+            if eligible[layer]:
+                ranked = sorted(range(experts), key=lambda expert: (-counts[layer][expert], expert))
+                chosen.extend(
+                    (weights[layer] * counts[layer][expert] / grand, layer, expert)
+                    for expert in ranked[: args.top_per_layer]
+                )
+    else:
+        chosen = pairs[: min(slots, len(pairs))]
     coverage = sum(share for share, _, _ in chosen)
     per_layer = [0] * layers
     per_layer_share = [0.0] * layers
     for share, layer, expert in chosen:
         per_layer[layer] += 1
         per_layer_share[layer] += share
+    experts_by_layer = [sorted(expert for _, l, expert in chosen if l == layer) for layer in range(layers)]
     result = dict(
         source=source,
         budget_bytes=budget,
+        top_per_layer=args.top_per_layer,
         plane_bytes=args.plane_bytes,
+        extra_planes=args.extra_planes,
+        resident_bytes=len(chosen) * plane_bytes,
+        resident_gib=len(chosen) * plane_bytes / 2**30,
+        ineligible_layers=[layer for layer in range(layers) if not eligible[layer]],
         experts_with_third_plane=len(chosen),
         of=layers * experts,
         traffic_weighted_coverage=coverage,
         per_layer_experts=per_layer,
         per_layer_coverage=[share / (weights[layer] * totals[layer] / grand) if totals[layer] else 0.0 for layer, share in enumerate(per_layer_share)],
-        chosen={str(layer): sorted(expert for _, l, expert in chosen if l == layer) for layer in range(layers)},
+        chosen={str(layer): experts_by_layer[layer] for layer in range(layers)},
+        experts_by_layer=experts_by_layer,
+        pairs=[[layer, expert] for layer in range(layers) for expert in experts_by_layer[layer]],
     )
-    print(json.dumps({key: value for key, value in result.items() if key != "chosen"}, indent=1))
+    print(
+        json.dumps(
+            {key: value for key, value in result.items() if key not in ("chosen", "experts_by_layer", "pairs")},
+            indent=1,
+        )
+    )
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
 
@@ -263,7 +324,10 @@ def main(argv=None) -> int:
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--budget-gib", type=float)
     group.add_argument("--budget-bytes", type=int)
-    p.add_argument("--plane-bytes", type=int, default=THIRD_PLANE_BYTES)
+    group.add_argument("--top-per-layer", type=int, help="each layer's N most-routed experts, no budget")
+    p.add_argument("--plane-bytes", type=int, default=THIRD_PLANE_BYTES, help="resident bytes of one extra plane")
+    p.add_argument("--extra-planes", type=int, default=1, choices=(1, 2))
+    p.add_argument("--manifest", help="ternary manifest: skip layers whose planes + extra exceed 3")
     p.add_argument("--layer-weights", help="JSON list of per-layer weights")
     p.add_argument("--out")
     args = parser.parse_args(argv)

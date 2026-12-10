@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use tritium_format::expert_extra_planes::EXTRA_PLANE_SUFFIX;
 
 use crate::error::NnError;
 use crate::layers::SignedBlockHadamard;
@@ -229,6 +230,14 @@ pub(crate) fn manifest_rotations(
             if entry["format"].as_str() == Some("q8_0") {
                 return Err(NnError::MissingConfig(format!(
                     "{name}: a Q8_0 linear carries a rotation record"
+                )));
+            }
+            if name.ends_with(EXTRA_PLANE_SUFFIX) {
+                // Expert extra planes are planes of their stack's `W R^T`: they
+                // take the stack's rotation. One of their own is not defined.
+                return Err(NnError::MissingConfig(format!(
+                    "{name}: expert extra planes carry a rotation record (they take their \
+                     stack's rotation)"
                 )));
             }
             let layer: usize = index
@@ -568,9 +577,15 @@ mod tests {
         undeclared["extensions"] = json!([]);
         assert!(manifest_rotations(&undeclared, 2).is_err());
         assert!(manifest_rotations(&manifest, 1).is_err());
-        let mut q8 = manifest;
+        let mut q8 = manifest.clone();
         q8["layers"]["1"]["model.language_model.layers.1.linear_attn.out_proj.weight"]["format"] =
             json!("q8_0");
         assert!(manifest_rotations(&q8, 2).is_err());
+        // Expert extra planes take their stack's rotation; a record of their own is refused.
+        let mut extra = manifest;
+        extra["layers"]["1"]["model.language_model.layers.1.mlp.experts.down_proj.extra_plane"] =
+            entry;
+        let error = manifest_rotations(&extra, 2).unwrap_err();
+        assert!(error.to_string().contains("extra planes"), "{error}");
     }
 }

@@ -28,9 +28,15 @@ except ImportError:  # the source tree without the compiled extension: the modul
 from tritium.torch.gpu_calibration import GpuInputStatistics, SharedInputCapture, capture_routed_experts  # noqa: E402
 from tritium.torch.layer_streamed_calibration import LayerStatistics  # noqa: E402
 from tritium.torch.qwen4_ptq import (  # noqa: E402
+    EXPERT_EXTRA_PLANES_EXTENSION,
+    LOWRANK_EXTENSION,
+    ExpertExtraPlanes,
     FitOptions,
+    LowRankCorrected,
     TernaryCheckpointWriter,
     dequantized_overrides,
+    expert_extra_planes_manifest,
+    extra_plane_slots,
     fit_layer,
     read_ternary_layer,
 )
@@ -328,6 +334,68 @@ def test_rotated_fit_writes_a_checkpoint_the_reader_unrotates(tmp_path):
     assert not torch.allclose(raw["linear_attn.in_proj_qkv.weight"], state["linear_attn.in_proj_qkv.weight"], atol=1e-3)
 
 
+def test_rotated_checkpoints_compose_with_extra_planes_and_lowrank_corrections(tmp_path):
+    """``W = unrotate(stack planes, then extra planes) + U V``: a rotated stack's extra planes
+    are planes of its ``W R^T`` (they take its rotation), a low-rank correction acts on the
+    unrotated input; a rotation record of an extra-plane entry is refused."""
+
+    from safetensors.torch import load_file, save_file
+
+    layer = _tiny_layer(21)
+    statistics = _capture(layer, 22)
+    plan = qr.RotationPlan(seed=99)
+    fits = qr.fit_layer_rotated(layer, statistics, FitOptions(planes=2, gptq=False), plan)
+    writer = qr.RotatedCheckpointWriter(tmp_path, "source-dir", plan)
+    writer.write_layer(2, fits, layer.state_dict())
+    writer.write_manifest(dict(planes=2))
+    base = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
+    rotations = qr.read_rotations(tmp_path, 2)
+    qkv, stack = "linear_attn.in_proj_qkv.weight", "mlp.experts.gate_up_proj"
+    assert qkv in rotations and stack in rotations
+
+    path = tmp_path / "layer-02.safetensors"
+    tensors = load_file(str(path))
+    prefix = "model.language_model.layers.2."
+    generator = torch.Generator().manual_seed(23)
+    rows, cols = base[qkv].shape
+    u = torch.randn(rows, 4, generator=generator).bfloat16()
+    v = (torch.randn(4, cols, generator=generator) * 0.01).bfloat16()
+    tensors[prefix + qkv + ".lowrank_u"], tensors[prefix + qkv + ".lowrank_v"] = u, v
+    hot = [1]
+    for parameter in ("gate_up_proj", "down_proj"):
+        name = prefix + "mlp.experts." + parameter
+        # One extra plane for expert 1: its first stored plane at a quarter of the scale.
+        tensors[name + ".extra_plane.trits_d2"] = tensors[name + ".trits_d2"][:1, hot].clone()
+        tensors[name + ".extra_plane.scales"] = (tensors[name + ".scales"][:1, hot].float() * 0.25).half()
+    tensors[prefix + "mlp.experts.extra_plane_slots"] = extra_plane_slots(EXPERTS, hot)
+    save_file(tensors, str(path))
+    manifest_path = tmp_path / "tritium-ternary.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["extensions"] = sorted(set(manifest["extensions"]) | {EXPERT_EXTRA_PLANES_EXTENSION, LOWRANK_EXTENSION})
+    manifest["expert_extra_planes"] = expert_extra_planes_manifest(1, [[], [], hot])["expert_extra_planes"]
+    manifest_path.write_text(json.dumps(manifest))
+
+    stored = read_ternary_layer(tmp_path, 2)
+    assert isinstance(stored[qkv], LowRankCorrected) and isinstance(stored[stack], ExpertExtraPlanes)
+    dense = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
+    assert sorted(dense) == sorted(base)
+    # The correction is added after the rotation is undone, not rotated with the planes.
+    assert torch.equal(dense[qkv], base[qkv] + u.float() @ v.float())
+    # The extra planes join the stack's planes before the rotation is undone.
+    want = qr.unrotate_chunked(rotations[stack], stored[stack].dequantize(), dtype=torch.float32)
+    assert torch.equal(dense[stack], want)
+    assert torch.equal(dense[stack][[0, 2, 3]], base[stack][[0, 2, 3]])
+    assert not torch.allclose(dense[stack][1], base[stack][1])
+    for name in sorted(set(base) - {qkv, stack, "mlp.experts.down_proj"}):
+        assert torch.equal(dense[name], base[name]), name
+
+    entries = manifest["layers"]["2"]
+    entries[prefix + stack + ".extra_plane"] = dict(entries[prefix + stack])
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="extra planes"):
+        qr.read_rotations(tmp_path, 2)
+
+
 def test_rotation_lowers_the_fit_error_of_outlier_weights():
     errors = {}
     for rotate in (False, True):
@@ -476,8 +544,8 @@ def test_unrotated_layers_read_as_before_without_a_manifest_or_with_other_extens
     dense = qr.dequantized_layer(tmp_path, 2, dtype=torch.float32)
     assert all(torch.equal(plain[n], dense[n]) for n in plain)
     # With it, an extension whose composition with the rotation is undefined is refused.
-    writer.write_manifest(dict(planes=1, extensions=["lowrank-correction", qr.ROTATION_EXTENSION]))
-    with pytest.raises(ValueError, match="lowrank-correction"):
+    writer.write_manifest(dict(planes=1, extensions=["something-newer", qr.ROTATION_EXTENSION]))
+    with pytest.raises(ValueError, match="something-newer"):
         qr.dequantized_layer(tmp_path, 2)
 
 

@@ -1244,3 +1244,476 @@ extern "C" __global__ void q4r_group_experts(const uint32_t* __restrict__ ids,
     item[2] = min(group, count - j * group);
   }
 }
+
+// Low-rank correction `y += U (V x)` (the `lowrank-correction` checkpoint
+// extension), in two launches over m tokens and `slots` slots per token:
+//
+//   t[(token * slots + slot) * rank + j] = sum_c V_e[j, c] * x[token, slot, c]
+//   y[token, slot, row] += sum_j U_e[row, j] * t[token, slot, j]
+//
+// where x[token, slot, c] = x[token * x_token + slot * x_slot + c] (likewise y) and
+// e = ids[token * ids_token + slot] for a stacked expert tensor (`ids` null: one
+// matrix, e = 0). U is bf16 [experts, rows, rank], V bf16 [experts, rank, cols].
+// Every output's arithmetic is independent of m, so the batched prefill launch is
+// bit-identical, token for token, to the decode launch (m = 1).
+
+// One warp per (token, slot, j), eight per 256-thread block: lane l takes columns
+// l, l + 32, ... in order, then a xor-tree warp sum. Grid: (rank / 8, slots, m).
+extern "C" __global__ void q4r_lowrank_down_rows(const uint16_t* __restrict__ v,
+                                                 const float* __restrict__ x,
+                                                 int x_token,
+                                                 int x_slot,
+                                                 const uint32_t* __restrict__ ids,
+                                                 int ids_token,
+                                                 float* __restrict__ t,
+                                                 int rank,
+                                                 int cols,
+                                                 int slots,
+                                                 int m) {
+  const int lane = threadIdx.x & 31;
+  const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int slot = blockIdx.y;
+  const int token = blockIdx.z;
+  if (j >= rank || slot >= slots || token >= m) return;
+  const size_t expert = ids == nullptr ? 0 : ids[static_cast<size_t>(token) * ids_token + slot];
+  const uint16_t* row = v + (expert * rank + j) * static_cast<size_t>(cols);
+  const float* in = x + static_cast<size_t>(token) * x_token + static_cast<size_t>(slot) * x_slot;
+  float acc = 0.0f;
+  for (int c = lane; c < cols; c += 32) {
+    acc = fmaf(__uint_as_float(static_cast<uint32_t>(row[c]) << 16), in[c], acc);
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) t[(static_cast<size_t>(token) * slots + slot) * rank + j] = acc;
+}
+
+// One thread per (token, slot, row): the rank-r dot in order j = 0, 1, ..., then one
+// add into y. Grid: (rows / 256, slots, m).
+extern "C" __global__ void q4r_lowrank_up_rows(const uint16_t* __restrict__ u,
+                                               const float* __restrict__ t,
+                                               const uint32_t* __restrict__ ids,
+                                               int ids_token,
+                                               float* __restrict__ y,
+                                               int y_token,
+                                               int y_slot,
+                                               int rank,
+                                               int rows,
+                                               int slots,
+                                               int m) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  const int slot = blockIdx.y;
+  const int token = blockIdx.z;
+  if (row >= rows || slot >= slots || token >= m) return;
+  const size_t expert = ids == nullptr ? 0 : ids[static_cast<size_t>(token) * ids_token + slot];
+  const uint16_t* w = u + (expert * rows + row) * static_cast<size_t>(rank);
+  const float* tt = t + (static_cast<size_t>(token) * slots + slot) * rank;
+  float acc = 0.0f;
+  for (int j = 0; j < rank; ++j) {
+    acc = fmaf(__uint_as_float(static_cast<uint32_t>(w[j]) << 16), tt[j], acc);
+  }
+  y[static_cast<size_t>(token) * y_token + static_cast<size_t>(slot) * y_slot + row] += acc;
+}
+
+// ---------------------------------------------------------------------------
+// QSA (indexed attention) past the indexer budget.
+//
+// The checkpoint's attention layers are Qwen4 QSA layers: for each query an
+// indexer keeps `block_budget` blocks of `ratio` consecutive tokens (the
+// highest-scoring complete blocks) plus the query's own unfinished block, and the
+// attention runs over those tokens only. The host reference is
+// `tritium-nn`'s `Qwen4QsaIndexer` (see its module docs for the algorithm):
+//
+//   q4r_qsa_query_rows     indexer query heads: (1 + w) RMSNorm, partial RoPE
+//   q4r_qsa_compress_rows  every block a row completes: mean of its raw keys,
+//                          (1 + w) RMSNorm, partial RoPE at the block's first token
+//   q4r_qsa_tail_rows      raw keys of the unfinished block, by slot `token % ratio`
+//   q4r_qsa_scores_rows    sum_h relu(q_h . key_b) / sqrt(d) per complete block
+//   q4r_qsa_topk_rows      exact top-`block_budget` (radix select; equal scores keep
+//                          the lower block index), expanded to ascending tokens
+//   q4r_qsa_attention_rows softmax attention over the selection
+//
+// Every kernel is a `_rows` kernel: row t of a chunk reads its position from
+// `ctrl[4 * t]`, and a decode step is the one-row chunk (`ctrl[0]`), so batched
+// prefill computes exactly what token-by-token decode computes. A query whose
+// complete blocks all fit the budget (context <= budget + ratio - 1) selects every
+// earlier token: the scores and top-k kernels skip it, and the attention kernel
+// runs `q35_attention`'s arithmetic over positions [0, position], so the dense
+// regime is the dense executor's attention.
+
+namespace {
+
+__device__ __forceinline__ float qsa_warp_max(float value) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value = fmaxf(value, __shfl_xor_sync(0xFFFFFFFFU, value, offset));
+  }
+  return value;
+}
+
+__device__ __forceinline__ float qsa_block_max(float value, float* scratch) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = (blockDim.x + 31) >> 5;
+  value = qsa_warp_max(value);
+  __syncthreads();
+  if (lane == 0) scratch[warp] = value;
+  __syncthreads();
+  float total = -INFINITY;
+  for (int index = 0; index < warps; ++index) total = fmaxf(total, scratch[index]);
+  return total;
+}
+
+// NeoX partial rotation of `lanes` (shared, one head) at `position`, for `lane`.
+__device__ __forceinline__ float qsa_rotate(const float* lanes,
+                                            const float* __restrict__ inv_freq,
+                                            int lane,
+                                            int rotary_dim,
+                                            int position) {
+  float rotated = lanes[lane];
+  const int half = rotary_dim / 2;
+  if (lane < rotary_dim) {
+    const int pair_lane = lane < half ? lane : lane - half;
+    float sine;
+    float cosine;
+    sincosf(static_cast<float>(position) * inv_freq[pair_lane], &sine, &cosine);
+    const float a = lanes[pair_lane];
+    const float b = lanes[pair_lane + half];
+    rotated = lane < half ? a * cosine - b * sine : b * cosine + a * sine;
+  }
+  return rotated;
+}
+
+// A score as an order-preserving key, ranked as the reference's top-k ranks it.
+// Scores are ReLU sums (>= 0, or NaN when a head dot is NaN), so their bits order
+// like their values once -0.0 folds to +0.0; a NaN, which `torch.topk` and the
+// reference's stable sort rank above every number, becomes the largest key.
+__device__ __forceinline__ unsigned int qsa_key(float score) {
+  if (score != score) return 0xFFFFFFFFU;
+  return score > 0.0f ? __float_as_uint(score) : 0U;
+}
+
+}  // namespace
+
+// Indexer query heads for m rows. Grid (heads, m), `head_dim` threads, dynamic
+// shared memory `head_dim` floats. `qk` is `[m, (heads + 1) * head_dim]` (the
+// `index_qk_proj` output: query heads, then the key); `query` is
+// `[m, heads * head_dim]`.
+extern "C" __global__ void q4r_qsa_query_rows(const float* __restrict__ qk,
+                                              const float* __restrict__ q_norm,
+                                              const float* __restrict__ inv_freq,
+                                              float* __restrict__ query,
+                                              const int* __restrict__ ctrl,
+                                              int heads,
+                                              int head_dim,
+                                              int rotary_dim,
+                                              float eps) {
+  extern __shared__ float lanes[];
+  __shared__ float scratch[32];
+  const int t = blockIdx.y;
+  const int head = blockIdx.x;
+  const int lane = threadIdx.x;
+  const size_t qk_width = static_cast<size_t>(heads + 1) * head_dim;
+  const int position = ctrl[4 * t];
+  const float value = lane < head_dim ? qk[t * qk_width + head * head_dim + lane] : 0.0f;
+  const float inverse =
+      rsqrtf(block_sum(value * value, scratch) / static_cast<float>(head_dim) + eps);
+  if (lane < head_dim) lanes[lane] = value * inverse * (1.0f + q_norm[lane]);
+  __syncthreads();
+  if (lane < head_dim) {
+    query[static_cast<size_t>(t) * heads * head_dim + head * head_dim + lane] =
+        qsa_rotate(lanes, inv_freq, lane, rotary_dim, position);
+  }
+}
+
+// Pool every block that row t completes (`(position + 1) % ratio == 0`). Grid
+// (m), `head_dim` threads, dynamic shared memory `head_dim` floats. The block's
+// tokens before the chunk (`ctrl[0]`) come from `tail` (`[ratio, head_dim]`, by
+// slot), the rest from the chunk's `qk` rows. Writes `blocks[position / ratio]`.
+extern "C" __global__ void q4r_qsa_compress_rows(const float* __restrict__ qk,
+                                                 const float* __restrict__ k_norm,
+                                                 const float* __restrict__ inv_freq,
+                                                 const float* __restrict__ tail,
+                                                 float* __restrict__ blocks,
+                                                 const int* __restrict__ ctrl,
+                                                 int heads,
+                                                 int head_dim,
+                                                 int rotary_dim,
+                                                 int ratio,
+                                                 float eps) {
+  extern __shared__ float lanes[];
+  __shared__ float scratch[32];
+  const int t = blockIdx.x;
+  const int lane = threadIdx.x;
+  const int first = ctrl[0];
+  const int position = ctrl[4 * t];
+  if ((position + 1) % ratio != 0) return;
+  const size_t qk_width = static_cast<size_t>(heads + 1) * head_dim;
+  const int start = position + 1 - ratio;
+  float sum = 0.0f;
+  if (lane < head_dim) {
+    for (int slot = 0; slot < ratio; ++slot) {
+      const int token = start + slot;
+      sum += token >= first
+                 ? qk[static_cast<size_t>(token - first) * qk_width + heads * head_dim + lane]
+                 : tail[slot * head_dim + lane];
+    }
+  }
+  const float mean = sum / static_cast<float>(ratio);
+  const float inverse = rsqrtf(block_sum(lane < head_dim ? mean * mean : 0.0f, scratch) /
+                                   static_cast<float>(head_dim) +
+                               eps);
+  if (lane < head_dim) lanes[lane] = mean * inverse * (1.0f + k_norm[lane]);
+  __syncthreads();
+  if (lane < head_dim) {
+    blocks[static_cast<size_t>(position / ratio) * head_dim + lane] =
+        qsa_rotate(lanes, inv_freq, lane, rotary_dim, start);
+  }
+}
+
+// Keep the raw keys of the unfinished block after the chunk (rows at or past the
+// last complete block's end) in `tail`, by slot. Runs after
+// `q4r_qsa_compress_rows`, which may still read the previous chunk's tail. Grid
+// (m), `head_dim` threads.
+extern "C" __global__ void q4r_qsa_tail_rows(const float* __restrict__ qk,
+                                             float* __restrict__ tail,
+                                             const int* __restrict__ ctrl,
+                                             int m,
+                                             int heads,
+                                             int head_dim,
+                                             int ratio) {
+  const int t = blockIdx.x;
+  const int lane = threadIdx.x;
+  const int last = ctrl[4 * (m - 1)];
+  const int open = (last + 1) / ratio * ratio;
+  const int position = ctrl[4 * t];
+  if (position < open || lane >= head_dim) return;
+  const size_t qk_width = static_cast<size_t>(heads + 1) * head_dim;
+  tail[(position % ratio) * head_dim + lane] = qk[t * qk_width + heads * head_dim + lane];
+}
+
+// Block scores of row t: `scores[t * score_stride + b]` for every complete block b
+// (rows that select every token are skipped). Grid (X, m), 256 threads (a warp per
+// block, grid-stride), dynamic shared memory `heads * head_dim` floats.
+extern "C" __global__ void q4r_qsa_scores_rows(const float* __restrict__ query,
+                                               const float* __restrict__ blocks,
+                                               float* __restrict__ scores,
+                                               const int* __restrict__ ctrl,
+                                               int heads,
+                                               int head_dim,
+                                               int ratio,
+                                               int block_budget,
+                                               int score_stride,
+                                               float divisor) {
+  extern __shared__ float q[];
+  const int t = blockIdx.y;
+  const int position = ctrl[4 * t];
+  const int complete = (position + 1) / ratio;
+  if (complete <= block_budget) return;
+  const int width = heads * head_dim;
+  for (int index = threadIdx.x; index < width; index += blockDim.x) {
+    q[index] = query[static_cast<size_t>(t) * width + index];
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = blockDim.x >> 5;
+  for (int block = blockIdx.x * warps + warp; block < complete; block += gridDim.x * warps) {
+    const float* key = blocks + static_cast<size_t>(block) * head_dim;
+    float total = 0.0f;
+    for (int head = 0; head < heads; ++head) {
+      float dot = 0.0f;
+      for (int d = lane; d < head_dim; d += 32) dot += q[head * head_dim + d] * key[d];
+      dot = warp_sum(dot);
+      // relu as torch.relu: non-positive to +0.0, NaN passes (`dot <= 0` is false).
+      total += dot <= 0.0f ? 0.0f : dot;
+    }
+    if (lane == 0) scores[static_cast<size_t>(t) * score_stride + block] = total / divisor;
+  }
+}
+
+// Row t's selection: the `block_budget` highest-scoring complete blocks (a 4-pass
+// 8-bit radix select finds the threshold key; every key above it is kept, and of
+// the keys equal to it the lowest-index ones), expanded to their tokens in
+// ascending order, then the tokens of the query's unfinished block:
+// `selected[t * select_stride + ...]`, `block_budget * ratio + (position + 1) %
+// ratio` entries. Rows that select every token are skipped. Grid (m), 1024 threads.
+// Scores must be what `q4r_qsa_scores_rows` writes: >= 0 or NaN (see `qsa_key`).
+extern "C" __global__ void __launch_bounds__(1024)
+    q4r_qsa_topk_rows(const float* __restrict__ scores,
+                      int* __restrict__ selected,
+                      const int* __restrict__ ctrl,
+                      int ratio,
+                      int block_budget,
+                      int score_stride,
+                      int select_stride) {
+  __shared__ unsigned int histogram[256];
+  __shared__ unsigned int warp_ties[32];
+  __shared__ unsigned int warp_taken[32];
+  __shared__ unsigned int shared_prefix;
+  __shared__ unsigned int shared_remaining;
+  const int t = blockIdx.x;
+  const int position = ctrl[4 * t];
+  const int complete = (position + 1) / ratio;
+  if (complete <= block_budget) return;
+  const float* row = scores + static_cast<size_t>(t) * score_stride;
+  int* out = selected + static_cast<size_t>(t) * select_stride;
+
+  // Radix select: `prefix` converges on the block_budget-th largest key and
+  // `remaining` on how many keys equal to it the selection takes.
+  unsigned int prefix = 0U;
+  unsigned int mask = 0U;
+  unsigned int remaining = static_cast<unsigned int>(block_budget);
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int index = threadIdx.x; index < 256; index += blockDim.x) histogram[index] = 0U;
+    __syncthreads();
+    for (int index = threadIdx.x; index < complete; index += blockDim.x) {
+      const unsigned int key = qsa_key(row[index]);
+      if ((key & mask) == prefix) atomicAdd(&histogram[(key >> shift) & 255U], 1U);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      unsigned int above = 0U;
+      int digit = 255;
+      for (; digit > 0; --digit) {
+        if (above + histogram[digit] >= remaining) break;
+        above += histogram[digit];
+      }
+      shared_prefix = prefix | (static_cast<unsigned int>(digit) << shift);
+      shared_remaining = remaining - above;
+    }
+    __syncthreads();
+    prefix = shared_prefix;
+    remaining = shared_remaining;
+    mask |= 255U << shift;
+  }
+
+  // Ordered compaction, a tile of blockDim keys at a time.
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = blockDim.x >> 5;
+  const unsigned int below = (1U << lane) - 1U;
+  unsigned int taken_base = 0U;
+  unsigned int tie_base = 0U;
+  for (int base = 0; base < complete; base += blockDim.x) {
+    const int index = base + threadIdx.x;
+    const bool valid = index < complete;
+    const unsigned int key = valid ? qsa_key(row[index]) : 0U;
+    const bool tie = valid && key == prefix;
+    const unsigned int tie_ballot = __ballot_sync(0xFFFFFFFFU, tie);
+    if (lane == 0) warp_ties[warp] = __popc(tie_ballot);
+    __syncthreads();
+    unsigned int tie_rank = tie_base + __popc(tie_ballot & below);
+    unsigned int tile_ties = 0U;
+    for (int w = 0; w < warps; ++w) {
+      if (w < warp) tie_rank += warp_ties[w];
+      tile_ties += warp_ties[w];
+    }
+    const bool take = valid && (key > prefix || (tie && tie_rank < remaining));
+    const unsigned int take_ballot = __ballot_sync(0xFFFFFFFFU, take);
+    if (lane == 0) warp_taken[warp] = __popc(take_ballot);
+    __syncthreads();
+    unsigned int slot = taken_base + __popc(take_ballot & below);
+    unsigned int tile_taken = 0U;
+    for (int w = 0; w < warps; ++w) {
+      if (w < warp) slot += warp_taken[w];
+      tile_taken += warp_taken[w];
+    }
+    if (take) {
+      for (int s = 0; s < ratio; ++s) out[slot * ratio + s] = index * ratio + s;
+    }
+    taken_base += tile_taken;
+    tie_base += tile_ties;
+    __syncthreads();
+  }
+  const int open = complete * ratio;
+  for (int token = open + threadIdx.x; token <= position; token += blockDim.x) {
+    out[block_budget * ratio + (token - open)] = token;
+  }
+}
+
+// GQA attention of one query head over its selection: `q35_attention`'s
+// arithmetic, statement for statement, over `count` keys where key `i` is cache
+// row `i` (dense: every position up to the query) or `selected[i]`.
+__device__ __forceinline__ void qsa_attention_body(const float* query,
+                                                   const float* key_cache,
+                                                   const float* value_cache,
+                                                   float* out,
+                                                   const int* selected,
+                                                   int position_now,
+                                                   int head,
+                                                   int n_head,
+                                                   int n_kv,
+                                                   int head_dim,
+                                                   float scale,
+                                                   int ratio,
+                                                   int block_budget,
+                                                   float* scores,
+                                                   float* scratch) {
+  const int kv_head = head / (n_head / n_kv);
+  const int kv_width = n_kv * head_dim;
+  const int context = position_now + 1;
+  const bool dense = context / ratio <= block_budget;
+  const int count = dense ? context : block_budget * ratio + context % ratio;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = blockDim.x >> 5;
+  const float* q = query + head * head_dim;
+
+  for (int index = warp; index < count; index += warps) {
+    const int position = dense ? index : selected[index];
+    const float* k = key_cache + static_cast<size_t>(position) * kv_width + kv_head * head_dim;
+    float dot = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) dot += q[d] * k[d];
+    dot = warp_sum(dot);
+    if (lane == 0) scores[index] = dot * scale;
+  }
+  __syncthreads();
+
+  float local_max = -INFINITY;
+  for (int index = threadIdx.x; index < count; index += blockDim.x) {
+    local_max = fmaxf(local_max, scores[index]);
+  }
+  const float peak = qsa_block_max(local_max, scratch);
+  float local_sum = 0.0f;
+  for (int index = threadIdx.x; index < count; index += blockDim.x) {
+    const float weight = expf(scores[index] - peak);
+    scores[index] = weight;
+    local_sum += weight;
+  }
+  const float inverse = 1.0f / block_sum(local_sum, scratch);
+  __syncthreads();
+
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float total = 0.0f;
+    for (int index = 0; index < count; ++index) {
+      const int position = dense ? index : selected[index];
+      total += scores[index] *
+               value_cache[static_cast<size_t>(position) * kv_width + kv_head * head_dim + d];
+    }
+    out[head * head_dim + d] = total * inverse;
+  }
+}
+
+// Attention for m rows over their selections. Grid (n_head, m), `head_dim`
+// threads, dynamic shared memory `budget + ratio - 1` floats (the most keys one
+// query reads, dense or sparse).
+extern "C" __global__ void q4r_qsa_attention_rows(const float* __restrict__ query,
+                                                  const float* __restrict__ key_cache,
+                                                  const float* __restrict__ value_cache,
+                                                  float* __restrict__ out,
+                                                  const int* __restrict__ ctrl,
+                                                  const int* __restrict__ selected,
+                                                  int n_head,
+                                                  int n_kv,
+                                                  int head_dim,
+                                                  float scale,
+                                                  int ratio,
+                                                  int block_budget,
+                                                  int select_stride) {
+  extern __shared__ float scores[];
+  __shared__ float scratch[32];
+  const size_t t = blockIdx.y;
+  const size_t query_width = static_cast<size_t>(n_head) * head_dim;
+  qsa_attention_body(query + t * query_width, key_cache, value_cache, out + t * query_width,
+                     selected + t * select_stride, ctrl[4 * t], blockIdx.x, n_head, n_kv,
+                     head_dim, scale, ratio, block_budget, scores, scratch);
+}

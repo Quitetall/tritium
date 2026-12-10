@@ -42,7 +42,9 @@ and names are unchanged; they hold the planes of ``W R^T``. Readers must refuse 
 extension, kind or sign generator they do not know: :func:`read_manifest`,
 :func:`read_rotations` and :func:`dequantized_layer` refuse rotation records without
 the declared extension, and extensions whose composition with the rotation is not
-defined (:data:`KNOWN_EXTENSIONS`) on a rotated checkpoint.
+defined (:data:`KNOWN_EXTENSIONS`) on a rotated checkpoint. With the other weight
+extensions a linear's weight is ``W = unrotate(stack planes, then any expert extra
+planes) + U V``; ``U`` / ``V`` act on the unrotated input.
 """
 
 from __future__ import annotations
@@ -61,8 +63,14 @@ from .gpu_ternary_fit import GROUP_SIZE, MultiPlaneFit, shrink_expert_statistics
 from .layer_streamed_calibration import LayerStatistics
 from .qwen4_ptq import (
     CHECKPOINT_FORMAT,
+    EXPERT_EXTRA_PLANES_EXTENSION,
+    EXTRA_PLANE_SUFFIX,
     LAYER_PREFIX,
+    LOWRANK_EXTENSION,
+    Q8_LINEARS_EXTENSION,
+    ROTATION_EXTENSION,
     FitOptions,
+    LowRankCorrected,
     TensorFit,
     TernaryCheckpointWriter,
     _block_terms,
@@ -76,17 +84,20 @@ from .qwen4_ptq import (
 
 Pathish = Union[str, Path]
 
-#: The manifest extension of rotated checkpoints.
-ROTATION_EXTENSION = "hadamard-rotation"
 #: The only rotation kind: signed block Walsh-Hadamard, ``R = H_block D``.
 ROTATION_KIND = "hadamard"
 #: ``D[i] = -1`` iff the top bit of the ``i``-th SplitMix64 output of the seed is set.
 SIGN_GENERATOR = "splitmix64-msb"
 #: Extensions a rotated checkpoint may carry: those whose composition with the rotation
-#: is defined (a Q8_0 linear carries no rotation record and reads the unrotated input).
-#: A sibling extension joins this set only once its composition with the rotation is
+#: is defined and tested. A Q8_0 linear carries no rotation record and reads the
+#: unrotated input. Expert extra planes are planes of their stack's ``W R^T`` and take
+#: its rotation (a rotation record of their own is refused). A low-rank correction acts
+#: on the unrotated input: ``W = unrotate(W_hat') + U V`` (:func:`dequantized_layer`).
+#: Another extension joins this set only once its composition with the rotation is
 #: defined and tested; until then a rotated checkpoint that carries it is refused.
-KNOWN_EXTENSIONS = frozenset({ROTATION_EXTENSION, "q8_0-linears"})
+KNOWN_EXTENSIONS = frozenset(
+    {ROTATION_EXTENSION, Q8_LINEARS_EXTENSION, EXPERT_EXTRA_PLANES_EXTENSION, LOWRANK_EXTENSION}
+)
 
 ROTATION_SCHEME = (
     "y = (W R^T)(R x) with R = H_block D: D = diag(+/-1) from the recorded seed "
@@ -796,6 +807,8 @@ def read_rotations(directory: Pathish, index: int, manifest: Optional[dict] = No
             continue
         if entry.get("format") == "q8_0":
             raise ValueError(f"{name}: a Q8_0 linear carries a rotation record")
+        if name.endswith(EXTRA_PLANE_SUFFIX):
+            raise ValueError(f"{name}: expert extra planes carry a rotation record (they take their stack's)")
         width = int(entry["shape"][-1]) if "shape" in entry else None
         out[name[len(prefix) :]] = HadamardRotation.from_record(record, width)
     return out
@@ -831,7 +844,9 @@ def dequantized_layer(
     Same contract as ``dequantized_overrides(read_ternary_layer(directory, index))``,
     which it equals for a checkpoint without rotation, including a directory with no
     manifest yet (an unrotated calibration still running). Rotated tensors are undone
-    in f32 on ``device`` (default: where they were read) and returned there. Every
+    in f32 on ``device`` (default: where they were read) and returned there; a rotated
+    stack's expert extra planes are folded in before, and a low-rank correction, which
+    acts on the unrotated input, is added after (``W = unrotate(W_hat') + U V``). Every
     reader of ternary layers that needs the weights in the input basis should come
     through here (or :func:`read_rotations`), not ``read_ternary_layer`` alone.
     """
@@ -845,7 +860,17 @@ def dequantized_layer(
     for name, rotation in rotations.items():
         if name not in stored:
             raise KeyError(f"layer {index}: rotation recorded for {name!r}, which the layer does not store")
-        rotated = dequantized_overrides({name: stored[name]}, torch.float32)[name]
-        dense[name] = unrotate_chunked(rotation, rotated, dtype=dtype, device=device)
+        value = stored[name]
+        correction = value if isinstance(value, LowRankCorrected) else None
+        if correction is not None:
+            value = correction.base
+        rotated = dequantized_overrides({name: value}, torch.float32)[name]
+        if correction is None:
+            dense[name] = unrotate_chunked(rotation, rotated, dtype=dtype, device=device)
+        else:
+            weight = unrotate_chunked(rotation, rotated, dtype=torch.float32, device=device)
+            u, v = correction.u.to(weight.device).float(), correction.v.to(weight.device).float()
+            dense[name] = (weight + u @ v).to(dtype)
+            del weight, u, v
         del rotated
     return dense

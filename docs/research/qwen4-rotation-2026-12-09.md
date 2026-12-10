@@ -118,16 +118,24 @@ Tensor names, dtypes and bytes are those of the base format. The planes hold
 readers must refuse what they do not know.
 
 * **Rust** (`Qwen4TernaryCheckpoint::open`, `rotation`,
-  `input_basis_weights`) refuses every extension other than `q8_0-linears`
-  and `hadamard-rotation`.
+  `input_basis_weights`) refuses every extension other than `q8_0-linears`,
+  `expert-extra-planes`, `lowrank-correction` and `hadamard-rotation`.
 * **Python** (`qwen4_rotation.read_manifest`, `read_rotations`,
   `dequantized_layer`) is a layer on top of the base reader
   `read_ternary_layer`. On a checkpoint that declares `hadamard-rotation` it
   refuses every extension outside `KNOWN_EXTENSIONS` (`hadamard-rotation`,
-  `q8_0-linears`), because their composition with the rotation is not
-  defined. A checkpoint with neither the extension nor rotation records is
-  the base format, and its other extensions stay the base reader's business,
-  as before this change.
+  `q8_0-linears`, `expert-extra-planes`, `lowrank-correction`), because their
+  composition with the rotation is not defined. A checkpoint with neither the
+  extension nor rotation records is the base format, and its other extensions
+  stay the base reader's business, as before this change.
+* **With the other extensions** a linear's weight in the input basis is
+  `W = unrotate(stack planes, then any expert extra planes) + U V`. Expert
+  extra planes are planes of their stack's `W R^T`: they take its rotation
+  (the resident executor runs them as rows of the same ragged stack, on the
+  rotated input), and a rotation record of their own is refused. `U` / `V`
+  act on the unrotated input: the executor's correction launches read the
+  site's input buffer, not the rotated scratch, and `input_basis_weights` /
+  `dequantized_layer` / the oracle undo the rotation before adding `U V`.
 
 Both readers also refuse:
 
@@ -610,19 +618,28 @@ records on every ternary site, with blocks varying per layer (64, 128, 256,
 
 ## Merging with the sibling branches
 
-* `agent/qwen4-scale-tune` adds `lowrank-correction`, folded by its
-  `read_ternary_layer` / `dequantized_overrides`. On unrotated checkpoints it
-  passes through `dequantized_layer` unchanged. A rotated checkpoint that
-  also carries it is refused until the basis of `U V` is defined (fitted to
-  the residual of `W Rᵀ`, it would fold back together with the planes); then
-  add it to `KNOWN_EXTENSIONS` and to the Rust allow-list, with a test.
-* `agent/qwen4-qsa` (in progress) also turns `build_qwen4_resident` into a
-  wrapper and edits the attention projection launches. Expect a textual
-  conflict in `qwen4_resident.rs`. There is no rotated + QSA entry point yet;
-  the resolution is one builder that takes both the per-layer rotations and
-  the QSA option.
-* `agent/qwen4-expert-planes` (in progress) edits the same extension
-  allow-list line in `Qwen4TernaryCheckpoint::open`; keep every extension.
+Resolved in the merge train (QSA, expert extra planes, scale tuning / low-rank):
+
+* **One resident builder.** `build_qwen4_resident_with(spec, &Qwen4ResidentOptions
+  { qsa, rotations })` takes both the QSA option and the per-layer rotations;
+  `build_qwen4_resident`, `build_qwen4_resident_qsa` and
+  `build_qwen4_resident_rotated` are thin wrappers. The loader passes both.
+* **Low-rank corrections** act on the unrotated input (above); `U V` is fitted
+  to the residual of `W`, not of `W R^T`. Readers: Rust allow-list,
+  `KNOWN_EXTENSIONS`, `dequantized_layer` (unrotate, then add `U V`), the
+  oracle (checksums of the stored planes, unrotate, then fold `U V`).
+* **Expert extra planes** take their stack's rotation (above).
+* **`calibrate`** refuses `--rotate` with any correction (`--scale-tune`,
+  `--lowrank-rank`, `--lowrank-expert-rank`: the correction stage fits against
+  the unrotated weights and would drop a tuned fit's rotation record;
+  `correct_stage` refuses rotated fits too) and with `--extra-plane-experts`
+  (the joint `P + X` fit has no rotated form yet). The format and every reader
+  support those combinations; only the writer does not produce them yet.
+* Tests: `test_rotated_checkpoints_compose_with_extra_planes_and_lowrank_corrections`,
+  `test_rotation_with_corrections_or_extra_planes_is_refused_in_calibrate`,
+  `rotated_expert_extra_planes_with_lowrank_corrections_on_the_host` (CPU), and
+  the ignored GPU gates `rotated_lowrank_expert_extra_planes_*` and
+  `qsa_rotated_resident_matches_the_host_runner_past_the_budget`.
 
 ## GPU follow-ups
 

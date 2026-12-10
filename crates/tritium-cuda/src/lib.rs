@@ -99,12 +99,20 @@ pub use cuda::{
 pub use cuda::{
     QWEN4_PREFILL_CHUNK, QWEN4_Q8_BLOCK, QWEN4_RESIDENT_MAX_CONTEXT, Qwen4Q8ResidentTensor,
     Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec, Qwen4ResidentLinear,
-    Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
-    Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
+    Qwen4ResidentMixerSpec, Qwen4ResidentOptions, Qwen4ResidentPhase, Qwen4ResidentPleSpec,
+    Qwen4ResidentProfile, Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
 };
 // Online input rotations of the resident Qwen4 executor (`hadamard-rotation`).
 #[cfg(feature = "cuda")]
+pub use cuda::{
+    QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
+    Qwen4ResidentCorrection,
+};
+#[cfg(feature = "cuda")]
 pub use cuda::{QWEN4_ROTATION_MAX_BLOCK, Qwen4ResidentLayerRotation, Qwen4ResidentRotation};
+// QSA (indexed attention) for the resident Qwen4 executor past the indexer budget.
+#[cfg(feature = "cuda")]
+pub use cuda::{QWEN4_RESIDENT_QSA_MAX_CONTEXT, Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec};
 
 // plan 0043 Stage 6: direct encoded D2/B3/S34 execution with explicit allocation
 // evidence. `FastAliasesExact` remains visible so callers cannot mistake the

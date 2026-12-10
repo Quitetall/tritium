@@ -111,6 +111,10 @@ def convert_layer(
             continue  # the other mixer kind
         trits = unpack_trits_d2(tensors.pop(name + ".trits_d2"))
         scales = tensors.pop(name + ".scales")
+        # A low-rank correction (lowrank-correction) was fitted to the ternary
+        # residual: it does not apply to the Q8_0 replacement.
+        dropped = tensors.pop(name + ".lowrank_u", None)
+        tensors.pop(name + ".lowrank_v", None)
         bf16 = source.load([name])[name]
         if bf16.shape != trits.shape[1:]:
             raise SystemExit(f"{name}: bf16 {tuple(bf16.shape)} vs ternary {tuple(trits.shape[1:])}")
@@ -134,6 +138,8 @@ def convert_layer(
             q_bytes=int(q.numel()),
             scale_bytes=int(d.numel() * 2),
         )
+        if dropped is not None:
+            records[name]["dropped_lowrank_rank"] = int(dropped.shape[-1])
         del trits, scales, bf16, q, d, reference
     metadata = dict(metadata)
     metadata["extensions"] = EXTENSION

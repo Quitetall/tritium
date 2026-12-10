@@ -260,8 +260,16 @@ pub use backend::deltanet::DeltaNetResidentState;
 pub use backend::qwen4_resident::{
     QWEN4_PREFILL_CHUNK, QWEN4_Q8_BLOCK, QWEN4_RESIDENT_MAX_CONTEXT, Qwen4Q8ResidentTensor,
     Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec, Qwen4ResidentLinear,
-    Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
-    Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
+    Qwen4ResidentMixerSpec, Qwen4ResidentOptions, Qwen4ResidentPhase, Qwen4ResidentPleSpec,
+    Qwen4ResidentProfile, Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
+};
+// QSA (indexed attention) past the indexer budget.
+pub use backend::qwen4_resident::{
+    QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
+    Qwen4ResidentCorrection,
+};
+pub use backend::qwen4_resident::{
+    QWEN4_RESIDENT_QSA_MAX_CONTEXT, Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec,
 };
 pub use backend::qwen4_rotation::{
     QWEN4_ROTATION_MAX_BLOCK, Qwen4ResidentLayerRotation, Qwen4ResidentRotation,

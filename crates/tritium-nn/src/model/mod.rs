@@ -97,6 +97,8 @@ pub use qwen4_rotation::{
     QWEN4_ROTATION_EXTENSION, QWEN4_ROTATION_KIND, QWEN4_ROTATION_SIGN_GENERATOR,
     Qwen4InputRotation, qwen4_rotation_signs,
 };
+pub use qwen4_ternary::{QWEN4_EXPERT_EXTRA_PLANES_EXTENSION, Qwen4ExpertExtraPlanes};
+pub use qwen4_ternary::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 pub use qwen4_ternary::{
     QWEN4_PLE_INT8_FORMAT, QWEN4_Q8_EXTENSION, QWEN4_TERNARY_FORMAT, Qwen4Linear,
     Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4PleShardTable, Qwen4Q8Tensor,
