@@ -292,16 +292,17 @@ The plan's gates compare the pilot with the *matched* baseline: experts at 2 pla
 11-23 only, Q8_0 mixers and shared expert there, bf16 everywhere else. The 12-05
 `q8mixers` checkpoint has exactly that in every layer, so a symlinked view of its
 layers 11-23 is the p2 baseline. It is also the pilot's start, so the pilot's untrained
-state *is* this baseline. The p3 baseline needs Q8_0 mixers on the mixed-p3
-checkpoint's layers 11-23 first.
+state *is* this baseline.
+
+The p3 baseline is the mixed-p3 checkpoint with its layers 11-23 moved to Q8_0 mixers.
+`qwen4-q8-mixers.py --layers 11-23` writes only those layer files, and the evaluator
+treats missing layers as bf16, so its output is the p3 baseline as it stands.
 
 ```sh
 timeout 600 $PY $R/scripts/qwen4-distill.py subset \
   --checkpoint $M/qwen4-35b-a3b-ternary-ptq-q8mixers --layers 11-23 --out $M/qwen4-p2e-q8ms-l11-23
 timeout 7200 $PY $R/scripts/qwen4-q8-mixers.py --ternary $M/qwen4-35b-a3b-ternary-ptq-mixed-p3-l11-23 \
-  --source $M/qwen4-35b-a3b --out $M/qwen4-35b-a3b-ternary-ptq-mixed-p3-l11-23-q8ms --layers 11-23 --threads 8
-timeout 600 $PY $R/scripts/qwen4-distill.py subset \
-  --checkpoint $M/qwen4-35b-a3b-ternary-ptq-mixed-p3-l11-23-q8ms --layers 11-23 --out $M/qwen4-p3e-q8ms-l11-23
+  --source $M/qwen4-35b-a3b --out $M/qwen4-p3e-q8ms-l11-23 --layers 11-23 --threads 8
 ```
 
 ### 2. Pilot: layers 11-23, 2 planes (option L, plan §10 step 2a)
