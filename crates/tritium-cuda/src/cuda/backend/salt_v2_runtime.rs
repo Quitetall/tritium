@@ -241,6 +241,17 @@ pub(super) struct SaltMmaScratch {
     row_scale: CudaSlice<f32>,
     /// K-split partials, `[splits, 64, rows]` for the largest split group.
     partial: CudaSlice<f32>,
+    /// The v2 int8 GEMM's fragment-ordered activation limbs,
+    /// [`SALT_V2_IMMA2_TILE_WORDS`] per 256-column tile. Allocated whichever
+    /// kernel is selected (about 1.2 MB at K = 17408), so
+    /// `TRITIUM_SALT_MMA_SMALL` can switch to `imma2` between forwards of a
+    /// loaded model, as it can between `int8` and `f16`.
+    imma2_frags: CudaSlice<u32>,
+    /// The v2 int8 GEMM's per-row group sums and scales,
+    /// [`SALT_V2_IMMA2_TILE_META_WORDS`] per tile.
+    imma2_meta: CudaSlice<u32>,
+    /// Tiles the v2 buffers hold: `max_k / 256`.
+    imma2_tiles: usize,
     max_k: usize,
     max_total_rows: usize,
     /// Blocks of the GEMM resident at once on this device (two per SM).
@@ -250,13 +261,22 @@ pub(super) struct SaltMmaScratch {
 /// Most K-splits the tensor-core GEMM launches.
 const SALT_V2_MMA_MAX_SPLITS: u32 = 8;
 
+/// 32-bit words of fragment-ordered limbs per 256-column tile for the v2 int8
+/// GEMM: two n-tiles of eight rows, three limbs, eleven 256-byte fragment slots
+/// (`kTileWords` in `salt_v2_mma.cu`).
+pub(super) const SALT_V2_IMMA2_TILE_WORDS: usize = 2 * 3 * 11 * 64;
+/// 32-bit words of group sums and scales per tile: sixteen rows of four
+/// (`kMetaRows` in `salt_v2_mma.cu`).
+pub(super) const SALT_V2_IMMA2_TILE_META_WORDS: usize = 16 * 4;
+
 impl SaltMmaScratch {
     /// The most fused rows one launch can take.
     pub(super) const fn max_total_rows(&self) -> usize {
         self.max_total_rows
     }
 
-    /// Scratch for fused groups of the given `(total_rows, k)` shapes.
+    /// Scratch for fused groups of the given `(total_rows, k)` shapes, for every
+    /// small-m kernel.
     pub(super) fn new(
         stream: &Arc<CudaStream>,
         shapes: &[(usize, usize)],
@@ -288,11 +308,20 @@ impl SaltMmaScratch {
                 alloc_or_backend("allocate tensor-core GEMM scratch", &error, len * 4)
             })
         };
+        let alloc_u32 = |len: usize| {
+            stream.alloc_zeros::<u32>(len).map_err(|error| {
+                alloc_or_backend("allocate int8 tensor-core GEMM scratch", &error, len * 4)
+            })
+        };
+        let imma2_tiles = max_k / SALT_V2_ALLOCATION_TILE_SIZE;
         Ok(Self {
             act_hi: alloc_u16(rows * max_k)?,
             act_lo: alloc_u16(rows * max_k)?,
             row_scale: alloc_f32(rows)?,
             partial: alloc_f32(rows * partial_rows)?,
+            imma2_frags: alloc_u32((imma2_tiles * SALT_V2_IMMA2_TILE_WORDS).max(1))?,
+            imma2_meta: alloc_u32((imma2_tiles * SALT_V2_IMMA2_TILE_META_WORDS).max(1))?,
+            imma2_tiles,
             max_k,
             max_total_rows,
             resident,
@@ -334,17 +363,43 @@ pub(super) enum SmallRows {
     Int8,
     /// `salt_v2_mma_rows16_f32`: f16 hi/lo MMAs after a separate split launch.
     F16,
+    /// `salt_v2_imma2_split_act` then `salt_v2_imma2_rows{8,16}_f32`: the int8
+    /// kernel's arithmetic, bit for bit, with the activation split done once per
+    /// launch into fragment-ordered limbs and a barrier-free GEMM (experimental,
+    /// pending GPU measurement; see `salt_v2_mma.cu`).
+    Imma2,
 }
 
 impl SmallRows {
-    /// `TRITIUM_SALT_MMA_SMALL=f16` selects the f16 kernel; anything else the
-    /// int8 one. Read once per forward by the callers that loop over launches.
+    /// `TRITIUM_SALT_MMA_SMALL=f16` selects the f16 kernel, `imma2` the v2 int8
+    /// kernel, and `int8`, an empty value or none the int8 one. Any other value
+    /// warns once and reads as `int8`, so a misspelt A/B setting is visible
+    /// instead of quietly measuring the default. Read once per forward by the
+    /// callers that loop over launches.
     pub(super) fn from_env() -> Self {
-        if std::env::var("TRITIUM_SALT_MMA_SMALL").as_deref() == Ok("f16") {
-            Self::F16
-        } else {
-            Self::Int8
+        match std::env::var("TRITIUM_SALT_MMA_SMALL") {
+            Err(std::env::VarError::NotPresent) => Self::Int8,
+            Ok(value) => match value.as_str() {
+                "" | "int8" => Self::Int8,
+                "f16" => Self::F16,
+                "imma2" => Self::Imma2,
+                _ => Self::unknown(&format!("{value:?}")),
+            },
+            Err(error) => Self::unknown(&error.to_string()),
         }
+    }
+
+    /// The int8 kernel, after warning (once per process) that
+    /// `TRITIUM_SALT_MMA_SMALL` holds `value`, which names no kernel.
+    fn unknown(value: &str) -> Self {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "tritium-cuda: TRITIUM_SALT_MMA_SMALL={value} names no small-m kernel \
+                 (int8, f16 or imma2); using int8"
+            );
+        });
+        Self::Int8
     }
 }
 
@@ -389,8 +444,10 @@ pub(super) fn launch_salt_v2_mma_rows_on(
     let run = |builder: &mut cudarc::driver::LaunchArgs<'_>, cfg: LaunchConfig, name: &str| {
         // SAFETY: the scratch holds `64 * max_k` halves per array and
         // `MAX_SPLITS * 64 * max_total_rows` partials, both checked above against
-        // this launch's `m`, `k` and rows; the caller sized `input` for `m * k`
-        // floats and every descriptor's output for `m * rows` floats.
+        // this launch's `m`, `k` and rows, and the v2 kernels' fragments and
+        // sums for `imma2_tiles` tiles, checked against `k` before they launch;
+        // the caller sized `input` for `m * k` floats and every descriptor's
+        // output for `m * rows` floats.
         #[allow(unsafe_code)]
         unsafe {
             builder
@@ -401,6 +458,66 @@ pub(super) fn launch_salt_v2_mma_rows_on(
     };
     let splits = salt_v2_mma_splits(total_rows, k, scratch.resident);
     let grid = (total_rows.div_ceil(16 * SALT_V2_MMA_WARPS), splits, 1);
+    if m <= 16 && small == SmallRows::Imma2 {
+        let tiles = k / SALT_V2_ALLOCATION_TILE_SIZE as u32;
+        if tiles as usize > scratch.imma2_tiles {
+            return Err(BackendError::InvalidInput(format!(
+                "the v2 int8 GEMM scratch holds {} tiles, k={k} needs {tiles}",
+                scratch.imma2_tiles
+            )));
+        }
+        let n_tiles = m.div_ceil(8);
+        let mut builder = stream.launch_builder(&kernels.imma2_split);
+        builder
+            .arg(input)
+            .arg(&mut scratch.imma2_frags)
+            .arg(&mut scratch.imma2_meta)
+            .arg(&m)
+            .arg(&k);
+        run(
+            &mut builder,
+            LaunchConfig {
+                grid_dim: (tiles, n_tiles, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            "launch v2 int8 tensor-core GEMM activation split",
+        )?;
+        let function = if n_tiles == 1 {
+            &kernels.imma2_rows8
+        } else {
+            &kernels.imma2_rows16
+        };
+        let mut builder = stream.launch_builder(function);
+        builder
+            .arg(&scratch.imma2_frags)
+            .arg(&scratch.imma2_meta)
+            .arg(descriptors)
+            .arg(&tensor_count)
+            .arg(&total_rows)
+            .arg(&k)
+            .arg(&m)
+            .arg(&mut scratch.partial);
+        run(
+            &mut builder,
+            LaunchConfig {
+                grid_dim: grid,
+                block_dim: (SALT_V2_MMA_WARPS * 32, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            "launch v2 int8 tensor-core SALT V2 GEMM",
+        )?;
+        return reduce_splits(
+            stream,
+            kernels,
+            scratch,
+            descriptors,
+            tensor_count,
+            total_rows,
+            m,
+            splits,
+        );
+    }
     if m <= 16 && small == SmallRows::Int8 {
         let mut builder = stream.launch_builder(&kernels.imma16);
         builder
@@ -1193,7 +1310,14 @@ impl CudaBackend {
         activation: &[f32],
         m: usize,
     ) -> Result<Vec<f32>, BackendError> {
-        self.salt_v2_mma_probe(tensor, activation, m, SmallRows::Int8)
+        self.salt_v2_mma_probe(
+            std::slice::from_ref(tensor),
+            activation,
+            m,
+            SmallRows::Int8,
+            0,
+        )
+        .map(|(output, _)| output)
     }
 
     /// [`Self::salt_v2_forward_mma_probe`] with the f16 kernel at `m <= 16` too,
@@ -1207,17 +1331,106 @@ impl CudaBackend {
         activation: &[f32],
         m: usize,
     ) -> Result<Vec<f32>, BackendError> {
-        self.salt_v2_mma_probe(tensor, activation, m, SmallRows::F16)
+        self.salt_v2_mma_probe(
+            std::slice::from_ref(tensor),
+            activation,
+            m,
+            SmallRows::F16,
+            0,
+        )
+        .map(|(output, _)| output)
     }
 
-    fn salt_v2_mma_probe(
+    /// [`Self::salt_v2_forward_mma_probe`] with the v2 int8 kernel
+    /// (`TRITIUM_SALT_MMA_SMALL=imma2`) at `m <= 16`, for comparing the two: its
+    /// outputs must be bit-identical to the int8 kernel's.
+    ///
+    /// # Errors
+    /// As [`Self::salt_v2_forward_mma_probe`].
+    #[doc(hidden)]
+    pub fn salt_v2_forward_mma_imma2_probe(
         &self,
         tensor: &SaltV2ResidentTensor,
         activation: &[f32],
         m: usize,
-        small: SmallRows,
     ) -> Result<Vec<f32>, BackendError> {
-        self.validate_salt_v2_resident_context(tensor)?;
+        self.salt_v2_mma_probe(
+            std::slice::from_ref(tensor),
+            activation,
+            m,
+            SmallRows::Imma2,
+            0,
+        )
+        .map(|(output, _)| output)
+    }
+
+    /// Performance probe: the tensor-core GEMM with the small-m kernel `small`
+    /// named as `TRITIUM_SALT_MMA_SMALL` spells it (`int8`, `f16` or `imma2`),
+    /// timed with device events over `launches` back-to-back launches after one
+    /// warm-up launch per copy. A launch is everything one projection costs: the
+    /// activation split where the kernel has one, the GEMM and the K-split
+    /// reduce. Launch `i` reads `copies[i % copies.len()]`, all of one shape:
+    /// copies of the same weights whose total exceeds the L2 cache make every
+    /// launch stream its weights from DRAM, as a verification does (each layer
+    /// has its own), where a single copy would stay in L2 after the first launch.
+    /// Returns the outputs and the mean microseconds per launch.
+    ///
+    /// # Errors
+    /// Rejects an unknown kernel name, `launches == 0`, no copies or copies of
+    /// different shapes, else as [`Self::salt_v2_forward_mma_probe`].
+    #[doc(hidden)]
+    pub fn salt_v2_mma_timing_probe(
+        &self,
+        copies: &[SaltV2ResidentTensor],
+        activation: &[f32],
+        m: usize,
+        small: &str,
+        launches: usize,
+    ) -> Result<(Vec<f32>, f64), BackendError> {
+        let small = match small {
+            "int8" => SmallRows::Int8,
+            "f16" => SmallRows::F16,
+            "imma2" => SmallRows::Imma2,
+            other => {
+                return Err(BackendError::InvalidInput(format!(
+                    "unknown small-m tensor-core kernel {other:?} (int8, f16 or imma2)"
+                )));
+            }
+        };
+        if launches == 0 {
+            return Err(BackendError::InvalidInput(
+                "a timing probe needs at least one launch".into(),
+            ));
+        }
+        self.salt_v2_mma_probe(copies, activation, m, small, launches)
+    }
+
+    /// Run the tensor-core GEMM once per tensor of `copies` (all of one shape),
+    /// then, when `launches > 0`, `launches` more times between two timing
+    /// events, rotating through the copies; returns the last launch's outputs
+    /// and the mean microseconds per timed launch (0 when untimed).
+    fn salt_v2_mma_probe(
+        &self,
+        copies: &[SaltV2ResidentTensor],
+        activation: &[f32],
+        m: usize,
+        small: SmallRows,
+        launches: usize,
+    ) -> Result<(Vec<f32>, f64), BackendError> {
+        let Some(tensor) = copies.first() else {
+            return Err(BackendError::InvalidInput(
+                "the tensor-core probe needs a tensor".into(),
+            ));
+        };
+        let shape = |t: &SaltV2ResidentTensor| (t.rows, t.columns, t.scale_group_size, t.codec_tag);
+        for copy in copies {
+            self.validate_salt_v2_resident_context(copy)?;
+            if shape(copy) != shape(tensor) {
+                return Err(BackendError::InvalidInput(
+                    "the tensor-core probe's copies must share one shape".into(),
+                ));
+            }
+        }
         salt_v2_stream_dispatch(tensor.columns, tensor.scale_group_size, tensor.codec_tag)
             .ok_or_else(|| {
                 BackendError::InvalidInput("the tensor-core GEMM needs a row-stream tensor".into())
@@ -1242,32 +1455,67 @@ impl CudaBackend {
             .map_err(|error| {
                 alloc_or_backend("allocate tensor-core probe output", &error, m * tensor.rows)
             })?;
-        let words = salt_stream_descriptor(
-            tensor,
-            &self.stream,
-            crate::cuda::graph_raw::dptr(&output, &self.stream),
-            0,
-        )?;
-        let descriptors = self
-            .stream
-            .clone_htod(&words)
-            .map_err(|error| driver_err("upload tensor-core probe descriptor", &error))?;
+        let address = crate::cuda::graph_raw::dptr(&output, &self.stream);
+        let descriptors = copies
+            .iter()
+            .map(|copy| {
+                let words = salt_stream_descriptor(copy, &self.stream, address, 0)?;
+                self.stream
+                    .clone_htod(&words)
+                    .map_err(|error| driver_err("upload tensor-core probe descriptor", &error))
+            })
+            .collect::<Result<Vec<_>, BackendError>>()?;
         let mut scratch = SaltMmaScratch::new(&self.stream, &[(tensor.rows, tensor.columns)])?;
-        launch_salt_v2_mma_rows_on(
-            &self.stream,
-            &self.salt_v2_mma,
-            &mut scratch,
-            &descriptors,
-            1,
-            narrow(tensor.rows)?,
-            narrow(tensor.columns)?,
-            &input,
-            narrow(m)?,
-            small,
-        )?;
-        self.stream
+        let (rows, columns, m) = (narrow(tensor.rows)?, narrow(tensor.columns)?, narrow(m)?);
+        let launch = |scratch: &mut SaltMmaScratch, descriptor: &CudaSlice<u64>| {
+            launch_salt_v2_mma_rows_on(
+                &self.stream,
+                &self.salt_v2_mma,
+                scratch,
+                descriptor,
+                1,
+                rows,
+                columns,
+                &input,
+                m,
+                small,
+            )
+        };
+        // One warm-up launch per copy.
+        for descriptor in &descriptors {
+            launch(&mut scratch, descriptor)?;
+        }
+        let mut micros = 0.0;
+        if launches > 0 {
+            let context = self.stream.context();
+            let timing = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
+            let event = || {
+                context
+                    .new_event(timing)
+                    .map_err(|error| driver_err("tensor-core timing event", &error))
+            };
+            let (start, end) = (event()?, event()?);
+            start
+                .record(&self.stream)
+                .map_err(|error| driver_err("record tensor-core timing start", &error))?;
+            for index in 0..launches {
+                launch(&mut scratch, &descriptors[index % descriptors.len()])?;
+            }
+            end.record(&self.stream)
+                .map_err(|error| driver_err("record tensor-core timing end", &error))?;
+            self.stream
+                .synchronize()
+                .map_err(|error| driver_err("tensor-core timing sync", &error))?;
+            let millis = start
+                .elapsed_ms(&end)
+                .map_err(|error| driver_err("tensor-core timing elapsed", &error))?;
+            micros = f64::from(millis) * 1000.0 / launches as f64;
+        }
+        let output = self
+            .stream
             .clone_dtoh(&output)
-            .map_err(|error| driver_err("read tensor-core probe output", &error))
+            .map_err(|error| driver_err("read tensor-core probe output", &error))?;
+        Ok((output, micros))
     }
 
     /// A8 row-stream projection with host input and output, for gates and probes.
