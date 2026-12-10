@@ -1,5 +1,10 @@
 # 0044 — Tritium v1.1 full public release
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> backend parity, the acceptance matrix and the hardware-lane rule below apply to the declared
+> v1.1 backends only: CPU (reference) and CUDA. ROCm, Metal, MCU, native wgpu, WASI/WASM and
+> browser WebGPU are deferred and do not block v1.1. The text below is unchanged.
+
 Status: **IN PROGRESS** (2026-07-20; decision/work-order slice)
 
 - **Decision:** [ADR 0033](../adr/0033-v11-full-public-release.md)

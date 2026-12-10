@@ -1,5 +1,10 @@
 # Full model browser assets and training lifecycle
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> browser WebGPU training is deferred from v1.1. The physical Chrome, Firefox and macOS
+> Safari qualification below is not a v1.1 release requirement; it applies when the browser
+> lane returns under ADR 0178 D4. The text below is unchanged.
+
 Status: **PROPOSED** (2026-10-14). Implements proposed ADR 0086 and the open
 full-model requirements in plans 0049/0050. V1 remains frozen. No new public
 schema, operation, release gate, or capability is owner-accepted here.

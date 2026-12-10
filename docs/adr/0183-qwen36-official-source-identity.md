@@ -1,4 +1,10 @@
-# ADR 0046 — Separate official Qwen3.6 source identity from measured admission
+# ADR 0183 — Separate official Qwen3.6 source identity from measured admission
+
+> **Renumbered 2026-12-09.** Formerly `0046-qwen36-official-source-identity.md`.
+> ADR 0046 stays with the record committed first under that number,
+> [`0046-salt-v2-g256-scale-geometry.md`](./0046-salt-v2-g256-scale-geometry.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **PROPOSED** (2026-09-30)
 
