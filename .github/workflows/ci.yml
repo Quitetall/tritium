@@ -220,6 +220,8 @@ jobs:
           fallback: none
       - name: check complete locked dependency policy
         run: cargo deny --locked --all-features check licenses bans sources advisories
+      - name: check chat-renderer guest lockfile (separate from the workspace)
+        run: cargo deny --manifest-path crates/tritium-nn/chat-renderer/Cargo.toml --locked --all-features check licenses bans sources advisories
 
   workflow-lint:
     name: workflow lint (actionlint)
