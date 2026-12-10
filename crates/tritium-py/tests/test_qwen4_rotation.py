@@ -13,9 +13,11 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 from torch import nn  # noqa: E402
 
+_SHIMMED = False
 try:
     from tritium.torch import qwen4_rotation as qr
 except ImportError:  # the source tree without the compiled extension: the modules are pure Python
+    _SHIMMED = True
     root = Path(__file__).resolve().parents[1] / "python" / "tritium"
     for name in [name for name in sys.modules if name == "tritium" or name.startswith("tritium.")]:
         del sys.modules[name]
@@ -40,6 +42,32 @@ from tritium.torch.qwen4_ptq import (  # noqa: E402
     fit_layer,
     read_ternary_layer,
 )
+
+
+def _swap_tritium_modules(modules: dict) -> dict:
+    """Replace every ``tritium`` / ``tritium.*`` entry of ``sys.modules``; return the old ones."""
+
+    previous = {name: sys.modules.pop(name) for name in list(sys.modules) if name.split(".")[0] == "tritium"}
+    sys.modules.update(modules)
+    return previous
+
+
+# The shim must not outlive this module: a later module's ``import tritium`` would find it
+# and run instead of skipping (``conftest.py`` skips modules that need the extension).
+_SHIM_MODULES = _swap_tritium_modules({}) if _SHIMMED else None
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _shimmed_tritium():
+    global _SHIM_MODULES
+    if _SHIM_MODULES is None:
+        yield
+        return
+    previous = _swap_tritium_modules(_SHIM_MODULES)
+    try:
+        yield
+    finally:
+        _SHIM_MODULES = _swap_tritium_modules(previous)
 
 # The first 16 signs of two seeds; ``crates/tritium-nn`` pins the same vectors, so the
 # Python writer and the Rust reader regenerate one D.
