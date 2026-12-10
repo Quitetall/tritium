@@ -258,9 +258,10 @@ mod backend;
 // but cuda::tests reaches them through `use super::*` via this glob.
 pub use backend::deltanet::DeltaNetResidentState;
 pub use backend::qwen4_resident::{
-    QWEN4_PREFILL_CHUNK, QWEN4_RESIDENT_MAX_CONTEXT, Qwen4Resident, Qwen4ResidentHyperSpec,
-    Qwen4ResidentLayerSpec, Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec,
-    Qwen4ResidentProfile, Qwen4ResidentSpec,
+    QWEN4_PREFILL_CHUNK, QWEN4_Q8_BLOCK, QWEN4_RESIDENT_MAX_CONTEXT, Qwen4Q8ResidentTensor,
+    Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec, Qwen4ResidentLinear,
+    Qwen4ResidentMixerSpec, Qwen4ResidentPhase, Qwen4ResidentPleSpec, Qwen4ResidentProfile,
+    Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
 };
 pub use backend::qwen35_resident::{
     DFlash2Config, DFlashConfig, DFlashFetch, QWEN35_RESIDENT_MAX_CONTEXT, QWEN35_VERIFY_MAX,
