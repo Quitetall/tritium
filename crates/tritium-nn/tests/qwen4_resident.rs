@@ -10,7 +10,12 @@
 //! - per-layer hyper-connection state and per-token logits against the host
 //!   reference (relative L2 and greedy agreement);
 //! - graph replay bit-identical to eager launches;
-//! - `reset` reproducing a sequence.
+//! - `reset` reproducing a sequence;
+//! - batched prefill bit-identical to token-by-token feeding;
+//!
+//! each for the plain checkpoint and for its Q8_0 variant (format extension
+//! `q8_0-linears`: mixer projections and the shared expert as int8 with an f16
+//! scale per 32 columns, the shared expert outside the expert stack).
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
@@ -138,6 +143,38 @@ impl Writer {
         self.add(name, "BF16", shape, bytes);
     }
 
+    /// `[rows, cols]` Q8_0 at `<stem>.q8_0` (int8 codes) / `.q8_0_scales` (f16 per
+    /// 32 columns), of the ternary tensors' magnitude.
+    fn q8(&mut self, rng: &mut Rng, stem: &str, rows: usize, cols: usize) {
+        let codes = (0..rows * cols)
+            .map(|_| ((rng.below(255) as i32 - 127) as i8).cast_unsigned())
+            .collect();
+        let scale = 2.0 / (cols as f32).sqrt();
+        let scales = (0..rows * cols / 32)
+            .flat_map(|_| {
+                f16::from_f32(scale * 0.6 * (0.75 + rng.next()) / 127.0)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect();
+        self.add(&format!("{stem}.q8_0"), "I8", &[rows, cols], codes);
+        self.add(
+            &format!("{stem}.q8_0_scales"),
+            "F16",
+            &[rows, cols / 32],
+            scales,
+        );
+    }
+
+    /// A mixer or shared-expert linear: Q8_0 when `q8`, else ternary.
+    fn linear(&mut self, rng: &mut Rng, q8: bool, stem: &str, rows: usize, cols: usize) {
+        if q8 {
+            self.q8(rng, stem, rows, cols);
+        } else {
+            self.ternary(rng, stem, &[rows], cols);
+        }
+    }
+
     /// `[P, lead.., rows, cols]` ternary planes at `<stem>.trits_d2` / `.scales`.
     fn ternary(&mut self, rng: &mut Rng, stem: &str, lead: &[usize], cols: usize) {
         let rows: usize = lead.iter().product();
@@ -190,9 +227,13 @@ impl Writer {
     }
 }
 
-/// Write a synthetic checkpoint and its bf16 source directory; return both.
-fn write_checkpoint(seed: u64) -> (PathBuf, PathBuf) {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("qwen4-resident-{seed}"));
+/// Write a synthetic checkpoint and its bf16 source directory; return both. With
+/// `q8` the mixer projections and the shared expert are Q8_0.
+fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "qwen4-resident-{seed}{}",
+        if q8 { "-q8" } else { "" }
+    ));
     let dir = root.join("ternary");
     let source = root.join("source");
     fs::create_dir_all(&dir).unwrap();
@@ -250,22 +291,25 @@ fn write_checkpoint(seed: u64) -> (PathBuf, PathBuf) {
         hyper(&mut w, &mut rng, &format!("{p}.mlp_hyper_connection"), true);
         match kind {
             Qwen4MoeLayerType::DeltaNet => {
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.linear_attn.in_proj_qkv.weight"),
-                    &[conv_width],
+                    conv_width,
                     H,
                 );
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.linear_attn.in_proj_z.weight"),
-                    &[value_width],
+                    value_width,
                     H,
                 );
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.linear_attn.out_proj.weight"),
-                    &[H],
+                    H,
                     value_width,
                 );
                 w.bf16(
@@ -312,28 +356,32 @@ fn write_checkpoint(seed: u64) -> (PathBuf, PathBuf) {
                 );
             }
             Qwen4MoeLayerType::IndexedAttention => {
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.self_attn.q_proj.weight"),
-                    &[2 * query_width],
+                    2 * query_width,
                     H,
                 );
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.self_attn.k_proj.weight"),
-                    &[kv_width],
+                    kv_width,
                     H,
                 );
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.self_attn.v_proj.weight"),
-                    &[kv_width],
+                    kv_width,
                     H,
                 );
-                w.ternary(
+                w.linear(
                     &mut rng,
+                    q8,
                     &format!("{p}.self_attn.o_proj.weight"),
-                    &[H],
+                    H,
                     query_width,
                 );
                 w.bf16(
@@ -364,22 +412,25 @@ fn write_checkpoint(seed: u64) -> (PathBuf, PathBuf) {
             &[EXPERTS, H],
             INTER,
         );
-        w.ternary(
+        w.linear(
             &mut rng,
+            q8,
             &format!("{p}.mlp.shared_expert.gate_proj.weight"),
-            &[INTER],
+            INTER,
             H,
         );
-        w.ternary(
+        w.linear(
             &mut rng,
+            q8,
             &format!("{p}.mlp.shared_expert.up_proj.weight"),
-            &[INTER],
+            INTER,
             H,
         );
-        w.ternary(
+        w.linear(
             &mut rng,
+            q8,
             &format!("{p}.mlp.shared_expert.down_proj.weight"),
-            &[H],
+            H,
             INTER,
         );
         w.bf16(
@@ -498,13 +549,16 @@ fn write_checkpoint(seed: u64) -> (PathBuf, PathBuf) {
         false,
     );
     preserved.write(&dir.join("preserved.safetensors"));
-    let manifest = json!({
+    let mut manifest = json!({
         "format": "tritium.qwen4-ternary-ptq-safetensors-v2",
         "source": source.to_str().unwrap(),
         "group_size": 128,
         "scale_dtype": "float16",
         "planes": PLANES,
     });
+    if q8 {
+        manifest["extensions"] = json!(["q8_0-linears"]);
+    }
     fs::write(dir.join("tritium-ternary.json"), manifest.to_string()).unwrap();
     (dir, source)
 }
@@ -538,7 +592,7 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
     let ternary = |layer: usize, stem: &str, rows: usize, cols: usize| {
         dense(
             checkpoint
-                .ternary(layer, stem, rows, cols)
+                .linear(layer, stem, rows, cols)
                 .unwrap()
                 .dequantize()
                 .unwrap(),
@@ -832,11 +886,20 @@ const TOKENS: [u32; 20] = [
 
 #[test]
 fn resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity(false);
+}
+
+#[test]
+fn q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity(true);
+}
+
+fn parity(q8: bool) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 resident parity: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0x5eed);
+    let (dir, _source) = write_checkpoint(0x5eed, q8);
     let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
     let host = host_model(&checkpoint);
     let (host_logits, host_states) = host_forward(&host, &TOKENS);
@@ -872,7 +935,7 @@ fn resident_matches_the_host_reference_per_layer_and_per_token() {
         agree += usize::from(argmax(&logits) == argmax(&host_logits[position]));
     }
     eprintln!(
-        "Qwen4 resident vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
+        "Qwen4 resident (q8 mixers: {q8}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
          {worst_logits:.3e}, greedy agreement {agree}/{}",
         TOKENS.len()
     );
@@ -926,11 +989,20 @@ fn resident_matches_the_host_reference_per_layer_and_per_token() {
 /// the prompt, single-row chunks).
 #[test]
 fn batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity(false);
+}
+
+#[test]
+fn q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity(true);
+}
+
+fn prefill_parity(q8: bool) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 batched prefill: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0xba7c);
+    let (dir, _source) = write_checkpoint(0xba7c, q8);
     let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
     let options = Qwen4ResidentLoadOptions {
         max_context: 64,

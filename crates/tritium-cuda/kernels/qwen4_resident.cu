@@ -12,6 +12,7 @@
 // not bit-identical. Nothing here depends on the decode position, so a whole step
 // can be captured once into a CUDA graph and replayed.
 
+#include <cuda_fp16.h>
 #include <stdint.h>
 
 namespace {
@@ -382,6 +383,38 @@ __device__ __forceinline__ void ple_conv_body(float* __restrict__ state,
 // applies them to.
 constexpr int kWarpRowsW = 4;
 constexpr int kWarpRowsA = 8;
+
+// Q8_0 projections (`Qwen4Q8ResidentTensor`): int8 codes `[rows, k]` row-major and
+// one f16 scale per 32 columns (`[rows, k / 32]`), ggml's Q8_0 split into two
+// planar arrays. A lane takes 16-weight chunks (one 16-byte load; two chunks per
+// scale block): the chunk's plain dot `p` with the activations, then
+// `acc = fma(d, p, acc)`.
+constexpr int kQ8Block = 32;
+constexpr int kQ8Chunk = 16;
+
+__device__ __forceinline__ float q8_code(uint32_t word, int byte) {
+  return static_cast<float>(static_cast<int32_t>(word << (24 - 8 * byte)) >> 24);
+}
+
+// Sixteen int8 weights (one 16-byte load) dotted with sixteen activations, scaled
+// by the block's `d`; the same statements in the decode and the rows kernels.
+__device__ __forceinline__ float q8_chunk(uint4 w, float d, const float* x, float acc) {
+  const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+  float partial = 0.0f;
+#pragma unroll
+  for (int word = 0; word < 4; ++word) {
+    const float4 a = *reinterpret_cast<const float4*>(x + 4 * word);
+    partial = fmaf(q8_code(words[word], 0), a.x, partial);
+    partial = fmaf(q8_code(words[word], 1), a.y, partial);
+    partial = fmaf(q8_code(words[word], 2), a.z, partial);
+    partial = fmaf(q8_code(words[word], 3), a.w, partial);
+  }
+  return fmaf(d, partial, acc);
+}
+
+__device__ __forceinline__ float q8_scale(const uint16_t* __restrict__ scales, size_t index) {
+  return __half2float(__ushort_as_half(__ldg(scales + index)));
+}
 
 }  // namespace
 
@@ -1054,17 +1087,107 @@ extern "C" __global__ void q4r_ple_conv_rows(float* __restrict__ state,
   }
 }
 
+// Q8_0 GEMV, one warp per output row, eight rows per 256-thread block:
+// y[row * out_step] = sum_c d[row, c / 2] * dot(q[row, chunk c], x[chunk c]) over
+// the row's 16-weight chunks, lane l taking chunks l, l + 32, ... in order, then a
+// xor-tree warp sum. `k` must be a multiple of 32 and `x` 16-byte aligned.
+extern "C" __global__ void q4r_gemv_q8_warp(const uint8_t* __restrict__ codes,
+                                            const uint16_t* __restrict__ scales,
+                                            const float* __restrict__ input,
+                                            float* __restrict__ output,
+                                            int rows,
+                                            int k) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const uint4* w = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(row) * k);
+  const size_t scale_row = static_cast<size_t>(row) * (k / kQ8Block);
+  const int chunks = k / kQ8Chunk;
+  float acc = 0.0f;
+#pragma unroll 4
+  for (int chunk = lane; chunk < chunks; chunk += 32) {
+    acc = q8_chunk(__ldcs(w + chunk), q8_scale(scales, scale_row + chunk / 2), input + chunk * kQ8Chunk,
+                   acc);
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) output[row] = acc;
+}
+
+// `q4r_gemv_q8_warp` for m activation rows (`in_stride` apart), writing
+// `output[act * out_stride + row]`. A warp holds four weight rows and applies each
+// 16-byte weight load to eight activation rows (grid: activation tiles, weight-row
+// tiles), like `q4r_gemv_bf16_warp_rows`; every output is the decode kernel's
+// arithmetic, statement for statement, so a batched prefill row is bit-identical
+// to the single-token launch.
+extern "C" __global__ void q4r_gemv_q8_warp_rows(const uint8_t* __restrict__ codes,
+                                                 const uint16_t* __restrict__ scales,
+                                                 const float* __restrict__ input,
+                                                 int in_stride,
+                                                 float* __restrict__ output,
+                                                 int out_stride,
+                                                 int rows,
+                                                 int k,
+                                                 int m) {
+  const int lane = threadIdx.x & 31;
+  const int row0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * kWarpRowsW;
+  const int act0 = blockIdx.x * kWarpRowsA;
+  if (row0 >= rows || act0 >= m) return;
+  const int nrows = min(kWarpRowsW, rows - row0);
+  const int nacts = min(kWarpRowsA, m - act0);
+  const int chunks = k / kQ8Chunk;
+  const int blocks_per_row = k / kQ8Block;
+  float acc[kWarpRowsW][kWarpRowsA];
+#pragma unroll
+  for (int r = 0; r < kWarpRowsW; ++r) {
+#pragma unroll
+    for (int a = 0; a < kWarpRowsA; ++a) acc[r][a] = 0.0f;
+  }
+  for (int chunk = lane; chunk < chunks; chunk += 32) {
+    uint4 w[kWarpRowsW];
+    float d[kWarpRowsW];
+#pragma unroll
+    for (int r = 0; r < kWarpRowsW; ++r) {
+      const bool live = r < nrows;
+      w[r] = live ? __ldg(reinterpret_cast<const uint4*>(codes + static_cast<size_t>(row0 + r) * k) +
+                          chunk)
+                  : make_uint4(0U, 0U, 0U, 0U);
+      d[r] = live ? q8_scale(scales, static_cast<size_t>(row0 + r) * blocks_per_row + chunk / 2)
+                  : 0.0f;
+    }
+#pragma unroll
+    for (int a = 0; a < kWarpRowsA; ++a) {
+      if (a >= nacts) break;
+      const float* x = input + static_cast<size_t>(act0 + a) * in_stride + chunk * kQ8Chunk;
+#pragma unroll
+      for (int r = 0; r < kWarpRowsW; ++r) acc[r][a] = q8_chunk(w[r], d[r], x, acc[r][a]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kWarpRowsW; ++r) {
+#pragma unroll
+    for (int a = 0; a < kWarpRowsA; ++a) {
+      const float total = warp_sum(acc[r][a]);
+      if (lane == 0 && r < nrows && a < nacts) {
+        output[static_cast<size_t>(act0 + a) * out_stride + row0 + r] = total;
+      }
+    }
+  }
+}
+
 // Group a prompt chunk's routed slots by expert for `salt_v2_stream_rows_experts`.
 //
 // `ids` is the router's [m, top_k]; slot (t, r) is `t * (top_k + 1) + r`, and slot
-// (t, top_k) is token t's shared expert, stacked as expert `experts`. Thread e
-// lists every slot routed to expert e in token order, then cuts the list into
-// items `{e, start, count}` of at most `group` slots. One block of at least
-// `experts + 1` threads; `m * top_k` ids staged in dynamic shared memory.
+// (t, top_k) is token t's shared expert, stacked as expert `experts` (when
+// `stacked_shared` is 0 the shared expert runs elsewhere, a Q8_0 projection, and
+// gets no slots here). Thread e lists every slot routed to expert e in token
+// order, then cuts the list into items `{e, start, count}` of at most `group`
+// slots. One block of at least `experts + 1` threads; `m * top_k` ids staged in
+// dynamic shared memory.
 extern "C" __global__ void q4r_group_experts(const uint32_t* __restrict__ ids,
                                              uint32_t m,
                                              uint32_t top_k,
                                              uint32_t experts,
+                                             uint32_t stacked_shared,
                                              uint32_t group,
                                              uint32_t* __restrict__ slot_ids,
                                              uint32_t* __restrict__ items,
@@ -1081,7 +1204,7 @@ extern "C" __global__ void q4r_group_experts(const uint32_t* __restrict__ ids,
   uint32_t count = 0U;
   if (expert < experts) {
     for (uint32_t index = 0; index < total; ++index) count += staged[index] == expert ? 1U : 0U;
-  } else if (expert == experts) {
+  } else if (expert == experts && stacked_shared != 0U) {
     count = m;
   }
   const uint32_t own_items = (count + group - 1U) / group;
@@ -1111,7 +1234,7 @@ extern "C" __global__ void q4r_group_experts(const uint32_t* __restrict__ ids,
       }
     }
   } else {
-    for (uint32_t t = 0; t < m; ++t) slot_ids[next++] = t * slots + top_k;
+    for (uint32_t t = 0; t < count; ++t) slot_ids[next++] = t * slots + top_k;
   }
   const uint32_t first_item = item_offset[expert];
   for (uint32_t j = 0; j < own_items; ++j) {

@@ -1,6 +1,11 @@
 //! Heap requests during the reference call only, not a physical-memory bound.
+//!
+//! Tracking is per thread: the calls under test are single-threaded, and a
+//! process-wide flag also counted the test harness's own threads, which made
+//! the exact-zero assertions flaky (900 stray bytes on one CI run).
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tritium_core::{
     AdditiveAdjointSpan, AdditiveScaleVjpPlan, AdditiveView, AdditiveWeightVjpPlan, Trit,
     UniformPlan, accumulate_embed_scale_vjp, accumulate_embed_weight_vjp,
@@ -12,7 +17,10 @@ use tritium_schema::{
 };
 
 struct Allocator;
-static TRACK: AtomicBool = AtomicBool::new(false);
+std::thread_local! {
+    // Const-initialised with no destructor, so reading it never allocates.
+    static TRACK: Cell<bool> = const { Cell::new(false) };
+}
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: all requests/pointers/layouts are forwarded unchanged to System.
@@ -20,7 +28,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: caller provides a valid allocation layout.
         let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() && TRACK.load(Ordering::Relaxed) {
+        if !pointer.is_null() && TRACK.get() {
             REQUESTED.fetch_add(layout.size(), Ordering::Relaxed);
         }
         pointer
@@ -32,7 +40,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: caller provides the live pointer, original layout and new size.
         let output = unsafe { System.realloc(pointer, layout, size) };
-        if !output.is_null() && TRACK.load(Ordering::Relaxed) {
+        if !output.is_null() && TRACK.get() {
             REQUESTED.fetch_add(size, Ordering::Relaxed);
         }
         output
@@ -43,9 +51,9 @@ static ALLOCATOR: Allocator = Allocator;
 
 fn measured<T>(call: impl FnOnce() -> T) -> (T, usize) {
     REQUESTED.store(0, Ordering::Relaxed);
-    TRACK.store(true, Ordering::Relaxed);
+    TRACK.set(true);
     let result = call();
-    TRACK.store(false, Ordering::Relaxed);
+    TRACK.set(false);
     (result, REQUESTED.load(Ordering::Relaxed))
 }
 

@@ -4,7 +4,8 @@ Date: 2026-10-09
 Evidence class: host developer regression; not release qualification
 Source baseline: `fef8a7c75c6853657a786dfe0f9fde5ca08cce4f`
 Contract: ADR 0033 loaded-package execution-binding amendment, private research
-commit `7a9ea94`.
+commit `7a9ea94`; here
+[ADR 0182](../adr/0182-qwen-loaded-package-execution-binding-2026-10-09.md).
 
 ## Reproduction
 

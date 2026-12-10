@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble seven candidate backend bundles into release qualification."""
+"""Assemble the declared candidate backend bundles into release qualification."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ VERIFIER = runpy.run_path(
 )
 SCHEMA = VERIFIER["SCHEMA"]
 FAMILIES = VERIFIER["FAMILIES"]
+scope_record = VERIFIER["scope_record"]
 MANIFEST_SHA256 = VERIFIER["MANIFEST_SHA256"]
 VECTOR_SHA256 = VERIFIER["VECTOR_SHA256"]
 canonical = VERIFIER["canonical"]
@@ -56,7 +57,7 @@ def parse_bindings(values: list[str]) -> dict[str, str]:
             raise QualificationError(f"duplicate bundle binding for {family}")
         result[family] = artifact_id
     if tuple(result) != FAMILIES:
-        raise QualificationError("bundle bindings must follow all seven families in order")
+        raise QualificationError("bundle bindings must follow every declared family in order")
     if len(set(result.values())) != len(FAMILIES):
         raise QualificationError("bundle artifact IDs must be unique")
     return result
@@ -98,7 +99,7 @@ def assemble(
         "source_revision": source_revision, "run_id": run_id,
         "candidate_manifest_sha256": sha256(candidate),
         "manifest_sha256": MANIFEST_SHA256, "vectors_sha256": VECTOR_SHA256,
-        "bundles": bundles,
+        "scope": scope_record(), "bundles": bundles,
     }
     receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(receipt)).hexdigest()
     stage.mkdir()

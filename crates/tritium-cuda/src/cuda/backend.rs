@@ -7164,7 +7164,7 @@ impl CudaBackend {
         } = *spec;
         let q_width = n_head * head_dim;
         let kv_width = n_head_kv * head_dim;
-        // ADR 0020 rung 1: f16 KV opt-in. The f16 attention twins are float4-
+        // ADR 0179 rung 1: f16 KV opt-in. The f16 attention twins are float4-
         // shaped (half4 loads), so the same geometry gate as the split
         // attention applies.
         let kv_dtype = kv_dtype_from_env()?;
@@ -9397,6 +9397,7 @@ pub(super) struct SaltMmaKernels {
     pub(super) split_act: CudaFunction,
     pub(super) rows16: CudaFunction,
     pub(super) rows64: CudaFunction,
+    pub(super) imma16: CudaFunction,
     pub(super) reduce: CudaFunction,
 }
 
@@ -9431,6 +9432,7 @@ impl SaltMmaKernels {
             split_act: get(KERNEL_NAME_SALT_V2_MMA_SPLIT_ACT)?,
             rows16,
             rows64,
+            imma16: get(KERNEL_NAME_SALT_V2_IMMA_ROWS16)?,
             reduce: get(KERNEL_NAME_SALT_V2_MMA_REDUCE)?,
             _module: module,
         })

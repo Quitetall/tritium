@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate raw seven-target training traces into release evidence."""
+"""Aggregate raw declared-target training traces into release evidence."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ TRACE_SCHEMA = PERFORMANCE["TRACE_SCHEMA"]
 TRACE_FIELDS = PERFORMANCE["TRACE_FIELDS"]
 SAMPLE_FIELDS = PERFORMANCE["SAMPLE_FIELDS"]
 FAMILIES = PERFORMANCE["FAMILIES"]
+scope_record = PERFORMANCE["scope_record"]
+tier = PERFORMANCE["tier"]
 canonical = PERFORMANCE["canonical"]
 sha256 = PERFORMANCE["sha256"]
 inventory = PERFORMANCE["inventory"]
@@ -70,7 +72,7 @@ def parse_traces(values: list[str]) -> dict[str, Path]:
             raise QualificationError(f"duplicate trace binding for {family}")
         result[family] = Path(raw_path).absolute()
     if tuple(result) != FAMILIES:
-        raise QualificationError("trace bindings must follow all seven families in order")
+        raise QualificationError("trace bindings must follow every declared family in order")
     return result
 
 
@@ -138,7 +140,7 @@ def assemble(
     trace_paths: dict[str, Path], source_revision: str, release: str, run_id: str,
 ) -> dict[str, Any]:
     if tuple(trace_paths) != FAMILIES:
-        raise QualificationError("all seven ordered traces are required")
+        raise QualificationError("every declared family needs one ordered trace")
     backend = validate_backends(
         backend_receipt_path, source_revision, release, candidate, repo
     )
@@ -180,8 +182,7 @@ def assemble(
         shutil.copyfile(source_trace, destination)
         measurements.append({
             "family": family,
-            "tier": "throughput" if family in {"cpu", "cuda", "rocm", "metal", "wgpu"}
-            else "bounded-latency",
+            "tier": tier(family),
             "artifact": {
                 "id": identity[0], "kind": identity[1], "name": identity[2],
                 "bytes": identity[3], "sha256": identity[4], "blake3": identity[5],
@@ -199,7 +200,7 @@ def assemble(
         "candidate_manifest_sha256": sha256(candidate),
         "backend_manifest_receipt_id": backend["receipt_id"],
         "workload_id": WORKLOAD_ID, "budget_id": budget_id,
-        "measurements": measurements,
+        "scope": scope_record(), "measurements": measurements,
     }
     receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(receipt)).hexdigest()
     receipt_path = stage / "receipt.json"
