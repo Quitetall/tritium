@@ -218,7 +218,9 @@ def test_native_cpu_forward_keeps_composite_fallback_for_unsupported_layout_and_
 
     double_actual = ternary_linear(x.double(), weight.double())
     double_expected = ternary_linear(x.double().contiguous(), weight.double())
-    assert torch.equal(double_actual, double_expected)
+    # Bitwise equality is BLAS-kernel dependent for strided vs contiguous input;
+    # the contract is the composite fallback's value, not a particular rounding.
+    assert torch.allclose(double_actual, double_expected, rtol=1e-12, atol=1e-12)
     assert _native._ternary_linear_cache_info() == {
         "capacity": 4096,
         "entries": 1,
