@@ -8,19 +8,29 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import statistics
 from typing import Any
 
 
-SCHEMA = "tritium.training-performance-qualification.v1"
-# Declared v1.1 backend families (ADR 0178 D1); must equal the conformance verifier's
-# FAMILIES. Release policy, not receipt format: see verify-training-backend-receipt.py.
-FAMILIES = ("cpu", "cuda")
-FIELDS = {
+SCOPE = runpy.run_path(str(Path(__file__).with_name("_release_scope.py")))
+# Schema v2 is current: it records the release scope (ADR 0178, amendment 1) and
+# measures exactly the declared families. Schema v1 keeps its frozen meaning: all seven
+# families, in order. See verify-training-backend-receipt.py.
+SCHEMA = "tritium.training-performance-qualification.v2"
+SCHEMA_V1 = "tritium.training-performance-qualification.v1"
+V1_FAMILIES = ("cpu", "cuda", "rocm", "metal", "wgpu", "wasi", "mcu")
+# Release policy comes from scripts/_release_scope.py, shared with the backend verifier.
+FAMILIES = SCOPE["DECLARED_FAMILIES"]
+scope_record = SCOPE["scope_record"]
+# Performance tier per family; the others are bounded-latency targets.
+THROUGHPUT_FAMILIES = frozenset({"cpu", "cuda", "rocm", "metal", "wgpu"})
+FIELDS_V1 = {
     "schema", "receipt_id", "result", "release", "source_revision", "run_id",
     "candidate_manifest_sha256", "backend_manifest_receipt_id", "workload_id",
     "budget_id", "measurements",
 }
+FIELDS = FIELDS_V1 | {"scope"}
 MEASUREMENT_FIELDS = {
     "family", "tier", "artifact", "physical_device", "warmup_iterations",
     "sample_count", "cases_per_sample", "median_ms", "p95_ms", "cases_per_second",
@@ -228,6 +238,27 @@ def inventory(candidate: Path) -> dict[str, tuple[tuple[Any, ...], Path]]:
     return result
 
 
+def tier(family: str) -> str:
+    return "throughput" if family in THROUGHPUT_FAMILIES else "bounded-latency"
+
+
+def receipt_families(value: Any) -> tuple[str, ...]:
+    """Check the receipt's frozen field set; return the families its schema requires."""
+
+    schema = value.get("schema") if isinstance(value, dict) else None
+    receipt = object_(value, FIELDS_V1 if schema == SCHEMA_V1 else FIELDS, "receipt")
+    if schema == SCHEMA_V1:
+        return V1_FAMILIES
+    if schema != SCHEMA:
+        raise TrainingPerformanceError("receipt schema or result mismatch")
+    if receipt["scope"] != scope_record():
+        raise TrainingPerformanceError(
+            "receipt scope differs from the declared release scope "
+            f"({SCOPE['DECISION']}: {', '.join(FAMILIES)})"
+        )
+    return FAMILIES
+
+
 def validate(
     receipt_path: Path, revision: str, release: str, candidate: Path
 ) -> dict[str, Any]:
@@ -238,10 +269,11 @@ def validate(
     ):
         raise TrainingPerformanceError("receipt must be a bounded ordinary file")
     try:
-        receipt = object_(json.loads(receipt_path.read_bytes()), FIELDS, "receipt")
+        receipt = json.loads(receipt_path.read_bytes())
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise TrainingPerformanceError("receipt must contain UTF-8 JSON") from error
-    if receipt["schema"] != SCHEMA or receipt["result"] != "pass":
+    families = receipt_families(receipt)
+    if receipt["result"] != "pass":
         raise TrainingPerformanceError("receipt schema or result mismatch")
     if receipt["source_revision"] != revision or receipt["release"] != release:
         raise TrainingPerformanceError("receipt source or release is stale")
@@ -256,19 +288,20 @@ def validate(
     digest(receipt["budget_id"], "budget id")
     artifacts = inventory(candidate)
     measurements = receipt["measurements"]
-    if not isinstance(measurements, list) or len(measurements) != len(FAMILIES):
-        raise TrainingPerformanceError("every declared backend measurement is required")
+    if not isinstance(measurements, list) or len(measurements) != len(families):
+        raise TrainingPerformanceError(
+            f"every declared backend measurement is required: {', '.join(families)}"
+        )
     cpu_median = None
     seen_devices = set()
     support_root = receipt_path.parent.resolve(strict=True)
-    for ordinal, family in enumerate(FAMILIES):
+    for ordinal, family in enumerate(families):
         measurement = object_(
             measurements[ordinal], MEASUREMENT_FIELDS, f"measurements[{ordinal}]"
         )
         if measurement["family"] != family:
             raise TrainingPerformanceError("performance family order differs from policy")
-        expected_tier = "throughput" if family in {"cpu", "cuda", "rocm", "metal", "wgpu"} else "bounded-latency"
-        if measurement["tier"] != expected_tier:
+        if measurement["tier"] != tier(family):
             raise TrainingPerformanceError("performance tier differs from policy")
         artifact = object_(measurement["artifact"], ARTIFACT_FIELDS, "artifact")
         declared = (

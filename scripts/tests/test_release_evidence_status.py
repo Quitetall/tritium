@@ -869,6 +869,138 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
         )
         self.assertEqual(backend["FAMILIES"], ("cpu", "cuda"))
         self.assertEqual(performance["FAMILIES"], backend["FAMILIES"])
+        # One source of truth: every verifier reads scripts/_release_scope.py.
+        scope = MODULE["RELEASE_SCOPE"]
+        self.assertEqual(backend["FAMILIES"], scope["DECLARED_FAMILIES"])
+        self.assertEqual(scope["DECLARED_ENGINES"], ())
+        browser = runpy.run_path(
+            ROOT / "scripts" / "verify-browser-training-receipt.py"
+        )
+        self.assertEqual(browser["ENGINES"], scope["BROWSER_ENGINES"])
+
+    def test_deferred_lanes_are_reported_deferred_not_missing(self):
+        with tempfile.TemporaryDirectory() as raw:
+            candidate, document, _, evidence_root = release_fixture(Path(raw))
+            registry_path = evidence_root / "registry.json"
+            registry(registry_path, candidate, [])
+            report = evaluate(registry_path, candidate, document)
+        self.assertEqual(report["deferred"], [
+            {
+                "id": "native-backends", "status": "DEFERRED", "decision": "ADR 0178",
+                "families": ["rocm", "metal", "wgpu", "wasi", "mcu"],
+            },
+            {
+                "id": "browser", "status": "DEFERRED", "decision": "ADR 0178",
+                "engines": ["chrome", "firefox", "safari"],
+            },
+        ])
+        # Deferred lanes never appear as gate rows, so they can neither be MISSING
+        # nor hold back `ready`; the declared native gate still needs its evidence.
+        self.assertNotIn("browser", [row["id"] for row in report["rows"]])
+        backend = next(row for row in report["rows"] if row["id"] == "native-backends")
+        self.assertEqual(
+            backend["missing_kinds"], ["backend-manifest", "cuda-training", "performance"]
+        )
+        rendered = render(report).splitlines()
+        self.assertIn(
+            "DEFERRED         native-backends       "
+            "deferred (ADR 0178): rocm,metal,wgpu,wasi,mcu",
+            rendered,
+        )
+        self.assertIn(
+            "DEFERRED         browser               "
+            "deferred (ADR 0178): chrome,firefox,safari",
+            rendered,
+        )
+        self.assertFalse(
+            any(line.startswith("MISSING") and "browser" in line for line in rendered)
+        )
+
+    def _native_backend_evidence(self, root: Path, *, legacy: bool):
+        """Real (unmocked) backend-manifest and performance receipts on one candidate."""
+
+        from scripts.tests.test_qualify_training_performance import traces
+        from scripts.tests.test_verify_training_backend_receipt import (
+            fixture as backend_fixture, resign,
+        )
+
+        candidate_root = root / "candidate"
+        candidate_root.mkdir()
+        candidate, built, backend = backend_fixture(candidate_root, legacy=legacy)
+        built.unlink()
+        document = json.loads(candidate.read_bytes())
+        document.update({
+            "schema": "tritium.release-candidate.v1", "release": "1.1.0-rc.0",
+            "source_revision": "a" * 40,
+        })
+        candidate.write_bytes(canonical(document) + b"\n")
+        evidence_root = root / "evidence"
+        evidence_root.mkdir()
+        backend_path = evidence_root / "backends.json"
+        backend["candidate_manifest_sha256"] = sha256(candidate)
+        resign(backend_path, backend)
+        trace_root = root / "traces"
+        trace_root.mkdir()
+        performance = runpy.run_path(
+            ROOT / "scripts" / "qualify-training-performance.py"
+        )["assemble"](
+            evidence_root / "performance", repo=ROOT, candidate=candidate,
+            backend_receipt_path=backend_path, trace_paths=traces(trace_root),
+            source_revision="a" * 40, release="1.1.0-rc.0", run_id="performance-1",
+        )
+        performance_path = evidence_root / "performance" / "receipt.json"
+        entries = [
+            {
+                "id": backend["receipt_id"], "kind": "backend-manifest",
+                "path": "backends.json", "sha256": sha256(backend_path),
+                "artifact_id": "training-cpu", "parents": [],
+            },
+            {
+                "id": performance["receipt_id"], "kind": "performance",
+                "path": "performance/receipt.json", "sha256": sha256(performance_path),
+                "artifact_id": "training-cpu", "parents": [backend["receipt_id"]],
+            },
+        ]
+        return candidate, document, evidence_root / "registry.json", entries
+
+    def test_scoped_v2_cpu_cuda_receipts_satisfy_native_backends(self):
+        with tempfile.TemporaryDirectory() as raw:
+            candidate, document, registry_path, entries = self._native_backend_evidence(
+                Path(raw), legacy=False
+            )
+            registry(registry_path, candidate, entries)
+            report = evaluate(registry_path, candidate, document)
+        row = next(item for item in report["rows"] if item["id"] == "native-backends")
+        self.assertEqual(row["satisfied_kinds"], ["backend-manifest", "performance"])
+        self.assertEqual(row["missing_kinds"], ["cuda-training"])
+        self.assertEqual(
+            report["deferred"][0]["families"], ["rocm", "metal", "wgpu", "wasi", "mcu"]
+        )
+
+    def test_legacy_v1_seven_family_backend_receipt_still_satisfies_its_kind(self):
+        with tempfile.TemporaryDirectory() as raw:
+            candidate, document, registry_path, entries = self._native_backend_evidence(
+                Path(raw), legacy=True
+            )
+            registry(registry_path, candidate, entries[:1])
+            report = evaluate(registry_path, candidate, document)
+            row = next(item for item in report["rows"] if item["id"] == "native-backends")
+            self.assertEqual(row["satisfied_kinds"], ["backend-manifest"])
+            # Performance must measure the same backends as conformance: a scoped v2
+            # performance receipt cannot pair with a seven-family v1 backend receipt.
+            registry(registry_path, candidate, entries)
+            with self.assertRaisesRegex(EvidenceError, "inventory differs"):
+                evaluate(registry_path, candidate, document)
+
+    def test_declaring_a_lane_removes_it_from_the_deferred_report(self):
+        scope = dict(MODULE["RELEASE_SCOPE"])
+        scope["DEFERRED_FAMILIES"] = ()
+        scope["DEFERRED_ENGINES"] = ()
+        with mock.patch.dict(evaluate.__globals__, {"RELEASE_SCOPE": scope}):
+            self.assertEqual(MODULE["deferred_rows"](), [])
+        self.assertEqual(
+            [row["id"] for row in MODULE["deferred_rows"]()], ["native-backends", "browser"]
+        )
 
     def test_distributed_receipt_advances_frontend_gate_through_strict_dispatch(self):
         with tempfile.TemporaryDirectory() as raw:
