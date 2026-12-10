@@ -56,24 +56,34 @@ from tritium.torch.qwen4_corrections import (  # noqa: E402
     snapshot_references,
 )
 from tritium.torch.qwen4_ptq import (  # noqa: E402
+    EXPERT_EXTRA_PLANES_EXTENSION,
+    EXTRA_PLANE_SLOTS,
+    EXTRA_PLANE_SUFFIX,
     LANGUAGE_PREFIX,
     MIXER_STAGE,
     MLP_STAGE,
     FitOptions,
     LowRankCorrected,
     Qwen4ChunkRunner,
+    ExpertExtraPlanes,
+    MultiPlaneFit,
     Qwen4LayerSource,
     SafetensorsCheckpoint,
+    TensorFit,
     TernaryCheckpointWriter,
     dequantized_overrides,
+    expert_extra_planes_manifest,
     experts_filter,
+    extra_plane_slots,
     fit_layer,
+    fit_layer_expert_extra_planes,
     gather_ngram_rows,
     load_text_config,
     ngram_row_ids,
     read_ternary_layer,
     ternary_linear_filter,
 )
+from tritium.torch.gpu_ternary_fit import dequantize_planes as dequantize_planes_f32  # noqa: E402
 from tritium.torch.ternary_corrections import ScaleTuneOptions  # noqa: E402
 
 DEVICE = torch.device("cpu")
@@ -221,13 +231,16 @@ def _ids(sequences, length=64, seed=1):
     return ids
 
 
-def _calibrate(directory, ids, out, corrections: CorrectionOptions):
+def _calibrate(directory, ids, out, corrections: CorrectionOptions, extra_experts=None):
+    """Calibrate as ``scripts/qwen4-ptq.py calibrate`` does; ``extra_experts`` (routed experts
+    given one extra plane in every layer) as its ``--extra-plane-experts``."""
+
     config, source = _source(directory, ids)
     runner = Qwen4ChunkRunner(config, ids, chunk_sequences=2, device=DEVICE)
     writer = TernaryCheckpointWriter(out, directory)
     options = FitOptions(planes=2, gptq=True, expert_batch=2, gptq_expert_batch=2)
     samplers = {}
-    pending = dict(fits=[], tensors={}, records={})
+    pending = dict(fits=[], tensors={}, records={}, slots=None)
     applied = {}
 
     def load_layer(index, device, *rest):
@@ -245,7 +258,12 @@ def _calibrate(directory, ids, out, corrections: CorrectionOptions):
 
     def on_layer(index, layer, statistics):
         references = snapshot_references(layer, statistics) if corrections.enabled else None
-        fits = fit_layer(layer, statistics, options)
+        if extra_experts:
+            fits, slots = fit_layer_expert_extra_planes(layer, statistics, options, extra_experts, 1)
+            if slots is not None:
+                pending["slots"] = slots
+        else:
+            fits = fit_layer(layer, statistics, options)
         if corrections.enabled:
             samples = samplers[index].take()
             if statistics.final:
@@ -259,13 +277,17 @@ def _calibrate(directory, ids, out, corrections: CorrectionOptions):
             return
         dense = dict(layer.state_dict())
         dense.update(pending["tensors"])
+        if pending["slots"] is not None:
+            dense[EXTRA_PLANE_SLOTS] = pending["slots"]
         writer.write_layer(index, pending["fits"], dense)
         for name, record in pending["records"].items():
             writer.layers[index].setdefault(LANGUAGE_PREFIX + f"layers.{index}." + name, {}).update(record)
         for item in pending["fits"]:
+            if item.name.endswith(EXTRA_PLANE_SUFFIX):  # part of its stack's weight
+                continue
             module_name, _, parameter = item.name.rpartition(".")
             applied[(index, item.name)] = getattr(layer.get_submodule(module_name), parameter).detach().clone()
-        pending.update(fits=[], tensors={}, records={})
+        pending.update(fits=[], tensors={}, records={}, slots=None)
 
     calibrator = LayerStreamedCalibrator(
         num_layers=config.num_hidden_layers,
@@ -286,8 +308,11 @@ def _calibrate(directory, ids, out, corrections: CorrectionOptions):
     calibrator.run([runner.embed(embed, chunk) for chunk in range(runner.chunks)])
     # The script's manifest path: its correction entries, the extension merged in.
     script = _script()
+    extension = (
+        expert_extra_planes_manifest(1, [extra_experts] * config.num_hidden_layers) if extra_experts else {}
+    )
     script.write_manifest_with_extensions(
-        writer, corrections.extensions, script.correction_manifest(None, corrections)
+        writer, corrections.extensions, dict(**extension, **script.correction_manifest(None, corrections))
     )
     return config, applied
 
@@ -452,3 +477,123 @@ def test_oracle_checksums_cover_w_hat_and_the_factors_separately():
     assert set(state) == {"proj.weight", "mlp.experts.down_proj", "plain.weight"}
     assert torch.allclose(state["proj.weight"], w_hat + u @ v)
     assert torch.equal(state["mlp.experts.down_proj"], experts + 1.0)
+
+
+def test_expert_extra_planes_compose_with_mixer_and_shared_corrections(checkpoint, tmp_path):
+    """``--extra-plane-experts`` with ``--scale-tune --no-expert-scale-tune --lowrank-rank``:
+    the routed experts keep their joint ``P + X``-plane fit and no correction, every other
+    linear is tuned and corrected; both extensions are declared and the checkpoint reloads
+    as exactly what calibration propagated through."""
+
+    hot = [1, 3]
+    corrections = CorrectionOptions(
+        scale_tune=True,
+        tune=ScaleTuneOptions(steps=20, min_tokens=8),
+        lowrank_rank=8,
+        tune_experts=False,
+        expert_batch=2,
+    )
+    _script().check_calibration_combination(corrections, [hot, hot])
+    out = tmp_path / "extra-planes-corrected"
+    config, applied = _calibrate(checkpoint, _ids(4, seed=4), out, corrections, extra_experts=hot)
+    manifest = json.loads((out / "tritium-ternary.json").read_text())
+    assert manifest["extensions"] == [EXPERT_EXTRA_PLANES_EXTENSION, LOWRANK_EXTENSION]
+    assert manifest["expert_extra_planes"]["experts_by_layer"] == [hot, hot]
+    assert manifest["lowrank_correction"]["rank"] == 8
+    for index in range(config.num_hidden_layers):
+        stored = read_ternary_layer(out, index)
+        for name, value in stored.items():
+            if name.startswith("mlp.experts."):
+                assert isinstance(value, ExpertExtraPlanes) and value.experts() == hot, name
+            else:
+                assert isinstance(value, LowRankCorrected), name
+        for name, value in dequantized_overrides(stored).items():
+            assert torch.equal(value, applied[(index, name)]), name
+
+
+def test_extra_planes_fold_before_a_lowrank_correction(tmp_path):
+    """The reader's order on a stack with both: ``W = (stack planes, then the slot's planes) + U V``,
+    as the Rust reader and the resident executor compute it; a correction the manifest does not
+    declare is refused."""
+
+    generator = torch.Generator().manual_seed(11)
+    experts, rows, cols, rank = 3, 8, 128, 2
+    trits = torch.randint(-1, 2, (2, experts, rows, cols), generator=generator, dtype=torch.int8)
+    scales = (torch.rand(2, experts, rows, 1, generator=generator) * 0.1 + 0.01).half()
+    extra_trits = torch.randint(-1, 2, (1, 1, rows, cols), generator=generator, dtype=torch.int8)
+    extra_scales = (torch.rand(1, 1, rows, 1, generator=generator) * 0.1 + 0.01).half()
+    u = torch.randn(experts, rows, rank, generator=generator).bfloat16()
+    v = torch.randn(experts, rank, cols, generator=generator).bfloat16()
+    name = "mlp.experts.down_proj"
+    writer = TernaryCheckpointWriter(tmp_path, tmp_path / "source")
+    fits = [
+        TensorFit(name, MultiPlaneFit(trits, scales, torch.zeros(experts), torch.zeros(experts, rows, 1)), 0.1),
+        TensorFit(
+            "mlp.experts.gate_up_proj",
+            MultiPlaneFit(trits.clone(), scales.clone(), torch.zeros(experts), torch.zeros(experts, rows, 1)),
+            0.1,
+        ),
+    ]
+    for stack in ("mlp.experts.gate_up_proj", name):
+        fits.append(
+            TensorFit(
+                stack + EXTRA_PLANE_SUFFIX,
+                MultiPlaneFit(extra_trits.clone(), extra_scales.clone(), torch.zeros(1), torch.zeros(1, rows, 1)),
+                0.05,
+            )
+        )
+    dense = {
+        EXTRA_PLANE_SLOTS: extra_plane_slots(experts, [2]),
+        name + LOWRANK_U_SUFFIX: u,
+        name + LOWRANK_V_SUFFIX: v,
+    }
+    writer.write_layer(0, fits, dense)
+    script = _script()
+    extension = expert_extra_planes_manifest(1, [[2]])
+    script.write_manifest_with_extensions(writer, [LOWRANK_EXTENSION], dict(planes=2, **extension))
+
+    stored = read_ternary_layer(tmp_path, 0)
+    corrected = stored[name]
+    assert isinstance(corrected, LowRankCorrected) and isinstance(corrected.base, ExpertExtraPlanes)
+    assert isinstance(stored["mlp.experts.gate_up_proj"], ExpertExtraPlanes)
+    got = dequantized_overrides(stored, torch.float32)[name]
+    w_hat = corrected.base.dequantize()
+    assert not torch.equal(w_hat[2], dequantize_planes_f32(trits[:, 2], scales[:, 2]))
+    assert torch.equal(got, w_hat + u.float() @ v.float())
+
+    # The same layer under a manifest without lowrank-correction is refused.
+    path = tmp_path / "tritium-ternary.json"
+    manifest = json.loads(path.read_text())
+    manifest["extensions"] = [EXPERT_EXTRA_PLANES_EXTENSION]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="lowrank-correction"):
+        read_ternary_layer(tmp_path, 0)
+
+
+def test_routed_corrections_with_extra_planes_are_refused():
+    """Routed-expert corrections would tune or correct a stack's ``P`` planes alone, dropping
+    the extra planes: refused by ``calibrate`` before calibrating and by the stage itself."""
+
+    script = _script()
+    hot = [[1], []]
+    allowed = (
+        CorrectionOptions(scale_tune=True, tune_experts=False, lowrank_rank=8),
+        CorrectionOptions(lowrank_rank=8),
+        CorrectionOptions(),
+    )
+    for options in allowed:
+        assert not options.corrects_routed
+        script.check_calibration_combination(options, hot)
+    refused = (
+        CorrectionOptions(scale_tune=True),
+        CorrectionOptions(lowrank_expert_rank=4),
+        CorrectionOptions(scale_tune=True, tune_experts=False, lowrank_expert_rank=4),
+    )
+    extra = [types.SimpleNamespace(name="mlp.experts.gate_up_proj" + EXTRA_PLANE_SUFFIX)]
+    for options in refused:
+        assert options.corrects_routed
+        script.check_calibration_combination(options, [[], []])  # no extra planes: fine
+        with pytest.raises(SystemExit, match="extra-plane-experts"):
+            script.check_calibration_combination(options, hot)
+        with pytest.raises(ValueError, match="extra planes"):
+            correct_stage(torch.nn.Module(), None, extra, {}, None, options)

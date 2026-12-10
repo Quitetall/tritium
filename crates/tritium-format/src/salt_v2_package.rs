@@ -1171,6 +1171,54 @@ impl SaltV2IndexedRuntimeLedger {
         })
     }
 
+    /// Plan the indexed-runtime layout of a tensor whose every allocation tile is
+    /// full (256 coefficients) but whose tiles may carry different plane counts,
+    /// `present_planes` in all, without materializing its tiles. Every plane of a
+    /// full tile costs the same payload and scale bytes and the index depends only
+    /// on the tile count, so the plan equals [`Self::for_tensor`] on any such
+    /// tensor. With `present_planes = tiles * planes` it equals
+    /// [`Self::for_uniform_tiles`].
+    ///
+    /// # Errors
+    /// Rejects `present_planes` outside `tiles..=3 * tiles` (every tile carries
+    /// one to three planes), the S34 codec, or any count that overflows the u32
+    /// kernel ABI.
+    pub fn for_full_tiles(
+        tiles: u64,
+        present_planes: u64,
+        codec: SaltV2Codec,
+    ) -> Result<Self, SaltV2PackageError> {
+        let most = tiles
+            .checked_mul(SALT_V2_MAX_PLANES as u64)
+            .ok_or(SaltV2PackageError::LengthOverflow)?;
+        if present_planes < tiles || present_planes > most {
+            return Err(SaltV2PackageError::InvalidPlaneCount {
+                got: usize::try_from(present_planes).unwrap_or(usize::MAX),
+            });
+        }
+        let mut plan = Self::for_uniform_tiles(tiles, 1, codec)?;
+        let plane_payload = plan.payload_bytes.checked_div(tiles).unwrap_or(0);
+        let plane_scale_bytes = plan.scale_bytes.checked_div(tiles).unwrap_or(0);
+        let payload_bytes = present_planes
+            .checked_mul(plane_payload)
+            .ok_or(SaltV2PackageError::LengthOverflow)?;
+        let scale_bytes = present_planes
+            .checked_mul(plane_scale_bytes)
+            .ok_or(SaltV2PackageError::LengthOverflow)?;
+        for value in [present_planes, payload_bytes, scale_bytes / 2] {
+            u32::try_from(value).map_err(|_| SaltV2PackageError::LengthOverflow)?;
+        }
+        plan.steady_resident_bytes = payload_bytes
+            .checked_add(scale_bytes)
+            .and_then(|bytes| bytes.checked_add(plan.allocation_map_bytes))
+            .and_then(|bytes| bytes.checked_add(plan.rank_prefix_bytes))
+            .ok_or(SaltV2PackageError::LengthOverflow)?;
+        plan.payload_bytes = payload_bytes;
+        plan.scale_bytes = scale_bytes;
+        plan.present_planes = present_planes;
+        Ok(plan)
+    }
+
     /// Plan the sum of independently indexed tensors in a package.
     ///
     /// # Errors

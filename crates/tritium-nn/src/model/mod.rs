@@ -92,6 +92,7 @@ pub use qwen4_moe::{
 pub use qwen4_moe_gguf::{
     Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt, qwen4_gguf_ple_table_in_memory,
 };
+pub use qwen4_ternary::{QWEN4_EXPERT_EXTRA_PLANES_EXTENSION, Qwen4ExpertExtraPlanes};
 pub use qwen4_ternary::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 pub use qwen4_ternary::{
     QWEN4_PLE_INT8_FORMAT, QWEN4_Q8_EXTENSION, QWEN4_TERNARY_FORMAT, Qwen4Linear,

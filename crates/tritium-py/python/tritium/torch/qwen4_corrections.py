@@ -44,6 +44,8 @@ from torch import nn
 
 from .gpu_ternary_fit import MultiPlaneFit, shrink_expert_statistics
 from .layer_streamed_calibration import LayerStatistics
+# The extension's name and tensor suffixes live with the checkpoint readers.
+from .qwen4_ptq import EXTRA_PLANE_SUFFIX, LOWRANK_EXTENSION, LOWRANK_U_SUFFIX, LOWRANK_V_SUFFIX
 from .ternary_corrections import (
     ScaleTuneOptions,
     adam_scale_tune,
@@ -58,10 +60,6 @@ from .ternary_corrections import (
     tune_linear_scales,
 )
 
-#: Manifest extension name of the low-rank corrections.
-LOWRANK_EXTENSION = "lowrank-correction"
-LOWRANK_U_SUFFIX = ".lowrank_u"
-LOWRANK_V_SUFFIX = ".lowrank_v"
 LOWRANK_SCHEME = (
     "y = W_hat x + U (V x): <name>.lowrank_u BF16 [..., rows, r], <name>.lowrank_v BF16 "
     "[..., r, cols] beside <name>.trits_d2 / .scales (or .q8_0); t = V x and U t accumulate in f32; "
@@ -122,6 +120,15 @@ class CorrectionOptions:
         """Whether any correction is written (the ``lowrank-correction`` extension)."""
 
         return self.lowrank_rank > 0 or self.lowrank_expert_rank > 0
+
+    @property
+    def corrects_routed(self) -> bool:
+        """Whether the routed-expert stacks are corrected (block-tuned or given low-rank
+        corrections). Refused with the ``expert-extra-planes`` extension: both work on the
+        stack's ``P`` planes alone, so they would drop an expert's extra planes from the
+        weights calibration propagates through and fit against the wrong ``W_hat``."""
+
+        return (self.scale_tune and self.tune_experts) or self.lowrank_expert_rank > 0
 
     @property
     def samples_routed(self) -> bool:
@@ -449,8 +456,19 @@ def correct_stage(
     samples: LayerSamples,
     options: CorrectionOptions,
 ) -> StageCorrections:
-    """Apply (A) and (B) to this stage's fits and resident weights; see the module doc."""
+    """Apply (A) and (B) to this stage's fits and resident weights; see the module doc.
 
+    With expert extra planes in ``fits`` (``expert-extra-planes``) only the mixers and the
+    shared expert may be corrected: raises ``ValueError`` if ``options`` corrects the routed
+    experts (:attr:`CorrectionOptions.corrects_routed`)."""
+
+    extra = [item.name for item in fits if item.name.endswith(EXTRA_PLANE_SUFFIX)]
+    if extra and options.corrects_routed:
+        raise ValueError(
+            f"routed-expert corrections with expert extra planes ({extra}): the corrections see only the "
+            "stack's planes; leave the routed experts uncorrected (no routed scale tuning, no "
+            "lowrank_expert_rank)"
+        )
     modules = dict(layer.named_modules())
     fits = list(fits)
     index_of = {item.name: position for position, item in enumerate(fits)}

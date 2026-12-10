@@ -62,6 +62,10 @@ pub use layers::{
     Qwen35FullAttentionWeights, Relu2Mlp, SaltLinear, SignedBlockHadamard, SwiGluExpertStore,
     SwiGluMlp, TensorLoader, TernaryLinear, TokenEmbedding, TransformerBlock,
 };
+pub use layers::{
+    Qwen4QsaGeometry, Qwen4QsaIndexer, Qwen4QsaIndexerCache, Qwen4QsaSelection,
+    qwen4_qsa_attention, qwen4_qsa_block_scores, qwen4_qsa_select, qwen4_qsa_top_blocks,
+};
 #[cfg(all(feature = "host-qtea", feature = "cuda"))]
 pub use model::CudaQteaModelLimits;
 #[cfg(all(feature = "host-qtea", feature = "tokenizer"))]
@@ -94,6 +98,7 @@ pub use model::{
     GgufBpeTokenizer, HfJsonTokenizer, LoadedModel, ModelLoadResources, ModelResourceAdmission,
     TypedLoadConfig, load, load_streamed_with_resources, load_with_limits, load_with_resources,
 };
+pub use model::{QWEN4_EXPERT_EXTRA_PLANES_EXTENSION, Qwen4ExpertExtraPlanes};
 pub use model::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 pub use model::{
     QWEN4_PLE_INT8_FORMAT, QWEN4_Q8_EXTENSION, QWEN4_TERNARY_FORMAT, Qwen4Linear,

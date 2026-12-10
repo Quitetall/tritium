@@ -177,7 +177,7 @@ the shared expert's joint 32 at or below EoRA 32 on both layers. The records car
   the objective before and after, and the bytes.
 * Readers refuse anything they do not understand:
   * Rust `Qwen4TernaryCheckpoint::open` refuses any extension other than
-    `q8_0-linears` and `lowrank-correction`.
+    `q8_0-linears`, `expert-extra-planes` and `lowrank-correction`.
   * `Qwen4TernaryCheckpoint::linear` returns `W_hat` alone. The correction comes
     from `lowrank` / `lowrank_experts` (one stem) or `layer_lowrank` (every
     correction of a layer, which the resident loader uses).
@@ -192,8 +192,9 @@ the shared expert's joint 32 at or below EoRA 32 on both layers. The records car
   * The writer refuses ranks the readers would refuse before it calibrates:
     `--lowrank-rank` at most 256, `--lowrank-expert-rank` at most 8
     (`CorrectionOptions` checks the same).
-  * The Python reader (`read_ternary_layer`) does not read the manifest; it folds
-    every correction it finds and refuses a `U` without its tensor or its `V`.
+  * The Python reader (`read_ternary_layer`) folds every correction it finds and
+    refuses a `U` without its tensor or its `V` (or the reverse), and, when the
+    directory has a manifest, a correction the manifest does not declare.
 * The format is recorded as a proposed ADR:
   [`docs/adr/0190-qwen4-lowrank-correction-extension.md`](../adr/0190-qwen4-lowrank-correction-extension.md).
 * `scripts/qwen4-q8-mixers.py` drops the corrections of the linears it replaces
@@ -241,6 +242,22 @@ the shared expert's joint 32 at or below EoRA 32 on both layers. The records car
   manifest has a nonzero `rank`. The routed experts are optional
   (`--lowrank-expert-rank`, at most 8, enforced by the writer). Their cost is shown
   below and by `scripts/qwen4-resident-budget.py`.
+
+## With the other extensions
+
+* **`q8_0-linears`**: `scripts/qwen4-q8-mixers.py` drops the corrections of the
+  linears it replaces (above), and the budget prices none on a Q8_0 linear; the
+  expert corrections stay.
+* **`expert-extra-planes`**: on a routed stack with extra planes, `W_hat` is the
+  stack with each expert's extra planes folded in, and `U V` comes after them
+  (Rust `dequantize_linear` then `fold_into`; Python
+  `LowRankCorrected(base=ExpertExtraPlanes)`; the oracle folds the extra planes,
+  records the checksums, then folds `U V`). `calibrate` composes the extra planes
+  with the mixer and shared-expert corrections, and refuses them with routed-expert
+  corrections (routed `--scale-tune`, `--lowrank-expert-rank`), which would see the
+  stack's `P` planes alone; `correct_stage` refuses the same.
+* **QSA**: independent of the weights; the corrections run under indexed attention
+  unchanged (`qsa_lowrank_resident_matches_the_host_runner_past_the_budget`).
 
 ## Tests (CPU)
 

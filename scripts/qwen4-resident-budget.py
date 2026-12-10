@@ -16,7 +16,16 @@ Ternary tensors are read from the checkpoint manifest (``planes`` /
 extension). ``--what-if-q8`` prices the Q8_0 variant of a plain checkpoint,
 ``--layer-planes 24-39=3`` overrides plane counts per layer (as ``qwen4-ptq.py
 calibrate --layer-planes`` would write them), and ``--third-plane-experts N`` adds
-one plane to N individual routed experts (needs the per-expert extension).
+one plane to N individual routed experts.
+
+Expert extra planes (the ``expert-extra-planes`` extension,
+``docs/research/qwen4-expert-extra-planes-2026-12-09.md``) are priced exactly: the
+loader merges them into the layer's ragged expert stack, so each extra plane of an
+expert adds 56 bytes per 256-weight tile (payload + scales) and nothing to the
+allocation map or rank prefixes. The experts come from the manifest's
+``expert_extra_planes``, a ``qwen4-expert-usage.py plan`` JSON (``--expert-plan``),
+or ``--extra-plane-top N`` (N experts in every layer that can take them);
+``--sweep-top N ...`` prints the total and headroom for several N.
 
 Low-rank corrections (the ``lowrank-correction`` extension, ``y = W_hat x + U (V x)``,
 bf16 ``U [rows, r]`` / ``V [r, cols]``) are priced from the manifest's
@@ -28,6 +37,8 @@ scratch (decode and one prefill chunk).
 Example::
 
     python scripts/qwen4-resident-budget.py /mnt/2tb/models/qwen4-35b-a3b-ternary-ptq --what-if-q8 --json out.json
+    python scripts/qwen4-resident-budget.py /mnt/2tb/models/qwen4-35b-a3b-ternary-ptq-q8mixers \
+        --sweep-top 0 8 16 32 64 128 256
 """
 
 from __future__ import annotations
@@ -71,6 +82,14 @@ def b3_bytes(rows: int, cols: int, planes: int) -> int:
     return payload + scales + allocation_map + rank_prefixes
 
 
+def extra_plane_bytes(h: int, inter: int, planes: int = 1) -> int:
+    """``upload_salt_v2_b3_row_planes``: what ``planes`` extra planes on one routed expert add to its
+    layer's ragged stack (gate_up ``[2I, H]`` + down ``[H, I]``) -- payload and scales per tile only."""
+
+    tiles = 2 * inter * h // TILE + h * inter // TILE
+    return planes * tiles * (B3_TILE_PAYLOAD + B3_TILE_SCALES)
+
+
 def q8_bytes(rows: int, cols: int) -> int:
     return rows * cols + rows * (cols // Q8_BLOCK) * 2
 
@@ -79,7 +98,16 @@ def f32(n: int) -> int:
     return 4 * max(n, 1)
 
 
-def budget(model_dir: Path, config: dict, manifest: dict, q8: set, third_plane_experts: int, max_context: int):
+def budget(
+    model_dir: Path,
+    config: dict,
+    manifest: dict,
+    q8: set,
+    third_plane_experts: int,
+    max_context: int,
+    extra_by_layer: list | None = None,
+    extra_planes: int = 1,
+):
     t = config.get("text_config", config)
     h = t["hidden_size"]
     c = t["hc_count"]
@@ -164,8 +192,15 @@ def budget(model_dir: Path, config: dict, manifest: dict, q8: set, third_plane_e
         add("router + shared gate (bf16)", (experts + 1) * h * 2)
         add("descriptors", 2 * DESCRIPTOR_BYTES)
     if third_plane_experts:
-        per_expert = b3_bytes(2 * inter, h, 1) + b3_bytes(h, inter, 1)
+        # One plane each in the ragged stack (``expert-extra-planes``).
+        per_expert = extra_plane_bytes(h, inter)
         add(f"third plane on {third_plane_experts} routed experts", third_plane_experts * per_expert)
+    hot = sum(extra_by_layer or ())
+    if hot:
+        add(
+            f"expert extra planes ({extra_planes} on {hot} routed experts)",
+            hot * extra_plane_bytes(h, inter, extra_planes),
+        )
     if ple_dim:
         add("PLE kv_proj (bf16) + norms/conv (f32)", (ch + h) * ple_dim * 2 + 3 * ch * 4 + ch * ple_kernel * 4)
         add("PLE conv state", (ple_kernel - 1) * ple_dilation * ch * 4)
@@ -244,6 +279,10 @@ def main(argv=None) -> int:
     parser.add_argument("--what-if-q8", action="store_true", help="price mixers + shared expert at Q8_0")
     parser.add_argument("--layer-planes", action="append", default=[], help="e.g. 24-39=3 (repeatable)")
     parser.add_argument("--third-plane-experts", type=int, default=0)
+    parser.add_argument("--expert-plan", help="qwen4-expert-usage.py plan JSON: its experts get extra planes")
+    parser.add_argument("--extra-plane-top", type=int, help="N extra-plane experts in every layer that can take them")
+    parser.add_argument("--extra-planes", type=int, default=None, help="extra planes per expert (default: manifest's, else 1)")
+    parser.add_argument("--sweep-top", type=int, nargs="+", help="totals for N = each value per layer")
     parser.add_argument("--card-bytes", type=int, default=24564 * 2**20,
                         help="device memory (RTX 4090: 24,564 MiB as nvidia-smi reports it)")
     parser.add_argument("--context-reserve", type=int, default=600 * 2**20,
@@ -270,11 +309,30 @@ def main(argv=None) -> int:
         manifest["planes_by_layer"] = planes
     if args.what_if_q8:
         q8 |= set(MIXER_LINEARS) | set(SHARED_LINEARS)
-    rows, total = budget(directory, config, manifest, q8, args.third_plane_experts, args.max_context)
+    text = config.get("text_config", config)
+    layer_count = text["num_hidden_layers"]
+    planes_by_layer = manifest.get("planes_by_layer") or [manifest["planes"]] * layer_count
+    spec = manifest.get("expert_extra_planes") or {}
+    extra_planes = args.extra_planes or int(spec.get("planes", 1))
+    eligible = [planes + extra_planes <= 3 for planes in planes_by_layer]
+    extra_by_layer = [len(experts) for experts in spec.get("experts_by_layer", [])] or None
+    if args.expert_plan:
+        plan = json.loads(Path(args.expert_plan).read_text())
+        by_layer = plan.get("experts_by_layer") or [plan["chosen"].get(str(i), []) for i in range(layer_count)]
+        extra_by_layer = [len(experts) for experts in by_layer]
+    if args.extra_plane_top is not None:
+        extra_by_layer = [args.extra_plane_top if ok else 0 for ok in eligible]
+    if extra_by_layer and any(n and not ok for n, ok in zip(extra_by_layer, eligible)):
+        raise SystemExit(f"extra planes requested on a layer whose planes + {extra_planes} exceed 3")
+    rows, total = budget(
+        directory, config, manifest, q8, args.third_plane_experts, args.max_context, extra_by_layer, extra_planes
+    )
     declared = manifest.get("lowrank_correction") or {}
     rank = declared.get("rank", 0) if args.lowrank_rank is None else args.lowrank_rank
     expert_rank = declared.get("expert_rank", 0) if args.lowrank_expert_rank is None else args.lowrank_expert_rank
-    for key, value in lowrank_rows(config, q8, rank, expert_rank, args.max_context).items():
+    # Low-rank corrections add to every variant priced below (the sweep included).
+    lowrank = lowrank_rows(config, q8, rank, expert_rank, args.max_context)
+    for key, value in lowrank.items():
         rows[key] = value
         total += value
     width = max(len(key) for key in rows)
@@ -285,6 +343,25 @@ def main(argv=None) -> int:
     print(f"{'card':<{width}}  {args.card_bytes:>15,d} B  {args.card_bytes / 2**30:8.3f} GiB")
     print(f"{'reserve (context/modules/slack, est.)':<{width}}  {args.context_reserve:>15,d} B")
     print(f"{'headroom':<{width}}  {headroom:>15,d} B  {headroom / 2**30:8.3f} GiB")
+    sweep = []
+    if args.sweep_top:
+        layers_eligible = sum(eligible)
+        print(f"\nexpert extra planes: {extra_planes} each, {extra_plane_bytes(text['hidden_size'], text['moe_intermediate_size'], extra_planes):,d} B per expert, "
+              f"{layers_eligible} of {layer_count} layers eligible")
+        print(f"{'N/layer':>8} {'experts':>8} {'extra GiB':>10} {'total GiB':>10} {'headroom GiB':>13}")
+        for top in args.sweep_top:
+            per_layer = [top if ok else 0 for ok in eligible]
+            _, swept = budget(
+                directory, config, manifest, q8, args.third_plane_experts, args.max_context, per_layer, extra_planes
+            )
+            _, base = budget(directory, config, manifest, q8, args.third_plane_experts, args.max_context, None)
+            swept += sum(lowrank.values())
+            base += sum(lowrank.values())
+            room = args.card_bytes - swept - args.context_reserve
+            sweep.append(dict(top_per_layer=top, experts=sum(per_layer), extra_bytes=swept - base,
+                              total=swept, headroom=room))
+            print(f"{top:>8} {sum(per_layer):>8} {(swept - base) / 2**30:>10.3f} {swept / 2**30:>10.3f} "
+                  f"{room / 2**30:>13.3f}")
     if args.json:
         Path(args.json).write_text(json.dumps(dict(
             checkpoint=str(directory), q8_0_linears=sorted(q8), max_context=args.max_context,
@@ -292,6 +369,7 @@ def main(argv=None) -> int:
             third_plane_experts=args.third_plane_experts, lowrank_rank=rank, lowrank_expert_rank=expert_rank,
             rows=rows, total=total, card=args.card_bytes,
             context_reserve=args.context_reserve, headroom=headroom,
+            extra_planes=extra_planes, extra_plane_experts_by_layer=extra_by_layer, sweep=sweep,
         ), indent=1) + "\n")
     return 0
 
