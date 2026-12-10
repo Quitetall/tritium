@@ -1,11 +1,17 @@
-# ADR 0051 — Give Qwen3.6 MTP refinement its own output-evidence contract
+# ADR 0187 — Give Qwen3.6 MTP refinement its own output-evidence contract
+
+> **Renumbered 2026-12-09.** Formerly `0051-qwen36-mtp-output-evidence.md`.
+> ADR 0051 stays with the record committed first under that number,
+> [`0051-cooperative-inference-cancellation.md`](./0051-cooperative-inference-cancellation.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **PROPOSED** (2026-10-08)
 
 - **Decider:** Brian Lam
 - **Relates:** [ADR 0033](./0033-v11-full-public-release.md),
   [ADR 0035](./0035-frontier-methods-integration.md),
-  [ADR 0050](./0050-qwen36-refined-child-replay.md),
+  [ADR 0186](./0186-qwen36-refined-child-replay.md),
   [plan 0043](../plans/0043-salt-v2-sota-campaign.md), and
   [plan 0054](../plans/0054-frontier-methods-integration.md) workstream B3.
 - **Claim boundary:** This proposal authorizes no Qwen fitting, MTP refinement,

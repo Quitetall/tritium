@@ -1,5 +1,11 @@
 # 0052 — Hardened serving, deployment and observability
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> where this plan lists "every declared" or "every physical native backend" and the
+> Chrome/Firefox/Safari training, lifecycle and fault matrix as remaining v1.1
+> qualification, read CPU and CUDA only. Native ROCm, Metal, wgpu, WASI and MCU lanes and
+> browser WebGPU training are deferred and do not block v1.1. The text below is unchanged.
+
 Status: **IN PROGRESS** (2026-10-04; software seams implemented, empirical gates open)
 
 - **Decision:** [ADR 0033](../adr/0033-v11-full-public-release.md)

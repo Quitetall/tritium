@@ -105,8 +105,16 @@ class TrainingBackendReceiptTests(unittest.TestCase):
             unsigned = {key: value for key, value in receipt.items() if key != "receipt_id"}
             receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(unsigned)).hexdigest()
             path.write_bytes(canonical(receipt))
-            with self.assertRaisesRegex(TrainingBackendReceiptError, "seven"):
+            with self.assertRaisesRegex(TrainingBackendReceiptError, "every declared"):
                 validate(path, "a" * 40, "1.1.0-rc.0", candidate, ROOT)
+
+    def test_declared_families_are_cpu_and_cuda_per_adr_0178(self):
+        self.assertEqual(MODULE["FAMILIES"], ("cpu", "cuda"))
+        # Deferred families keep their identity policy so they can rejoin.
+        self.assertEqual(
+            MODULE["FAMILIES"] + MODULE["DEFERRED_FAMILIES"],
+            tuple(MODULE["BACKEND_PREFIXES"]),
+        )
 
 
 if __name__ == "__main__":

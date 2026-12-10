@@ -1,4 +1,10 @@
-# ADR 0108 — `tritium-lab`: one home for research code and its results
+# ADR 0189 — `tritium-lab`: one home for research code and its results
+
+> **Renumbered 2026-12-09.** Formerly `0108-tritium-lab.md`.
+> ADR 0108 stays with the record committed first under that number,
+> [`0108-bounded-native-artifact-access.md`](./0108-bounded-native-artifact-access.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **PROPOSED** (2026-10-16), draft for owner review. Not yet filed in the research mirror.
 
