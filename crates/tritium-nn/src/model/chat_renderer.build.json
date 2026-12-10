@@ -94,7 +94,7 @@
         "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       ],
       "name": "serde",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -103,7 +103,7 @@
         "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       ],
       "name": "serde_core",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -112,7 +112,7 @@
         "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       ],
       "name": "serde_derive",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -121,7 +121,7 @@
         "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       ],
       "name": "serde_json",
-      "version": "1.0.154"
+      "version": "1.0.157"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -152,7 +152,7 @@
     }
   ],
   "inputs": {
-    "crates/tritium-nn/chat-renderer/Cargo.lock": "0a90512460999d2047a3c9632bd074bcea5b0043fb306129d7ca16da85bf552e",
+    "crates/tritium-nn/chat-renderer/Cargo.lock": "3181429101d9e21c0a166bc08d7df6ef54e938bdf6ee636f1f2bd984d8532bdc",
     "crates/tritium-nn/chat-renderer/Cargo.toml": "19f78c44630ac15b38508be2e00f52b65fd4083d3569d9234632bba171610ff7",
     "crates/tritium-nn/chat-renderer/src/lib.rs": "4a3ff6feb1982b52909807db0949f2055574375c5166bde3fc5d5fac84055772",
     "rust-toolchain.toml": "0e00698d6f43fdca3f9b2a25e8bad88418a9d61a403a94d2279958737db68d07",
@@ -162,5 +162,5 @@
   "qualified": false,
   "schema": "tritium.fixed-chat-renderer-build.v1",
   "target": "wasm32-unknown-unknown",
-  "wasm_sha256": "8a1f462b375cd712854987d8a519257514503e9bbc34a6def80a4e9966ac843a"
+  "wasm_sha256": "8f6015670a489e4a86c72c79c7a01c677d013fb1492012490f88a90d766895bb"
 }
