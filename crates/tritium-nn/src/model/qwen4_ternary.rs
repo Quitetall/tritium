@@ -20,6 +20,21 @@
 //! `[rows, cols / 32]`): ggml Q8_0 made by round-to-nearest from the bf16
 //! weights, `w = q * d`. [`Qwen4TernaryCheckpoint::linear`] reads either kind.
 //!
+//! **Expert extra planes extension** (`"extensions": ["expert-extra-planes"]`,
+//! written by `scripts/qwen4-ptq.py calibrate --extra-plane-experts`). Selected
+//! routed experts of a layer carry `X` more ternary planes than the layer's stack:
+//! `mlp.experts.extra_plane_slots` (I32 `[E]`, expert -> slot or `-1`) and
+//! `mlp.experts.{gate_up_proj,down_proj}.extra_plane.{trits_d2,scales}`
+//! (`[X, n, rows, cols / 4]` / `[X, n, rows, cols / 128]`, one entry per slot),
+//! listed by the manifest's `expert_extra_planes`
+//! (`{"planes": X, "experts_by_layer": [[e, ...], ...]}`). Such an expert's
+//! weight is its stack planes then its slot's, as one `P + X`-plane tensor; see
+//! [`tritium_format::expert_extra_planes`]. [`Qwen4TernaryCheckpoint::expert_extra_planes`]
+//! reads them and [`Qwen4TernaryCheckpoint::dequantize_linear`] dequantizes a
+//! stack with them. The resident executor loads the stack and its extra planes as
+//! one ragged B3 tensor (those experts' rows carry `P + X` plane-tiles per tile),
+//! which the grouped expert GEMVs of decode and batched prefill run unchanged.
+//!
 //! **Resident form** (`--features cuda`, [`Qwen4TernaryResident`]). Ternary
 //! linears become SALT V2 B3 tensors with all `P` planes per tile (3.5 bits per
 //! weight at P = 2). Each layer's routed experts and its shared expert are packed
@@ -36,6 +51,10 @@ use std::sync::Arc;
 
 use half::bf16;
 use serde_json::Value;
+use tritium_format::expert_extra_planes::{
+    EXPERT_EXTRA_PLANES_EXTENSION, EXTRA_PLANE_SLOTS_TENSOR, EXTRA_PLANE_SUFFIX, ExpertSlotMap,
+    ExpertStackShape, dequantize_expert_stack,
+};
 use tritium_format::multiplane_d2::{MultiplaneD2Shape, dequantize_d2_planes};
 
 use crate::error::NnError;
@@ -47,6 +66,12 @@ pub const QWEN4_TERNARY_FORMAT: &str = "tritium.qwen4-ternary-ptq-safetensors-v2
 
 /// The manifest extension for Q8_0 linears.
 pub const QWEN4_Q8_EXTENSION: &str = "q8_0-linears";
+
+/// The manifest extension for per-expert extra planes.
+pub const QWEN4_EXPERT_EXTRA_PLANES_EXTENSION: &str = EXPERT_EXTRA_PLANES_EXTENSION;
+
+/// The routed-expert projections that may carry extra planes.
+const EXPERT_STEMS: [&str; 2] = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"];
 
 /// Columns per Q8_0 scale.
 const Q8_BLOCK: usize = 32;
@@ -305,6 +330,151 @@ impl Qwen4Linear {
     }
 }
 
+/// One layer's routed-expert extra planes (the `expert-extra-planes`
+/// extension): the expert -> slot map and, per projection, the `X` extra planes
+/// of the expert in each slot.
+#[derive(Clone, Debug)]
+pub struct Qwen4ExpertExtraPlanes {
+    /// Which experts have extra planes, and in which slot.
+    pub slots: ExpertSlotMap,
+    /// `[X, n * 2I, H]`: slot `s`'s gate rows then up rows at rows
+    /// `s * 2I ..`.
+    pub gate_up: Qwen4TernaryTensor,
+    /// `[X, n * H, I]`.
+    pub down: Qwen4TernaryTensor,
+}
+
+impl Qwen4ExpertExtraPlanes {
+    /// The extra planes of routed-expert projection `stem`
+    /// (`mlp.experts.gate_up_proj` or `mlp.experts.down_proj`).
+    #[must_use]
+    pub fn projection(&self, stem: &str) -> Option<&Qwen4TernaryTensor> {
+        match stem {
+            "mlp.experts.gate_up_proj" => Some(&self.gate_up),
+            "mlp.experts.down_proj" => Some(&self.down),
+            _ => None,
+        }
+    }
+
+    /// The geometry of the stack `base` with the extra planes `extra` of the
+    /// same projection.
+    ///
+    /// # Errors
+    /// Planes or widths that do not combine.
+    pub fn stack_shape(
+        &self,
+        base: &Qwen4TernaryTensor,
+        extra: &Qwen4TernaryTensor,
+    ) -> Result<ExpertStackShape, NnError> {
+        let experts = self.slots.expert_count();
+        if experts == 0
+            || !base.shape.rows.is_multiple_of(experts)
+            || extra.shape.cols != base.shape.cols
+            || extra.shape.rows != self.slots.len() * (base.shape.rows / experts)
+        {
+            return Err(NnError::MissingTensor(format!(
+                "extra planes {:?} do not fit the expert stack {:?} of {experts} experts",
+                extra.shape, base.shape
+            )));
+        }
+        ExpertStackShape::new(
+            experts,
+            base.shape.rows / experts,
+            base.shape.cols,
+            base.shape.planes,
+            extra.shape.planes,
+        )
+        .map_err(|error| NnError::Backend(error.to_string()))
+    }
+
+    /// Dense f32 weights `[E * rows, cols]` of the stack `base` with these extra
+    /// planes (each expert with a slot at its `P + X` planes, f32 in plane order).
+    ///
+    /// # Errors
+    /// As [`Self::stack_shape`], or a malformed code.
+    pub fn dequantize_stack(
+        &self,
+        base: &Qwen4TernaryTensor,
+        extra: &Qwen4TernaryTensor,
+    ) -> Result<Vec<f32>, NnError> {
+        let stack = self.stack_shape(base, extra)?;
+        dequantize_expert_stack(
+            stack,
+            &self.slots,
+            (&base.trits_d2, &base.scales),
+            (&extra.trits_d2, &extra.scales),
+        )
+        .map_err(|error| NnError::Backend(error.to_string()))
+    }
+}
+
+/// The manifest's `expert_extra_planes`, validated against the layer plane counts.
+#[derive(Debug, Clone)]
+struct ExtraPlanesManifest {
+    planes: usize,
+    experts_by_layer: Vec<Vec<u32>>,
+}
+
+impl ExtraPlanesManifest {
+    /// Parse `manifest["expert_extra_planes"]` when the extension is declared;
+    /// refuse the key without the extension.
+    fn parse(
+        manifest: &Value,
+        declared: bool,
+        planes_by_layer: &[usize],
+        experts: usize,
+    ) -> Result<Option<Self>, NnError> {
+        let spec = &manifest["expert_extra_planes"];
+        if !declared {
+            if !spec.is_null() {
+                return Err(NnError::MissingConfig(format!(
+                    "manifest has expert_extra_planes without the {QWEN4_EXPERT_EXTRA_PLANES_EXTENSION} \
+                     extension"
+                )));
+            }
+            return Ok(None);
+        }
+        let bad =
+            |what: &str| NnError::MissingConfig(format!("manifest expert_extra_planes: {what}"));
+        let planes = spec["planes"]
+            .as_u64()
+            .filter(|planes| (1..=2).contains(planes))
+            .ok_or_else(|| bad("planes must be 1 or 2"))? as usize;
+        let by_layer = spec["experts_by_layer"]
+            .as_array()
+            .filter(|list| list.len() == planes_by_layer.len())
+            .ok_or_else(|| bad("experts_by_layer must list every layer"))?;
+        let mut experts_by_layer = Vec::with_capacity(by_layer.len());
+        for (layer, list) in by_layer.iter().enumerate() {
+            let ids = list
+                .as_array()
+                .ok_or_else(|| bad("experts_by_layer entries must be lists"))?
+                .iter()
+                .map(|id| {
+                    id.as_u64()
+                        .filter(|&id| (id as usize) < experts)
+                        .and_then(|id| u32::try_from(id).ok())
+                        .ok_or_else(|| bad("expert ids must be below the expert count"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(bad("expert lists must be strictly ascending"));
+            }
+            if !ids.is_empty() && planes_by_layer[layer] + planes > 3 {
+                return Err(bad(&format!(
+                    "layer {layer} has {} planes; with {planes} extra that exceeds 3",
+                    planes_by_layer[layer]
+                )));
+            }
+            experts_by_layer.push(ids);
+        }
+        Ok(Some(Self {
+            planes,
+            experts_by_layer,
+        }))
+    }
+}
+
 /// An opened ternary PTQ checkpoint.
 #[derive(Debug)]
 pub struct Qwen4TernaryCheckpoint {
@@ -312,6 +482,7 @@ pub struct Qwen4TernaryCheckpoint {
     source: PathBuf,
     config: Qwen4MoeCheckpointConfig,
     planes_by_layer: Vec<usize>,
+    extra_planes: Option<ExtraPlanesManifest>,
     layers: Vec<SafetensorsFile>,
     preserved: SafetensorsFile,
 }
@@ -338,8 +509,12 @@ impl Qwen4TernaryCheckpoint {
         }
         if let Some(extensions) = manifest.get("extensions") {
             let known = extensions.as_array().is_some_and(|list| {
-                list.iter()
-                    .all(|extension| extension.as_str() == Some(QWEN4_Q8_EXTENSION))
+                list.iter().all(|extension| {
+                    matches!(
+                        extension.as_str(),
+                        Some(QWEN4_Q8_EXTENSION | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION)
+                    )
+                })
             });
             if !known {
                 return Err(NnError::MissingConfig(format!(
@@ -397,6 +572,16 @@ impl Qwen4TernaryCheckpoint {
                 planes_by_layer.len()
             )));
         }
+        let declared = manifest["extensions"].as_array().is_some_and(|list| {
+            list.iter()
+                .any(|extension| extension.as_str() == Some(QWEN4_EXPERT_EXTRA_PLANES_EXTENSION))
+        });
+        let extra_planes = ExtraPlanesManifest::parse(
+            &manifest,
+            declared,
+            &planes_by_layer,
+            config.text.moe.num_experts as usize,
+        )?;
         let layers = (0..layer_count)
             .map(|index| SafetensorsFile::open(&dir.join(format!("layer-{index:02}.safetensors"))))
             .collect::<Result<Vec<_>, _>>()?;
@@ -406,6 +591,7 @@ impl Qwen4TernaryCheckpoint {
             source,
             config,
             planes_by_layer,
+            extra_planes,
             layers,
             preserved,
         })
@@ -625,6 +811,165 @@ impl Qwen4TernaryCheckpoint {
     #[must_use]
     pub fn layer_planes(&self, layer: usize) -> usize {
         self.planes_by_layer.get(layer).copied().unwrap_or(0)
+    }
+
+    /// Routed experts of layer `layer` that the manifest gives extra planes
+    /// (ascending; empty without the `expert-extra-planes` extension).
+    #[must_use]
+    pub fn extra_plane_experts(&self, layer: usize) -> &[u32] {
+        self.extra_planes
+            .as_ref()
+            .and_then(|extra| extra.experts_by_layer.get(layer))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The extra planes of layer `layer`'s routed experts, or `None` when the
+    /// layer has none.
+    ///
+    /// # Errors
+    /// A slot map that disagrees with the manifest, extra-plane tensors of the
+    /// wrong geometry or missing for experts the manifest lists, or a slot map or
+    /// extra-plane tensors in a layer the manifest gives no extra-plane experts
+    /// (including a checkpoint that does not declare the extension).
+    pub fn expert_extra_planes(
+        &self,
+        layer: usize,
+    ) -> Result<Option<Qwen4ExpertExtraPlanes>, NnError> {
+        let file = self.layer(layer)?;
+        let prefix = format!("model.language_model.layers.{layer}.");
+        let slots_name = format!("{prefix}{EXTRA_PLANE_SLOTS_TENSOR}");
+        let listed = self.extra_plane_experts(layer);
+        if listed.is_empty() {
+            // The stack planes of an expert with extra planes come from a joint
+            // fit: reading them alone would run a degraded expert.
+            let stray = std::iter::once(slots_name)
+                .chain(EXPERT_STEMS.iter().flat_map(|stem| {
+                    ["trits_d2", "scales"]
+                        .map(|part| format!("{prefix}{stem}{EXTRA_PLANE_SUFFIX}.{part}"))
+                }))
+                .find(|name| file.entries.contains_key(name));
+            if let Some(name) = stray {
+                return Err(NnError::MissingConfig(format!(
+                    "layer {layer} stores {name} but the manifest gives it no extra-plane experts"
+                )));
+            }
+            return Ok(None);
+        }
+        let Some(extra) = self.extra_planes.as_ref() else {
+            return Ok(None);
+        };
+        let text = &self.config.text;
+        let experts = text.moe.num_experts as usize;
+        let inter = text.moe.moe_intermediate_size as usize;
+        let hidden = text.hidden_size as usize;
+        let slots: Vec<i32> = file
+            .bytes(&slots_name, "I32", &[experts])?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| i32::from_le_bytes(*word))
+            .collect();
+        let slots = ExpertSlotMap::from_slots(&slots)
+            .map_err(|error| NnError::MissingTensor(format!("{slots_name}: {error}")))?;
+        let mut stored = slots.experts().to_vec();
+        stored.sort_unstable();
+        if stored != listed {
+            return Err(NnError::MissingConfig(format!(
+                "{slots_name} gives extra planes to experts {stored:?}; the manifest lists \
+                 {listed:?}"
+            )));
+        }
+        let n = slots.len();
+        let gate_up = self.extra_plane_tensor(
+            layer,
+            &format!("mlp.experts.gate_up_proj{EXTRA_PLANE_SUFFIX}"),
+            extra.planes,
+            n * 2 * inter,
+            hidden,
+        )?;
+        let down = self.extra_plane_tensor(
+            layer,
+            &format!("mlp.experts.down_proj{EXTRA_PLANE_SUFFIX}"),
+            extra.planes,
+            n * hidden,
+            inter,
+        )?;
+        Ok(Some(Qwen4ExpertExtraPlanes {
+            slots,
+            gate_up,
+            down,
+        }))
+    }
+
+    /// Dense f32 weights `[rows, cols]` of linear `stem` of layer `layer`, whatever
+    /// it is stored as: ternary planes, Q8_0, or a routed-expert stack with extra
+    /// planes (each such expert at its stack planes plus its slot's).
+    ///
+    /// # Errors
+    /// As [`Self::linear`] and [`Self::expert_extra_planes`].
+    pub fn dequantize_linear(
+        &self,
+        layer: usize,
+        stem: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, NnError> {
+        if EXPERT_STEMS.contains(&stem)
+            && let Some(extra) = self.expert_extra_planes(layer)?
+            && let Some(planes) = extra.projection(stem)
+        {
+            let base = self.ternary(layer, stem, rows, cols)?;
+            return extra.dequantize_stack(&base, planes);
+        }
+        self.linear(layer, stem, rows, cols)?.dequantize()
+    }
+
+    /// An extra-plane tensor `<stem>.trits_d2` / `<stem>.scales` of `planes`
+    /// planes, as a `[rows, cols]` matrix (leading dims after the planes fold
+    /// into the rows). [`Self::ternary`]'s reader with an explicit plane count:
+    /// extra planes do not have the layer's.
+    fn extra_plane_tensor(
+        &self,
+        layer: usize,
+        stem: &str,
+        planes: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Qwen4TernaryTensor, NnError> {
+        let file = self.layer(layer)?;
+        let name = format!("model.language_model.layers.{layer}.{stem}");
+        let shape = MultiplaneD2Shape::new(planes, rows, cols)
+            .map_err(|error| NnError::Backend(format!("{name}: {error}")))?;
+        let folded = |dims: &[usize], last: usize| {
+            dims.len() >= 3
+                && dims[0] == planes
+                && dims[1..dims.len() - 1].iter().product::<usize>() == rows
+                && dims[dims.len() - 1] == last
+        };
+        let trits = file.entry(&format!("{name}.trits_d2"))?;
+        let scales = file.entry(&format!("{name}.scales"))?;
+        if trits.dtype != "U8"
+            || scales.dtype != "F16"
+            || !folded(&trits.shape, cols / 4)
+            || !folded(&scales.shape, cols / 128)
+        {
+            return Err(NnError::MissingTensor(format!(
+                "{name} is {} {:?} / {} {:?}, expected {planes} planes of {rows}x{cols}",
+                trits.dtype, trits.shape, scales.dtype, scales.shape
+            )));
+        }
+        let trits_d2 = file.read_range(trits, 0, shape.d2_len())?;
+        let scale_bytes = file.read_range(scales, 0, shape.scales_len() * 2)?;
+        Ok(Qwen4TernaryTensor {
+            shape,
+            trits_d2,
+            scales: scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect(),
+        })
     }
 
     /// The PLE n-gram table of PLE module `ple_index` (decoder layer `layer`),
@@ -1078,6 +1423,9 @@ mod resident {
         Qwen4ResidentSharedExpert, Qwen4ResidentSpec, SaltV2ResidentTensor,
     };
     use tritium_cuda::{Qwen4ResidentIndexerSpec, Qwen4ResidentOptions, Qwen4ResidentQsaSpec};
+    use tritium_format::expert_extra_planes::{
+        expert_b3_lens, pack_expert_b3_into, ragged_row_planes,
+    };
     use tritium_format::multiplane_d2::pack_d2_planes_b3_into;
 
     /// Whether decoder layer `index` is a DeltaNet layer.
@@ -1175,6 +1523,85 @@ mod resident {
         }
         let tensor = cuda
             .upload_salt_v2_b3_uniform(rows, first.cols, first.planes, &payload, &scales)
+            .map_err(backend_error)?;
+        Ok(Arc::new(tensor))
+    }
+
+    /// Pack a routed-expert stack `routed` with the extra planes `planes` (of
+    /// `extra`'s slot map) into one ragged resident tensor -- the rows of an expert
+    /// with a slot carry its stack planes then its slot's, every other row the
+    /// stack's -- followed by `tail` (the ternary shared expert, at the stack's
+    /// planes), rows in that order. The grouped expert GEMVs read each row's
+    /// plane-tiles from the allocation map, so the result runs on the same kernels
+    /// as [`upload_stacked`]'s.
+    fn upload_expert_stack(
+        cuda: &CudaBackend,
+        routed: &Qwen4TernaryTensor,
+        extra: &Qwen4ExpertExtraPlanes,
+        planes: &Qwen4TernaryTensor,
+        tail: &[&Qwen4TernaryTensor],
+    ) -> Result<Arc<SaltV2ResidentTensor>, NnError> {
+        let stack = extra.stack_shape(routed, planes)?;
+        let map = &extra.slots;
+        if tail
+            .iter()
+            .any(|part| part.shape.cols != stack.cols || part.shape.planes != stack.base_planes)
+        {
+            return Err(backend_error(
+                "the shared expert disagrees with the routed stack on width or planes",
+            ));
+        }
+        let tail_rows: usize = tail.iter().map(|part| part.shape.rows).sum();
+        let base = routed.shape;
+        let mut payload = vec![0u8; stack.b3_payload_len(map) + base.b3_payload_len(tail_rows)];
+        let mut scales = vec![0u16; stack.b3_scales_len(map) + base.b3_scales_len(tail_rows)];
+        let mut chunks = Vec::with_capacity(stack.experts);
+        let mut payload_rest = payload.as_mut_slice();
+        let mut scale_rest = scales.as_mut_slice();
+        for expert in 0..stack.experts {
+            let (bytes, entries) = expert_b3_lens(stack, map, expert);
+            let (payload_here, payload_tail) = payload_rest.split_at_mut(bytes);
+            let (scale_here, scale_tail) = scale_rest.split_at_mut(entries);
+            payload_rest = payload_tail;
+            scale_rest = scale_tail;
+            chunks.push((expert, payload_here, scale_here));
+        }
+        chunks
+            .into_par_iter()
+            .try_for_each(|(expert, payload, scales)| {
+                pack_expert_b3_into(
+                    stack,
+                    map,
+                    (&routed.trits_d2, &routed.scales),
+                    (&planes.trits_d2, &planes.scales),
+                    expert,
+                    payload,
+                    scales,
+                )
+            })
+            .map_err(backend_error)?;
+        for part in tail {
+            let shape = part.shape;
+            let (payload_here, payload_tail) =
+                payload_rest.split_at_mut(shape.b3_payload_len(shape.rows));
+            let (scale_here, scale_tail) = scale_rest.split_at_mut(shape.b3_scales_len(shape.rows));
+            payload_rest = payload_tail;
+            scale_rest = scale_tail;
+            pack_d2_planes_b3_into(
+                shape,
+                &part.trits_d2,
+                &part.scales,
+                0,
+                shape.rows,
+                payload_here,
+                scale_here,
+            )
+            .map_err(backend_error)?;
+        }
+        let mut row_planes = ragged_row_planes(stack, map);
+        row_planes.resize(row_planes.len() + tail_rows, stack.base_planes as u8);
+        let tensor = cuda
+            .upload_salt_v2_b3_row_planes(stack.cols, &row_planes, &payload, &scales)
             .map_err(backend_error)?;
         Ok(Arc::new(tensor))
     }
@@ -1526,19 +1953,40 @@ mod resident {
                 )?;
                 let routed_down =
                     checkpoint.ternary(index, "mlp.experts.down_proj", experts * h, inter)?;
+                // Experts with extra planes (the `expert-extra-planes` extension)
+                // make the stack ragged; every other layer uploads it uniform.
+                let extra = checkpoint.expert_extra_planes(index)?;
+                let stack = |stem: &str,
+                             routed: &Qwen4TernaryTensor,
+                             tail: &[&Qwen4TernaryTensor]|
+                 -> Result<Arc<SaltV2ResidentTensor>, NnError> {
+                    match extra
+                        .as_ref()
+                        .and_then(|extra| extra.projection(stem).map(|planes| (extra, planes)))
+                    {
+                        Some((extra, planes)) => {
+                            upload_expert_stack(cuda, routed, extra, planes, tail)
+                        }
+                        None => {
+                            let mut parts = vec![routed];
+                            parts.extend_from_slice(tail);
+                            upload_stacked(cuda, &parts)
+                        }
+                    }
+                };
                 let (gate_up, down, shared) = match (&shared_gate, &shared_up, &shared_down) {
                     (
                         Qwen4Linear::Ternary(gate),
                         Qwen4Linear::Ternary(up),
                         Qwen4Linear::Ternary(shared_down),
                     ) => (
-                        upload_stacked(cuda, &[&routed_gate_up, gate, up])?,
-                        upload_stacked(cuda, &[&routed_down, shared_down])?,
+                        stack("mlp.experts.gate_up_proj", &routed_gate_up, &[gate, up])?,
+                        stack("mlp.experts.down_proj", &routed_down, &[shared_down])?,
                         None,
                     ),
                     (Qwen4Linear::Q8(gate), Qwen4Linear::Q8(up), Qwen4Linear::Q8(shared_down)) => (
-                        upload_stacked(cuda, &[&routed_gate_up])?,
-                        upload_stacked(cuda, &[&routed_down])?,
+                        stack("mlp.experts.gate_up_proj", &routed_gate_up, &[])?,
+                        stack("mlp.experts.down_proj", &routed_down, &[])?,
                         Some(Qwen4ResidentSharedExpert {
                             gate_up: upload_q8(cuda, &[gate, up])?,
                             down: upload_q8(cuda, &[shared_down])?,
@@ -2166,5 +2614,363 @@ mod q8_checkpoint_tests {
         write(&dir, json!([QWEN4_Q8_EXTENSION, "something-newer"]));
         assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod expert_extra_planes_tests {
+    use super::*;
+    use serde_json::json;
+
+    const CONFIG: &str = include_str!("../../tests/fixtures/qwen4-35b-a3b-config.json");
+    const EXPERTS: usize = 4;
+    const H: usize = 256;
+    const INTER: usize = 256;
+    const HOT: [u32; 2] = [1, 3];
+
+    type Tensors = Vec<(String, &'static str, Vec<usize>, Vec<u8>)>;
+
+    fn safetensors(path: &Path, tensors: &Tensors) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, bytes) in tensors {
+            header.insert(
+                name.clone(),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()]}),
+            );
+            offset += bytes.len();
+        }
+        let mut header = serde_json::to_vec(&Value::Object(header)).unwrap();
+        header.resize(header.len().div_ceil(8) * 8, b' ');
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend(header);
+        for (_, _, _, bytes) in tensors {
+            out.extend(bytes);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    /// `[planes, lead.., cols]` D2 planes at `<stem>.trits_d2` / `.scales`.
+    fn planes(tensors: &mut Tensors, state: &mut u64, stem: &str, dims: &[usize], cols: usize) {
+        let count: usize = dims.iter().product();
+        let trits = (0..count * cols / 4)
+            .map(|_| {
+                (0..4).fold(0u8, |byte, pair| {
+                    byte | (((lcg(state) % 3) as u8) << (pair * 2))
+                })
+            })
+            .collect();
+        let scales = (0..count * cols / 128)
+            .flat_map(|_| {
+                half::f16::from_f32((lcg(state) % 1000) as f32 / 8192.0 + 0.01)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect();
+        let mut trit_shape = dims.to_vec();
+        let mut scale_shape = dims.to_vec();
+        trit_shape.push(cols / 4);
+        scale_shape.push(cols / 128);
+        tensors.push((format!("{stem}.trits_d2"), "U8", trit_shape, trits));
+        tensors.push((format!("{stem}.scales"), "F16", scale_shape, scales));
+    }
+
+    /// A one-layer, 4-expert checkpoint at 2 planes whose experts `HOT` carry one
+    /// extra plane; `edit` adjusts the manifest and the layer's tensors.
+    fn write(dir: &Path, edit: impl FnOnce(&mut Value, &mut Tensors)) {
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut config: Value = serde_json::from_str(CONFIG).unwrap();
+        let text = &mut config["text_config"];
+        for (key, value) in [
+            ("num_hidden_layers", json!(1)),
+            ("layer_types", json!(["linear_attention"])),
+            ("ple_layer_ids", json!([])),
+            ("hidden_size", json!(H)),
+            ("num_experts", json!(EXPERTS)),
+            ("num_experts_per_tok", json!(2)),
+            ("moe_intermediate_size", json!(INTER)),
+            ("shared_expert_intermediate_size", json!(INTER)),
+        ] {
+            text[key] = value;
+        }
+        std::fs::write(source.join("config.json"), config.to_string()).unwrap();
+        let mut state = 7u64;
+        let p = "model.language_model.layers.0.mlp";
+        let mut tensors = Tensors::new();
+        planes(
+            &mut tensors,
+            &mut state,
+            &format!("{p}.experts.gate_up_proj"),
+            &[2, EXPERTS, 2 * INTER],
+            H,
+        );
+        planes(
+            &mut tensors,
+            &mut state,
+            &format!("{p}.experts.down_proj"),
+            &[2, EXPERTS, H],
+            INTER,
+        );
+        planes(
+            &mut tensors,
+            &mut state,
+            &format!("{p}.experts.gate_up_proj.extra_plane"),
+            &[1, HOT.len(), 2 * INTER],
+            H,
+        );
+        planes(
+            &mut tensors,
+            &mut state,
+            &format!("{p}.experts.down_proj.extra_plane"),
+            &[1, HOT.len(), H],
+            INTER,
+        );
+        planes(
+            &mut tensors,
+            &mut state,
+            &format!("{p}.shared_expert.down_proj.weight"),
+            &[2, H],
+            INTER,
+        );
+        let slots: [i32; EXPERTS] = [-1, 0, -1, 1];
+        tensors.push((
+            format!("{p}.experts.extra_plane_slots"),
+            "I32",
+            vec![EXPERTS],
+            slots.iter().flat_map(|slot| slot.to_le_bytes()).collect(),
+        ));
+        let mut manifest = json!({
+            "format": QWEN4_TERNARY_FORMAT,
+            "source": source.to_str().unwrap(),
+            "group_size": 128,
+            "scale_dtype": "float16",
+            "planes": 2,
+            "extensions": [QWEN4_EXPERT_EXTRA_PLANES_EXTENSION],
+            "expert_extra_planes": {"planes": 1, "experts_by_layer": [HOT]},
+        });
+        edit(&mut manifest, &mut tensors);
+        safetensors(&dir.join("layer-00.safetensors"), &tensors);
+        safetensors(&dir.join("preserved.safetensors"), &Tensors::new());
+        std::fs::write(dir.join("tritium-ternary.json"), manifest.to_string()).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qwen4-extra-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn extra_planes_read_and_fold_into_their_experts() {
+        let dir = scratch("read");
+        write(&dir, |_, _| {});
+        let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+        assert_eq!(checkpoint.extra_plane_experts(0), HOT);
+        assert_eq!(checkpoint.extra_plane_experts(1), &[] as &[u32]);
+        let extra = checkpoint.expert_extra_planes(0).unwrap().unwrap();
+        assert_eq!(extra.slots.experts(), HOT);
+        assert_eq!(
+            (extra.gate_up.shape.planes, extra.gate_up.shape.rows),
+            (1, HOT.len() * 2 * INTER)
+        );
+        for (stem, rows, cols) in [
+            ("mlp.experts.gate_up_proj", 2 * INTER, H),
+            ("mlp.experts.down_proj", H, INTER),
+        ] {
+            let base = checkpoint.ternary(0, stem, EXPERTS * rows, cols).unwrap();
+            let plain = base.dequantize().unwrap();
+            let planes = extra.projection(stem).unwrap();
+            let added = planes.dequantize().unwrap();
+            let folded = checkpoint
+                .dequantize_linear(0, stem, EXPERTS * rows, cols)
+                .unwrap();
+            let per_expert = rows * cols;
+            for expert in 0..EXPERTS {
+                let range = expert * per_expert..(expert + 1) * per_expert;
+                match extra.slots.slot(expert) {
+                    // A cold expert is its stack planes, bit for bit.
+                    None => assert_eq!(folded[range.clone()], plain[range]),
+                    // A hot one adds its slot's plane in f32 after the stack's:
+                    // the same bits as summing the two dequantizations.
+                    Some(slot) => {
+                        let want: Vec<f32> = plain[range.clone()]
+                            .iter()
+                            .zip(&added[slot * per_expert..(slot + 1) * per_expert])
+                            .map(|(a, b)| a + b)
+                            .collect();
+                        assert_eq!(folded[range], want[..], "{stem} expert {expert}");
+                        assert_ne!(want, plain[expert * per_expert..(expert + 1) * per_expert]);
+                    }
+                }
+            }
+        }
+        // Other linears read as before.
+        assert_eq!(
+            checkpoint
+                .dequantize_linear(0, "mlp.shared_expert.down_proj.weight", H, INTER)
+                .unwrap(),
+            checkpoint
+                .linear(0, "mlp.shared_expert.down_proj.weight", H, INTER)
+                .unwrap()
+                .dequantize()
+                .unwrap()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `expert-extra-planes` with `q8_0-linears`: the shared expert's down
+    /// projection at Q8_0 beside routed stacks with extra planes. Each reads as
+    /// it would alone.
+    #[test]
+    fn extra_planes_compose_with_q8_linears() {
+        let dir = scratch("q8");
+        let shared = "model.language_model.layers.0.mlp.shared_expert.down_proj.weight";
+        let codes: Vec<u8> = (0..H * INTER)
+            .map(|i| ((i * 37 % 255) as u8).wrapping_sub(127))
+            .collect();
+        let q8_scales: Vec<f32> = (0..H * INTER / 32)
+            .map(|i| 0.001 * (i % 7 + 1) as f32)
+            .collect();
+        write(&dir, |manifest, tensors| {
+            manifest["extensions"] =
+                json!([QWEN4_Q8_EXTENSION, QWEN4_EXPERT_EXTRA_PLANES_EXTENSION]);
+            tensors.retain(|tensor| !tensor.0.starts_with(shared));
+            tensors.push((
+                format!("{shared}.q8_0"),
+                "I8",
+                vec![H, INTER],
+                codes.clone(),
+            ));
+            tensors.push((
+                format!("{shared}.q8_0_scales"),
+                "F16",
+                vec![H, INTER / 32],
+                q8_scales
+                    .iter()
+                    .flat_map(|&s| half::f16::from_f32(s).to_bits().to_le_bytes())
+                    .collect(),
+            ));
+        });
+        let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+        assert!(checkpoint.is_q8(0, "mlp.shared_expert.down_proj.weight"));
+        let dense = checkpoint
+            .dequantize_linear(0, "mlp.shared_expert.down_proj.weight", H, INTER)
+            .unwrap();
+        for (index, (&got, &code)) in dense.iter().zip(&codes).enumerate().step_by(97) {
+            let scale = half::f16::from_f32(q8_scales[index / 32]).to_f32();
+            assert_eq!(
+                got,
+                f32::from(code.cast_signed()) * scale,
+                "q8 value {index}"
+            );
+        }
+        let extra = checkpoint.expert_extra_planes(0).unwrap().unwrap();
+        assert_eq!(extra.slots.experts(), HOT);
+        let base = checkpoint
+            .ternary(0, "mlp.experts.down_proj", EXPERTS * H, INTER)
+            .unwrap();
+        assert_eq!(
+            checkpoint
+                .dequantize_linear(0, "mlp.experts.down_proj", EXPERTS * H, INTER)
+                .unwrap(),
+            extra
+                .dequantize_stack(&base, extra.projection("mlp.experts.down_proj").unwrap())
+                .unwrap()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_extra_planes_are_refused() {
+        type Edit = fn(&mut Value, &mut Tensors);
+        // Refused when the checkpoint opens.
+        let at_open: [(&str, Edit); 5] = [
+            ("unknown extension", |manifest, _| {
+                manifest["extensions"] = json!(["expert-extra-planes-v2"]);
+            }),
+            ("spec without the extension", |manifest, _| {
+                manifest["extensions"] = json!([]);
+            }),
+            ("four planes", |manifest, _| {
+                manifest["expert_extra_planes"]["planes"] = json!(2);
+            }),
+            ("expert past the count", |manifest, _| {
+                manifest["expert_extra_planes"]["experts_by_layer"] = json!([[1, 4]]);
+            }),
+            ("unsorted experts", |manifest, _| {
+                manifest["expert_extra_planes"]["experts_by_layer"] = json!([[3, 1]]);
+            }),
+        ];
+        for (index, (what, edit)) in at_open.into_iter().enumerate() {
+            let dir = scratch(&format!("open-{index}"));
+            write(&dir, edit);
+            assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err(), "{what}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Refused when the layer's extra planes are read (and so by the resident
+        // load and `dequantize_linear`).
+        let at_read: [(&str, Edit); 7] = [
+            ("slot map disagrees with the manifest", |manifest, _| {
+                manifest["expert_extra_planes"]["experts_by_layer"] = json!([[1, 2]]);
+            }),
+            ("slot map without manifest experts", |manifest, _| {
+                manifest["expert_extra_planes"]["experts_by_layer"] = json!([[]]);
+            }),
+            (
+                "manifest experts without stored extra planes",
+                |_, tensors| {
+                    tensors.retain(|tensor| !tensor.0.contains(".extra_plane"));
+                },
+            ),
+            (
+                "extra planes without a slot map or manifest experts",
+                |manifest, tensors| {
+                    manifest["expert_extra_planes"]["experts_by_layer"] = json!([[]]);
+                    tensors.retain(|tensor| !tensor.0.ends_with("extra_plane_slots"));
+                },
+            ),
+            ("extra planes without the extension", |manifest, tensors| {
+                let fields = manifest.as_object_mut().unwrap();
+                fields.remove("extensions");
+                fields.remove("expert_extra_planes");
+                tensors.retain(|tensor| !tensor.0.ends_with("extra_plane_slots"));
+            }),
+            ("extra planes of the wrong shape", |_, tensors| {
+                for tensor in tensors.iter_mut() {
+                    if tensor.0.ends_with("down_proj.extra_plane.scales") {
+                        tensor.2 = vec![1, 1, H, INTER / 128];
+                        tensor.3.truncate(H * INTER / 128 * 2);
+                    }
+                }
+            }),
+            ("a slot used twice", |_, tensors| {
+                let last = tensors.last_mut().unwrap();
+                last.3 = [-1i32, 0, -1, 0]
+                    .iter()
+                    .flat_map(|slot| slot.to_le_bytes())
+                    .collect();
+            }),
+        ];
+        for (index, (what, edit)) in at_read.into_iter().enumerate() {
+            let dir = scratch(&format!("read-{index}"));
+            write(&dir, edit);
+            let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+            assert!(checkpoint.expert_extra_planes(0).is_err(), "{what}");
+            assert!(
+                checkpoint
+                    .dequantize_linear(0, "mlp.experts.down_proj", EXPERTS * H, INTER)
+                    .is_err(),
+                "{what}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

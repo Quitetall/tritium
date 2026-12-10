@@ -24,6 +24,7 @@ pub use qtea::{
 };
 pub(super) mod qwen35_resident;
 pub(super) mod qwen4_resident;
+mod salt_v2_ragged_upload;
 mod salt_v2_reader_upload;
 mod salt_v2_runtime;
 mod semantic;
