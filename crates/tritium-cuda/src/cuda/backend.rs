@@ -7165,7 +7165,7 @@ impl CudaBackend {
         } = *spec;
         let q_width = n_head * head_dim;
         let kv_width = n_head_kv * head_dim;
-        // ADR 0020 rung 1: f16 KV opt-in. The f16 attention twins are float4-
+        // ADR 0179 rung 1: f16 KV opt-in. The f16 attention twins are float4-
         // shaped (half4 loads), so the same geometry gate as the split
         // attention applies.
         let kv_dtype = kv_dtype_from_env()?;

@@ -61,7 +61,7 @@
         "id": "non-nvidia-gpu-backend",
         "target": "Non-NVIDIA GPU execution backend (wgpu/Vulkan, ROCm)",
         "status": "pending",
-        "blocker": "The tritium-cli and tritium-benches wgpu/rocm lanes now exist (issue #4), but no `tritium report compare` ledger JSON from a physical non-NVIDIA GPU has been archived. Compile-only and Vulkan-on-NVIDIA runs do not qualify this row."
+        "blocker": "Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. The tritium-cli and tritium-benches wgpu/rocm lanes exist (issue #4), but no `tritium report compare` ledger JSON from a physical non-NVIDIA GPU has been archived. Compile-only and Vulkan-on-NVIDIA runs do not qualify this row."
       },
       {
         "id": "rocm-wheel",
@@ -105,19 +105,19 @@
         "id": "chrome-webgpu",
         "target": "Chrome WebGPU training",
         "status": "pending",
-        "blocker": "Actual-browser WebGPU receipt is not yet archived."
+        "blocker": "Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. No actual-browser WebGPU receipt is archived."
       },
       {
         "id": "firefox-webgpu",
         "target": "Firefox WebGPU training",
         "status": "pending",
-        "blocker": "Actual-browser WebGPU receipt is not yet archived."
+        "blocker": "Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. No actual-browser WebGPU receipt is archived."
       },
       {
         "id": "safari-webgpu",
         "target": "Safari WebGPU training",
         "status": "pending",
-        "blocker": "Actual-browser WebGPU receipt is not yet archived."
+        "blocker": "Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. No actual-browser WebGPU receipt is archived."
       }
     ],
     "artifact-schema": [

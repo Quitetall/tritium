@@ -132,7 +132,7 @@ or paid compute.
 logits only; its activation-window reader is indexed by language-layer caches,
 and `TSQ36SB` binds those language block/logit scopes. These seams cannot
 truthfully represent MTP hidden-state or drafter-output evidence. Before adding
-MTP refitting, accept [ADR 0051](../adr/0051-qwen36-mtp-output-evidence.md) and
+MTP refitting, accept [ADR 0187](../adr/0187-qwen36-mtp-output-evidence.md) and
 freeze its explicit MTP scope, activation, and replay evidence in this plan; do
 not encode MTP as a language block or relabel unverified draft-only outputs as
 verified quality evidence. The MTP child-loader fixture remains a structural

@@ -31,7 +31,7 @@ with the listed stable diagnostic instead of silently falling back.
 |---|---|---|
 | Linux CUDA wheels | **pending** | Driver, runtime, PyTorch and GPU-architecture receipts are not yet archived. |
 | Linux CUDA 13 sm_89 wheel | **qualified** | [`compatibility-v1.1/linux-x86_64-cuda13-sm89.json`](../release/compatibility-v1.1/linux-x86_64-cuda13-sm89.json) SHA-256 `73bf30c671ffb43ba5a8f38f9e8996d6e298a536c00e56cabc96ff309921bb7d`; revision `7a0e06a08c9977c0f93425d067193fbab44ca5d0` |
-| Non-NVIDIA GPU execution backend (wgpu/Vulkan, ROCm) | **pending** | The tritium-cli and tritium-benches wgpu/rocm lanes now exist (issue #4), but no `tritium report compare` ledger JSON from a physical non-NVIDIA GPU has been archived. Compile-only and Vulkan-on-NVIDIA runs do not qualify this row. |
+| Non-NVIDIA GPU execution backend (wgpu/Vulkan, ROCm) | **pending** | Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. The tritium-cli and tritium-benches wgpu/rocm lanes exist (issue #4), but no `tritium report compare` ledger JSON from a physical non-NVIDIA GPU has been archived. Compile-only and Vulkan-on-NVIDIA runs do not qualify this row. |
 | ROCm wheel | **unsupported** | `TRITIUM_UNSUPPORTED_ROCM_WHEEL_V1_1` |
 | Metal-specific wheel | **unsupported** | `TRITIUM_UNSUPPORTED_METAL_WHEEL_V1_1` |
 
@@ -47,9 +47,9 @@ with the listed stable diagnostic instead of silently falling back.
 | Target | Status | Evidence / failure |
 |---|---|---|
 | Node.js 22+ strict-TypeScript archive | **qualified** | [`compatibility-v1.1/node-22.json`](../release/compatibility-v1.1/node-22.json) SHA-256 `55cfe6f0b127caa7b8070611d2f2b18b2ae4660d1a87b41d234c8982142e5a85`; revision `7a0e06a08c9977c0f93425d067193fbab44ca5d0` |
-| Chrome WebGPU training | **pending** | Actual-browser WebGPU receipt is not yet archived. |
-| Firefox WebGPU training | **pending** | Actual-browser WebGPU receipt is not yet archived. |
-| Safari WebGPU training | **pending** | Actual-browser WebGPU receipt is not yet archived. |
+| Chrome WebGPU training | **pending** | Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. No actual-browser WebGPU receipt is archived. |
+| Firefox WebGPU training | **pending** | Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. No actual-browser WebGPU receipt is archived. |
+| Safari WebGPU training | **pending** | Deferred from v1.1 by ADR 0178 (CUDA-only scope); not a v1.1 release target. No actual-browser WebGPU receipt is archived. |
 
 ## Artifact Schema
 

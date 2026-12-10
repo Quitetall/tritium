@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate raw seven-target training traces into release evidence."""
+"""Aggregate raw declared-target training traces into release evidence."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def parse_traces(values: list[str]) -> dict[str, Path]:
             raise QualificationError(f"duplicate trace binding for {family}")
         result[family] = Path(raw_path).absolute()
     if tuple(result) != FAMILIES:
-        raise QualificationError("trace bindings must follow all seven families in order")
+        raise QualificationError("trace bindings must follow every declared family in order")
     return result
 
 
@@ -138,7 +138,7 @@ def assemble(
     trace_paths: dict[str, Path], source_revision: str, release: str, run_id: str,
 ) -> dict[str, Any]:
     if tuple(trace_paths) != FAMILIES:
-        raise QualificationError("all seven ordered traces are required")
+        raise QualificationError("every declared family needs one ordered trace")
     backend = validate_backends(
         backend_receipt_path, source_revision, release, candidate, repo
     )
