@@ -437,6 +437,8 @@ pub(super) const KERNEL_NAME_SALT_V2_MMA_SPLIT_ACT: &str = "salt_v2_mma_split_ac
 pub(super) const KERNEL_NAME_SALT_V2_MMA_ROWS16: &str = "salt_v2_mma_rows16_f32";
 /// Tensor-core SALT V2 GEMM over at most 64 activation rows.
 pub(super) const KERNEL_NAME_SALT_V2_MMA_ROWS64: &str = "salt_v2_mma_rows64_f32";
+/// Int8 tensor-core SALT V2 GEMM over at most 16 activation rows (fused split).
+pub(super) const KERNEL_NAME_SALT_V2_IMMA_ROWS16: &str = "salt_v2_imma_rows16_f32";
 /// Ordered sum of the tensor-core GEMM's K-split partials.
 pub(super) const KERNEL_NAME_SALT_V2_MMA_REDUCE: &str = "salt_v2_mma_reduce";
 /// Activation rows the 64-row tensor-core GEMM takes per launch.

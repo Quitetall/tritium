@@ -648,6 +648,459 @@ extern "C" __global__ void salt_v2_mma_rows64_f32(const __half* __restrict__ act
                          partial);
 }
 
+// ---------------------------------------------------------------------------
+// Small-m GEMM on the int8 tensor cores (verification, m <= 16).
+//
+// The f16 kernel above is compute- and latency-bound at small m: it decodes every
+// weight to f32, splits it into f16 hi/lo halves and issues three MMAs per
+// weight, whatever m is. Here a ternary weight is what it is -- an int8 -- and
+// the activation carries the precision instead:
+//
+// **Activations.** Per activation row and 128-column scale group, a power of two
+// 2^E brings the group's peak into [2^21, 2^22); the scaled values are rounded to
+// integers x (23 significant bits with the sign, relative to the group's peak)
+// and split exactly into three signed int8 limbs, x = l0 * 2^16 + l1 * 2^8 + l2.
+// The block does this itself as it stages each 256-column tile (no separate split
+// launch), so the quantization depends only on the row's own values.
+//
+// **Weights.** B3 digits {0, 1, 2} (trit + 1) go straight into `mma.m16n8k32`
+// as int8; each group's sum of x is subtracted once to turn digits into trits.
+// Per group and plane the three limbs accumulate in int32 by Horner's rule
+// (exact: every partial stays below 2^31), and one f32 FMA folds the group in
+// with its f16 weight scale and 2^-E. Integer sums are exact, so only the
+// activation rounding and the f32 fold order (fixed by the shape) remain: an
+// activation row's outputs do not depend on the other rows of the launch.
+//
+// **K permutation.** Quad lane c owns words c, c + 4 and c + 8 of each
+// plane-tile (12 bytes, 60 trits) plus trits 240 + 4c .. 240 + 4c + 3 of word 12,
+// in sixteen 4-trit registers: digits 0-3 of each owned byte (12), digit 4 of the
+// four bytes of each owned word (3), and the tail (1). k32 step s takes registers
+// 2s and 2s + 1; the activation stager writes each limb in exactly that order.
+// Steps 0-1 lie in scale group 0 and steps 4, 5, 7 in group 1; steps 2, 3 and 6
+// straddle the groups on some lanes and run twice, under complementary masks.
+namespace salt_imma {
+
+constexpr uint32_t kTile = 256;
+constexpr uint32_t kRows = 16;
+// Bytes per staged activation row of one limb: 256 slots plus 32 bytes of
+// padding, so a half-warp's 8-byte fragment loads hit 32 distinct banks.
+constexpr uint32_t kLimbStride = kTile + 32U;
+
+// Column (0..255 within the tile) of slot `i` of register `reg` on quad lane `c`.
+__device__ __forceinline__ uint32_t column_of(uint32_t reg, uint32_t c, uint32_t i) {
+  if (reg < 12U) {  // digits 0-3 of byte reg % 4 of word c + 4 * (reg / 4)
+    const uint32_t word = c + 4U * (reg >> 2U);
+    return 20U * word + 5U * (reg & 3U) + i;
+  }
+  if (reg < 15U) {  // digit 4 of byte i of word c + 4 * (reg - 12)
+    const uint32_t word = c + 4U * (reg - 12U);
+    return 20U * word + 5U * i + 4U;
+  }
+  return 240U + 4U * c + i;  // the tail
+}
+
+// Group-0 byte mask of register `reg` on lane c: 0xFF in each slot whose column
+// lies in the first 128.
+__device__ __forceinline__ uint32_t group0_mask(uint32_t reg, uint32_t c) {
+  uint32_t mask = 0U;
+#pragma unroll
+  for (uint32_t i = 0; i < 4U; ++i) {
+    if (column_of(reg, c, i) < 128U) mask |= 0xFFU << (8U * i);
+  }
+  return mask;
+}
+
+__device__ __forceinline__ void imma16832(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2,
+                                          uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Two B3 bytes, one per 16-bit lane of `x` (values < 256), to their base-3
+// digits: `lo`/`hi` receive digits 0-3 of the low/high lane's byte as four
+// bytes, and `top` digit 4 of each lane (bits 0-1 and 16-17). Quotients by 3, 9,
+// 27 and 81 come from one high multiply each; the constants are exact for every
+// value below 243, and digit 0 is exact for every byte.
+__device__ __forceinline__ void digits2(uint32_t x, uint32_t& lo, uint32_t& hi, uint32_t& top) {
+  const uint32_t q1 = __umulhi(x, 171U << 23U) & 0x007F007FU;
+  const uint32_t q2 = __umulhi(x, 57U << 23U) & 0x001F001FU;
+  const uint32_t q3 = __umulhi(x, 19U << 23U) & 0x000F000FU;
+  const uint32_t q4 = __umulhi(x, 203U << 18U) & 0x00030003U;
+  // Per lane: d0 + 256 d1 = x - 3 q1 + 256 (q1 - 3 q2), in [0, 514].
+  const uint32_t d01 = x + 253U * q1 - 768U * q2;
+  const uint32_t d23 = q2 + 253U * q3 - 768U * q4;
+  lo = __byte_perm(d01, d23, 0x5410U);
+  hi = __byte_perm(d01, d23, 0x7632U);
+  top = q4;
+}
+
+// One word: digits 0-3 of bytes 0..3 into `r[0..3]`, digit 4 of each byte into
+// the bytes of `d`.
+__device__ __forceinline__ void digits_word(uint32_t w, uint32_t (&r)[4], uint32_t& d) {
+  uint32_t top_even, top_odd;
+  digits2(w & 0x00FF00FFU, r[0], r[2], top_even);
+  digits2((w >> 8U) & 0x00FF00FFU, r[1], r[3], top_odd);
+  d = top_even | (top_odd << 8U);
+}
+
+// Lane c's tail register: trits 4c .. 4c + 3 of word 12 (byte (4c + i) / 5,
+// digit (4c + i) % 5).
+__device__ __forceinline__ uint32_t digits_tail(uint32_t w, uint32_t c) {
+  const uint32_t first = (4U * c) / 5U;
+  const uint32_t skip = (4U * c) % 5U;
+  const uint32_t pair = ((w >> (8U * first)) & 0xFFU) | (((w >> (8U * first + 8U)) & 0xFFU) << 16U);
+  uint32_t lo, hi, top;
+  digits2(pair, lo, hi, top);
+  // Ten digits in order: lo (digits 0-3 of the first byte), its digit 4, then
+  // digits 0-2 of the next byte.
+  const uint32_t upper = __byte_perm(top, hi, 0x6540U);
+  return skip == 4U ? upper : __funnelshift_r(lo, upper, 8U * skip);
+}
+
+using salt_mma::planes_of;
+using salt_mma::rank_at;
+
+// Shared staging of one activation tile.
+struct Stage {
+  int8_t limb[3][kRows * kLimbStride];
+  // Scaled integer activations, each row in slot order: slot 4r + i holds slot i
+  // of register r = 8 * step + 2 * c + half (see `pack`).
+  int value[kRows][kTile];
+  float scale[kRows][2];  // 2^-E per row and group (NaN for a non-finite group)
+  int sum[kRows][2];      // sum of x per row and group
+  uint8_t slot[kTile];    // column -> slot, fixed for the kernel
+};
+
+// Fill `stage.slot` (once per block, before the first barrier).
+__device__ __forceinline__ void build_slots(Stage& stage) {
+  for (uint32_t q = threadIdx.x; q < kTile; q += blockDim.x) {
+    const uint32_t r = q >> 2U;  // register position 8 * step + 2 * c + half
+    const uint32_t i = q & 3U;
+    const uint32_t reg = 2U * (r >> 3U) + (r & 1U);
+    const uint32_t c = (r >> 1U) & 3U;
+    stage.slot[column_of(reg, c, i)] = static_cast<uint8_t>(q);
+  }
+}
+
+// Phase 1: thread t quantizes 16 consecutive columns of row t / 16 (8 threads per
+// group) from `x` into `stage.value`, with its group's scale and sum.
+__device__ __forceinline__ void quantize(Stage& stage, const float4 (&x)[4], uint32_t staged) {
+  const uint32_t row = threadIdx.x >> 4U;
+  const uint32_t seg = threadIdx.x & 15U;
+  const float* values = reinterpret_cast<const float*>(x);
+  // The group's peak magnitude as float bits: an integer max over |x| bits also
+  // catches inf and NaN (exponent 255), so the same value says "not finite".
+  uint32_t peak = 0U;
+#pragma unroll
+  for (uint32_t j = 0; j < 16U; ++j) peak = max(peak, __float_as_uint(values[j]) & 0x7FFFFFFFU);
+#pragma unroll
+  for (uint32_t offset = 1U; offset < 8U; offset <<= 1U) {
+    peak = max(peak, __shfl_xor_sync(0xFFFFFFFFU, peak, offset));
+  }
+  // 2^E with peak * 2^E in [2^21, 2^22): peak = 1.f * 2^(b - 127) gives
+  // E = 148 - b. Capped so 2^E and 2^-E stay normal (a group that small rounds
+  // to zero, which costs nothing measurable).
+  int e = 148 - static_cast<int>(peak >> 23U);
+  e = e > 126 ? 126 : e;
+  const float up = __int_as_float((127 + e) << 23);
+  const float down = peak < 0x7F800000U ? __int_as_float((127 - e) << 23) : __int_as_float(0x7FC00000);
+  // Round to nearest even through the float adder: |x 2^E| <= 2^22, so
+  // x 2^E + 1.5 * 2^23 lands where the float spacing is 1.
+  int v[16];
+  int sum = 0;
+#pragma unroll
+  for (uint32_t j = 0; j < 16U; ++j) {
+    v[j] = __float_as_int(fmaf(values[j], up, 12582912.0f)) - 0x4B400000;
+    sum += v[j];
+  }
+#pragma unroll
+  for (uint32_t offset = 1U; offset < 8U; offset <<= 1U) {
+    sum += __shfl_xor_sync(0xFFFFFFFFU, sum, offset);
+  }
+  if (row < staged) {
+    const uint4 slots = *reinterpret_cast<const uint4*>(&stage.slot[seg * 16U]);
+    const uint32_t words[4] = {slots.x, slots.y, slots.z, slots.w};
+#pragma unroll
+    for (uint32_t j = 0; j < 16U; ++j) {
+      stage.value[row][(words[j >> 2U] >> (8U * (j & 3U))) & 0xFFU] = v[j];
+    }
+    if ((seg & 7U) == 0U) {
+      stage.scale[row][seg >> 3U] = down;
+      stage.sum[row][seg >> 3U] = sum;
+    }
+  }
+}
+
+// Phase 2: every 4-slot register of every staged row into the three limb arrays.
+// x = l0 * 2^16 + l1 * 2^8 + l2 with every limb in [-128, 127]: l2 is x's low
+// byte, l1 the low byte of (x + 128) >> 8, l0 = (((x + 128) >> 8) + 128) >> 8.
+__device__ __forceinline__ void pack(Stage& stage, uint32_t staged) {
+  for (uint32_t q = threadIdx.x; q < staged * 64U; q += blockDim.x) {
+    const uint32_t row = q >> 6U;
+    const uint32_t r = q & 63U;
+    const int4 x = *reinterpret_cast<const int4*>(&stage.value[row][4U * r]);
+    const int m0 = (x.x + 128) >> 8;
+    const int m1 = (x.y + 128) >> 8;
+    const int m2 = (x.z + 128) >> 8;
+    const int m3 = (x.w + 128) >> 8;
+    const int h0 = (m0 + 128) >> 8;
+    const int h1 = (m1 + 128) >> 8;
+    const int h2 = (m2 + 128) >> 8;
+    const int h3 = (m3 + 128) >> 8;
+    const uint32_t at = row * kLimbStride + 4U * r;
+    *reinterpret_cast<uint32_t*>(stage.limb[0] + at) =
+        __byte_perm(__byte_perm(h0, h1, 0x0040U), __byte_perm(h2, h3, 0x0040U), 0x5410U);
+    *reinterpret_cast<uint32_t*>(stage.limb[1] + at) =
+        __byte_perm(__byte_perm(m0, m1, 0x0040U), __byte_perm(m2, m3, 0x0040U), 0x5410U);
+    *reinterpret_cast<uint32_t*>(stage.limb[2] + at) =
+        __byte_perm(__byte_perm(x.x, x.y, 0x0040U), __byte_perm(x.z, x.w, 0x0040U), 0x5410U);
+  }
+}
+
+// This thread's 16 activation columns of tile `tile` (zeros past row m).
+__device__ __forceinline__ void load_activation(float4 (&x)[4], const float* __restrict__ act,
+                                                uint32_t tile, uint32_t m, uint32_t k) {
+  const uint32_t row = threadIdx.x >> 4U;
+  const uint32_t seg = threadIdx.x & 15U;
+  if (row < m) {
+    const float4* from =
+        reinterpret_cast<const float4*>(act + static_cast<size_t>(row) * k + tile * kTile + seg * 16U);
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) x[j] = __ldg(from + j);
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) x[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+}
+
+}  // namespace salt_imma
+
+// Up to 16 activation rows on the int8 tensor cores (see the namespace comment).
+// Same grid, K-splits and output contract as `salt_v2_mma_rows16_f32`; reads the
+// f32 activations directly.
+extern "C" __global__ void __launch_bounds__(256, 2)
+    salt_v2_imma_rows16_f32(const float* __restrict__ act,
+                            const salt_mma::Tensor* __restrict__ tensors,
+                            uint32_t tensor_count,
+                            uint32_t total_rows,
+                            uint32_t k,
+                            uint32_t m,
+                            float* __restrict__ partial) {
+  using namespace salt_imma;
+  __shared__ __align__(16) Stage stage;
+
+  const uint32_t n_tiles = (m + 7U) / 8U;
+  const uint32_t staged = n_tiles * 8U;
+  const uint32_t tiles_per_row = k / kTile;
+  const uint32_t split = blockIdx.y;
+  const uint32_t splits = gridDim.y;
+  const uint32_t tile_begin = tiles_per_row * split / splits;
+  const uint32_t tile_end = tiles_per_row * (split + 1U) / splits;
+
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t g = lane >> 2U;
+  const uint32_t c = lane & 3U;
+  const uint32_t first_fused = (blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U)) * kRows;
+  // Warps past the last row still stage activations and meet every barrier.
+  const bool active = first_fused < total_rows;
+
+  uint32_t index = 0U;
+  while (active && index + 1U < tensor_count && first_fused >= tensors[index + 1U].first_row) {
+    ++index;
+  }
+  const salt_mma::Tensor t = tensors[index];
+  const uint32_t row0 = (active ? first_fused - t.first_row : 0U) + g;
+  const uint32_t rows[2] = {row0, row0 + 8U};
+  const unsigned char* meta = reinterpret_cast<const unsigned char*>(t.index_metadata);
+  const uint32_t* words = reinterpret_cast<const uint32_t*>(t.payload);
+  const __half2* scale_pairs = reinterpret_cast<const __half2*>(t.scales);
+
+  uint32_t rank[2] = {0U, 0U};
+  uint32_t planes[2] = {0U, 0U};
+  if (active) {
+#pragma unroll
+    for (uint32_t r = 0; r < 2U; ++r) {
+      rank[r] = rank_at(t, rows[r] * tiles_per_row + tile_begin, c);
+      planes[r] = planes_of(meta, t.allocation_map_bytes, t.terminal_map_value,
+                            rows[r] * tiles_per_row + tile_begin);
+    }
+  }
+  // Group-0 masks of the straddling steps' registers: steps 2, 3 and 6.
+  uint32_t mask[3][2];
+#pragma unroll
+  for (uint32_t h = 0; h < 2U; ++h) {
+    mask[0][h] = group0_mask(4U + h, c);
+    mask[1][h] = group0_mask(6U + h, c);
+    mask[2][h] = group0_mask(12U + h, c);
+  }
+
+  float out[2][4];
+#pragma unroll
+  for (uint32_t n = 0; n < 2U; ++n) {
+#pragma unroll
+    for (uint32_t e = 0; e < 4U; ++e) out[n][e] = 0.0f;
+  }
+
+  build_slots(stage);
+  float4 x[4];
+  load_activation(x, act, tile_begin, m, k);
+  for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {
+    // This tile's payload words, in flight while the activations are staged:
+    // lane c's words c, c + 4, c + 8 and 12 of every plane-tile of both rows.
+    uint32_t held[2][3][4];
+#pragma unroll
+    for (uint32_t r = 0; r < 2U; ++r) {
+#pragma unroll
+      for (uint32_t p = 0; p < 3U; ++p) {
+        const uint32_t* plane_words = words + static_cast<size_t>(rank[r] + p) * 13U;
+#pragma unroll
+        for (uint32_t j = 0; j < 4U; ++j) {
+          held[r][p][j] = active && p < planes[r] ? __ldg(plane_words + (j < 3U ? c + 4U * j : 12U)) : 0U;
+        }
+      }
+    }
+    if (tile == tile_begin) __syncthreads();  // the slot table
+    quantize(stage, x, staged);
+    __syncthreads();
+    pack(stage, staged);
+    __syncthreads();
+    if (tile + 1U < tile_end) load_activation(x, act, tile + 1U, m, k);
+
+    if (active) {
+      uint32_t most = planes[0] > planes[1] ? planes[0] : planes[1];
+      most = __reduce_max_sync(0xFFFFFFFFU, most);
+#pragma unroll
+      for (uint32_t p = 0; p < 3U; ++p) {
+        if (p >= most) break;
+        // Both rows' sixteen digit registers for plane p; a row without plane p
+        // gets digit 1 (trit 0) everywhere, which the group sums cancel.
+        uint32_t w[2][16];
+#pragma unroll
+        for (uint32_t r = 0; r < 2U; ++r) {
+          if (p < planes[r]) {
+            uint32_t q[4];
+            digits_word(held[r][p][0], q, w[r][12]);
+            w[r][0] = q[0];
+            w[r][1] = q[1];
+            w[r][2] = q[2];
+            w[r][3] = q[3];
+            digits_word(held[r][p][1], q, w[r][13]);
+            w[r][4] = q[0];
+            w[r][5] = q[1];
+            w[r][6] = q[2];
+            w[r][7] = q[3];
+            digits_word(held[r][p][2], q, w[r][14]);
+            w[r][8] = q[0];
+            w[r][9] = q[1];
+            w[r][10] = q[2];
+            w[r][11] = q[3];
+            w[r][15] = digits_tail(held[r][p][3], c);
+          } else {
+#pragma unroll
+            for (uint32_t j = 0; j < 16U; ++j) w[r][j] = 0x01010101U;
+          }
+        }
+        int acc[2][2][4];  // [group][n tile][element]
+#pragma unroll
+        for (uint32_t grp = 0; grp < 2U; ++grp) {
+#pragma unroll
+          for (uint32_t n = 0; n < 2U; ++n) {
+#pragma unroll
+            for (uint32_t e = 0; e < 4U; ++e) acc[grp][n][e] = 0;
+          }
+        }
+#pragma unroll
+        for (uint32_t limb = 0; limb < 3U; ++limb) {
+          if (limb > 0U) {
+#pragma unroll
+            for (uint32_t grp = 0; grp < 2U; ++grp) {
+#pragma unroll
+              for (uint32_t n = 0; n < 2U; ++n) {
+                if (n >= n_tiles) break;
+#pragma unroll
+                for (uint32_t e = 0; e < 4U; ++e) acc[grp][n][e] <<= 8;
+              }
+            }
+          }
+          const int8_t* base = stage.limb[limb] + g * kLimbStride + c * 8U;
+#pragma unroll
+          for (uint32_t s = 0; s < 8U; ++s) {
+            const uint32_t a0 = w[0][2U * s];
+            const uint32_t a1 = w[1][2U * s];
+            const uint32_t a2 = w[0][2U * s + 1U];
+            const uint32_t a3 = w[1][2U * s + 1U];
+#pragma unroll
+            for (uint32_t n = 0; n < 2U; ++n) {
+              if (n >= n_tiles) break;
+              const uint2 b = *reinterpret_cast<const uint2*>(base + n * 8U * kLimbStride + s * 32U);
+              if (s < 2U) {
+                imma16832(acc[0][n], a0, a1, a2, a3, b.x, b.y);
+              } else if (s == 4U || s == 5U || s == 7U) {
+                imma16832(acc[1][n], a0, a1, a2, a3, b.x, b.y);
+              } else {
+                const uint32_t which = s == 2U ? 0U : (s == 3U ? 1U : 2U);
+                const uint32_t m0 = mask[which][0];
+                const uint32_t m1 = mask[which][1];
+                imma16832(acc[0][n], a0 & m0, a1 & m0, a2 & m1, a3 & m1, b.x, b.y);
+                imma16832(acc[1][n], a0 & ~m0, a1 & ~m0, a2 & ~m1, a3 & ~m1, b.x, b.y);
+              }
+            }
+          }
+        }
+        // Fold: (sum of digit * x - sum of x) * weight scale * 2^-E, group 0 then 1.
+        float2 ws[2];
+#pragma unroll
+        for (uint32_t r = 0; r < 2U; ++r) {
+          ws[r] = p < planes[r] ? __half22float2(scale_pairs[rank[r] + p]) : make_float2(0.0f, 0.0f);
+        }
+#pragma unroll
+        for (uint32_t n = 0; n < 2U; ++n) {
+          if (n >= n_tiles) break;
+#pragma unroll
+          for (uint32_t e = 0; e < 4U; ++e) {
+            const uint32_t act_row = n * 8U + 2U * c + (e & 1U);
+            const float2 w_scale = ws[e < 2U ? 0 : 1];
+            out[n][e] = fmaf(static_cast<float>(acc[0][n][e] - stage.sum[act_row][0]),
+                             w_scale.x * stage.scale[act_row][0], out[n][e]);
+            out[n][e] = fmaf(static_cast<float>(acc[1][n][e] - stage.sum[act_row][1]),
+                             w_scale.y * stage.scale[act_row][1], out[n][e]);
+          }
+        }
+      }
+#pragma unroll
+      for (uint32_t r = 0; r < 2U; ++r) {
+        rank[r] += planes[r];
+        planes[r] = tile + 1U < tile_end
+                        ? planes_of(meta, t.allocation_map_bytes, t.terminal_map_value,
+                                    rows[r] * tiles_per_row + tile + 1U)
+                        : 0U;
+      }
+    }
+    __syncthreads();
+  }
+  if (!active) return;
+
+#pragma unroll
+  for (uint32_t n = 0; n < 2U; ++n) {
+    if (n >= n_tiles) break;
+#pragma unroll
+    for (uint32_t e = 0; e < 4U; ++e) {
+      const uint32_t act_row = n * 8U + 2U * c + (e & 1U);
+      if (act_row >= m) continue;
+      const uint32_t row = rows[e < 2U ? 0 : 1];
+      if (splits == 1U) {
+        reinterpret_cast<float*>(t.output)[static_cast<size_t>(act_row) * t.rows + row] = out[n][e];
+      } else {
+        partial[(static_cast<size_t>(split) * m + act_row) * total_rows + t.first_row + row] =
+            out[n][e];
+      }
+    }
+  }
+}
+
 // Sum K-split partials in split order and scatter into each tensor's output.
 extern "C" __global__ void salt_v2_mma_reduce(const float* __restrict__ partial,
                                               const salt_mma::Tensor* __restrict__ tensors,
