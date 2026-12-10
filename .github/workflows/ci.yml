@@ -143,6 +143,38 @@ jobs:
       - run: python scripts/generate-compatibility.py --check
       - run: python scripts/check-community-contract.py --json
 
+  # Pytest lane, CPU-only and extension-free: collects every test_*.py under
+  # crates/tritium-py/tests and scripts/tests by pattern (pytest-style test
+  # functions are invisible to the unittest discovery above). The compiled
+  # tritium extension is NOT built here, so extension-dependent modules skip at
+  # collection (crates/tritium-py/tests/conftest.py, scripts/tests/conftest.py)
+  # and CUDA-only tests skip without a GPU; wheels.yml still runs those against
+  # the real wheel. New test files need no workflow edit.
+  python-tests:
+    name: python tests (pytest, CPU, no extension)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/ci-python-requirements.txt
+      - name: install CPU torch (PyTorch CPU index)
+        run: >-
+          python -m pip install --only-binary=:all:
+          --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+      - name: install pinned test dependencies
+        run: python -m pip install --only-binary=:all: -r scripts/ci-python-requirements.txt
+      - name: pytest
+        run: python -m pytest -q -ra --basetemp="$RUNNER_TEMP/pytest" crates/tritium-py/tests scripts/tests
+
   deployment-manifests:
     name: Helm deployment manifests (pinned chart contract)
     runs-on: ubuntu-24.04
@@ -646,6 +678,7 @@ jobs:
       - msrv
       - gpu-feature-check
       - compatibility-matrix
+      - python-tests
       - web-package
       - cargo-deny
       - workflow-lint
