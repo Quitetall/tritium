@@ -176,7 +176,7 @@ top-2. The fixture calibrates it into a 2-plane GPTQ checkpoint, then moves its 
 and shared expert to Q8_0 with `qwen4-q8-mixers.py`, which is the pilot's starting
 point.
 
-Run: `CUDA_VISIBLE_DEVICES="" python -m pytest --noconftest -q crates/tritium-py/tests/test_qwen4_distill.py`.
+Run: `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -m pytest --noconftest -q crates/tritium-py/tests/test_qwen4_distill.py`.
 
 All 18 tests pass in ~60 s with `OMP_NUM_THREADS=4`. With the default thread count on a
 loaded machine, the same run took over 9 minutes. The suites that share
@@ -319,8 +319,9 @@ systemd-run --user --unit=qwen4-distill-pilot --working-directory=$R \
 ```
 
 * For the plan's data, use `--tokens $D/x4/calibration.pt --ngram-rows $D/x4/ngram-rows.pt --held-out 12`.
-* After it finishes, remove `$W/pilot-p2`. The run deletes each layer's streams as it
-  goes; the final pair is left until `run` completes.
+* The run deletes each layer's streams once the next pair is written, and the last
+  pair when it completes. After it finishes, `$W/pilot-p2` holds only `progress.json`
+  (the per-layer records, also in the output manifest); remove it.
 * To resume after a stop, run the same command again.
 * Ablations named by the plan, each with its own `--out` and `--work`:
   * `--alpha 1` (the local target);
