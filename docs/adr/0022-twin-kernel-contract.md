@@ -38,7 +38,7 @@ LM-head kernels (`lm_head_warp_i8`, `lm_head_tiled_i8`), ADR 0036 L2
 2026-08-08 — group-64 absmax table, ADOPTED plain-only (+7.75%), spec
 refuted (tau −4.1%); NOT a KV codec twin, own quantization axis — the
 drift test pins the count with the cause chain). Eleven families exist in
-2–4 dtype variants — the ADR 0020 KV precision ladder multiplied the KV-touching
+2–4 dtype variants — the ADR 0179 KV precision ladder multiplied the KV-touching
 families by the rung count:
 
 | family | variants |
@@ -69,7 +69,7 @@ The twins are **not** mechanical dtype swaps:
   dynamic dequant), an extra global-memory operand the f32/f16 kernels do
   not have. A shared template body would be a *codec abstraction* (store/load
   functor + optional scale plumbing), not a `typename KV` substitution.
-- ADR 0020 measured that scale-stream details dominate the i8 rung's
+- ADR 0179 measured that scale-stream details dominate the i8 rung's
   performance (a shared-weight-bank variant was 386 vs 340 µs — WORSE);
   per-dtype tuning freedom in the inner loop is currently load-bearing.
 
@@ -105,7 +105,7 @@ codified guardrails:
    checklist.
 2. **Cross-dtype oracles stay mandatory.** Every rung ships behind its gate
    (f32: bit-exact; f16/i8: kernel-level equivalence + e2e perplexity bars
-   per ADR 0020). A twin drifting semantically from its family fails a gate,
+   per ADR 0179). A twin drifting semantically from its family fails a gate,
    not a code review.
 3. **The codec seam stays host-side.** New KV-touching launch paths select
    symbols through `KvDtype::pick` (cuda/kv.rs) — the one dispatch point —

@@ -17,7 +17,12 @@
 //! row-stream GEMV (`salt_v2_stream_f32_multi`); each layer's 256 routed experts
 //! plus its shared expert are ONE stacked tensor per projection (the shared expert
 //! is expert `num_experts`), run by `salt_v2_stream_f32_experts` over the top-k ids
-//! the router leaves on the device and the fixed shared id. Everything the
+//! the router leaves on the device and the fixed shared id. A checkpoint may keep
+//! mixer projections and the shared expert at 8 bits instead
+//! ([`Qwen4Q8ResidentTensor`], ggml-style Q8_0: int8 codes, an f16 scale per 32
+//! columns, `q4r_gemv_q8_warp` / `q4r_gemv_q8_warp_rows`); a Q8_0 shared expert
+//! leaves the stack, which then holds the routed experts only, and writes the
+//! shared slot's gate|up and down outputs directly. Everything the
 //! checkpoint keeps in bf16 (hyper-connection mixers, router, DeltaNet `a`/`b`, the
 //! PLE projections, `lm_head`) stays bf16 on the device and runs on a bf16 GEMV.
 //!
@@ -41,6 +46,119 @@ use super::*;
 /// budget, past which dense attention is no longer the model's attention.
 pub const QWEN4_RESIDENT_MAX_CONTEXT: usize = 2048;
 
+/// Columns per Q8_0 scale.
+pub const QWEN4_Q8_BLOCK: usize = 32;
+
+/// A Q8_0 projection resident on the device: int8 codes `[rows, columns]`
+/// row-major and one f16 scale per 32 columns (`[rows, columns / 32]`); the weight
+/// is `code * scale`. Built by [`CudaBackend::upload_qwen4_q8`].
+pub struct Qwen4Q8ResidentTensor {
+    codes: CudaSlice<u8>,
+    scales: CudaSlice<u16>,
+    rows: usize,
+    columns: usize,
+}
+
+impl core::fmt::Debug for Qwen4Q8ResidentTensor {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Qwen4Q8ResidentTensor")
+            .field("rows", &self.rows)
+            .field("columns", &self.columns)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Qwen4Q8ResidentTensor {
+    /// Output rows.
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Input columns.
+    #[must_use]
+    pub const fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Device bytes held: the codes plus the scales.
+    #[must_use]
+    pub const fn device_bytes(&self) -> usize {
+        self.rows * self.columns + self.rows * (self.columns / QWEN4_Q8_BLOCK) * 2
+    }
+}
+
+/// A projection of the resident model: ternary or Q8_0.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Qwen4ResidentLinear {
+    /// A resident SALT V2 B3 tensor (row-stream GEMV).
+    Ternary(Arc<SaltV2ResidentTensor>),
+    /// A Q8_0 tensor (`q4r_gemv_q8_warp`).
+    Q8(Arc<Qwen4Q8ResidentTensor>),
+}
+
+impl Qwen4ResidentLinear {
+    fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Ternary(tensor) => (tensor.rows, tensor.columns),
+            Self::Q8(tensor) => (tensor.rows, tensor.columns),
+        }
+    }
+}
+
+/// A shared expert kept at Q8_0, outside the stacked expert tensors.
+#[derive(Debug, Clone)]
+pub struct Qwen4ResidentSharedExpert {
+    /// `[2 * I, H]`: the gate rows, then the up rows.
+    pub gate_up: Arc<Qwen4Q8ResidentTensor>,
+    /// `[H, I]`.
+    pub down: Arc<Qwen4Q8ResidentTensor>,
+}
+
+impl CudaBackend {
+    /// Upload a Q8_0 projection: `codes` `[rows, columns]` (int8 as bytes) and
+    /// `scales` `[rows, columns / 32]` (f16 bits).
+    ///
+    /// # Errors
+    /// `columns` not a positive multiple of 32, buffer lengths that disagree with
+    /// the shape, or a device allocation failure.
+    pub fn upload_qwen4_q8(
+        &self,
+        rows: usize,
+        columns: usize,
+        codes: &[u8],
+        scales: &[u16],
+    ) -> Result<Qwen4Q8ResidentTensor, BackendError> {
+        if rows == 0
+            || columns == 0
+            || !columns.is_multiple_of(QWEN4_Q8_BLOCK)
+            || i32::try_from(rows).is_err()
+            || i32::try_from(columns).is_err()
+            || codes.len() != rows * columns
+            || scales.len() != rows * (columns / QWEN4_Q8_BLOCK)
+        {
+            return Err(invalid(format!(
+                "Q8_0 tensor {rows}x{columns}: {} codes / {} scales do not fit",
+                codes.len(),
+                scales.len()
+            )));
+        }
+        Ok(Qwen4Q8ResidentTensor {
+            codes: self
+                .stream
+                .clone_htod(codes)
+                .map_err(|error| alloc_or_backend("upload Q8_0 codes", &error, codes.len()))?,
+            scales: self.stream.clone_htod(scales).map_err(|error| {
+                alloc_or_backend("upload Q8_0 scales", &error, scales.len() * 2)
+            })?,
+            rows,
+            columns,
+        })
+    }
+}
+
 /// Hyper-connection weights of one sublayer (or the final mixer).
 #[derive(Debug, Clone, Copy)]
 pub struct Qwen4ResidentHyperSpec<'a> {
@@ -61,13 +179,13 @@ pub enum Qwen4ResidentMixerSpec<'a> {
     /// Gated DeltaNet (`linear_attention`), sigmoid output gate.
     DeltaNet {
         /// `[conv_width, H]`: query, key and value.
-        qkv: Arc<SaltV2ResidentTensor>,
+        qkv: Qwen4ResidentLinear,
         /// `[value_width, H]`: the output gate `z`.
-        z: Arc<SaltV2ResidentTensor>,
+        z: Qwen4ResidentLinear,
         /// bf16 bits `[2 * value_heads, H]`: the `b` rows, then the `a` rows.
         ba: &'a [u16],
         /// `[H, value_width]`.
-        out: Arc<SaltV2ResidentTensor>,
+        out: Qwen4ResidentLinear,
         /// `[conv_width, conv_kernel]` depthwise taps.
         conv_weight: &'a [f32],
         /// `[value_head_dim]` gated-norm weight, applied directly.
@@ -80,13 +198,13 @@ pub enum Qwen4ResidentMixerSpec<'a> {
     /// Gated GQA attention, computed densely.
     Attention {
         /// `[2 * heads * head_dim, H]`: query and gate interleaved per head.
-        q: Arc<SaltV2ResidentTensor>,
+        q: Qwen4ResidentLinear,
         /// `[kv_heads * head_dim, H]`.
-        k: Arc<SaltV2ResidentTensor>,
+        k: Qwen4ResidentLinear,
         /// `[kv_heads * head_dim, H]`.
-        v: Arc<SaltV2ResidentTensor>,
+        v: Qwen4ResidentLinear,
         /// `[H, heads * head_dim]`.
-        o: Arc<SaltV2ResidentTensor>,
+        o: Qwen4ResidentLinear,
         /// `[head_dim]` zero-centred query head norm.
         q_norm: &'a [f32],
         /// `[head_dim]` zero-centred key head norm.
@@ -106,10 +224,14 @@ pub struct Qwen4ResidentLayerSpec<'a> {
     /// bf16 bits `[experts + 1, H]`: the router rows, then `shared_expert_gate`.
     pub router: &'a [u16],
     /// `[(experts + 1) * 2 * I, H]`: every expert's gate rows then up rows, the
-    /// shared expert last.
+    /// shared expert last (`[experts * 2 * I, H]` when `shared_expert` is set).
     pub experts_gate_up: Arc<SaltV2ResidentTensor>,
-    /// `[(experts + 1) * H, I]`: every expert's down projection, shared last.
+    /// `[(experts + 1) * H, I]`: every expert's down projection, shared last
+    /// (`[experts * H, I]` when `shared_expert` is set).
     pub experts_down: Arc<SaltV2ResidentTensor>,
+    /// The shared expert at Q8_0 outside the stack, or `None` when it is the
+    /// stack's last expert.
+    pub shared_expert: Option<Qwen4ResidentSharedExpert>,
 }
 
 /// The per-layer n-gram embedding block (dense parameters; the table stays on
@@ -468,6 +590,7 @@ struct LayerState {
     _params: Vec<CudaSlice<f32>>,
     _descriptors: Vec<CudaSlice<u64>>,
     _tensors: Vec<Arc<SaltV2ResidentTensor>>,
+    _q8: Vec<Arc<Qwen4Q8ResidentTensor>>,
     /// DeltaNet conv state, recurrent state; attention KV caches; PLE conv state.
     _states: Vec<CudaSlice<f32>>,
 }
@@ -704,6 +827,28 @@ impl CudaBackend {
                 })
         };
 
+        let check_q8 = |tensor: &Qwen4Q8ResidentTensor, rows: usize, columns: usize, name: &str| {
+            if !self.same_context(&tensor.codes) || !self.same_context(&tensor.scales) {
+                return Err(invalid(format!(
+                    "resident Qwen4 {name} belongs to a different CUDA context"
+                )));
+            }
+            if tensor.rows != rows || tensor.columns != columns {
+                return Err(invalid(format!(
+                    "resident Qwen4 {name} is {}x{}, expected {rows}x{columns}",
+                    tensor.rows, tensor.columns
+                )));
+            }
+            Ok(())
+        };
+        let check_linear = |linear: &Qwen4ResidentLinear,
+                            rows: usize,
+                            columns: usize,
+                            name: &str| match linear {
+            Qwen4ResidentLinear::Ternary(tensor) => check(tensor, rows, columns, name).map(|_| ()),
+            Qwen4ResidentLinear::Q8(tensor) => check_q8(tensor, rows, columns, name),
+        };
+
         // Kernels.
         let module = stream
             .context()
@@ -738,6 +883,8 @@ impl CudaBackend {
         let k_ple_gate_rows = kernels.raw(resolve(&module, "q4r_ple_gate_rows")?);
         let k_ple_conv_rows = kernels.raw(resolve(&module, "q4r_ple_conv_rows")?);
         let k_group_experts = kernels.raw(resolve(&module, "q4r_group_experts")?);
+        let k_gemv_q8 = kernels.raw(resolve(&module, "q4r_gemv_q8_warp")?);
+        let k_gemv_q8_rows = kernels.raw(resolve(&module, "q4r_gemv_q8_warp_rows")?);
         let q35 = &self.qwen35_decode_module;
         let k_deltanet = kernels.raw(resolve(&module, "q4r_deltanet_core")?);
         let k_attn_prep = kernels.raw(resolve(q35, "q35_attn_prep")?);
@@ -985,6 +1132,56 @@ impl CudaBackend {
             );
             Ok(descriptors)
         };
+        // A Q8_0 GEMV, warp per row, into `output`.
+        let q8 = |planner: &mut Planner<'_>,
+                  tensor: &Qwen4Q8ResidentTensor,
+                  input: sys::CUdeviceptr,
+                  output: sys::CUdeviceptr,
+                  phase: Qwen4ResidentPhase|
+         -> Result<(), BackendError> {
+            planner.launch(
+                k_gemv_q8,
+                (blocks(tensor.rows, 8)?, 1, 1),
+                (256, 1, 1),
+                0,
+                vec![
+                    planner.ptr(&tensor.codes),
+                    planner.ptr(&tensor.scales),
+                    Arg::Ptr(input),
+                    Arg::Ptr(output),
+                    Arg::I32(to_i32(tensor.rows, "Q8_0 rows")?),
+                    Arg::I32(to_i32(tensor.columns, "Q8_0 width")?),
+                ],
+                phase,
+            );
+            Ok(())
+        };
+        // `members` on one input: the ternary ones as one fused row-stream launch
+        // (its descriptors returned), each Q8_0 one as its own GEMV.
+        let project = |planner: &mut Planner<'_>,
+                       members: &[(&Qwen4ResidentLinear, sys::CUdeviceptr)],
+                       input: sys::CUdeviceptr,
+                       phase: Qwen4ResidentPhase|
+         -> Result<Option<CudaSlice<u64>>, BackendError> {
+            let ternary: Vec<(&SaltV2ResidentTensor, sys::CUdeviceptr)> = members
+                .iter()
+                .filter_map(|(linear, output)| match linear {
+                    Qwen4ResidentLinear::Ternary(tensor) => Some((tensor.as_ref(), *output)),
+                    Qwen4ResidentLinear::Q8(_) => None,
+                })
+                .collect();
+            let descriptors = if ternary.is_empty() {
+                None
+            } else {
+                Some(salt(planner, &ternary, input, phase)?)
+            };
+            for (linear, output) in members {
+                if let Qwen4ResidentLinear::Q8(tensor) = linear {
+                    q8(planner, tensor, input, *output, phase)?;
+                }
+            }
+            Ok(descriptors)
+        };
         // x += w * y in place on the state buffer at `state` (the pending update,
         // where a fused mixer cannot take it).
         let inject = |planner: &mut Planner<'_>,
@@ -1165,6 +1362,63 @@ impl CudaBackend {
             });
             Ok(descriptors)
         };
+        // `q8` for m rows: `output + t * out_stride` gets row t's projection of
+        // `input + t * in_stride`, each output the decode kernel's arithmetic.
+        let q8_rows = |ops: &mut Vec<RowsOp>,
+                       tensor: &Qwen4Q8ResidentTensor,
+                       input: sys::CUdeviceptr,
+                       in_stride: usize,
+                       output: sys::CUdeviceptr,
+                       out_stride: usize,
+                       phase: Qwen4ResidentPhase|
+         -> Result<(), BackendError> {
+            let tiles = to_u32(tensor.rows.div_ceil(32), "Q8_0 row tiles")?;
+            ops.push(RowsOp {
+                function: k_gemv_q8_rows,
+                grid: Box::new(move |m| (per_rows(m, 8), tiles, 1)),
+                block: (256, 1, 1),
+                shared: Box::new(|_| 0),
+                args: vec![
+                    fixed(Arg::Ptr(dptr(&tensor.codes, stream))),
+                    fixed(Arg::Ptr(dptr(&tensor.scales, stream))),
+                    fixed(Arg::Ptr(input)),
+                    fixed(Arg::I32(to_i32(in_stride, "Q8_0 input stride")?)),
+                    fixed(Arg::Ptr(output)),
+                    fixed(Arg::I32(to_i32(out_stride, "Q8_0 output stride")?)),
+                    fixed(Arg::I32(to_i32(tensor.rows, "Q8_0 rows")?)),
+                    fixed(Arg::I32(to_i32(tensor.columns, "Q8_0 width")?)),
+                    rows_i32(1),
+                ],
+                phase,
+            });
+            Ok(())
+        };
+        // `project` for prompt rows (`[m, k]` input, `[m, rows]` outputs).
+        let project_rows = |ops: &mut Vec<RowsOp>,
+                            members: &[(&Qwen4ResidentLinear, sys::CUdeviceptr)],
+                            input: sys::CUdeviceptr,
+                            phase: Qwen4ResidentPhase|
+         -> Result<Option<CudaSlice<u64>>, BackendError> {
+            let ternary: Vec<(&SaltV2ResidentTensor, sys::CUdeviceptr)> = members
+                .iter()
+                .filter_map(|(linear, output)| match linear {
+                    Qwen4ResidentLinear::Ternary(tensor) => Some((tensor.as_ref(), *output)),
+                    Qwen4ResidentLinear::Q8(_) => None,
+                })
+                .collect();
+            let descriptors = if ternary.is_empty() {
+                None
+            } else {
+                Some(salt_rows(ops, &ternary, input, phase)?)
+            };
+            for (linear, output) in members {
+                if let Qwen4ResidentLinear::Q8(tensor) = linear {
+                    let (rows, k) = linear.shape();
+                    q8_rows(ops, tensor, input, k, *output, rows, phase)?;
+                }
+            }
+            Ok(descriptors)
+        };
         // `hyper` for prompt rows: state update, norms and xn in place
         // (`q4r_hc_prep_rows`), the stream partials (`q4r_hc_dots_rows`), the
         // low-rank mix (`q4r_hc_combine_rows`) and the up projection, each row the
@@ -1329,7 +1583,12 @@ impl CudaBackend {
             let mut params = Vec::new();
             let mut descriptors = Vec::new();
             let mut tensors = Vec::new();
+            let mut q8_tensors: Vec<Arc<Qwen4Q8ResidentTensor>> = Vec::new();
             let mut states = Vec::new();
+            let mut keep = |linear: &Qwen4ResidentLinear| match linear {
+                Qwen4ResidentLinear::Ternary(tensor) => tensors.push(Arc::clone(tensor)),
+                Qwen4ResidentLinear::Q8(tensor) => q8_tensors.push(Arc::clone(tensor)),
+            };
             if layer.attn_hc.inject.is_none() || layer.mlp_hc.inject.is_none() {
                 return Err(invalid(format!(
                     "resident Qwen4 layer {index} hyper-connection has no inject weights"
@@ -1509,10 +1768,10 @@ impl CudaBackend {
                     dt_bias,
                     a_log,
                 } => {
-                    check(qkv, conv_width, h, "DeltaNet qkv")?;
-                    check(z, value_width, h, "DeltaNet z")?;
-                    check(out, h, value_width, "DeltaNet out")?;
-                    descriptors.push(salt(
+                    check_linear(qkv, conv_width, h, "DeltaNet qkv")?;
+                    check_linear(z, value_width, h, "DeltaNet z")?;
+                    check_linear(out, h, value_width, "DeltaNet out")?;
+                    descriptors.extend(project(
                         &mut planner,
                         &[
                             (qkv, dptr(&buffers.qkv, stream)),
@@ -1563,7 +1822,7 @@ impl CudaBackend {
                         ],
                         Qwen4ResidentPhase::DeltaNetCore,
                     );
-                    descriptors.push(salt(
+                    descriptors.extend(project(
                         &mut planner,
                         &[(out, dptr(&buffers.branch, stream))],
                         dptr(&buffers.gated, stream),
@@ -1571,7 +1830,7 @@ impl CudaBackend {
                     )?);
                     if let Some(rb) = &rows_buffers {
                         let n = chunk;
-                        descriptors.push(salt_rows(
+                        descriptors.extend(project_rows(
                             &mut rows_ops,
                             &[(qkv, dptr(&rb.qkv, stream)), (z, dptr(&rb.z, stream))],
                             dptr(&rb.mixed, stream),
@@ -1678,7 +1937,7 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::DeltaNetCore,
                         });
-                        descriptors.push(salt_rows(
+                        descriptors.extend(project_rows(
                             &mut rows_ops,
                             &[(out, dptr(&rb.branch, stream))],
                             dptr(&rb.gated, stream),
@@ -1688,7 +1947,9 @@ impl CudaBackend {
                     gemvs.push(ba_weight);
                     params.extend([conv_w, norm_w, dt, alog]);
                     states.extend([conv_state, recurrent]);
-                    tensors.extend([Arc::clone(qkv), Arc::clone(z), Arc::clone(out)]);
+                    for linear in [qkv, z, out] {
+                        keep(linear);
+                    }
                 }
                 Qwen4ResidentMixerSpec::Attention {
                     q,
@@ -1698,11 +1959,11 @@ impl CudaBackend {
                     q_norm,
                     k_norm,
                 } => {
-                    check(q, 2 * query_width, h, "attention q")?;
-                    check(k, kv_width, h, "attention k")?;
-                    check(v, kv_width, h, "attention v")?;
-                    check(o, h, query_width, "attention o")?;
-                    descriptors.push(salt(
+                    check_linear(q, 2 * query_width, h, "attention q")?;
+                    check_linear(k, kv_width, h, "attention k")?;
+                    check_linear(v, kv_width, h, "attention v")?;
+                    check_linear(o, h, query_width, "attention o")?;
+                    descriptors.extend(project(
                         &mut planner,
                         &[
                             (q, dptr(&buffers.fused_query, stream)),
@@ -1781,14 +2042,14 @@ impl CudaBackend {
                         ],
                         Qwen4ResidentPhase::AttentionCore,
                     );
-                    descriptors.push(salt(
+                    descriptors.extend(project(
                         &mut planner,
                         &[(o, dptr(&buffers.branch, stream))],
                         dptr(&buffers.attended, stream),
                         Qwen4ResidentPhase::AttentionProjection,
                     )?);
                     if let Some(rb) = &rows_buffers {
-                        descriptors.push(salt_rows(
+                        descriptors.extend(project_rows(
                             &mut rows_ops,
                             &[
                                 (q, dptr(&rb.fused_query, stream)),
@@ -1859,7 +2120,7 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::AttentionCore,
                         });
-                        descriptors.push(salt_rows(
+                        descriptors.extend(project_rows(
                             &mut rows_ops,
                             &[(o, dptr(&rb.branch, stream))],
                             dptr(&rb.attended, stream),
@@ -1868,7 +2129,9 @@ impl CudaBackend {
                     }
                     params.extend([qn, kn]);
                     states.extend([key_cache, value_cache]);
-                    tensors.extend([Arc::clone(q), Arc::clone(k), Arc::clone(v), Arc::clone(o)]);
+                    for linear in [q, k, v, o] {
+                        keep(linear);
+                    }
                 }
             }
 
@@ -1896,13 +2159,26 @@ impl CudaBackend {
             params.push(norm);
 
             // MoE: router (+ shared gate) -> top-k -> experts (+ shared) -> combine.
+            // The shared expert is the stack's last expert, or (Q8_0) its own two
+            // GEMVs writing slot `top_k` directly.
+            let shared_q8 = layer.shared_expert.as_ref();
+            if let Some(shared) = shared_q8 {
+                check_q8(&shared.gate_up, 2 * inter, h, "shared expert gate_up")?;
+                check_q8(&shared.down, h, inter, "shared expert down")?;
+            }
+            let stacked = if shared_q8.is_some() {
+                experts
+            } else {
+                experts + 1
+            };
+            let stacked_slots = if shared_q8.is_some() { top_k } else { slots };
             let gate_up_table = check(
                 &layer.experts_gate_up,
-                (experts + 1) * 2 * inter,
+                stacked * 2 * inter,
                 h,
                 "expert gate_up",
             )?;
-            let down_table = check(&layer.experts_down, (experts + 1) * h, inter, "expert down")?;
+            let down_table = check(&layer.experts_down, stacked * h, inter, "expert down")?;
             let router = upload_bf16(&[(layer.router, (experts + 1) * h)], "router")?;
             gemv(
                 &mut planner,
@@ -1950,7 +2226,7 @@ impl CudaBackend {
                                  k: usize,
                                  table: u32|
              -> Result<(), BackendError> {
-                let total = to_u32(slots * rows_per_expert, "expert rows")?;
+                let total = to_u32(stacked_slots * rows_per_expert, "expert rows")?;
                 planner.launch(
                     k_experts,
                     (total.div_ceil(SALT_V2_STREAM_WARPS), 1, 1),
@@ -1961,9 +2237,9 @@ impl CudaBackend {
                         planner.ptr(descriptor),
                         planner.ptr(&buffers.expert_ids),
                         planner.ptr(output),
-                        Arg::U32(to_u32(slots, "slots")?),
+                        Arg::U32(to_u32(stacked_slots, "slots")?),
                         Arg::U32(to_u32(rows_per_expert, "rows per expert")?),
-                        Arg::U32(to_u32(experts + 1, "experts")?),
+                        Arg::U32(to_u32(stacked, "experts")?),
                         Arg::U32(1),
                         Arg::U32(to_u32(stride, "expert stride")?),
                         Arg::U32(to_u32(k, "expert width")?),
@@ -1983,6 +2259,15 @@ impl CudaBackend {
                 h,
                 gate_up_table,
             )?;
+            if let Some(shared) = shared_q8 {
+                q8(
+                    &mut planner,
+                    &shared.gate_up,
+                    mixed,
+                    dptr(&buffers.expert_gate_up, stream) + (top_k * 2 * inter * 4) as u64,
+                    Qwen4ResidentPhase::Experts,
+                )?;
+            }
             planner.launch(
                 k_swiglu,
                 (blocks(slots * inter, ELEMENTWISE_THREADS)?, 1, 1),
@@ -2006,6 +2291,15 @@ impl CudaBackend {
                 inter,
                 down_table,
             )?;
+            if let Some(shared) = shared_q8 {
+                q8(
+                    &mut planner,
+                    &shared.down,
+                    dptr(&buffers.expert_act, stream) + (top_k * inter * 4) as u64,
+                    dptr(&buffers.expert_out, stream) + (top_k * h * 4) as u64,
+                    Qwen4ResidentPhase::Experts,
+                )?;
+            }
             planner.launch(
                 k_moe_combine,
                 (blocks(h, ELEMENTWISE_THREADS)?, 1, 1),
@@ -2067,6 +2361,7 @@ impl CudaBackend {
                         rows_u32(1),
                         fixed(Arg::U32(to_u32(top_k, "top-k")?)),
                         fixed(Arg::U32(to_u32(experts, "experts")?)),
+                        fixed(Arg::U32(u32::from(shared_q8.is_none()))),
                         fixed(Arg::U32(SALT_V2_STREAM_ROWS_MAX)),
                         fixed(Arg::Ptr(dptr(&rb.slot_ids, stream))),
                         fixed(Arg::Ptr(dptr(&rb.items, stream))),
@@ -2103,7 +2398,7 @@ impl CudaBackend {
                             fixed(Arg::Ptr(dptr(&rb.slot_ids, stream))),
                             fixed(Arg::Ptr(dptr(output, stream))),
                             fixed(Arg::U32(to_u32(rows_per_expert, "rows per expert")?)),
-                            fixed(Arg::U32(to_u32(experts + 1, "experts")?)),
+                            fixed(Arg::U32(to_u32(stacked, "experts")?)),
                             fixed(Arg::U32(to_u32(slot_group, "slot group")?)),
                             fixed(Arg::U32(to_u32(stride, "expert stride")?)),
                             fixed(Arg::U32(to_u32(k, "expert width")?)),
@@ -2124,6 +2419,17 @@ impl CudaBackend {
                     h,
                     gate_up_table,
                 )?;
+                if let Some(shared) = shared_q8 {
+                    q8_rows(
+                        &mut rows_ops,
+                        &shared.gate_up,
+                        dptr(&rb.mixed, stream),
+                        h,
+                        dptr(&rb.expert_gate_up, stream) + (top_k * 2 * inter * 4) as u64,
+                        slots * 2 * inter,
+                        Qwen4ResidentPhase::Experts,
+                    )?;
+                }
                 rows_ops.push(RowsOp {
                     function: k_swiglu,
                     grid: elementwise_rows(slots * inter),
@@ -2148,6 +2454,17 @@ impl CudaBackend {
                     inter,
                     down_table,
                 )?;
+                if let Some(shared) = shared_q8 {
+                    q8_rows(
+                        &mut rows_ops,
+                        &shared.down,
+                        dptr(&rb.expert_act, stream) + (top_k * inter * 4) as u64,
+                        slots * inter,
+                        dptr(&rb.expert_out, stream) + (top_k * h * 4) as u64,
+                        slots * h,
+                        Qwen4ResidentPhase::Experts,
+                    )?;
+                }
                 let column_blocks = blocks(h, ELEMENTWISE_THREADS)?;
                 rows_ops.push(RowsOp {
                     function: k_moe_combine_rows,
@@ -2173,6 +2490,9 @@ impl CudaBackend {
                 Arc::clone(&layer.experts_gate_up),
                 Arc::clone(&layer.experts_down),
             ]);
+            if let Some(shared) = shared_q8 {
+                q8_tensors.extend([Arc::clone(&shared.gate_up), Arc::clone(&shared.down)]);
+            }
 
             if let Some(capture) = &buffers.capture {
                 inject(&mut planner, &buffers, hc_states[current])?;
@@ -2187,6 +2507,7 @@ impl CudaBackend {
                 _params: params,
                 _descriptors: descriptors,
                 _tensors: tensors,
+                _q8: q8_tensors,
                 _states: states,
             });
         }

@@ -28,6 +28,11 @@ INSTALLED_WHEEL_ONLY = frozenset({
 })
 
 
+# Fresh-process import tests whose failure text is truncated by pytest, so the
+# runtest hook below cannot recognise the missing extension in them.
+NEEDS_EXTENSION = frozenset({"test_package_import.py"})
+
+
 def _bind_source_package() -> None:
     source = str(SOURCE_ROOT)
     sys.path[:] = [entry for entry in sys.path if Path(entry or ".").resolve() != SOURCE_ROOT]
@@ -44,6 +49,13 @@ def pytest_sessionstart(session) -> None:  # type: ignore[no-untyped-def]
             )
         return
     _bind_source_package()
+    if not _extension_available():
+        # Pure-Python CI lane (no maturin build): extension-dependent modules
+        # are skipped at collection, see pytest_make_collect_report below.
+        # TRITIUM_REQUIRE_EXTENSION=1 turns this back into a hard error.
+        if os.environ.get("TRITIUM_REQUIRE_EXTENSION") == "1":
+            raise RuntimeError("TRITIUM_REQUIRE_EXTENSION=1 but tritium._tritium is not importable")
+        return
     import tritium
 
     origin = Path(tritium.__file__).resolve().parent
@@ -54,6 +66,67 @@ def pytest_sessionstart(session) -> None:  # type: ignore[no-untyped-def]
             "source pytest imported a non-checkout tritium package: "
             f"{origin}; expected below {PACKAGE_ROOT}"
         ) from error
+
+
+def _extension_available() -> bool:
+    """Return whether the compiled ``tritium._tritium`` extension imports."""
+
+    try:
+        import tritium  # noqa: F401
+        import tritium._tritium  # noqa: F401
+    except ImportError as error:
+        if "tritium" in (getattr(error, "name", None) or "") or "_tritium" in str(error):
+            for name in [m for m in sys.modules if m == "tritium" or m.startswith("tritium.")]:
+                del sys.modules[name]
+            return False
+        raise
+    return True
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):  # type: ignore[no-untyped-def]
+    """Skip (not fail) modules whose import needs the unbuilt extension."""
+
+    outcome = yield
+    report = outcome.get_result()
+    if not report.failed or os.environ.get("TRITIUM_REQUIRE_EXTENSION") == "1":
+        return
+    if not isinstance(collector, pytest.Module) or _extension_available():
+        return
+    text = str(report.longrepr)
+    if "tritium" in text and ("ModuleNotFoundError" in text or "ImportError" in text):
+        report.outcome = "skipped"
+        report.longrepr = (
+            str(collector.path),
+            0,
+            "Skipped: requires the compiled tritium extension (not built in this lane)",
+        )
+
+
+_MISSING_EXTENSION = "No module named 'tritium._tritium'"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):  # type: ignore[no-untyped-def]
+    """Skip tests that fail only because the unbuilt extension is missing.
+
+    Covers in-test imports and fresh-process (subprocess) imports whose stderr
+    is quoted in the assertion message.
+    """
+
+    outcome = yield
+    report = outcome.get_result()
+    if not report.failed or call.excinfo is None:
+        return
+    if os.environ.get("TRITIUM_REQUIRE_EXTENSION") == "1":
+        return
+    if _MISSING_EXTENSION in str(call.excinfo.getrepr()) and not _extension_available():
+        report.outcome = "skipped"
+        report.longrepr = (
+            str(item.path),
+            item.reportinfo()[1] or 0,
+            "Skipped: requires the compiled tritium extension (not built in this lane)",
+        )
 
 
 def _installed_distribution_owns_source() -> bool:
@@ -78,6 +151,13 @@ def _installed_distribution_owns_source() -> bool:
 
 def pytest_collection_modifyitems(config, items) -> None:  # type: ignore[no-untyped-def]
     del config
+    if not _extension_available() and os.environ.get("TRITIUM_REQUIRE_EXTENSION") != "1":
+        no_extension = pytest.mark.skip(
+            reason="requires the compiled tritium extension (not built in this lane)"
+        )
+        for item in items:
+            if Path(str(item.fspath)).name in NEEDS_EXTENSION:
+                item.add_marker(no_extension)
     if _installed_distribution_owns_source():
         return
     skip = pytest.mark.skip(

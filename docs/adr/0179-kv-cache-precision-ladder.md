@@ -1,4 +1,10 @@
-# ADR 0020 — KV-cache precision ladder (f16 → i8 → ternary "KVTQ")
+# ADR 0179 — KV-cache precision ladder (f16 → i8 → ternary "KVTQ")
+
+> **Renumbered 2026-12-09.** Formerly `0020-kv-cache-precision-ladder.md`.
+> ADR 0020 stays with the record committed first under that number,
+> [`0020-v1x-salt-distillation-capstone.md`](./0020-v1x-salt-distillation-capstone.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **RUNG 1 (f16) ACCEPTED; RUNG 2 (i8-grouped) ACCEPTED AS A MEMORY
 RUNG** (2026-07-09). Rung 2 measured: KV @4K 630 → ~160 MB (+2.5 MB scales),

@@ -1,4 +1,10 @@
-# ADR 0050 — Bind refined Qwen candidates to immutable child packages
+# ADR 0186 — Bind refined Qwen candidates to immutable child packages
+
+> **Renumbered 2026-12-09.** Formerly `0050-qwen36-refined-child-replay.md`.
+> ADR 0050 stays with the record committed first under that number,
+> [`0050-body-lifetime-request-admission.md`](./0050-body-lifetime-request-admission.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **ACCEPTED** (2026-10-08)
 
