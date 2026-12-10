@@ -12,7 +12,7 @@ use tritium_spec::TernaryBackend;
 
 use crate::error::NnError;
 use crate::kv_cache::KvCache;
-use crate::layers::{Projection, ProjectionActivationMode};
+use crate::layers::{Projection, ProjectionActivationMode, Qwen4QsaSelection, qwen4_qsa_attention};
 use crate::ops::{gqa_attention, rmsnorm_zero_centered, rope_apply_partial_neox};
 use crate::qwen35_config::{
     Qwen35NormWeightSemantics, Qwen35OutputGate, Qwen35RopeType, Qwen35TextConfig,
@@ -668,6 +668,151 @@ impl Qwen35FullAttention {
         self.weights
             .o_proj
             .forward(backend, pass.attention, sequence, pass.output)
+    }
+
+    /// [`Self::forward`] with each query row restricted to its QSA selection
+    /// (Qwen4 `indexed_attention`; one [`Qwen4QsaSelection`] per row, in order).
+    /// When every row is [`Qwen4QsaSelection::Dense`] this is [`Self::forward`]
+    /// itself, so contexts within the indexer budget stay bit-identical to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::forward`]; [`NnError::Shape`] when `selections` does not hold
+    /// one entry per row or selects a token past its row.
+    pub fn forward_selected(
+        &self,
+        backend: &dyn TernaryBackend,
+        normalized: &[f32],
+        positions: &[usize],
+        cache: &mut Qwen35FullAttentionCache,
+        selections: &[Qwen4QsaSelection],
+        out: &mut [f32],
+    ) -> Result<(), NnError> {
+        if selections.len() != positions.len() {
+            return Err(NnError::Shape {
+                expected: positions.len(),
+                got: selections.len(),
+            });
+        }
+        if selections
+            .iter()
+            .all(|selection| *selection == Qwen4QsaSelection::Dense)
+        {
+            return self.forward(backend, normalized, positions, cache, out);
+        }
+        if cache.spec != self.spec || !Arc::ptr_eq(&cache.mixer_identity, &self.identity) {
+            return Err(NnError::Backend(
+                "Qwen3.5 full-attention cache belongs to a different mixer".to_owned(),
+            ));
+        }
+        let sequence = positions.len();
+        let hidden_len = checked_buffer_len(sequence, self.spec.hidden_size, normalized.len())?;
+        if normalized.len() != hidden_len || out.len() != hidden_len {
+            return Err(NnError::Shape {
+                expected: hidden_len,
+                got: normalized.len().min(out.len()),
+            });
+        }
+        let checkpoint = cache.committed_len();
+        let new_context = checkpoint.checked_add(sequence).ok_or(NnError::Shape {
+            expected: cache.inner.max_ctx,
+            got: usize::MAX,
+        })?;
+        if new_context > cache.inner.max_ctx {
+            return Err(NnError::Shape {
+                expected: cache.inner.max_ctx,
+                got: new_context,
+            });
+        }
+        if let Some(&position) = positions
+            .iter()
+            .find(|&&position| position >= self.spec.max_position_embeddings)
+        {
+            return Err(NnError::Shape {
+                expected: self.spec.max_position_embeddings,
+                got: position,
+            });
+        }
+
+        let query_len = checked_buffer_len(sequence, self.spec.query_width, normalized.len())?;
+        let key_value_len =
+            checked_buffer_len(sequence, self.spec.key_value_width, normalized.len())?;
+        let mut fused_query = zeroed_scratch(
+            checked_buffer_len(sequence, self.spec.fused_query_width, normalized.len())?,
+            "fused query/gate",
+        )?;
+        let mut query = zeroed_scratch(query_len, "query")?;
+        let mut gate = zeroed_scratch(query_len, "attention gate")?;
+        let mut key = zeroed_scratch(key_value_len, "key")?;
+        let mut value = zeroed_scratch(key_value_len, "value")?;
+        self.weights
+            .q_proj
+            .forward(backend, normalized, sequence, &mut fused_query)?;
+        self.weights
+            .k_proj
+            .forward(backend, normalized, sequence, &mut key)?;
+        self.weights
+            .v_proj
+            .forward(backend, normalized, sequence, &mut value)?;
+        deinterleave_query_gate(
+            &fused_query,
+            &mut query,
+            &mut gate,
+            sequence,
+            self.spec.num_heads,
+            self.spec.head_dim,
+        );
+        let eps = self.spec.rms_norm_eps();
+        normalize_heads(&mut query, &self.weights.q_norm, self.spec.head_dim, eps)?;
+        normalize_heads(&mut key, &self.weights.k_norm, self.spec.head_dim, eps)?;
+        for (buffer, heads) in [
+            (&mut query, self.spec.num_heads),
+            (&mut key, self.spec.num_key_value_heads),
+        ] {
+            rope_apply_partial_neox(
+                buffer,
+                positions,
+                heads,
+                self.spec.head_dim,
+                self.spec.rotary_dim,
+                self.spec.theta(),
+            )?;
+        }
+
+        let mut attention = zeroed_scratch(query_len, "attention output")?;
+        let mut staged_output = zeroed_scratch(hidden_len, "projected output")?;
+        cache.inner.append(&key, &value, sequence)?;
+        let result = (|| {
+            let (keys, values, _) = cache.inner.view();
+            qwen4_qsa_attention(
+                &query,
+                keys,
+                values,
+                selections,
+                checkpoint,
+                self.spec.num_heads,
+                self.spec.num_key_value_heads,
+                self.spec.head_dim,
+                1.0 / (self.spec.head_dim as f32).sqrt(),
+                &mut attention,
+            )?;
+            for (value, &gate) in attention.iter_mut().zip(&gate) {
+                *value *= 1.0 / (1.0 + (-gate).exp());
+            }
+            self.weights
+                .o_proj
+                .forward(backend, &attention, sequence, &mut staged_output)
+        })();
+        match result {
+            Ok(()) => {
+                out.copy_from_slice(&staged_output);
+                Ok(())
+            }
+            Err(error) => {
+                cache.rollback_to(checkpoint);
+                Err(error)
+            }
+        }
     }
 }
 
