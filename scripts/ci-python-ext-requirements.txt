@@ -1,0 +1,10 @@
+# Extra pins for the extension-backed pytest run in the compatibility-matrix
+# job (ci.yml). Versions of the Hugging Face stack match wheels.yml.
+-r ci-python-requirements.txt
+transformers==5.5.3
+accelerate==1.10.0
+zstandard==0.25.0
+blake3==1.0.12
+onnx==1.23.2
+onnxruntime==1.32.0
+onnxscript==0.7.2
