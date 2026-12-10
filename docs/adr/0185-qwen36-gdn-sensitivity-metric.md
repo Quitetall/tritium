@@ -1,4 +1,10 @@
-# ADR 0049 — Reproducible Qwen36 recurrence-sensitivity measurements
+# ADR 0185 — Reproducible Qwen36 recurrence-sensitivity measurements
+
+> **Renumbered 2026-12-09.** Formerly `0049-qwen36-gdn-sensitivity-metric.md`.
+> ADR 0049 stays with the record committed first under that number,
+> [`0049-output-candidate-replay-lineage.md`](./0049-output-candidate-replay-lineage.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **PROPOSED** (2026-10-05)
 

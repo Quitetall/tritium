@@ -850,11 +850,25 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
                 evaluate.__globals__, {"validate_browser_receipt": loader}
             ):
                 report = evaluate(registry_path, candidate, document)
-            browser = next(row for row in report["rows"] if row["id"] == "browser")
-            self.assertEqual(browser["satisfied_kinds"], ["browser-conformance"])
+            # ADR 0178 defers browser WebGPU: a registered receipt is still
+            # validated strictly, but no gate row requires it.
+            self.assertNotIn("browser", [row["id"] for row in report["rows"]])
             loader.assert_called_once_with(
                 receipt_path.resolve(), "a" * 40, "1.1.0-rc.0", artifact
             )
+
+    def test_gates_require_declared_backends_only_per_adr_0178(self):
+        gated = {kind for _, required in MODULE["GATES"] for kind in required}
+        self.assertEqual(MODULE["KNOWN_KINDS"] - gated, {"browser-conformance"})
+        self.assertNotIn("browser", [gate_id for gate_id, _ in MODULE["GATES"]])
+        backend = runpy.run_path(
+            ROOT / "scripts" / "verify-training-backend-receipt.py"
+        )
+        performance = runpy.run_path(
+            ROOT / "scripts" / "verify-training-performance-receipt.py"
+        )
+        self.assertEqual(backend["FAMILIES"], ("cpu", "cuda"))
+        self.assertEqual(performance["FAMILIES"], backend["FAMILIES"])
 
     def test_distributed_receipt_advances_frontend_gate_through_strict_dispatch(self):
         with tempfile.TemporaryDirectory() as raw:

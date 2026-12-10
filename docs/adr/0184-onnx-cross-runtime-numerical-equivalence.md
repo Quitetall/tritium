@@ -1,4 +1,10 @@
-# ADR 0048 — ONNX cross-runtime numerical equivalence
+# ADR 0184 — ONNX cross-runtime numerical equivalence
+
+> **Renumbered 2026-12-09.** Formerly `0048-onnx-cross-runtime-numerical-equivalence.md`.
+> ADR 0048 stays with the record committed first under that number,
+> [`0048-serving-artifact-package-identities.md`](./0048-serving-artifact-package-identities.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **PROPOSED** (2026-10-05)
 
