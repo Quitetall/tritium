@@ -35,6 +35,15 @@
 //! one ragged B3 tensor (those experts' rows carry `P + X` plane-tiles per tile),
 //! which the grouped expert GEMVs of decode and batched prefill run unchanged.
 //!
+//! **Low-rank correction extension** (`"extensions": ["lowrank-correction"]`,
+//! written by `scripts/qwen4-ptq.py calibrate --lowrank-rank R`): a corrected
+//! linear gains `<name>.lowrank_u` / `.lowrank_v` (bf16 `[rows, r]` / `[r, cols]`)
+//! and computes `y = W_hat x + U (V x)`; see [`Qwen4LowRankCorrection`] and
+//! [`Qwen4TernaryCheckpoint::lowrank`]. On a routed-expert stack with extra
+//! planes, `W_hat` is the stack with each expert's extra planes folded in (what
+//! [`Qwen4TernaryCheckpoint::dequantize_linear`] returns), and the correction
+//! comes after them.
+//!
 //! **Resident form** (`--features cuda`, [`Qwen4TernaryResident`]). Ternary
 //! linears become SALT V2 B3 tensors with all `P` planes per tile (3.5 bits per
 //! weight at P = 2). Each layer's routed experts and its shared expert are packed
@@ -75,6 +84,9 @@ const EXPERT_STEMS: [&str; 2] = ["mlp.experts.gate_up_proj", "mlp.experts.down_p
 
 /// Columns per Q8_0 scale.
 const Q8_BLOCK: usize = 32;
+
+mod lowrank;
+pub use lowrank::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 
 /// Fills `buf` from `file` at `offset` without moving a shared cursor.
 #[cfg(unix)]
@@ -485,6 +497,8 @@ pub struct Qwen4TernaryCheckpoint {
     extra_planes: Option<ExtraPlanesManifest>,
     layers: Vec<SafetensorsFile>,
     preserved: SafetensorsFile,
+    /// The manifest declares [`QWEN4_LOWRANK_EXTENSION`].
+    lowrank: bool,
 }
 
 impl Qwen4TernaryCheckpoint {
@@ -507,12 +521,19 @@ impl Qwen4TernaryCheckpoint {
                 manifest["format"]
             )));
         }
+        let mut lowrank = false;
         if let Some(extensions) = manifest.get("extensions") {
             let known = extensions.as_array().is_some_and(|list| {
                 list.iter().all(|extension| {
+                    let name = extension.as_str();
+                    lowrank |= name == Some(QWEN4_LOWRANK_EXTENSION);
                     matches!(
-                        extension.as_str(),
-                        Some(QWEN4_Q8_EXTENSION | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION)
+                        name,
+                        Some(
+                            QWEN4_Q8_EXTENSION
+                                | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION
+                                | QWEN4_LOWRANK_EXTENSION
+                        )
                     )
                 })
             });
@@ -594,6 +615,7 @@ impl Qwen4TernaryCheckpoint {
             extra_planes,
             layers,
             preserved,
+            lowrank,
         })
     }
 
@@ -1694,6 +1716,7 @@ mod resident {
         gate_up: Arc<SaltV2ResidentTensor>,
         down: Arc<SaltV2ResidentTensor>,
         shared: Option<Qwen4ResidentSharedExpert>,
+        corrections: Vec<tritium_cuda::Qwen4ResidentCorrection>,
     }
 
     struct HostPle {
@@ -2013,6 +2036,7 @@ mod resident {
                     gate_up,
                     down,
                     shared,
+                    corrections: lowrank::resident_corrections(checkpoint, cuda, index)?,
                 });
             }
 
@@ -2173,6 +2197,7 @@ mod resident {
                         experts_gate_up: Arc::clone(&layer.gate_up),
                         experts_down: Arc::clone(&layer.down),
                         shared_expert: layer.shared.clone(),
+                        lowrank_corrections: layer.corrections.clone(),
                     })
                     .collect(),
                 final_mixer: final_mixer.spec(),

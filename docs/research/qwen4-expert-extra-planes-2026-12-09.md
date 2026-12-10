@@ -331,17 +331,29 @@ resolution:
   dequantization. `_tune_routed` and `_lowrank_routed` would fit against, and
   write back, the `P`-plane stack alone, dropping the extra plane from the
   propagated weights. Mixer and shared-expert corrections are unaffected.
-  Until `correct_stage` learns the extra planes, `calibrate` should refuse
-  `--extra-plane-experts` together with routed-expert tuning or
-  `--lowrank-expert-rank`.
+  **Resolved (scale-tune merge):** `calibrate` refuses `--extra-plane-experts`
+  with routed-expert tuning (`--scale-tune` without `--no-expert-scale-tune`) or
+  `--lowrank-expert-rank` (`check_calibration_combination`), and `correct_stage`
+  refuses the same on its own (`CorrectionOptions.corrects_routed`). With the
+  mixer and shared-expert corrections it composes, and the manifest declares
+  both extensions.
 * **Oracle folds.** In `layer_state`, fold the extra planes before applying a
   low-rank correction (`W = W_hat + U V`, where `W_hat` is the `P + X`
   dequantization), and keep `check_layer_extra_planes` on that path.
+  **Resolved:** `layer_state` folds the extra planes, `record_checksums` records
+  `W_hat` with them and `U` / `V` beside it, then `fold_lowrank_corrections`
+  adds `U V`. `read_ternary_layer` reads such a stack as
+  `LowRankCorrected(base=ExpertExtraPlanes)`, and the Rust host reference and
+  the resident executor apply the correction after the ragged stack.
 
-After each merge, run the CPU tests above, plus a test that loads one
-checkpoint carrying both extensions (rotation + extra planes, and low-rank
-mixers + extra planes). For rotation, that is the synthetic resident
-checkpoint with `add_extra_planes` applied to a rotated one.
+Composition tests: `test_expert_extra_planes_compose_with_mixer_and_shared_corrections`,
+`test_extra_planes_fold_before_a_lowrank_correction` and
+`test_routed_corrections_with_extra_planes_are_refused`
+(`test_qwen4_corrections.py`); `expert_extra_planes_with_lowrank_corrections_on_the_host`
+and the ignored GPU gates `lowrank_expert_extra_planes_*` and
+`qsa_lowrank_resident_matches_the_host_runner_past_the_budget`
+(`tests/qwen4_resident.rs`). Rotation is still to merge: run a checkpoint with
+`add_extra_planes` applied to a rotated one after it.
 
 The caveat from 2026-12-05 still applies: experts are fitted on the ternary
 mixer's output, while the deployed mixer is Q8.

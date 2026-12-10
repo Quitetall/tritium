@@ -102,6 +102,11 @@ pub use cuda::{
     Qwen4ResidentMixerSpec, Qwen4ResidentOptions, Qwen4ResidentPhase, Qwen4ResidentPleSpec,
     Qwen4ResidentProfile, Qwen4ResidentSharedExpert, Qwen4ResidentSpec,
 };
+#[cfg(feature = "cuda")]
+pub use cuda::{
+    QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
+    Qwen4ResidentCorrection,
+};
 // QSA (indexed attention) for the resident Qwen4 executor past the indexer budget.
 #[cfg(feature = "cuda")]
 pub use cuda::{QWEN4_RESIDENT_QSA_MAX_CONTEXT, Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec};

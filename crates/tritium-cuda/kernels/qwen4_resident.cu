@@ -1245,6 +1245,74 @@ extern "C" __global__ void q4r_group_experts(const uint32_t* __restrict__ ids,
   }
 }
 
+// Low-rank correction `y += U (V x)` (the `lowrank-correction` checkpoint
+// extension), in two launches over m tokens and `slots` slots per token:
+//
+//   t[(token * slots + slot) * rank + j] = sum_c V_e[j, c] * x[token, slot, c]
+//   y[token, slot, row] += sum_j U_e[row, j] * t[token, slot, j]
+//
+// where x[token, slot, c] = x[token * x_token + slot * x_slot + c] (likewise y) and
+// e = ids[token * ids_token + slot] for a stacked expert tensor (`ids` null: one
+// matrix, e = 0). U is bf16 [experts, rows, rank], V bf16 [experts, rank, cols].
+// Every output's arithmetic is independent of m, so the batched prefill launch is
+// bit-identical, token for token, to the decode launch (m = 1).
+
+// One warp per (token, slot, j), eight per 256-thread block: lane l takes columns
+// l, l + 32, ... in order, then a xor-tree warp sum. Grid: (rank / 8, slots, m).
+extern "C" __global__ void q4r_lowrank_down_rows(const uint16_t* __restrict__ v,
+                                                 const float* __restrict__ x,
+                                                 int x_token,
+                                                 int x_slot,
+                                                 const uint32_t* __restrict__ ids,
+                                                 int ids_token,
+                                                 float* __restrict__ t,
+                                                 int rank,
+                                                 int cols,
+                                                 int slots,
+                                                 int m) {
+  const int lane = threadIdx.x & 31;
+  const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int slot = blockIdx.y;
+  const int token = blockIdx.z;
+  if (j >= rank || slot >= slots || token >= m) return;
+  const size_t expert = ids == nullptr ? 0 : ids[static_cast<size_t>(token) * ids_token + slot];
+  const uint16_t* row = v + (expert * rank + j) * static_cast<size_t>(cols);
+  const float* in = x + static_cast<size_t>(token) * x_token + static_cast<size_t>(slot) * x_slot;
+  float acc = 0.0f;
+  for (int c = lane; c < cols; c += 32) {
+    acc = fmaf(__uint_as_float(static_cast<uint32_t>(row[c]) << 16), in[c], acc);
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) t[(static_cast<size_t>(token) * slots + slot) * rank + j] = acc;
+}
+
+// One thread per (token, slot, row): the rank-r dot in order j = 0, 1, ..., then one
+// add into y. Grid: (rows / 256, slots, m).
+extern "C" __global__ void q4r_lowrank_up_rows(const uint16_t* __restrict__ u,
+                                               const float* __restrict__ t,
+                                               const uint32_t* __restrict__ ids,
+                                               int ids_token,
+                                               float* __restrict__ y,
+                                               int y_token,
+                                               int y_slot,
+                                               int rank,
+                                               int rows,
+                                               int slots,
+                                               int m) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  const int slot = blockIdx.y;
+  const int token = blockIdx.z;
+  if (row >= rows || slot >= slots || token >= m) return;
+  const size_t expert = ids == nullptr ? 0 : ids[static_cast<size_t>(token) * ids_token + slot];
+  const uint16_t* w = u + (expert * rows + row) * static_cast<size_t>(rank);
+  const float* tt = t + (static_cast<size_t>(token) * slots + slot) * rank;
+  float acc = 0.0f;
+  for (int j = 0; j < rank; ++j) {
+    acc = fmaf(__uint_as_float(static_cast<uint32_t>(w[j]) << 16), tt[j], acc);
+  }
+  y[static_cast<size_t>(token) * y_token + static_cast<size_t>(slot) * y_slot + row] += acc;
+}
+
 // ---------------------------------------------------------------------------
 // QSA (indexed attention) past the indexer budget.
 //

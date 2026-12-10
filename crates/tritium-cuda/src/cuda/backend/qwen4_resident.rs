@@ -47,6 +47,12 @@ use super::salt_v2_runtime::{
 };
 use super::*;
 
+mod lowrank;
+use lowrank::{LayerCorrections, LowRank, Site};
+pub use lowrank::{
+    QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
+    Qwen4ResidentCorrection,
+};
 mod qsa_probe;
 
 /// Largest context the executor allocates KV for: the checkpoint's QSA indexer
@@ -243,6 +249,9 @@ pub struct Qwen4ResidentLayerSpec<'a> {
     /// The shared expert at Q8_0 outside the stack, or `None` when it is the
     /// stack's last expert.
     pub shared_expert: Option<Qwen4ResidentSharedExpert>,
+    /// Low-rank corrections `y += U (V x)` of this layer's projections (the
+    /// `lowrank-correction` checkpoint extension), at most one per target.
+    pub lowrank_corrections: Vec<Qwen4ResidentCorrection>,
 }
 
 /// The per-layer n-gram embedding block (dense parameters; the table stays on
@@ -761,6 +770,8 @@ pub struct Qwen4Resident {
     head: Vec<Op>,
     /// The batched prefill; `None` when the model needs token-by-token prefill.
     prefill: Option<Prefill>,
+    /// Low-rank correction kernels' scratch and tensors.
+    _lowrank: LowRank,
     body_graph: Option<SendGraph>,
     head_graph: Option<SendGraph>,
     use_graph: bool,
@@ -1082,6 +1093,8 @@ impl CudaBackend {
         let k_stream_rows = kernels.raw(self.func_salt_v2_stream_rows.clone());
         let k_experts_rows = kernels.raw(self.func_salt_v2_stream_rows_experts.clone());
         let k_recurrent_rows = kernels.raw(self.func_deltanet_rows128.clone());
+        let k_lowrank_down = kernels.raw(resolve(&module, lowrank::LOWRANK_DOWN_KERNEL)?);
+        let k_lowrank_up = kernels.raw(resolve(&module, lowrank::LOWRANK_UP_KERNEL)?);
         let qsa_kernels = match qsa {
             Some(_) => Some(QsaKernels {
                 query: kernels.raw(resolve(&module, "q4r_qsa_query_rows")?),
@@ -1265,6 +1278,14 @@ impl CudaBackend {
             None => None,
         };
         let mut rows_ops: Vec<RowsOp> = Vec::new();
+        let mut corrector = LowRank::new(
+            stream,
+            k_lowrank_down,
+            k_lowrank_up,
+            &spec.layers,
+            top_k,
+            rows_buffers.as_ref().map(|_| chunk),
+        )?;
         let fused_inject = !spec.capture_layers;
         let eps = spec.rms_norm_eps;
         let inv_c = 1.0f32 / c as f32;
@@ -1975,6 +1996,7 @@ impl CudaBackend {
             let mut tensors = Vec::new();
             let mut q8_tensors: Vec<Arc<Qwen4Q8ResidentTensor>> = Vec::new();
             let mut states = Vec::new();
+            let mut corrections = LayerCorrections::new(&layer.lowrank_corrections, index)?;
             let mut keep = |linear: &Qwen4ResidentLinear| match linear {
                 Qwen4ResidentLinear::Ternary(tensor) => tensors.push(Arc::clone(tensor)),
                 Qwen4ResidentLinear::Q8(tensor) => q8_tensors.push(Arc::clone(tensor)),
@@ -2170,6 +2192,19 @@ impl CudaBackend {
                         mixed,
                         Qwen4ResidentPhase::DeltaNetProjection,
                     )?);
+                    for (target, output, rows) in [
+                        (Qwen4LowRankTarget::DeltaNetQkv, &buffers.qkv, conv_width),
+                        (Qwen4LowRankTarget::DeltaNetZ, &buffers.z, value_width),
+                    ] {
+                        corrector.decode(
+                            &mut planner,
+                            &mut corrections,
+                            target,
+                            (1, rows, h),
+                            Site::linear(mixed, h, dptr(output, stream), rows),
+                            Qwen4ResidentPhase::DeltaNetProjection,
+                        )?;
+                    }
                     let ba_weight = upload_bf16(&[(ba, 2 * value_heads * h)], "DeltaNet b|a")?;
                     let kernel = spec.deltanet_conv_kernel;
                     let conv_w = upload_f32(conv_weight, conv_width * kernel, "DeltaNet conv")?;
@@ -2218,6 +2253,19 @@ impl CudaBackend {
                         dptr(&buffers.gated, stream),
                         Qwen4ResidentPhase::DeltaNetProjection,
                     )?);
+                    corrector.decode(
+                        &mut planner,
+                        &mut corrections,
+                        Qwen4LowRankTarget::DeltaNetOut,
+                        (1, h, value_width),
+                        Site::linear(
+                            dptr(&buffers.gated, stream),
+                            value_width,
+                            dptr(&buffers.branch, stream),
+                            h,
+                        ),
+                        Qwen4ResidentPhase::DeltaNetProjection,
+                    )?;
                     if let Some(rb) = &rows_buffers {
                         let n = chunk;
                         descriptors.extend(project_rows(
@@ -2226,6 +2274,25 @@ impl CudaBackend {
                             dptr(&rb.mixed, stream),
                             Qwen4ResidentPhase::DeltaNetProjection,
                         )?);
+                        for (target, output, rows) in [
+                            (Qwen4LowRankTarget::DeltaNetQkv, &rb.qkv, conv_width),
+                            (Qwen4LowRankTarget::DeltaNetZ, &rb.z, value_width),
+                        ] {
+                            corrector.rows(
+                                stream,
+                                &mut rows_ops,
+                                &mut corrections,
+                                target,
+                                (1, rows, h),
+                                Site::linear(
+                                    dptr(&rb.mixed, stream),
+                                    h,
+                                    dptr(output, stream),
+                                    rows,
+                                ),
+                                Qwen4ResidentPhase::DeltaNetProjection,
+                            )?;
+                        }
                         gemv_rows(
                             &mut rows_ops,
                             dptr(&ba_weight, stream),
@@ -2333,6 +2400,20 @@ impl CudaBackend {
                             dptr(&rb.gated, stream),
                             Qwen4ResidentPhase::DeltaNetProjection,
                         )?);
+                        corrector.rows(
+                            stream,
+                            &mut rows_ops,
+                            &mut corrections,
+                            Qwen4LowRankTarget::DeltaNetOut,
+                            (1, h, value_width),
+                            Site::linear(
+                                dptr(&rb.gated, stream),
+                                value_width,
+                                dptr(&rb.branch, stream),
+                                h,
+                            ),
+                            Qwen4ResidentPhase::DeltaNetProjection,
+                        )?;
                     }
                     gemvs.push(ba_weight);
                     params.extend([conv_w, norm_w, dt, alog]);
@@ -2363,6 +2444,24 @@ impl CudaBackend {
                         mixed,
                         Qwen4ResidentPhase::AttentionProjection,
                     )?);
+                    for (target, output, rows) in [
+                        (
+                            Qwen4LowRankTarget::AttentionQ,
+                            &buffers.fused_query,
+                            2 * query_width,
+                        ),
+                        (Qwen4LowRankTarget::AttentionK, &buffers.key, kv_width),
+                        (Qwen4LowRankTarget::AttentionV, &buffers.value, kv_width),
+                    ] {
+                        corrector.decode(
+                            &mut planner,
+                            &mut corrections,
+                            target,
+                            (1, rows, h),
+                            Site::linear(mixed, h, dptr(output, stream), rows),
+                            Qwen4ResidentPhase::AttentionProjection,
+                        )?;
+                    }
                     let head_dim = spec.attention_head_dim;
                     let qn = upload_f32(q_norm, head_dim, "attention q_norm")?;
                     let kn = upload_f32(k_norm, head_dim, "attention k_norm")?;
@@ -2478,6 +2577,19 @@ impl CudaBackend {
                         dptr(&buffers.attended, stream),
                         Qwen4ResidentPhase::AttentionProjection,
                     )?);
+                    corrector.decode(
+                        &mut planner,
+                        &mut corrections,
+                        Qwen4LowRankTarget::AttentionO,
+                        (1, h, query_width),
+                        Site::linear(
+                            dptr(&buffers.attended, stream),
+                            query_width,
+                            dptr(&buffers.branch, stream),
+                            h,
+                        ),
+                        Qwen4ResidentPhase::AttentionProjection,
+                    )?;
                     if let Some(rb) = &rows_buffers {
                         descriptors.extend(project_rows(
                             &mut rows_ops,
@@ -2489,6 +2601,30 @@ impl CudaBackend {
                             dptr(&rb.mixed, stream),
                             Qwen4ResidentPhase::AttentionProjection,
                         )?);
+                        for (target, output, rows) in [
+                            (
+                                Qwen4LowRankTarget::AttentionQ,
+                                &rb.fused_query,
+                                2 * query_width,
+                            ),
+                            (Qwen4LowRankTarget::AttentionK, &rb.key, kv_width),
+                            (Qwen4LowRankTarget::AttentionV, &rb.value, kv_width),
+                        ] {
+                            corrector.rows(
+                                stream,
+                                &mut rows_ops,
+                                &mut corrections,
+                                target,
+                                (1, rows, h),
+                                Site::linear(
+                                    dptr(&rb.mixed, stream),
+                                    h,
+                                    dptr(output, stream),
+                                    rows,
+                                ),
+                                Qwen4ResidentPhase::AttentionProjection,
+                            )?;
+                        }
                         let prep_blocks = to_u32(
                             spec.attention_heads + spec.attention_kv_heads,
                             "prep blocks",
@@ -2571,6 +2707,20 @@ impl CudaBackend {
                             dptr(&rb.attended, stream),
                             Qwen4ResidentPhase::AttentionProjection,
                         )?);
+                        corrector.rows(
+                            stream,
+                            &mut rows_ops,
+                            &mut corrections,
+                            Qwen4LowRankTarget::AttentionO,
+                            (1, h, query_width),
+                            Site::linear(
+                                dptr(&rb.attended, stream),
+                                query_width,
+                                dptr(&rb.branch, stream),
+                                h,
+                            ),
+                            Qwen4ResidentPhase::AttentionProjection,
+                        )?;
                     }
                     params.extend([qn, kn]);
                     states.extend([key_cache, value_cache]);
@@ -2718,6 +2868,85 @@ impl CudaBackend {
                     Qwen4ResidentPhase::Experts,
                 )?;
             }
+            // Expert corrections: the routed slots by their expert id, then the
+            // shared slot's gate rows, up rows and down output.
+            let gate_up_sites = |x: sys::CUdeviceptr,
+                                 x_token: usize,
+                                 y: sys::CUdeviceptr,
+                                 ids: sys::CUdeviceptr| {
+                let y_token = slots * 2 * inter;
+                let shared = |offset: usize| {
+                    Site::linear(
+                        x,
+                        x_token,
+                        y + ((top_k * 2 * inter + offset) * 4) as u64,
+                        y_token,
+                    )
+                };
+                [
+                    (
+                        Qwen4LowRankTarget::ExpertsGateUp,
+                        (experts, 2 * inter, h),
+                        Site {
+                            x,
+                            x_token,
+                            x_slot: 0,
+                            y,
+                            y_token,
+                            y_slot: 2 * inter,
+                            ids,
+                            ids_token: top_k,
+                            slots: top_k,
+                        },
+                    ),
+                    (Qwen4LowRankTarget::SharedGate, (1, inter, h), shared(0)),
+                    (Qwen4LowRankTarget::SharedUp, (1, inter, h), shared(inter)),
+                ]
+            };
+            let down_sites = |x: sys::CUdeviceptr, y: sys::CUdeviceptr, ids: sys::CUdeviceptr| {
+                [
+                    (
+                        Qwen4LowRankTarget::ExpertsDown,
+                        (experts, h, inter),
+                        Site {
+                            x,
+                            x_token: slots * inter,
+                            x_slot: inter,
+                            y,
+                            y_token: slots * h,
+                            y_slot: h,
+                            ids,
+                            ids_token: top_k,
+                            slots: top_k,
+                        },
+                    ),
+                    (
+                        Qwen4LowRankTarget::SharedDown,
+                        (1, h, inter),
+                        Site::linear(
+                            x + (top_k * inter * 4) as u64,
+                            slots * inter,
+                            y + (top_k * h * 4) as u64,
+                            slots * h,
+                        ),
+                    ),
+                ]
+            };
+            for (target, geometry, site) in gate_up_sites(
+                mixed,
+                h,
+                dptr(&buffers.expert_gate_up, stream),
+                dptr(&buffers.expert_ids, stream),
+            ) {
+                corrector.decode(
+                    &mut planner,
+                    &mut corrections,
+                    target,
+                    geometry,
+                    site,
+                    Qwen4ResidentPhase::Experts,
+                )?;
+            }
             planner.launch(
                 k_swiglu,
                 (blocks(slots * inter, ELEMENTWISE_THREADS)?, 1, 1),
@@ -2747,6 +2976,20 @@ impl CudaBackend {
                     &shared.down,
                     dptr(&buffers.expert_act, stream) + (top_k * inter * 4) as u64,
                     dptr(&buffers.expert_out, stream) + (top_k * h * 4) as u64,
+                    Qwen4ResidentPhase::Experts,
+                )?;
+            }
+            for (target, geometry, site) in down_sites(
+                dptr(&buffers.expert_act, stream),
+                dptr(&buffers.expert_out, stream),
+                dptr(&buffers.expert_ids, stream),
+            ) {
+                corrector.decode(
+                    &mut planner,
+                    &mut corrections,
+                    target,
+                    geometry,
+                    site,
                     Qwen4ResidentPhase::Experts,
                 )?;
             }
@@ -2880,6 +3123,22 @@ impl CudaBackend {
                         Qwen4ResidentPhase::Experts,
                     )?;
                 }
+                for (target, geometry, site) in gate_up_sites(
+                    dptr(&rb.mixed, stream),
+                    h,
+                    dptr(&rb.expert_gate_up, stream),
+                    dptr(&rb.expert_ids, stream),
+                ) {
+                    corrector.rows(
+                        stream,
+                        &mut rows_ops,
+                        &mut corrections,
+                        target,
+                        geometry,
+                        site,
+                        Qwen4ResidentPhase::Experts,
+                    )?;
+                }
                 rows_ops.push(RowsOp {
                     function: k_swiglu,
                     grid: elementwise_rows(slots * inter),
@@ -2912,6 +3171,21 @@ impl CudaBackend {
                         slots * inter,
                         dptr(&rb.expert_out, stream) + (top_k * h * 4) as u64,
                         slots * h,
+                        Qwen4ResidentPhase::Experts,
+                    )?;
+                }
+                for (target, geometry, site) in down_sites(
+                    dptr(&rb.expert_act, stream),
+                    dptr(&rb.expert_out, stream),
+                    dptr(&rb.expert_ids, stream),
+                ) {
+                    corrector.rows(
+                        stream,
+                        &mut rows_ops,
+                        &mut corrections,
+                        target,
+                        geometry,
+                        site,
                         Qwen4ResidentPhase::Experts,
                     )?;
                 }
@@ -2952,6 +3226,7 @@ impl CudaBackend {
                     bytes: ch * 4,
                 });
             }
+            corrections.finish()?;
             layer_states.push(LayerState {
                 _gemvs: gemvs,
                 _params: params,
@@ -3050,6 +3325,7 @@ impl CudaBackend {
                 chunk,
                 cached: None,
             }),
+            _lowrank: corrector,
             body_graph: None,
             head_graph: None,
             use_graph: true,

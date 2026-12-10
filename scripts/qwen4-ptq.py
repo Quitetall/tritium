@@ -9,10 +9,16 @@ Subcommands (all paths explicit; nothing is written next to the checkpoint):
 * ``ngram-rows``: gather the PLE n-gram table rows the prepared tokens hash
   to (one sequential pass over the ~41 GB table).
 * ``calibrate``: sequential (GPTQ-style) G128 ternarization with 1-3 planes
-  (optionally per layer), optional G128-block GPTQ; writes the ternary
-  checkpoint layer by layer. ``--extra-plane-experts`` gives listed routed
-  experts extra planes, fitted jointly (the ``expert-extra-planes`` extension,
-  ``docs/research/qwen4-expert-extra-planes-2026-12-09.md``).
+  (optionally per layer), optional G128-block GPTQ, optional post-fit
+  corrections (``--scale-tune``: frozen-trit Adam scale tuning against the bf16
+  outputs; ``--lowrank-rank`` / ``--lowrank-expert-rank``: activation-weighted
+  low-rank error compensation, the ``lowrank-correction`` extension; see
+  ``docs/research/qwen4-scale-tune-lowrank-2026-12-09.md``); writes the ternary
+  checkpoint layer by layer.
+  ``--extra-plane-experts`` gives listed routed experts extra planes, fitted
+  jointly (the ``expert-extra-planes`` extension,
+  ``docs/research/qwen4-expert-extra-planes-2026-12-09.md``); it composes with the
+  mixer and shared-expert corrections, not with routed-expert ones.
 * ``evaluate``: stream bf16 and one or more ternary models side by side over
   held-out text: per-layer relative errors, KL(bf16 || ternary), top-1
   agreement, perplexity.
@@ -80,6 +86,23 @@ from tritium.torch.qwen4_ptq import (
     unpack_trits_d2,
     ternary_linear_filter,
 )
+from tritium.torch.qwen4_corrections import (  # noqa: E402
+    JOINT_ORDER,
+    LOWRANK_MAX_EXPERT_RANK,
+    LOWRANK_MAX_RANK,
+    LOWRANK_SCHEME,
+    LOWRANK_U_SUFFIX,
+    LOWRANK_V_SUFFIX,
+    SCALE_TUNE_ALGORITHM,
+    SHARED,
+    CorrectionOptions,
+    InputSampler,
+    correct_stage,
+    declare_extensions,
+    rows_per_call,
+    snapshot_references,
+)
+from tritium.torch.ternary_corrections import ScaleTuneOptions  # noqa: E402
 
 STARTED = time.time()
 NOISE_LABEL = "bf16-nondet"
@@ -298,6 +321,36 @@ def calibrate(args) -> None:
     }
     options = layer_options[args.planes] if args.planes in layer_options else next(iter(layer_options.values()))
     log(f"fit options {options}, planes by layer {layer_planes}, stages {not args.no_stages}")
+    corrections = CorrectionOptions(
+        scale_tune=args.scale_tune,
+        tune=ScaleTuneOptions(steps=args.scale_tune_steps, lr=args.scale_tune_lr),
+        lowrank_rank=args.lowrank_rank,
+        lowrank_expert_rank=args.lowrank_expert_rank,
+        expert_tokens=args.correction_expert_tokens,
+        expert_prior_tokens=args.expert_prior_tokens,
+        expert_tie_groups=not args.expert_untied_scales,
+        tune_experts=not args.no_expert_scale_tune,
+    )
+    if corrections.enabled:
+        log(f"corrections {corrections}")
+    samplers = {}
+
+    def load_layer(index, device, *rest):
+        layer = source.load_layer(index, device, *rest)
+        if corrections.enabled:
+            # Bounded samples of the shared expert's input and, for the routed block
+            # tuning only, of the routed experts' hidden rows with their top-k ids.
+            expert_rows = args.correction_expert_rows if corrections.samples_routed else 0
+            samplers[index] = InputSampler(
+                layer,
+                linears=[SHARED[0]],
+                rows_per_call=rows_per_call(args.correction_rows, runner.chunks),
+                max_rows=args.correction_rows,
+                expert_rows_per_call=rows_per_call(expert_rows, runner.chunks) if expert_rows else 0,
+                max_expert_rows=expert_rows,
+            )
+        return layer
+
     extra_by_layer = parse_extra_plane_experts(
         args.extra_plane_experts, config.num_hidden_layers, config.num_experts
     )
@@ -311,19 +364,40 @@ def calibrate(args) -> None:
             f"expert extra planes: {args.extra_planes} on {sum(map(len, extra_by_layer))} experts, "
             f"per layer {[len(experts) for experts in extra_by_layer]}"
         )
+    check_calibration_combination(corrections, extra_by_layer)
     summary = []
-    pending = dict(fits=[], record={}, slots=None)
+    pending = dict(fits=[], record={}, tensors={}, corrections={}, slots=None)
 
     def rounded(value):
         return None if value is None else round(value, 5)
 
     def on_layer(index, layer, statistics):
         started = time.perf_counter()
+        references = (
+            snapshot_references(layer, statistics, device=args.reference_device)
+            if corrections.enabled
+            else None
+        )
         fits, slots = fit_layer_expert_extra_planes(
             layer, statistics, layer_options[layer_planes[index]], extra_by_layer[index], args.extra_planes
         )
         if slots is not None:
             pending["slots"] = slots
+        if corrections.enabled:
+            samples = samplers[index].take()
+            if statistics.final:
+                samplers.pop(index).remove()
+            torch.cuda.synchronize()
+            corrected_at = time.perf_counter()
+            stage = correct_stage(layer, statistics, fits, references, samples, corrections)
+            fits = stage.fits
+            pending["tensors"].update(stage.tensors)
+            pending["corrections"].update(stage.records)
+            torch.cuda.synchronize()
+            pending["record"].setdefault("correction_seconds", []).append(
+                round(time.perf_counter() - corrected_at, 2)
+            )
+            del references, samples, stage
         torch.cuda.synchronize()
         fitted = time.perf_counter()
         pending["fits"].extend(fits)
@@ -345,9 +419,13 @@ def calibrate(args) -> None:
             for name, value in layer.state_dict().items()
             if not name.startswith(NGRAM_MODULE)
         }
+        dense.update(pending["tensors"])
         if pending["slots"] is not None:
             dense[EXTRA_PLANE_SLOTS] = pending["slots"]
         writer.write_layer(index, fits, dense)
+        prefix = LAYER_PREFIX.format(index)
+        for name, extra in pending["corrections"].items():
+            writer.layers[index].setdefault(prefix + name, {}).update(extra)
         record = dict(
             layer=index,
             type=config.layer_types[index],
@@ -362,16 +440,20 @@ def calibrate(args) -> None:
                 for item in fits
             },
         )
+        if pending["corrections"]:
+            record["corrections"] = pending["corrections"]
         summary.append(record)
         log(json.dumps(record))
         pending["fits"] = []
         pending["record"] = {}
+        pending["tensors"] = {}
+        pending["corrections"] = {}
         pending["slots"] = None
         del fits
 
     calibrator = LayerStreamedCalibrator(
         num_layers=layers,
-        load_layer=source.load_layer,
+        load_layer=load_layer,
         forward_layer=runner.forward_layer,
         on_layer=on_layer,
         device=device,
@@ -380,6 +462,8 @@ def calibrate(args) -> None:
         expert_filter=experts_filter,
         diagonal=True,
         block=args.gptq,
+        # The corrections tune each mixer linear under its full input second moment.
+        full=corrections.enabled,
         propagate="quantized",
         stages=None if args.no_stages else [MIXER_STAGE, MLP_STAGE],
     )
@@ -407,7 +491,9 @@ def calibrate(args) -> None:
     extension = (
         expert_extra_planes_manifest(args.extra_planes, extra_by_layer) if any(extra_by_layer) else {}
     )
-    writer.write_manifest(
+    write_manifest_with_extensions(
+        writer,
+        corrections.extensions,
         dict(
             **extension,
             calibration=dict(
@@ -431,16 +517,76 @@ def calibrate(args) -> None:
             ngram_table="not copied: read model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
             "shard_*.weight from the source checkpoint (bf16, unchanged)",
             layers_written=layers,
+            **correction_manifest(args, corrections),
             timings=dict(
                 load=round(timings.load, 1),
                 forward=round(timings.forward, 1),
                 callback=round(timings.callback, 1),
                 total=round(time.time() - STARTED, 1),
             ),
-        )
+        ),
     )
     (Path(args.out) / "calibration-summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     log(f"done: load {timings.load:.1f}s forward {timings.forward:.1f}s callback {timings.callback:.1f}s")
+
+
+def check_calibration_combination(corrections: CorrectionOptions, extra_by_layer) -> None:
+    """Refuse ``calibrate`` options that would silently drop part of what they ask for.
+
+    Supported together: ``q8_0`` linears (none in ``calibrate``), per-layer planes, GPTQ,
+    the mixer and shared-expert corrections (``--scale-tune`` with
+    ``--no-expert-scale-tune``, ``--lowrank-rank``) and ``--extra-plane-experts``.
+    Refused: ``--extra-plane-experts`` with routed-expert corrections (routed
+    ``--scale-tune``, ``--lowrank-expert-rank``): they tune or correct a stack's ``P``
+    planes alone, so they would drop the extra planes from what calibration propagates
+    and fit against the wrong ``W_hat``."""
+
+    if any(extra_by_layer) and corrections.corrects_routed:
+        raise SystemExit(
+            "--extra-plane-experts does not compose with routed-expert corrections: pass "
+            "--no-expert-scale-tune with --scale-tune, and no --lowrank-expert-rank"
+        )
+
+
+def write_manifest_with_extensions(writer, extensions, extra: dict) -> None:
+    """``writer.write_manifest(extra)`` with ``extensions`` added to ``extra["extensions"]``.
+    The list is merged, not set: another feature may list its own extension in ``extra``,
+    and two ``extensions=`` keywords in one ``dict(...)`` would raise only after the whole
+    calibration."""
+
+    writer.write_manifest(declare_extensions(extra, extensions))
+
+
+def correction_manifest(args, corrections: CorrectionOptions) -> dict:
+    """Manifest entries of the post-fit corrections (none when they are off). The
+    ``lowrank-correction`` extension itself is declared by
+    :func:`write_manifest_with_extensions` (``corrections.extensions``)."""
+
+    out = {}
+    if corrections.scale_tune:
+        out["scale_tune"] = dict(
+            algorithm=SCALE_TUNE_ALGORITHM,
+            steps=corrections.tune.steps,
+            lr=corrections.tune.lr,
+            final_lr=corrections.tune.final_lr,
+            objectives="mixer linears: tr(E H E^T)/tr(W H W^T) with the full input second moment; "
+            "shared and routed experts: SwiGLU block output on sampled inputs, accepted per expert on "
+            "held-out samples; trits frozen, scales stay f16 G128 (no format change)",
+            expert_tie_groups=corrections.expert_tie_groups,
+            tune_experts=corrections.tune_experts,
+            per_tensor="layers.<i>.<name>.scale_tune (before/after objective)",
+        )
+        if corrections.lowrank:
+            out["scale_tune"]["order"] = JOINT_ORDER
+    if corrections.lowrank:
+        out["lowrank_correction"] = dict(
+            scheme=LOWRANK_SCHEME,
+            rank=corrections.lowrank_rank,
+            expert_rank=corrections.lowrank_expert_rank,
+            damp=corrections.lowrank_damp,
+            per_tensor="layers.<i>.<name>.lowrank (rank, before/after objective, bytes)",
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -703,6 +849,41 @@ def _topk(logprobs: torch.Tensor, k: int) -> dict:
     return dict(ids=ids.tolist(), logprobs=[[float(v) for v in row] for row in values.double()])
 
 
+def tensor_checksum(value: torch.Tensor) -> dict:
+    """The oracle's checksum of one tensor: shape, f64 sum and sum of squares of its
+    values, and its first 8 values (what ``qwen4_ternary_oracle.rs`` compares)."""
+
+    double = value.double()
+    return dict(
+        shape=list(value.shape),
+        sum=float(double.sum()),
+        sum_squares=float((double * double).sum()),
+        first8=[float(v) for v in value.reshape(-1)[:8]],
+    )
+
+
+def oracle_checksums(state: dict, name: str) -> dict:
+    """Checksum of the dequantized ``W_hat`` of ``name`` in a decoded layer state; a
+    ``lowrank-correction`` adds ``lowrank`` with the checksums of its ``U`` and ``V``.
+    ``W_hat`` and the factors are checked separately because the folded
+    ``W_hat + U V`` depends on the matmul's summation order."""
+
+    out = tensor_checksum(state[name])
+    if name + LOWRANK_U_SUFFIX in state:
+        u, v = state[name + LOWRANK_U_SUFFIX], state[name + LOWRANK_V_SUFFIX]
+        out["lowrank"] = dict(rank=int(u.shape[-1]), u=tensor_checksum(u), v=tensor_checksum(v))
+    return out
+
+
+def fold_lowrank_corrections(state: dict) -> None:
+    """Fold each ``<name>.lowrank_u`` / ``.lowrank_v`` pair of a decoded layer state into
+    ``<name>`` in place: ``W = W_hat + U V`` (batched over stacked experts)."""
+
+    for name in [name for name in state if name.endswith(LOWRANK_U_SUFFIX)]:
+        base = name[: -len(LOWRANK_U_SUFFIX)]
+        state[base] = state[base] + state.pop(name) @ state.pop(base + LOWRANK_V_SUFFIX)
+
+
 @torch.no_grad()
 def oracle(args) -> None:
     from safetensors.torch import load_file
@@ -768,6 +949,10 @@ def oracle(args) -> None:
         check_layer_extra_planes(manifest, index, slots, extra)
         for stack, (trits, scales) in extra.items():
             state[stack] = fold_extra_planes(state[stack], trits, scales, slots)
+        # lowrank-correction factors stay separate here (f32 copies of the bf16
+        # values): the checksums describe W_hat (with any extra planes folded in, as
+        # above) and U / V, and the forward folds them in after the extra planes
+        # (fold_lowrank_corrections).
         return state
 
     checksums = {}
@@ -777,13 +962,7 @@ def oracle(args) -> None:
             if name.endswith(EXTRA_PLANE_SUFFIX):  # folded into its stack's checksum
                 continue
             relative = name[len(LAYER_PREFIX.format(index)) :]
-            value = state[relative].double()
-            checksums[name] = dict(
-                shape=list(value.shape),
-                sum=float(value.sum()),
-                sum_squares=float((value * value).sum()),
-                first8=[float(v) for v in state[relative].reshape(-1)[:8]],
-            )
+            checksums[name] = oracle_checksums(state, relative)
 
     source = Qwen4LayerSource(config, checkpoint, dtype=torch.float32)
     readers = {index: ShardRowReader(checkpoint, index) for index in ple_layers(config)}
@@ -830,6 +1009,7 @@ def oracle(args) -> None:
             state = layer_state(index)
             if step == 0:
                 record_checksums(index, state)
+            fold_lowrank_corrections(state)
             layer = source.load_layer(index, device, state)
             del state
             hidden = [runner.forward_layer(layer, h, 0) for runner, h in zip(runners, hidden)]
@@ -893,6 +1073,19 @@ def oracle(args) -> None:
         log(f"{result['prompt']!r} -> {result['generated_text']!r}")
 
 
+def rank_argument(limit: int):
+    """argparse ``type`` of a correction rank in ``0..=limit``: a rank the readers refuse
+    fails at parse time, not after the calibration."""
+
+    def parse(text: str) -> int:
+        value = int(text)
+        if not 0 <= value <= limit:
+            raise argparse.ArgumentTypeError(f"rank {value} outside 0..={limit}")
+        return value
+
+    return parse
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -933,6 +1126,42 @@ def main(argv=None) -> int:
         nargs="+",
         default=None,
         help="per-layer plane counts overriding --planes, e.g. 11-23=3",
+    )
+    p.add_argument("--scale-tune", action="store_true", help="frozen-trit Adam tuning of the f16 scales")
+    p.add_argument("--scale-tune-steps", type=int, default=300)
+    p.add_argument("--scale-tune-lr", type=float, default=2e-3)
+    p.add_argument(
+        "--lowrank-rank",
+        type=rank_argument(LOWRANK_MAX_RANK),
+        default=0,
+        help=f"rank of the mixer and shared-expert corrections (0: none; at most {LOWRANK_MAX_RANK})",
+    )
+    p.add_argument(
+        "--lowrank-expert-rank",
+        type=rank_argument(LOWRANK_MAX_EXPERT_RANK),
+        default=0,
+        help=f"rank of the routed-expert corrections (0: none; at most {LOWRANK_MAX_EXPERT_RANK}, "
+        "~110 MiB of VRAM per unit of rank)",
+    )
+    p.add_argument("--correction-rows", type=int, default=8192, help="sampled shared-expert input rows")
+    p.add_argument(
+        "--correction-expert-rows", type=int, default=32768, help="sampled routed hidden rows (with their ids)"
+    )
+    p.add_argument("--correction-expert-tokens", type=int, default=1024, help="sampled tokens per expert at most")
+    p.add_argument(
+        "--expert-untied-scales",
+        action="store_true",
+        help="tune every routed-expert group scale (default: one factor per plane and row)",
+    )
+    p.add_argument(
+        "--no-expert-scale-tune",
+        action="store_true",
+        help="with --scale-tune, leave the routed experts' scales at their GPTQ values",
+    )
+    p.add_argument(
+        "--reference-device",
+        default="cuda",
+        help="where the bf16 weights the corrections fit against are held during a stage (cuda or cpu)",
     )
     p.add_argument(
         "--extra-plane-experts",

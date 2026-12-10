@@ -15,7 +15,11 @@
 //!
 //! each for the plain checkpoint and for its Q8_0 variant (format extension
 //! `q8_0-linears`: mixer projections and the shared expert as int8 with an f16
-//! scale per 32 columns, the shared expert outside the expert stack).
+//! scale per 32 columns, the shared expert outside the expert stack), and the
+//! host-reference and batched-prefill checks again for both with low-rank
+//! corrections on every projection (format extension `lowrank-correction`; the
+//! host reference folds `U V` into the dense weights, the executor runs the two
+//! correction launches).
 //!
 //! The `expert_extra_planes` tests (ignored by default: they need the GPU and
 //! fail without one) repeat the host-reference and batched-prefill gates on a
@@ -23,7 +27,10 @@
 //! planes: `cargo test -p tritium-nn --features cuda --test qwen4_resident --
 //! --ignored expert_extra_planes`. Their premise, that the extra planes move the
 //! host reference well past the parity tolerance, is checked without a device by
-//! `expert_extra_planes_move_the_host_reference`.
+//! `expert_extra_planes_move_the_host_reference`. The `lowrank_expert_extra_planes_*`
+//! tests repeat them with low-rank corrections on every projection as well (the
+//! routed experts' correction after their extra planes), and the `qsa_*` tests
+//! below include both extensions under indexed attention.
 //!
 //! The `qsa_*` tests (ignored: run them with `--ignored` on a free GPU) load the
 //! same checkpoint with the real indexer budget (2048 tokens, 4-token blocks)
@@ -244,12 +251,63 @@ impl Writer {
     }
 }
 
-/// Write a synthetic checkpoint and its bf16 source directory; return both. With
-/// `q8` the mixer projections and the shared expert are Q8_0.
+/// Every projection a low-rank correction can add to in a layer of `kind`:
+/// `(stem, stacked experts, rows, cols)`.
+fn lowrank_sites(kind: Qwen4MoeLayerType) -> Vec<(&'static str, Option<usize>, usize, usize)> {
+    let config = tiny_config();
+    let dn = &config.delta_net;
+    let key_width = (dn.num_key_heads * dn.key_head_dim) as usize;
+    let value_width = (dn.num_value_heads * dn.value_head_dim) as usize;
+    let fa = &config.full_attention;
+    let query_width = (fa.num_heads * fa.head_dim) as usize;
+    let kv_width = (fa.num_key_value_heads * fa.head_dim) as usize;
+    let mut sites = match kind {
+        Qwen4MoeLayerType::DeltaNet => vec![
+            (
+                "linear_attn.in_proj_qkv.weight",
+                None,
+                2 * key_width + value_width,
+                H,
+            ),
+            ("linear_attn.in_proj_z.weight", None, value_width, H),
+            ("linear_attn.out_proj.weight", None, H, value_width),
+        ],
+        Qwen4MoeLayerType::IndexedAttention => vec![
+            ("self_attn.q_proj.weight", None, 2 * query_width, H),
+            ("self_attn.k_proj.weight", None, kv_width, H),
+            ("self_attn.v_proj.weight", None, kv_width, H),
+            ("self_attn.o_proj.weight", None, H, query_width),
+        ],
+    };
+    sites.extend([
+        ("mlp.shared_expert.gate_proj.weight", None, INTER, H),
+        ("mlp.shared_expert.up_proj.weight", None, INTER, H),
+        ("mlp.shared_expert.down_proj.weight", None, H, INTER),
+        ("mlp.experts.gate_up_proj", Some(EXPERTS), 2 * INTER, H),
+        ("mlp.experts.down_proj", Some(EXPERTS), H, INTER),
+    ]);
+    sites
+}
+
+/// [`write_checkpoint_with`] without low-rank corrections.
 fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
+    write_checkpoint_with(seed, q8, 0)
+}
+
+/// Write a synthetic checkpoint and its bf16 source directory; return both. With
+/// `q8` the mixer projections and the shared expert are Q8_0. With `lowrank > 0`
+/// every projection of [`lowrank_sites`] also gets a rank-`lowrank` correction
+/// (`U V` about a quarter of the weights' magnitude; the base weights do not
+/// depend on `lowrank`).
+fn write_checkpoint_with(seed: u64, q8: bool, lowrank: usize) -> (PathBuf, PathBuf) {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "qwen4-resident-{seed}{}",
-        if q8 { "-q8" } else { "" }
+        "qwen4-resident-{seed}{}{}",
+        if q8 { "-q8" } else { "" },
+        if lowrank > 0 {
+            format!("-lowrank{lowrank}")
+        } else {
+            String::new()
+        }
     ));
     let dir = root.join("ternary");
     let source = root.join("source");
@@ -563,6 +621,34 @@ fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
             }
             table.write(&source.join("model-00001-of-00001.safetensors"));
         }
+        if lowrank > 0 {
+            let mut rng = Rng(seed ^ 0x10_4a2c ^ index as u64);
+            let mut bits = |len: usize, scale: f32| -> Vec<u8> {
+                (0..len)
+                    .flat_map(|_| bf16::from_f32(rng.next() * scale).to_bits().to_le_bytes())
+                    .collect()
+            };
+            for (stem, experts, rows, cols) in lowrank_sites(*kind) {
+                let lead: Vec<usize> = experts.into_iter().collect();
+                let shape = |tail: [usize; 2]| [lead.as_slice(), &tail[..]].concat();
+                let count = experts.unwrap_or(1);
+                // Entries uniform in +-a/2: (U V) has std sqrt(r) a_u a_v / 12.
+                let target = 0.25 * 2.0 / (cols as f32).sqrt();
+                let v_scale = 12.0 * target / (lowrank as f32).sqrt();
+                w.add(
+                    &format!("{p}.{stem}.lowrank_u"),
+                    "BF16",
+                    &shape([rows, lowrank]),
+                    bits(count * rows * lowrank, 1.0),
+                );
+                w.add(
+                    &format!("{p}.{stem}.lowrank_v"),
+                    "BF16",
+                    &shape([lowrank, cols]),
+                    bits(count * lowrank * cols, v_scale),
+                );
+            }
+        }
         w.write(&dir.join(format!("layer-{index:02}.safetensors")));
     }
     let mut preserved = Writer::default();
@@ -597,6 +683,14 @@ fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
     if q8 {
         manifest["extensions"] = json!(["q8_0-linears"]);
     }
+    if lowrank > 0 {
+        let mut extensions = manifest["extensions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        extensions.push(json!("lowrank-correction"));
+        manifest["extensions"] = Value::Array(extensions);
+    }
     fs::write(dir.join("tritium-ternary.json"), manifest.to_string()).unwrap();
     (dir, source)
 }
@@ -627,16 +721,31 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
     let fa = &config.full_attention;
     let query_width = (fa.num_heads * fa.head_dim) as usize;
     let kv_width = (fa.num_key_value_heads * fa.head_dim) as usize;
+    // Every projection with its low-rank correction (if any) folded in.
     let ternary = |layer: usize, stem: &str, rows: usize, cols: usize| {
-        dense(
-            checkpoint
-                .linear(layer, stem, rows, cols)
-                .unwrap()
-                .dequantize()
-                .unwrap(),
-            rows,
-            cols,
-        )
+        let mut weight = checkpoint
+            .linear(layer, stem, rows, cols)
+            .unwrap()
+            .dequantize()
+            .unwrap();
+        if let Some(correction) = checkpoint.lowrank(layer, stem, rows, cols).unwrap() {
+            correction.fold_into(&mut weight).unwrap();
+        }
+        dense(weight, rows, cols)
+    };
+    // `dequantize_linear` folds in any expert extra planes; the correction comes
+    // after them.
+    let experts = |layer: usize, stem: &str, rows: usize, cols: usize| {
+        let mut weight = checkpoint
+            .dequantize_linear(layer, stem, EXPERTS * rows, cols)
+            .unwrap();
+        if let Some(correction) = checkpoint
+            .lowrank_experts(layer, stem, EXPERTS, rows, cols)
+            .unwrap()
+        {
+            correction.fold_into(&mut weight).unwrap();
+        }
+        weight
     };
     let f32s = |layer: usize, suffix: &str, shape: &[usize]| {
         checkpoint.layer_f32(layer, suffix, shape).unwrap()
@@ -721,14 +830,9 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
                 .unwrap(),
             ),
         };
-        // `dequantize_linear` folds in any expert extra planes.
         let store = SwiGluExpertStore::from_dense_f32(
-            &checkpoint
-                .dequantize_linear(index, "mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H)
-                .unwrap(),
-            &checkpoint
-                .dequantize_linear(index, "mlp.experts.down_proj", EXPERTS * H, INTER)
-                .unwrap(),
+            &experts(index, "mlp.experts.gate_up_proj", 2 * INTER, H),
+            &experts(index, "mlp.experts.down_proj", H, INTER),
             EXPERTS,
             H,
             INTER,
@@ -929,12 +1033,26 @@ fn q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
     parity(true);
 }
 
+#[test]
+fn lowrank_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(false, 8);
+}
+
+#[test]
+fn q8_mixers_lowrank_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(true, 8);
+}
+
 fn parity(q8: bool) {
+    parity_with(q8, 0);
+}
+
+fn parity_with(q8: bool, lowrank: usize) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 resident parity: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0x5eed, q8);
+    let (dir, _source) = write_checkpoint_with(0x5eed, q8, lowrank);
     parity_of(&cuda, &dir, q8);
 }
 
@@ -975,8 +1093,10 @@ fn parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path, q8: bool) {
         agree += usize::from(argmax(&logits) == argmax(&host_logits[position]));
     }
     eprintln!(
-        "Qwen4 resident (q8 mixers: {q8}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
-         {worst_logits:.3e}, greedy agreement {agree}/{}",
+        "Qwen4 resident (q8 mixers: {q8}, low-rank: {}, extra planes: {}) vs host: worst layer-state \
+         rel L2 {worst_layer:.3e}, worst logits rel L2 {worst_logits:.3e}, greedy agreement {agree}/{}",
+        checkpoint.has_lowrank_corrections(),
+        (0..LAYERS).any(|layer| !checkpoint.extra_plane_experts(layer).is_empty()),
         TOKENS.len()
     );
     assert_eq!(agree, TOKENS.len(), "greedy disagreement");
@@ -1037,12 +1157,26 @@ fn q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
     prefill_parity(true);
 }
 
+#[test]
+fn lowrank_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(false, 8);
+}
+
+#[test]
+fn q8_mixers_lowrank_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(true, 8);
+}
+
 fn prefill_parity(q8: bool) {
+    prefill_parity_with(q8, 0);
+}
+
+fn prefill_parity_with(q8: bool, lowrank: usize) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 batched prefill: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint(0xba7c, q8);
+    let (dir, _source) = write_checkpoint_with(0xba7c, q8, lowrank);
     prefill_parity_of(&cuda, &dir);
 }
 
@@ -1264,8 +1398,46 @@ fn expert_extra_planes_move_the_host_reference() {
     }
 }
 
+/// `expert-extra-planes` with `lowrank-correction` on the host: a copy of a
+/// checkpoint whose every projection (routed experts included) carries a
+/// correction keeps the corrections, declares both extensions, and its extra
+/// planes still move the host reference (folded before `U V`).
+#[test]
+fn expert_extra_planes_with_lowrank_corrections_on_the_host() {
+    let (dir, _source) = write_checkpoint_with(0xe7a8, false, 8);
+    let extra = add_extra_planes(&dir, 0x3e7d);
+    let checkpoint = Qwen4TernaryCheckpoint::open(&extra, None).unwrap();
+    assert!(checkpoint.has_lowrank_corrections());
+    for (layer, hot) in EXTRA_PLANE_EXPERTS.iter().enumerate() {
+        let corrected: Vec<&str> = checkpoint
+            .layer_lowrank(layer)
+            .unwrap()
+            .into_iter()
+            .map(|(stem, _)| stem)
+            .collect();
+        assert!(
+            corrected.contains(&"mlp.experts.gate_up_proj"),
+            "layer {layer}"
+        );
+        assert!(
+            corrected.contains(&"mlp.experts.down_proj"),
+            "layer {layer}"
+        );
+        assert_eq!(
+            checkpoint.expert_extra_planes(layer).unwrap().is_some(),
+            !hot.is_empty(),
+            "layer {layer}"
+        );
+    }
+    assert_extra_planes_matter(&dir, &extra);
+}
+
 fn extra_planes_parity(q8: bool) {
-    let (dir, _source) = write_checkpoint(0xe7a5, q8);
+    extra_planes_parity_with(q8, 0);
+}
+
+fn extra_planes_parity_with(q8: bool, lowrank: usize) {
+    let (dir, _source) = write_checkpoint_with(0xe7a5, q8, lowrank);
     let extra = add_extra_planes(&dir, 0x3e7a);
     // The host premise first, so a failure of it is not read as a device one.
     assert_extra_planes_matter(&dir, &extra);
@@ -1274,10 +1446,30 @@ fn extra_planes_parity(q8: bool) {
 }
 
 fn extra_planes_prefill_parity(q8: bool) {
+    extra_planes_prefill_parity_with(q8, 0);
+}
+
+fn extra_planes_prefill_parity_with(q8: bool, lowrank: usize) {
     let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
-    let (dir, _source) = write_checkpoint(0xe7a6, q8);
+    let (dir, _source) = write_checkpoint_with(0xe7a6, q8, lowrank);
     let extra = add_extra_planes(&dir, 0x3e7b);
     prefill_parity_of(&cuda, &extra);
+}
+
+/// `expert-extra-planes` with `lowrank-correction` on the device (plain and
+/// Q8_0 mixers): the routed experts' corrections run after the ragged stacks.
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn lowrank_expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity_with(false, 8);
+    extra_planes_parity_with(true, 8);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn lowrank_expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity_with(false, 8);
+    extra_planes_prefill_parity_with(true, 8);
 }
 
 #[test]
@@ -1312,13 +1504,18 @@ const QSA_BUDGET: usize = 2048;
 /// A checkpoint whose config carries the real indexer budget (`q8`: its Q8_0
 /// variant, the `q8_0-linears` extension).
 fn write_qsa_checkpoint(seed: u64, q8: bool) -> Qwen4TernaryCheckpoint {
-    write_qsa_checkpoint_with(seed, q8, false)
+    write_qsa_checkpoint_with(seed, q8, false, 0)
 }
 
 /// [`write_qsa_checkpoint`], with `extra_planes` the copy that gives the experts
 /// of [`EXTRA_PLANE_EXPERTS`] an extra plane (`expert-extra-planes`).
-fn write_qsa_checkpoint_with(seed: u64, q8: bool, extra_planes: bool) -> Qwen4TernaryCheckpoint {
-    let (dir, source) = write_checkpoint(seed, q8);
+fn write_qsa_checkpoint_with(
+    seed: u64,
+    q8: bool,
+    extra_planes: bool,
+    lowrank: usize,
+) -> Qwen4TernaryCheckpoint {
+    let (dir, source) = write_checkpoint_with(seed, q8, lowrank);
     let path = source.join("config.json");
     let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     config["text_config"]["indexer_budget"] = json!(QSA_BUDGET);
@@ -1417,7 +1614,7 @@ fn qsa_contexts() -> Vec<usize> {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0001, false, false, &qsa_contexts());
+    qsa_parity(0x95a_0001, false, false, 0, &qsa_contexts());
 }
 
 /// QSA with the `q8_0-linears` extension: the Q8_0 mixers and shared expert
@@ -1426,7 +1623,7 @@ fn qsa_resident_matches_the_host_runner_past_the_budget() {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_q8_mixers_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0004, true, false, &[4096]);
+    qsa_parity(0x95a_0004, true, false, 0, &[4096]);
 }
 
 /// QSA with the `expert-extra-planes` extension (on the Q8_0 variant too): the
@@ -1435,16 +1632,25 @@ fn qsa_q8_mixers_resident_matches_the_host_runner_past_the_budget() {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_expert_extra_planes_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0005, false, true, &[4096]);
-    qsa_parity(0x95a_0006, true, true, &[4096]);
+    qsa_parity(0x95a_0005, false, true, 0, &[4096]);
+    qsa_parity(0x95a_0006, true, true, 0, &[4096]);
 }
 
-fn qsa_parity(seed: u64, q8: bool, extra_planes: bool, contexts: &[usize]) {
+/// [`qsa_parity`] with `lowrank-correction` on every projection, with and without
+/// expert extra planes: the corrections run under indexed attention too.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_lowrank_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0007, false, false, 8, &[4096]);
+    qsa_parity(0x95a_0008, true, true, 8, &[4096]);
+}
+
+fn qsa_parity(seed: u64, q8: bool, extra_planes: bool, lowrank: usize, contexts: &[usize]) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 QSA parity: no CUDA device");
         return;
     };
-    let checkpoint = write_qsa_checkpoint_with(seed, q8, extra_planes);
+    let checkpoint = write_qsa_checkpoint_with(seed, q8, extra_planes, lowrank);
     let dense_limit = QSA_BUDGET + 3;
     for &context in contexts {
         let tokens = qsa_tokens(context);

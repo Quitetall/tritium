@@ -33,6 +33,13 @@ Checkpoints may carry the ``q8_0-linears`` extension (``scripts/qwen4-q8-mixers.
 ``docs/research/qwen4-q8-mixers-2026-12-05.md``): listed linears are stored as
 ``<name>.q8_0`` / ``<name>.q8_0_scales`` instead of planes; :func:`read_ternary_layer`
 returns them as :class:`Q8Linear` and :func:`dequantized_overrides` dequantizes them.
+They may also carry the ``lowrank-correction`` extension (``scripts/qwen4-ptq.py calibrate
+--lowrank-rank``, :mod:`.qwen4_corrections`): a corrected tensor gains ``<name>.lowrank_u``
+(bf16 ``[..., rows, r]``) and ``<name>.lowrank_v`` (bf16 ``[..., r, cols]``), ``W = W_hat + U V``;
+:func:`read_ternary_layer` returns it as :class:`LowRankCorrected` and
+:func:`dequantized_overrides` folds the correction in. On a routed-expert stack with
+extra planes (below), ``W_hat`` is the stack with its extra planes folded in, and ``U V``
+comes after them.
 
 Checkpoints may carry the ``expert-extra-planes`` extension
 (``docs/research/qwen4-expert-extra-planes-2026-12-09.md``): selected routed experts
@@ -117,7 +124,11 @@ CHECKPOINT_FORMAT = "tritium.qwen4-ternary-ptq-safetensors-v2"
 GPTQ_ALGORITHM = "tritium.g128-block-gptq-act-order-refit-best-of-1"
 Q8_LINEARS_EXTENSION = "q8_0-linears"
 EXPERT_EXTRA_PLANES_EXTENSION = "expert-extra-planes"
-KNOWN_EXTENSIONS = (Q8_LINEARS_EXTENSION, EXPERT_EXTRA_PLANES_EXTENSION)
+#: The low-rank corrections of :mod:`.qwen4_corrections` (``<name>.lowrank_u`` / ``.lowrank_v``).
+LOWRANK_EXTENSION = "lowrank-correction"
+LOWRANK_U_SUFFIX = ".lowrank_u"
+LOWRANK_V_SUFFIX = ".lowrank_v"
+KNOWN_EXTENSIONS = (Q8_LINEARS_EXTENSION, EXPERT_EXTRA_PLANES_EXTENSION, LOWRANK_EXTENSION)
 EXTRA_PLANE_SUFFIX = ".extra_plane"
 EXTRA_PLANE_SLOTS = EXPERTS_MODULE + ".extra_plane_slots"
 NO_EXTRA_PLANE = -1
@@ -792,15 +803,30 @@ class Q8Linear:
     d: torch.Tensor
 
 
+@dataclass(frozen=True)
+class LowRankCorrected:
+    """A stored tensor (``(trits, scales)`` or :class:`Q8Linear`) with its low-rank
+    correction (the ``lowrank-correction`` extension): ``W = W_hat + U V``, ``U`` bf16
+    ``[..., rows, r]``, ``V`` bf16 ``[..., r, cols]``."""
+
+    base: object
+    u: torch.Tensor
+    v: torch.Tensor
+
+
 def dequantized_overrides(fits: Mapping[str, object], dtype=torch.bfloat16):
     """``{name: dense}`` from ``{name: (trits int8 [P, ...], scales f16 [P, ..., groups])}``
-    (or :class:`Q8Linear` values, the Q8_0 extension)."""
+    (or :class:`Q8Linear` values, the Q8_0 extension; :class:`LowRankCorrected` values fold
+    ``U V`` in, in f32, before the cast)."""
 
     from .qwen4_int8 import q8_0_dequantize_chunked
 
     out = {}
     for name, value in fits.items():
-        if isinstance(value, Q8Linear):
+        if isinstance(value, LowRankCorrected):
+            base = dequantized_overrides({name: value.base}, torch.float32)[name]
+            out[name] = (base + value.u.float() @ value.v.float()).to(dtype)
+        elif isinstance(value, Q8Linear):
             out[name] = q8_0_dequantize_chunked(value.q, value.d, dtype)
         elif isinstance(value, ExpertExtraPlanes):
             out[name] = value.dequantize().to(dtype)
@@ -1001,7 +1027,10 @@ def expert_extra_planes_manifest(extra_planes: int, experts_by_layer: Sequence[S
 
 def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
     """``{layer-relative name: (trits int8, scales f16)}`` for one written layer; linears of
-    the Q8_0 extension (``<name>.q8_0`` / ``<name>.q8_0_scales``) come back as :class:`Q8Linear`."""
+    the Q8_0 extension (``<name>.q8_0`` / ``<name>.q8_0_scales``) come back as :class:`Q8Linear`,
+    expert stacks with extra planes as :class:`ExpertExtraPlanes`, and a tensor with a low-rank
+    correction as :class:`LowRankCorrected` around what it would be without one. Refuses extra
+    planes or corrections the directory's manifest (when it has one) does not declare."""
 
     from safetensors.torch import load_file
 
@@ -1017,7 +1046,26 @@ def read_ternary_layer(directory: Pathish, index: int) -> Dict[str, object]:
         elif name.endswith(Q8_0_SUFFIX):
             base = name[: -len(Q8_0_SUFFIX)]
             out[base[len(prefix) :]] = Q8Linear(value, tensors[base + Q8_0_SCALES_SUFFIX])
-    _fold_extra_plane_entries(directory, index, out, tensors.get(prefix + EXTRA_PLANE_SLOTS))
+    manifest = _read_manifest(directory)
+    # expert-extra-planes first: a stack's W_hat is its planes with its extra planes.
+    _fold_extra_plane_entries(manifest, index, out, tensors.get(prefix + EXTRA_PLANE_SLOTS))
+    # lowrank-correction: W = W_hat + U V, after any extra planes.
+    corrected = []
+    for name, value in tensors.items():
+        if name.endswith(LOWRANK_U_SUFFIX):
+            base = name[: -len(LOWRANK_U_SUFFIX)]
+            key = base[len(prefix) :]
+            if key not in out or base + LOWRANK_V_SUFFIX not in tensors:
+                raise ValueError(f"{name}: a low-rank correction without its tensor or its V factor")
+            out[key] = LowRankCorrected(out[key], value, tensors[base + LOWRANK_V_SUFFIX])
+            corrected.append(key)
+        elif name.endswith(LOWRANK_V_SUFFIX) and name[: -len(LOWRANK_V_SUFFIX)] + LOWRANK_U_SUFFIX not in tensors:
+            raise ValueError(f"{name}: a low-rank V factor without its U factor")
+    if corrected and manifest is not None and LOWRANK_EXTENSION not in check_extensions(manifest):
+        raise ValueError(
+            f"layer {index} carries low-rank corrections ({corrected}) but the manifest does not declare "
+            f"the {LOWRANK_EXTENSION} extension"
+        )
     return out
 
 
@@ -1079,12 +1127,17 @@ def check_layer_extra_planes(
     return experts
 
 
-def _fold_extra_plane_entries(directory: Pathish, index: int, out: Dict[str, object], slots) -> None:
+def _read_manifest(directory: Pathish) -> Optional[dict]:
+    """The checkpoint directory's manifest, or ``None`` before the writer has written one."""
+
+    path = Path(directory) / "tritium-ternary.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _fold_extra_plane_entries(manifest: Optional[Mapping[str, object]], index: int, out: Dict[str, object], slots) -> None:
     """Replace a stack and its ``.extra_plane`` entry of ``out`` by one :class:`ExpertExtraPlanes`,
     after :func:`check_layer_extra_planes` (against the directory's manifest, when it has one)."""
 
-    path = Path(directory) / "tritium-ternary.json"
-    manifest = json.loads(path.read_text()) if path.exists() else None
     stacks = [f"{EXPERTS_MODULE}.{parameter}" for parameter in EXPERT_PARAMETERS]
     extra = {name: out.pop(name + EXTRA_PLANE_SUFFIX) for name in stacks if name + EXTRA_PLANE_SUFFIX in out}
     check_layer_extra_planes(manifest, index, slots, extra)

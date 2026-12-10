@@ -109,6 +109,7 @@ fn dequantization_reproduces_the_oracle_checksums() {
     // Every layer would read 14 GB; one DeltaNet and one attention layer cover
     // every tensor kind, and the rest is the same code.
     let mut checked = 0;
+    let mut corrected = 0;
     for (name, want) in checksums {
         let Some(rest) = name.strip_prefix("model.language_model.layers.") else {
             continue;
@@ -127,24 +128,74 @@ fn dequantization_reproduces_the_oracle_checksums() {
         let values = checkpoint
             .dequantize_linear(layer, stem, rows, cols)
             .expect("dequantize");
-        let sum: f64 = values.iter().map(|&v| f64::from(v)).sum();
-        let squares: f64 = values.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        let first8: Vec<f64> = values[..8].iter().map(|&v| f64::from(v)).collect();
-        let want_sum = want["sum"].as_f64().expect("sum");
-        let want_squares = want["sum_squares"].as_f64().expect("sum_squares");
-        assert_eq!(first8, floats(&want["first8"]), "{name}: first8");
-        assert!(
-            (sum - want_sum).abs() <= 1e-9 * want_squares.max(1.0),
-            "{name}: sum {sum} vs {want_sum}"
-        );
-        assert!(
-            (squares - want_squares).abs() <= 1e-9 * want_squares.max(1.0),
-            "{name}: sum of squares {squares} vs {want_squares}"
-        );
+        assert_checksum(name, &values, want);
+        // The `lowrank-correction` extension: the oracle checksums `W_hat` above and
+        // the bf16 factors separately (the folded `W_hat + U V` depends on the
+        // matmul's summation order), so both sides must agree on which tensors carry
+        // a correction.
+        let correction = if shape.len() == 3 {
+            checkpoint.lowrank_experts(layer, stem, shape[0], shape[1], shape[2])
+        } else {
+            checkpoint.lowrank(layer, stem, rows, cols)
+        }
+        .expect("low-rank correction");
+        match (correction, want.get("lowrank")) {
+            (None, None) => {}
+            (Some(correction), Some(lowrank)) => {
+                let widen = |bits: &[u16]| -> Vec<f32> {
+                    bits.iter()
+                        .map(|&b| half::bf16::from_bits(b).to_f32())
+                        .collect()
+                };
+                assert_eq!(
+                    Some(correction.rank as u64),
+                    lowrank["rank"].as_u64(),
+                    "{name}: rank"
+                );
+                assert_checksum(&format!("{name} U"), &widen(&correction.u), &lowrank["u"]);
+                assert_checksum(&format!("{name} V"), &widen(&correction.v), &lowrank["v"]);
+                corrected += 1;
+            }
+            (ours, _) => panic!(
+                "{name}: the checkpoint {} a low-rank correction but the oracle {} (an oracle \
+                 written before the factor checksums?)",
+                if ours.is_some() { "has" } else { "has no" },
+                if ours.is_some() {
+                    "records none"
+                } else {
+                    "records one"
+                },
+            ),
+        }
         checked += 1;
     }
-    eprintln!("dequantization checksums: {checked} tensors match (layers 12 and 15)");
+    eprintln!(
+        "dequantization checksums: {checked} tensors match, {corrected} with low-rank factors \
+         (layers 12 and 15)"
+    );
     assert!(checked >= 15, "too few tensors checked: {checked}");
+}
+
+/// `values` against one oracle checksum: the first 8 exactly, the sums to 1e-9
+/// relative.
+fn assert_checksum(name: &str, values: &[f32], want: &Value) {
+    let sum: f64 = values.iter().map(|&v| f64::from(v)).sum();
+    let squares: f64 = values.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let first8: Vec<f64> = values[..8.min(values.len())]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let want_sum = want["sum"].as_f64().expect("sum");
+    let want_squares = want["sum_squares"].as_f64().expect("sum_squares");
+    assert_eq!(first8, floats(&want["first8"]), "{name}: first8");
+    assert!(
+        (sum - want_sum).abs() <= 1e-9 * want_squares.max(1.0),
+        "{name}: sum {sum} vs {want_sum}"
+    );
+    assert!(
+        (squares - want_squares).abs() <= 1e-9 * want_squares.max(1.0),
+        "{name}: sum of squares {squares} vs {want_squares}"
+    );
 }
 
 /// Gate (b) over every oracle prompt: teacher-forced top-20 log-probability

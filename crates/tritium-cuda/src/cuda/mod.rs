@@ -265,6 +265,10 @@ pub use backend::qwen4_resident::{
 };
 // QSA (indexed attention) past the indexer budget.
 pub use backend::qwen4_resident::{
+    QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
+    Qwen4ResidentCorrection,
+};
+pub use backend::qwen4_resident::{
     QWEN4_RESIDENT_QSA_MAX_CONTEXT, Qwen4ResidentIndexerSpec, Qwen4ResidentQsaSpec,
 };
 pub use backend::qwen35_resident::{
