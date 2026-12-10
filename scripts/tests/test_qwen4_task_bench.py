@@ -370,6 +370,7 @@ def tiny_qwen4(root: Path):
     import torch
     from safetensors.torch import save_file
 
+    pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     CLI.qb.use_pure_python_tritium()
     from tritium.torch.qwen4_ptq import LANGUAGE_PREFIX, LAYER_PREFIX, Qwen4LayerSource, SafetensorsCheckpoint
 
