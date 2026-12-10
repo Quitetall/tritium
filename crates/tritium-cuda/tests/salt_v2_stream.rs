@@ -264,10 +264,12 @@ fn multi_row_stream_is_bit_identical_to_the_per_row_kernel() {
 /// The tensor-core GEMM (`salt_v2_mma_rows*`) is fast tier under RFC 0001: every
 /// output within 1e-4 of the row-stream kernel relative to its row's peak (it
 /// carries ~22 significant bits per product, so the measured error is far
-/// smaller), and batch-invariant -- an activation row's outputs are bit-identical
-/// whatever other rows share the launch, which spec-decode verification relies
-/// on. Shapes cover ragged planes, a rank-prefix crossing, several K-splits, and
-/// both the 16- and 64-row kernels.
+/// smaller), and batch-invariant within each kernel -- an activation row's outputs
+/// are bit-identical whatever other rows share the launch, as long as the row
+/// count stays on one side of the int8 (`m <= 16`) / f16 (`m > 16`) split, which
+/// keeps a verification's rows independent of how many were drafted. Shapes
+/// cover ragged planes, a rank-prefix crossing, several K-splits, and the int8,
+/// 16- and 64-row kernels.
 #[test]
 fn tensor_core_gemm_is_within_the_fast_tier_and_batch_invariant() {
     let Ok(cuda) = CudaBackend::new(0) else {
@@ -305,11 +307,154 @@ fn tensor_core_gemm_is_within_the_fast_tier_and_batch_invariant() {
             worst <= 1e-4,
             "{label}: tensor-core error {worst:.3e} exceeds 1e-4"
         );
+        // Cases 0..3 run the int8 kernel, 3.. the f16 ones.
         for (index, bits) in first_rows.iter().enumerate() {
+            let base = if index < 3 { 0 } else { 3 };
             assert_eq!(
-                bits, &first_rows[0],
+                bits, &first_rows[base],
                 "{label}: row 0 changed with batch size (case {index})"
             );
         }
     }
+}
+
+/// `tensor`'s weights in f64, row-major: plane `p` of tile `row * tiles + t`
+/// holds `trits_for(tile, p)` with one scale per 128 columns.
+fn dense_f64(rows: usize, columns: usize, planes_of: impl Fn(usize) -> usize) -> Vec<f64> {
+    let tiles = columns / 256;
+    let mut weights = vec![0.0f64; rows * columns];
+    for row in 0..rows {
+        for t in 0..tiles {
+            let tile = row * tiles + t;
+            for plane in 0..planes_of(tile) {
+                let trits = trits_for(tile, plane);
+                for (index, &trit) in trits.iter().enumerate() {
+                    let group = index / SCALE_GROUP;
+                    let step = (tile * 5 + group * 3 + plane) % 17;
+                    let scale = f64::from(f16::from_f32(0.03125 + step as f32 / 64.0).to_f32());
+                    weights[row * columns + t * 256 + index] += scale * f64::from(trit);
+                }
+            }
+        }
+    }
+    weights
+}
+
+/// Activations with a wide spread inside each 128-column group: mostly O(1),
+/// some near zero, and one outlier of about 100 per group.
+fn spiky_activation(batch: usize, columns: usize) -> Vec<f32> {
+    (0..batch * columns)
+        .map(|index| {
+            let base = ((index as f32) * 0.37).sin() * 0.8;
+            match index % 128 {
+                17 => base * 120.0 + 3.0,
+                40..=47 => base * 1e-4,
+                _ => base + ((index % 13) as f32 - 6.0) / 50.0,
+            }
+        })
+        .collect()
+}
+
+/// The int8 tensor-core GEMM (`salt_v2_imma_rows16_f32`, every `m <= 16` by
+/// default) against an f64 reference, for every m from 1 to 16 over ragged,
+/// three-plane, rank-crossing and multi-split shapes, on smooth and on spiky
+/// activations. Its error is reported next to the f16 kernel's on the same
+/// inputs; it must stay within the fast tier's 1e-5 of each row's peak (the f16
+/// kernel is held to 1e-4 against the GEMV), and an activation row's outputs
+/// must not depend on how many rows share the launch.
+#[test]
+fn int8_tensor_core_gemm_matches_an_f64_reference_for_every_small_m() {
+    let Ok(cuda) = CudaBackend::new(0) else {
+        eprintln!("skipping SALT V2 int8 tensor-core parity: no CUDA device");
+        return;
+    };
+    type Planes = fn(usize) -> usize;
+    let shapes: [(&str, usize, usize, Planes); 5] = [
+        ("ragged", 32, 1024, |tile| tile % 3 + 1),
+        ("crossing", 128, 768, |tile| (tile * 7) % 3 + 1),
+        ("deep", 16, 4096, |_| 3),
+        ("single", 48, 2560, |_| 1),
+        // Few row blocks over a long K: the launch splits K (see salt_v2_mma_splits).
+        ("split", 16, 17408, |tile| tile % 2 + 1),
+    ];
+    for (label, rows, columns, planes) in shapes {
+        let host = tensor(rows, columns, planes);
+        let weights = dense_f64(rows, columns, planes);
+        let resident = cuda.upload_salt_v2(&host, SaltV2Codec::B3).unwrap();
+        for (kind, full) in [
+            ("smooth", activation(16, columns)),
+            ("spiky", spiky_activation(16, columns)),
+        ] {
+            let (mut int8_worst, mut f16_worst, mut gap_worst) = (0.0f64, 0.0f64, 0.0f64);
+            let mut first_row: Option<Vec<u32>> = None;
+            for m in 1..=16usize {
+                let act = &full[..m * columns];
+                let int8 = cuda.salt_v2_forward_mma_probe(&resident, act, m).unwrap();
+                let f16 = cuda
+                    .salt_v2_forward_mma_f16_probe(&resident, act, m)
+                    .unwrap();
+                for a in 0..m {
+                    let x = &act[a * columns..(a + 1) * columns];
+                    let reference: Vec<f64> = (0..rows)
+                        .map(|r| {
+                            weights[r * columns..(r + 1) * columns]
+                                .iter()
+                                .zip(x)
+                                .map(|(w, &v)| w * f64::from(v))
+                                .sum()
+                        })
+                        .collect();
+                    let peak = reference.iter().fold(0.0f64, |p, v| p.max(v.abs()));
+                    for r in 0..rows {
+                        let want = reference[r];
+                        let got = f64::from(int8[a * rows + r]);
+                        let other = f64::from(f16[a * rows + r]);
+                        int8_worst = int8_worst.max((got - want).abs() / peak);
+                        f16_worst = f16_worst.max((other - want).abs() / peak);
+                        gap_worst = gap_worst.max((got - other).abs() / peak);
+                    }
+                }
+                let bits: Vec<u32> = int8[..rows].iter().map(|v| v.to_bits()).collect();
+                match &first_row {
+                    None => first_row = Some(bits),
+                    Some(first) => {
+                        assert_eq!(&bits, first, "{label} {kind}: row 0 changed with m = {m}")
+                    }
+                }
+            }
+            eprintln!(
+                "{label:8} {kind:6}: peak-relative error vs f64: int8 {int8_worst:.2e}, \
+                 f16 {f16_worst:.2e}; int8 vs f16 {gap_worst:.2e}"
+            );
+            assert!(
+                int8_worst <= 1e-5,
+                "{label} {kind}: int8 tensor-core error {int8_worst:.3e} exceeds 1e-5"
+            );
+        }
+    }
+}
+
+/// A non-finite activation must reach the outputs it feeds, not vanish in the
+/// int8 quantization.
+#[test]
+fn int8_tensor_core_gemm_propagates_non_finite_activations() {
+    let Ok(cuda) = CudaBackend::new(0) else {
+        eprintln!("skipping SALT V2 int8 tensor-core NaN check: no CUDA device");
+        return;
+    };
+    let host = tensor(16, 512, |_| 1);
+    let resident = cuda.upload_salt_v2(&host, SaltV2Codec::B3).unwrap();
+    let mut act = activation(3, 512);
+    act[512 + 300] = f32::NAN;
+    act[2 * 512 + 7] = f32::INFINITY;
+    let out = cuda.salt_v2_forward_mma_probe(&resident, &act, 3).unwrap();
+    assert!(out[..16].iter().all(|v| v.is_finite()), "row 0 is clean");
+    assert!(
+        out[16..32].iter().all(|v| v.is_nan()),
+        "row 1 carries its NaN"
+    );
+    assert!(
+        out[32..].iter().all(|v| !v.is_finite()),
+        "row 2 carries its infinity"
+    );
 }
