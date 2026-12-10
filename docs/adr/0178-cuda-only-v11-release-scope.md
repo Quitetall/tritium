@@ -2,6 +2,12 @@
 
 Status: **ACCEPTED** (decided 2026-11-19; recorded 2026-12-09)
 
+> **Amended 2026-12-09 ([Amendment 1](#amendment-1--receipts-record-the-release-scope-2026-12-09)):**
+> backend and performance receipts move to schema v2, which records the release scope, and
+> the scope moves into one module, `scripts/_release_scope.py`. This supersedes D5's
+> "No schema bump" bullet, the matching rejected alternative and the file names in D4 step 3.
+> The text below is unchanged.
+
 - **Decider:** Brian Lam
 - **Decision date:** 2026-11-19. **Recorded:** 2026-12-09, from the owner decision noted in
   [`docs/ROADMAP.md`](../ROADMAP.md) ("Scope decision", refreshed 2026-12-03).
@@ -241,3 +247,61 @@ Supersede this ADR with a later amendment, then revert everything its change tou
 All of it is in the one commit that introduced this ADR, so reverting that commit restores
 the previous state. No receipt format or schema string changed, so no stored receipt needs
 migration.
+
+## Amendment 1 — receipts record the release scope (2026-12-09)
+
+D5 applied the scope by editing `FAMILIES` in both verifiers and kept the schema strings.
+That left three problems:
+
+1. **One schema string, two meanings.** `tritium.training-backend-qualification.v1` and
+   `tritium.training-performance-qualification.v1` meant "all seven families" before D5 and
+   "CPU and CUDA" after it. A receipt did not say which rule it was produced under, so a
+   reader needed the verifier at the receipt's revision to tell a scoped receipt from a
+   truncated one.
+2. **Old receipts stopped verifying.** A seven-family v1 receipt that passed before D5
+   failed the current verifiers on its family count, although it proves more than v1.1
+   asks.
+3. **The scope lived in three places:** the `FAMILIES` tuple in each verifier and the
+   `GATES` list. The report did not list the deferred lanes at all.
+
+**Amended decision:**
+
+- **One source of truth.** `scripts/_release_scope.py` holds the scope:
+  `DECLARED_FAMILIES = ("cpu", "cuda")` out of the seven `BACKEND_FAMILIES`,
+  `DECLARED_ENGINES = ()` out of the three `BROWSER_ENGINES`, and `DECISION = "ADR 0178"`.
+  The backend and performance verifiers, their qualify scripts and `GATES` in
+  `release-evidence-status.py` read it, and through `GATES` so does
+  `qualify-independent-review.py`. The module rejects a scope the verifiers cannot enforce:
+  CPU must come first, families must be known and in order, and the browser engines return
+  together, because the browser receipt has no scoped form.
+- **Schema v2 records the scope.** The qualify scripts write
+  `tritium.training-backend-qualification.v2` and
+  `tritium.training-performance-qualification.v2`. Each adds one field,
+  `scope = {"decision", "families", "deferred_families"}`, and lists bundles or measurements
+  for exactly `families`. A v2 receipt verifies only if its scope equals the declared
+  scope. Every per-family check is unchanged.
+- **v1 keeps its meaning.** A v1 receipt must still carry all seven families in order and
+  verifies exactly as it did before this ADR. It proves a superset of any declared scope,
+  so it still satisfies its evidence kind. A performance receipt must measure the same
+  bundles as its backend-manifest parent, so v1 and v2 receipts cannot be paired.
+- **Deferred lanes are reported as deferred.** The gate report adds a `deferred` list. The
+  text report prints one `DEFERRED` line per lane, ending
+  `deferred (ADR 0178): rocm,metal,wgpu,wasi,mcu` for `native-backends` and
+  `deferred (ADR 0178): chrome,firefox,safari` for `browser`. Deferred lanes are not gate
+  rows, so they never show as `MISSING` and never count toward `ready`. `GATES` includes
+  the `browser` gate only when the scope declares the browser engines. The report keeps
+  `tritium.release-gate-report.v1`: the added field changes no existing field.
+- **Returning a backend (replaces D4 step 3).** Add the family to `DECLARED_FAMILIES`, or
+  set `DECLARED_ENGINES = BROWSER_ENGINES` for the browser lane, in the same change as the
+  ADR that brings it back. No schema changes. A v2 receipt produced under the old scope
+  stops satisfying the new one.
+
+D3 still holds: a deferred backend returns without a schema change, because v2 takes its
+family list from the scope. The browser receipt stays
+`tritium.browser-training-qualification.v1`; bringing back only some engines (for example
+Chrome and Firefox without Safari) would first need a scoped browser schema.
+
+The owner restated the scope on 2026-12-09 as "CUDA only for now".
+
+Rollback: revert the commit that added this amendment. D5 then applies as first recorded,
+and v2 receipts stop verifying.
