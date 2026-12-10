@@ -185,12 +185,38 @@ KNOWN_KINDS = frozenset(
 HEX = frozenset("0123456789abcdef")
 MAX_RECEIPT_BYTES = 32 * 1024 * 1024
 
+# The release scope (scripts/_release_scope.py) is the one source of truth for which
+# backend families and browser engines gate this release. ADR 0178 scopes v1.1 to CPU
+# and CUDA: `native-backends` requires the declared families only (the backend and
+# performance verifiers read the same scope), and browser WebGPU training is deferred,
+# so `browser-conformance` is still validated when registered but gates nothing until
+# the scope declares the browser engines again.
+RELEASE_SCOPE = runpy.run_path(str(Path(__file__).with_name("_release_scope.py")))
+BROWSER_GATE = ("browser", ("browser-conformance",))
+
+
+def deferred_rows() -> list[dict[str, Any]]:
+    """Report entries for out-of-scope lanes: never gate rows, so never MISSING and
+    never counted toward `ready`."""
+
+    rows = []
+    if RELEASE_SCOPE["DEFERRED_FAMILIES"]:
+        rows.append({
+            "id": "native-backends", "status": "DEFERRED",
+            "decision": RELEASE_SCOPE["DECISION"],
+            "families": list(RELEASE_SCOPE["DEFERRED_FAMILIES"]),
+        })
+    if RELEASE_SCOPE["DEFERRED_ENGINES"]:
+        rows.append({
+            "id": BROWSER_GATE[0], "status": "DEFERRED",
+            "decision": RELEASE_SCOPE["DECISION"],
+            "engines": list(RELEASE_SCOPE["DEFERRED_ENGINES"]),
+        })
+    return rows
+
+
 # This policy is code, not registry input: a partial or adversarial registry cannot
 # remove release gates. New receipt schemas become useful only after a validator lands.
-# ADR 0178 scopes v1.1 to CPU and CUDA: `native-backends` requires the declared
-# families only (FAMILIES in the backend and performance verifiers), and browser
-# WebGPU training is deferred, so `browser-conformance` is still validated when
-# registered but no longer gates readiness.
 GATES = (
     ("qwen-source-admission", ("source-admission", "official-source-identity")),
     (
@@ -208,6 +234,7 @@ GATES = (
     ),
     ("native-backends", ("backend-manifest", "cuda-training", "performance")),
     ("estimators-refinement", ("estimator-validation", "refinement", "baseline-ablation")),
+    *((BROWSER_GATE,) if RELEASE_SCOPE["DECLARED_ENGINES"] else ()),
     ("onnx", ("onnx-inference",)),
     (
         "packages",
@@ -1260,6 +1287,7 @@ def evaluate(
         "evidence_registry_sha256": _sha256(registry),
         "ready": ready,
         "rows": rows,
+        "deferred": deferred_rows(),
         "external_activation": "EXTERNAL_AUTH_REQUIRED",
     }
 
@@ -1269,5 +1297,11 @@ def render(report: dict[str, Any]) -> str:
     for row in report["rows"]:
         missing = ",".join(row["missing_kinds"] + row["structural_kinds"]) or "-"
         lines.append(f"{row['status']:<16} {row['id']:<21} {missing}")
+    for entry in report.get("deferred", []):
+        lanes = ",".join(entry.get("families", []) + entry.get("engines", []))
+        lines.append(
+            f"{entry['status']:<16} {entry['id']:<21} "
+            f"deferred ({entry['decision']}): {lanes}"
+        )
     lines.append("EXTERNAL_AUTH_REQUIRED public-activation     explicit-authorization")
     return "\n".join(lines)

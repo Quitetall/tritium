@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use super::salt_v2_runtime::{
-    SALT_STREAM_DESCRIPTOR_WORDS, SaltMmaScratch, launch_salt_v2_mma_rows_on,
+    SALT_STREAM_DESCRIPTOR_WORDS, SaltMmaScratch, SmallRows, launch_salt_v2_mma_rows_on,
     launch_salt_v2_quant_act_on, launch_salt_v2_stream_i8_multi_on, launch_salt_v2_stream_i8_on,
     launch_salt_v2_stream_multi_on, launch_salt_v2_stream_on, launch_salt_v2_stream_rows_on,
     salt_stream_descriptor, salt_v2_stream_dispatch,
@@ -252,6 +252,9 @@ struct Verify {
     /// Per DeltaNet layer, in layer order: the verified rows' conv input, `b` and
     /// `a` logits, `[QWEN35_VERIFY_MAX, width]` each.
     saved: Vec<(CudaSlice<f32>, CudaSlice<f32>, CudaSlice<f32>)>,
+    /// Per DeltaNet layer: its input projections (qkv|z|b|a) as a fused group
+    /// writing qkv, b and a into `saved` (z into the prefill buffer).
+    inputs: Vec<PrefillGroup>,
     /// The language head as a fused group writing `logits`.
     head: PrefillGroup,
     /// `[QWEN35_VERIFY_MAX, vocab]`.
@@ -263,6 +266,61 @@ struct Verify {
     tokens: CudaSlice<u32>,
     /// Rows of the latest verification not yet committed.
     pending: Option<usize>,
+}
+
+/// What a captured graph was recorded under; a different key re-captures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphKey {
+    /// A verification: the projection switches it ran with.
+    Rows { tc: bool, small: SmallRows },
+    /// A commit replay.
+    Commit,
+    /// A greedy decode step.
+    Step { scope: A8Scope, fused: bool },
+}
+
+/// Which cached graph.
+#[derive(Clone, Copy)]
+enum GraphSlot {
+    /// A verification of this many rows.
+    Verify(usize),
+    /// A commit of this many rows.
+    Commit(usize),
+    /// A greedy decode step.
+    Step,
+}
+
+/// CUDA graphs of the executor's hot calls, captured on first use.
+///
+/// Every launch reads fixed device addresses (buffers are allocated once) and
+/// takes the position from `ctrl` on the device, so one capture per row count
+/// replays for every position. Only the host uploads (tokens, `ctrl`) and the
+/// bookkeeping stay outside. Rebuilding a buffer a graph reads (the feature
+/// capture) clears the cache.
+#[derive(Default)]
+struct Graphs {
+    verify: Vec<Option<(GraphKey, SendGraph)>>,
+    commit: Vec<Option<(GraphKey, SendGraph)>>,
+    step: Option<(GraphKey, SendGraph)>,
+}
+
+impl Graphs {
+    fn slot(&mut self, slot: GraphSlot) -> &mut Option<(GraphKey, SendGraph)> {
+        fn rows(
+            table: &mut Vec<Option<(GraphKey, SendGraph)>>,
+            count: usize,
+        ) -> &mut Option<(GraphKey, SendGraph)> {
+            if table.len() < count {
+                table.resize_with(count, || None);
+            }
+            &mut table[count - 1]
+        }
+        match slot {
+            GraphSlot::Verify(count) => rows(&mut self.verify, count),
+            GraphSlot::Commit(count) => rows(&mut self.commit, count),
+            GraphSlot::Step => &mut self.step,
+        }
+    }
 }
 
 /// Batched prefill: `[PREFILL_CHUNK, width]` activations. The projections run as
@@ -447,6 +505,8 @@ impl Qwen35ResidentSnapshot {
 /// Built by [`CudaBackend::build_qwen35_resident`]. Holds its own KV cache and
 /// recurrent state; [`Self::reset`] starts a new sequence.
 pub struct Qwen35Resident {
+    /// Captured graphs of verification, commit and the decode step.
+    graphs: Graphs,
     /// The DFlash drafter, once attached.
     drafter: Option<dflash::Drafter>,
     dflash_module: Arc<CudaModule>,
@@ -507,6 +567,58 @@ impl core::fmt::Debug for Qwen35Resident {
 
 fn invalid(message: impl Into<String>) -> BackendError {
     BackendError::InvalidInput(message.into())
+}
+
+/// cudarc's per-buffer event tracking, switched off for the length of one
+/// executor call and restored when this drops.
+///
+/// The backend's working stream is a fork of the default stream, which puts its
+/// context in cudarc's multi-stream mode: every kernel argument then costs a
+/// `cuStreamWaitEvent` and a `cuEventRecord` (about ten driver calls a launch),
+/// and the executor issues 1,000 to 1,700 launches a step or verification, most
+/// of them tiny. The executor needs none of it:
+///
+/// - every launch and copy it issues runs on its one stream, in program order;
+/// - its buffers are its own, or weights that are only read after upload;
+/// - the calls under the guard allocate nothing, so no buffer is ever created
+///   without events (cudarc fixes that per buffer at allocation), and a later
+///   tracked use of a buffer the call touched at worst waits on an older event of
+///   the same stream.
+///
+/// The flag is the context's, shared by everything built on the same
+/// [`CudaBackend`]: a second stream used concurrently on another thread during an
+/// executor call would run untracked too. Nothing in this crate does that with a
+/// resident executor's backend.
+struct Untracked {
+    context: Arc<CudaContext>,
+    restore: bool,
+}
+
+impl Untracked {
+    fn new(stream: &CudaStream) -> Self {
+        let context = Arc::clone(stream.context());
+        let restore = context.is_event_tracking();
+        if restore {
+            // SAFETY: see the type's documentation; tracking is restored on drop.
+            #[allow(unsafe_code)]
+            unsafe {
+                context.disable_event_tracking();
+            }
+        }
+        Self { context, restore }
+    }
+}
+
+impl Drop for Untracked {
+    fn drop(&mut self) {
+        if self.restore {
+            // SAFETY: restores the state `new` found.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.context.enable_event_tracking();
+            }
+        }
+    }
 }
 
 fn to_i32(value: usize, name: &str) -> Result<i32, BackendError> {
@@ -1029,22 +1141,35 @@ impl CudaBackend {
         let logits = zeros(QWEN35_VERIFY_MAX * vocab, "allocate verification logits")?;
         let head = prefill_group(&[(&spec.lm_head, &logits)])?;
         let mut saved = Vec::new();
+        let mut inputs = Vec::new();
         for layer in &layers {
             if let Mixer::DeltaNet(mixer) = &layer.mixer {
                 let vh = spec.deltanet_value_heads;
-                saved.push((
+                let rows = (
                     zeros(
                         QWEN35_VERIFY_MAX * mixer.qkv.rows,
                         "allocate verification conv input",
                     )?,
                     zeros(QWEN35_VERIFY_MAX * vh, "allocate verification b")?,
                     zeros(QWEN35_VERIFY_MAX * vh, "allocate verification a")?,
-                ));
+                );
+                // The same members and order as the prefill input group.
+                let mut members: Vec<(&SaltV2ResidentTensor, &CudaSlice<f32>)> =
+                    vec![(&mixer.qkv, &rows.0), (&mixer.z, &prefill.z)];
+                if let Gate::Salt(b) = &mixer.b {
+                    members.push((b, &rows.1));
+                }
+                if let Gate::Salt(a) = &mixer.a {
+                    members.push((a, &rows.2));
+                }
+                inputs.push(prefill_group(&members)?);
+                saved.push(rows);
             }
         }
         let partials = QWEN35_VERIFY_MAX * ARGMAX_BLOCKS as usize;
         let verify = Verify {
             saved,
+            inputs,
             head,
             logits,
             argmax_value: zeros(partials, "allocate verification argmax")?,
@@ -1059,6 +1184,7 @@ impl CudaBackend {
         };
 
         Ok(Qwen35Resident {
+            graphs: Graphs::default(),
             drafter: None,
             dflash_module: Arc::clone(&self.dflash_module),
             verify,
@@ -1757,7 +1883,7 @@ fn deltanet_scan(
 
 /// Greedy argmax of `count` logits rows of `verify` starting at `first`, into
 /// `verify.tokens` at the same rows. Same partial/final kernels and tie rule as a
-/// decode step's argmax.
+/// decode step's argmax, one launch of each for all the rows.
 fn argmax_rows(
     stream: &CudaStream,
     kernels: &Kernels,
@@ -1769,52 +1895,52 @@ fn argmax_rows(
     let n_vocab = to_i32(vocab, "vocab")?;
     let partials = ARGMAX_BLOCKS as usize;
     let partials_i = ARGMAX_BLOCKS as i32;
-    for t in first..first + count {
-        let logits = verify.logits.slice(t * vocab..(t + 1) * vocab);
-        let mut values = verify
-            .argmax_value
-            .slice_mut(t * partials..(t + 1) * partials);
-        let mut indices = verify
-            .argmax_index
-            .slice_mut(t * partials..(t + 1) * partials);
-        let mut builder = stream.launch_builder(&kernels.argmax_partial);
-        builder
-            .arg(&logits)
-            .arg(&n_vocab)
-            .arg(&mut values)
-            .arg(&mut indices);
-        run(
-            &mut builder,
-            LaunchConfig {
-                grid_dim: (ARGMAX_BLOCKS, 1, 1),
-                block_dim: (ARGMAX_THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            "launch q35_argmax_partial",
-        )?;
-        let mut token = verify.tokens.slice_mut(t..t + 1);
-        let mut builder = stream.launch_builder(&kernels.argmax_final);
-        builder
-            .arg(&mut values)
-            .arg(&mut indices)
-            .arg(&partials_i)
-            .arg(&mut token);
-        run(
-            &mut builder,
-            LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (32, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            "launch q35_argmax_final",
-        )?;
-    }
-    Ok(())
+    let rows = to_u32(count, "argmax rows")?;
+    let end = first + count;
+    let logits = verify.logits.slice(first * vocab..end * vocab);
+    let mut values = verify
+        .argmax_value
+        .slice_mut(first * partials..end * partials);
+    let mut indices = verify
+        .argmax_index
+        .slice_mut(first * partials..end * partials);
+    let mut builder = stream.launch_builder(&kernels.argmax_partial);
+    builder
+        .arg(&logits)
+        .arg(&n_vocab)
+        .arg(&mut values)
+        .arg(&mut indices);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (ARGMAX_BLOCKS, rows, 1),
+            block_dim: (ARGMAX_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        "launch q35_argmax_partial",
+    )?;
+    let mut tokens = verify.tokens.slice_mut(first..end);
+    let mut builder = stream.launch_builder(&kernels.argmax_final);
+    builder
+        .arg(&mut values)
+        .arg(&mut indices)
+        .arg(&partials_i)
+        .arg(&mut tokens);
+    run(
+        &mut builder,
+        LaunchConfig {
+            grid_dim: (rows, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        "launch q35_argmax_final",
+    )
 }
 
 /// One multi-row prefill projection group over `m` rows of `input`: on the
 /// tensor cores when `mma` is given and the group allows it, otherwise with the
 /// multi-row GEMV that matches decode bit for bit.
+#[allow(clippy::too_many_arguments)]
 fn project_rows(
     kernels: &Kernels,
     stream: &CudaStream,
@@ -1822,6 +1948,7 @@ fn project_rows(
     input: &CudaSlice<f32>,
     m: u32,
     mma: Option<&mut SaltMmaScratch>,
+    small: SmallRows,
     probe: Option<&mut f32>,
 ) -> Result<(), BackendError> {
     let exact = || {
@@ -1837,7 +1964,9 @@ fn project_rows(
             m,
         )
     };
-    let Some(scratch) = mma.filter(|_| group.mma_ok) else {
+    // One row is a GEMV: the row-stream kernel reads the weights at nearly twice
+    // the tensor-core kernel's rate there (and is the decode step's arithmetic).
+    let Some(scratch) = mma.filter(|_| group.mma_ok && m > 1) else {
         return exact();
     };
     let total = group.group.total_rows;
@@ -1855,6 +1984,7 @@ fn project_rows(
             group.k,
             input,
             m,
+            small,
         )
     };
     let Some(worst) = probe else {
@@ -2082,6 +2212,8 @@ impl Qwen35Resident {
     /// # Errors
     /// Rejects a layer index past the model, or returns an allocation failure.
     pub fn set_feature_capture(&mut self, layers: &[usize]) -> Result<(), BackendError> {
+        // Captured graphs copy into the old buffer, or into none.
+        self.graphs = Graphs::default();
         if layers.is_empty() {
             self.capture = None;
             return Ok(());
@@ -2126,6 +2258,51 @@ impl Qwen35Resident {
         Ok((rows, out))
     }
 
+    /// Whether hot calls replay captured graphs: by default, unless
+    /// `TRITIUM_QWEN35_GRAPHS=0` or the drift probe (which reads results back
+    /// mid-forward) is running.
+    fn graphs_enabled(&self) -> bool {
+        self.tc_probe.is_none() && std::env::var("TRITIUM_QWEN35_GRAPHS").as_deref() != Ok("0")
+    }
+
+    /// Launch the graph cached in `slot` for `key`, capturing `body` into it
+    /// first when there is none (or it was captured under another key).
+    ///
+    /// `body` must only enqueue work on the executor's stream: no allocation, no
+    /// synchronization, no host reads, and no host state the next replay would
+    /// need (it runs once, at capture). Callers hold an [`Untracked`] guard, so
+    /// cudarc records no events into the capture.
+    fn replay(
+        &mut self,
+        slot: GraphSlot,
+        key: GraphKey,
+        body: impl FnOnce(&mut Self) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let cached = matches!(self.graphs.slot(slot), Some((captured, _)) if *captured == key);
+        if !cached {
+            *self.graphs.slot(slot) = None;
+            self.stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(|error| driver_err("begin resident Qwen capture", &error))?;
+            let result = body(self);
+            // End the capture whatever the body did; its error wins.
+            let graph = self.stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
+            result?;
+            let graph = graph
+                .map_err(|error| driver_err("end resident Qwen capture", &error))?
+                .ok_or_else(|| BackendError::Backend("resident Qwen capture is empty".into()))?;
+            *self.graphs.slot(slot) = Some((key, SendGraph(graph)));
+        }
+        let Some((_, graph)) = self.graphs.slot(slot).as_ref() else {
+            return Err(BackendError::Backend("resident Qwen graph missing".into()));
+        };
+        graph
+            .launch()
+            .map_err(|error| driver_err("launch resident Qwen graph", &error))
+    }
+
     fn scan_dims(&self) -> Result<ScanDims, BackendError> {
         Ok(ScanDims {
             key_width: self.key_heads * self.key_head_dim,
@@ -2160,6 +2337,7 @@ impl Qwen35Resident {
     /// # Errors
     /// As [`Self::step`]; rejects an empty prompt.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         let (&last, rest) = tokens
             .split_last()
             .ok_or_else(|| invalid("resident Qwen prefill needs at least one token"))?;
@@ -2171,7 +2349,7 @@ impl Qwen35Resident {
             }
         } else {
             for &token in rest {
-                self.forward(token, false)?;
+                self.forward(token, false, false)?;
             }
         }
         self.step(last)
@@ -2211,6 +2389,44 @@ impl Qwen35Resident {
         for t in 0..count {
             ctrl.extend([to_i32(self.position + t, "position")?, 0, 0, 0]);
         }
+        self.stream
+            .memcpy_htod(&ctrl, &mut self.prefill.ctrl)
+            .map_err(|error| driver_err("upload prefill ctrl", &error))?;
+        self.stream
+            .memcpy_htod(tokens, &mut self.prefill.tokens)
+            .map_err(|error| driver_err("upload prefill tokens", &error))?;
+        let tc = tensor_core_prefill_enabled();
+        let small = SmallRows::from_env();
+        if verify && self.graphs_enabled() {
+            let key = GraphKey::Rows { tc, small };
+            self.replay(GraphSlot::Verify(count), key, |this| {
+                this.rows_body(count, true, tc, small)
+            })?;
+        } else {
+            self.rows_body(count, verify, tc, small)?;
+        }
+        if let Some(capture) = self.capture.as_mut() {
+            // The body sets this too, but a replayed graph runs no host code.
+            capture.rows = count;
+        }
+        if verify {
+            self.verify.pending = Some(count);
+            return Ok(());
+        }
+        self.position += count;
+        self.feed_drafter(count)
+    }
+
+    /// The device work of [`Self::forward_rows`] over the `count` uploaded
+    /// tokens: everything between the uploads and the host bookkeeping, so it
+    /// can be captured into a graph. Launches only, on the executor's stream.
+    fn rows_body(
+        &mut self,
+        count: usize,
+        verify: bool,
+        tc: bool,
+        small: SmallRows,
+    ) -> Result<(), BackendError> {
         let m = to_u32(count, "prefill chunk")?;
         let n = to_i32(self.hidden, "hidden")?;
         let query_width = self.heads * self.head_dim;
@@ -2232,7 +2448,6 @@ impl Qwen35Resident {
         let eps = self.eps;
         let gated_query = to_i32(count * query_width, "gated query")?;
         let dims = self.scan_dims()?;
-        let tc = tensor_core_prefill_enabled();
         let mut tc_probe = self.tc_probe;
 
         let hidden = self.hidden;
@@ -2251,12 +2466,6 @@ impl Qwen35Resident {
             ..
         } = self;
         let mut deltanet_index = 0usize;
-        stream
-            .memcpy_htod(&ctrl, &mut prefill.ctrl)
-            .map_err(|error| driver_err("upload prefill ctrl", &error))?;
-        stream
-            .memcpy_htod(tokens, &mut prefill.tokens)
-            .map_err(|error| driver_err("upload prefill tokens", &error))?;
         gather_embedding(
             stream,
             kernels,
@@ -2283,17 +2492,36 @@ impl Qwen35Resident {
             if index != 0 {
                 capture_rows(stream, capture, index - 1, &prefill.residual, count, hidden)?;
             }
+            // A verification writes a DeltaNet layer's conv input and gates
+            // straight into the rows a later commit replays.
+            let input_group = match (&layer.mixer, verify) {
+                (Mixer::DeltaNet(_), true) => verify_state
+                    .inputs
+                    .get(deltanet_index)
+                    .ok_or_else(|| invalid("verification buffers out of step"))?,
+                _ => &rows.input,
+            };
             project_rows(
                 kernels,
                 stream,
-                &rows.input,
+                input_group,
                 projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 tc_probe.as_mut(),
             )?;
             match &mut layer.mixer {
                 Mixer::DeltaNet(mixer) => {
+                    let (raw, b, a) = if verify {
+                        let (raw, b, a) = verify_state
+                            .saved
+                            .get_mut(deltanet_index)
+                            .ok_or_else(|| invalid("verification buffers out of step"))?;
+                        (&*raw, b, a)
+                    } else {
+                        (&prefill.qkv, &mut prefill.b, &mut prefill.a)
+                    };
                     // Dense gates are not folded: they read the un-rotated input.
                     if let Gate::Dense(weight) = &mixer.b {
                         dense_gemv_rows(
@@ -2301,7 +2529,7 @@ impl Qwen35Resident {
                             &kernels.dense_gemv,
                             weight,
                             &prefill.normalized,
-                            &mut prefill.b,
+                            b,
                             dims.value_heads,
                             hidden,
                             m,
@@ -2313,34 +2541,20 @@ impl Qwen35Resident {
                             &kernels.dense_gemv,
                             weight,
                             &prefill.normalized,
-                            &mut prefill.a,
+                            a,
                             dims.value_heads,
                             hidden,
                             m,
                         )?;
-                    }
-                    if verify {
-                        let (raw, b, a) = verify_state
-                            .saved
-                            .get_mut(deltanet_index)
-                            .ok_or_else(|| invalid("verification buffers out of step"))?;
-                        let copy = |from: &CudaSlice<f32>, to: &mut CudaSlice<f32>, len: usize| {
-                            stream
-                                .memcpy_dtod(&from.slice(..len), &mut to.slice_mut(..len))
-                                .map_err(|error| driver_err("save verification rows", &error))
-                        };
-                        copy(&prefill.qkv, raw, count * mixer.qkv.rows)?;
-                        copy(&prefill.b, b, count * dims.value_heads)?;
-                        copy(&prefill.a, a, count * dims.value_heads)?;
                     }
                     deltanet_index += 1;
                     deltanet_scan(
                         stream,
                         kernels,
                         mixer,
-                        &prefill.qkv,
-                        &prefill.b,
-                        &prefill.a,
+                        raw,
+                        b,
+                        a,
                         &mut prefill.scan,
                         &dims,
                         count,
@@ -2371,6 +2585,7 @@ impl Qwen35Resident {
                         projection_input(stream, kernels, basis, &prefill.gated, value_width, m)?,
                         m,
                         tc.then_some(&mut prefill.mma),
+                        small,
                         tc_probe.as_mut(),
                     )?;
                 }
@@ -2449,6 +2664,7 @@ impl Qwen35Resident {
                         )?,
                         m,
                         tc.then_some(&mut prefill.mma),
+                        small,
                         tc_probe.as_mut(),
                     )?;
                 }
@@ -2472,6 +2688,7 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 tc_probe.as_mut(),
             )?;
             let intermediate = layer.gate.rows;
@@ -2494,6 +2711,7 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.mlp_act, intermediate, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 tc_probe.as_mut(),
             )?;
         }
@@ -2525,19 +2743,15 @@ impl Qwen35Resident {
                 projection_input(stream, kernels, basis, &prefill.normalized, hidden, m)?,
                 m,
                 tc.then_some(&mut prefill.mma),
+                small,
                 None,
             )?;
             argmax_rows(stream, kernels, verify_state, 0, count)?;
-            verify_state.pending = Some(count);
-            self.tc_probe = tc_probe;
-            return Ok(());
         }
-        // The last layer's MLP branch would fold into the residual under the
-        // final norm, which only feeds the language head: a headless chunk
-        // stops here. Nothing below crosses tokens except the states and caches.
+        // Headless, the last layer's MLP branch would fold into the residual under
+        // the final norm, which only feeds the language head: the chunk stops here.
         self.tc_probe = tc_probe;
-        self.position += count;
-        self.feed_drafter(count)
+        Ok(())
     }
 
     /// Hand the latest forward's first `rows` captured positions to the drafter.
@@ -2592,7 +2806,9 @@ impl Qwen35Resident {
     /// Rejects a call with no drafter attached or an out-of-step context, or
     /// returns a driver failure.
     pub fn draft(&mut self, anchor: u32) -> Result<Vec<u32>, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         let tc = tensor_core_prefill_enabled();
+        let small = SmallRows::from_env();
         let hidden = self.hidden;
         let Self {
             stream,
@@ -2626,6 +2842,7 @@ impl Qwen35Resident {
             projection_input(stream, kernels, basis, drafter.hidden(), hidden, m)?,
             m,
             tc.then_some(&mut prefill.mma),
+            small,
             None,
         )?;
         if drafter.has_selector() {
@@ -2661,12 +2878,36 @@ impl Qwen35Resident {
     /// Rejects an empty or oversized block, an out-of-vocabulary token or a full
     /// context, or returns a driver failure.
     pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>, BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         self.forward_rows(tokens, true)?;
         let mut out = vec![0u32; tokens.len()];
         self.stream
             .memcpy_dtoh(&self.verify.tokens.slice(..tokens.len()), &mut out)
             .map_err(|error| driver_err("read verification tokens", &error))?;
         Ok(out)
+    }
+
+    /// Row `row`'s logits from the latest [`Self::verify`] (or draft), for parity
+    /// checks against decode steps. Downloads `vocab` floats.
+    ///
+    /// # Errors
+    /// Rejects a row past [`QWEN35_VERIFY_MAX`], or returns a driver failure.
+    #[doc(hidden)]
+    pub fn verification_logits(&self, row: usize) -> Result<Vec<f32>, BackendError> {
+        if row >= QWEN35_VERIFY_MAX {
+            return Err(invalid(format!("verification row {row} out of range")));
+        }
+        let mut logits = vec![0.0f32; self.vocab];
+        self.stream
+            .memcpy_dtoh(
+                &self
+                    .verify
+                    .logits
+                    .slice(row * self.vocab..(row + 1) * self.vocab),
+                &mut logits,
+            )
+            .map_err(|error| driver_err("read verification logits", &error))?;
+        Ok(logits)
     }
 
     /// Keep the first `accepted` rows of the latest [`Self::verify`]: advance the
@@ -2678,6 +2919,7 @@ impl Qwen35Resident {
     /// Rejects a commit with no pending verification or more rows than it had, or
     /// returns a driver failure.
     pub fn commit(&mut self, accepted: usize) -> Result<(), BackendError> {
+        let _untracked = Untracked::new(&self.stream);
         let pending = self
             .verify
             .pending
@@ -2688,6 +2930,20 @@ impl Qwen35Resident {
                 "commit of {accepted} rows from a verification of {pending}"
             )));
         }
+        if self.graphs_enabled() {
+            self.replay(GraphSlot::Commit(accepted), GraphKey::Commit, |this| {
+                this.commit_body(accepted)
+            })?;
+        } else {
+            self.commit_body(accepted)?;
+        }
+        self.position += accepted;
+        self.device_token = None;
+        self.feed_drafter(accepted)
+    }
+
+    /// The device work of [`Self::commit`]: launches only, so it can be captured.
+    fn commit_body(&mut self, accepted: usize) -> Result<(), BackendError> {
         let dims = self.scan_dims()?;
         let Self {
             stream,
@@ -2716,9 +2972,7 @@ impl Qwen35Resident {
                 index += 1;
             }
         }
-        self.position += accepted;
-        self.device_token = None;
-        self.feed_drafter(accepted)
+        Ok(())
     }
 
     /// Consume `token` and return the greedy next token. Four bytes cross the bus.
@@ -2727,8 +2981,8 @@ impl Qwen35Resident {
     /// Rejects a token outside the vocabulary or a full context, or returns a
     /// driver failure.
     pub fn step(&mut self, token: u32) -> Result<u32, BackendError> {
-        self.forward(token, true)?;
-        self.argmax()?;
+        let _untracked = Untracked::new(&self.stream);
+        self.forward(token, true, true)?;
         let mut next = [0u32; 1];
         self.stream
             .memcpy_dtoh(&self.scratch.token, &mut next)
@@ -2744,7 +2998,8 @@ impl Qwen35Resident {
     /// # Errors
     /// As [`Self::step`].
     pub fn step_logits(&mut self, token: u32) -> Result<Vec<f32>, BackendError> {
-        self.forward(token, true)?;
+        let _untracked = Untracked::new(&self.stream);
+        self.forward(token, true, false)?;
         let mut logits = vec![0.0f32; self.vocab];
         self.stream
             .memcpy_dtoh(&self.scratch.logits, &mut logits)
@@ -2754,7 +3009,7 @@ impl Qwen35Resident {
 
     /// Run one token through every layer and, with `head`, the language head,
     /// leaving the logits in scratch.
-    fn forward(&mut self, token: u32, head: bool) -> Result<(), BackendError> {
+    fn forward(&mut self, token: u32, head: bool, argmax: bool) -> Result<(), BackendError> {
         if token as usize >= self.vocab {
             return Err(invalid(format!(
                 "token {token} outside the {}-row vocabulary",
@@ -2777,10 +3032,35 @@ impl Qwen35Resident {
                 .map_err(|error| driver_err("upload resident token", &error))?;
             self.device_token = Some(token);
         }
-
-        self.gather()?;
         let scope = a8_scope();
         self.fused_on = fused_enabled();
+        if head && argmax && self.graphs_enabled() {
+            let key = GraphKey::Step {
+                scope,
+                fused: self.fused_on,
+            };
+            self.replay(GraphSlot::Step, key, |this| {
+                this.forward_body(head, argmax, scope)
+            })?;
+        } else {
+            self.forward_body(head, argmax, scope)?;
+        }
+        if let Some(capture) = self.capture.as_mut() {
+            capture.rows = 1;
+        }
+        self.position += 1;
+        self.feed_drafter(1)
+    }
+
+    /// The device work of [`Self::forward`] on the uploaded token, ending with the
+    /// greedy argmax when `argmax` is set: launches only, so it can be captured.
+    fn forward_body(
+        &mut self,
+        head: bool,
+        argmax: bool,
+        scope: A8Scope,
+    ) -> Result<(), BackendError> {
+        self.gather()?;
         let a8 = scope == A8Scope::All;
         let a8_mlp = scope != A8Scope::Off;
         let n = to_i32(self.hidden, "hidden")?;
@@ -2866,9 +3146,11 @@ impl Qwen35Resident {
                 &mut self.scratch.act_quantized,
                 &mut self.scratch.act_scale,
             )?;
+            if argmax {
+                self.argmax()?;
+            }
         }
-        self.position += 1;
-        self.feed_drafter(1)
+        Ok(())
     }
 
     fn gather(&mut self) -> Result<(), BackendError> {
