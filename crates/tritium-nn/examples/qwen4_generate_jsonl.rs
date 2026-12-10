@@ -20,6 +20,10 @@
 //! `scripts/qwen4-ple-int8.py` with one `pread` per row (pageable, no 20 GB resident copy;
 //! `--ple-int8-memory` loads it into RAM instead).
 //!
+//! Without `--qsa` the executor runs dense attention and caps the context at the
+//! indexer budget (2048 tokens); `--qsa` loads it with each attention layer's QSA
+//! indexer, so `--max-context` may exceed the budget.
+//!
 //! `finish` is `stop` (a stop id was generated; it is the last output id), `length`
 //! (the token budget ran out, also when it was clamped to the context) or `error`.
 mod app {
@@ -47,6 +51,7 @@ mod app {
         pub(crate) ple_gguf: Option<String>,
         pub(crate) ple_int8: Option<PathBuf>,
         pub(crate) ple_int8_memory: bool,
+        pub(crate) qsa: bool,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -58,7 +63,7 @@ mod app {
 
     const USAGE: &str = "usage: qwen4_generate_jsonl --checkpoint DIR --input REQUESTS.jsonl \
         --output OUTPUTS.jsonl [--max-context N] [--ple exact|iq4nl|int8] [--ple-gguf DIR_OR_SPLITS] \
-        [--ple-int8 DIR] [--ple-int8-memory]";
+        [--ple-int8 DIR] [--ple-int8-memory] [--qsa]";
 
     pub(crate) fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Args, Error> {
         let (mut checkpoint, mut input, mut output) = (None, None, None);
@@ -67,6 +72,7 @@ mod app {
         let mut ple_gguf = None;
         let mut ple_int8 = None;
         let mut ple_int8_memory = false;
+        let mut qsa = false;
         while let Some(flag) = raw.next() {
             let mut value = || raw.next().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
@@ -77,6 +83,7 @@ mod app {
                 "--ple-gguf" => ple_gguf = Some(value()?),
                 "--ple-int8" => ple_int8 = Some(PathBuf::from(value()?)),
                 "--ple-int8-memory" => ple_int8_memory = true,
+                "--qsa" => qsa = true,
                 "--ple" => {
                     ple = match value()?.as_str() {
                         "exact" => PleChoice::Exact,
@@ -108,6 +115,7 @@ mod app {
             ple_gguf,
             ple_int8,
             ple_int8_memory,
+            qsa,
         })
     }
 
@@ -247,16 +255,16 @@ mod app {
         let checkpoint = Qwen4TernaryCheckpoint::open(&args.checkpoint, None)?;
         let cuda = tritium_cuda::CudaBackend::new(0)?;
         let started = Instant::now();
-        let mut model = Qwen4TernaryResident::load(
-            &checkpoint,
-            &cuda,
-            None,
-            &Qwen4ResidentLoadOptions {
-                max_context: args.max_context,
-                capture_layers: false,
-                layers: None,
-            },
-        )?;
+        let options = Qwen4ResidentLoadOptions {
+            max_context: args.max_context,
+            capture_layers: false,
+            layers: None,
+        };
+        let mut model = if args.qsa {
+            Qwen4TernaryResident::load_qsa(&checkpoint, &cuda, None, &options)?
+        } else {
+            Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options)?
+        };
         eprintln!("load: {:.1} s", started.elapsed().as_secs_f64());
         if args.ple == PleChoice::Iq4Nl {
             let splits = gguf_splits(args.ple_gguf.as_deref().unwrap_or_default())?;
