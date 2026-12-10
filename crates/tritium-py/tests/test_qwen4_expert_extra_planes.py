@@ -425,3 +425,18 @@ def test_budget_prices_extra_planes_exactly(tmp_path):
     sweep = json.loads(out.read_text())["sweep"]
     assert sweep[0]["extra_bytes"] == 0 and sweep[1]["extra_bytes"] == 64 * layers * per_expert
     assert sweep[1]["headroom"] == sweep[0]["headroom"] - 64 * layers * per_expert
+
+
+def test_error_floor_study_refuses_extra_planes(tmp_path, monkeypatch):
+    # Loading the study sets these two by ``setdefault``; ``delenv`` restores them afterwards.
+    for name in ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.delenv(name, raising=False)
+    study = _script("qwen4-error-floor")
+    (tmp_path / "layer-00.safetensors").write_bytes(b"")
+    manifest = tmp_path / "tritium-ternary.json"
+    for extensions in ([], [ptq.Q8_LINEARS_EXTENSION]):
+        manifest.write_text(json.dumps(dict(planes=2, extensions=extensions)))
+        assert study.Config(dict(label="plain", ternary=str(tmp_path)), 1).layers == {0}
+    manifest.write_text(json.dumps(dict(planes=2, extensions=[ptq.EXPERT_EXTRA_PLANES_EXTENSION])))
+    with pytest.raises(SystemExit, match=r"extra: .* declares format extensions \['expert-extra-planes'\]"):
+        study.Config(dict(label="extra", ternary=str(tmp_path)), 1)
