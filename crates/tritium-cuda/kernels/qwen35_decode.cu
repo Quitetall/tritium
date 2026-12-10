@@ -533,13 +533,17 @@ extern "C" __global__ void q35_gated_rmsnorm_rows(const float* core,
 
 // Greedy argmax, stage one: each block reduces a strided slice of the logits to
 // its best (value, index). Ties keep the highest index and NaN never wins, which
-// is the host's `sample_greedy` rule.
+// is the host's `sample_greedy` rule. `blockIdx.y` picks one of several rows of
+// `n` logits, whose partials follow each other `gridDim.x` apart.
 extern "C" __global__ void q35_argmax_partial(const float* logits,
                                               int n,
                                               float* partial_value,
                                               int* partial_index) {
   __shared__ float values[1024];
   __shared__ int indices[1024];
+  logits += static_cast<size_t>(blockIdx.y) * n;
+  partial_value += static_cast<size_t>(blockIdx.y) * gridDim.x;
+  partial_index += static_cast<size_t>(blockIdx.y) * gridDim.x;
   float best = -INFINITY;
   int best_index = -1;
   for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < n;
@@ -650,12 +654,16 @@ extern "C" __global__ void q35_dense_gemv_rows(const float* weight,
 }
 
 // Greedy argmax, stage two: one thread folds the block partials and writes the
-// chosen token id, which is also the next step's embedding row.
+// chosen token id, which is also the next step's embedding row. Block `b` folds
+// row `b` of a multi-row stage one into `token[b]`.
 extern "C" __global__ void q35_argmax_final(const float* partial_value,
                                             const int* partial_index,
                                             int partials,
                                             uint32_t* token) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  if (threadIdx.x != 0) return;
+  partial_value += static_cast<size_t>(blockIdx.x) * partials;
+  partial_index += static_cast<size_t>(blockIdx.x) * partials;
+  token += blockIdx.x;
   float best = -INFINITY;
   int best_index = -1;
   for (int index = 0; index < partials; ++index) {
