@@ -2,6 +2,6 @@
 # torch is installed separately from the PyTorch CPU index (torch==2.11.0).
 numpy==2.4.4
 safetensors==0.8.0
-pytest==9.0.2
+pytest==9.0.3
 pyarrow==24.0.0
 nbformat==5.10.4
