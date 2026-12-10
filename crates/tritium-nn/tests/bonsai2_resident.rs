@@ -293,6 +293,82 @@ fn speculative_verification_reproduces_greedy_decode() {
     }
 }
 
+/// Verification against decode steps on the oracle's prompt and continuation:
+/// the same 16 positions run once as decode steps (the row-stream GEMV) and once
+/// as one verification (tensor cores), with each small-row kernel. Reports the
+/// largest logit and top-5 log-probability gaps per kernel and requires the same
+/// greedy token at every row.
+#[test]
+#[ignore = "needs the Ternary Bonsai 2 27B GGUF, a recorded llama.cpp oracle and a CUDA device"]
+fn verification_logits_track_decode_steps() {
+    let (Some(prompt), Ok(oracle)) = (prompt(), std::env::var("TRITIUM_BONSAI_ORACLE")) else {
+        eprintln!("skipping: set TRITIUM_BONSAI_PROMPT and TRITIUM_BONSAI_ORACLE");
+        return;
+    };
+    let oracle: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&oracle).expect("read oracle")).expect("oracle json");
+    let continuation: Vec<u32> = oracle["tokens"]
+        .as_array()
+        .expect("oracle tokens")
+        .iter()
+        .map(|t| t.as_u64().expect("token id") as u32)
+        .collect();
+    let Some(mut resident) = load(prompt.len() + QWEN35_VERIFY_MAX + 1) else {
+        return;
+    };
+    let (&last, rest) = prompt.split_last().expect("a prompt");
+    let mut rows = vec![last];
+    rows.extend(continuation.iter().take(QWEN35_VERIFY_MAX - 1));
+
+    resident.reset().unwrap();
+    if !rest.is_empty() {
+        resident.prefill(rest).unwrap();
+    }
+    let steps: Vec<Vec<f32>> = rows
+        .iter()
+        .map(|&token| resident.step_logits(token).unwrap())
+        .collect();
+    for kernel in ["int8", "f16"] {
+        // SAFETY: run with `--test-threads=1`; read on this thread only.
+        unsafe { std::env::set_var("TRITIUM_SALT_MMA_SMALL", kernel) };
+        resident.reset().unwrap();
+        if !rest.is_empty() {
+            resident.prefill(rest).unwrap();
+        }
+        let greedy = resident.verify(&rows).unwrap();
+        let (mut logit_gap, mut logprob_gap) = (0.0f32, 0.0f64);
+        for (row, step) in steps.iter().enumerate() {
+            let verified = resident.verification_logits(row).unwrap();
+            assert_eq!(
+                greedy[row],
+                argmax(step),
+                "{kernel}: verification row {row} picks a different greedy token"
+            );
+            for (a, b) in step.iter().zip(&verified) {
+                logit_gap = logit_gap.max((a - b).abs());
+            }
+            let mut top: Vec<usize> = (0..step.len()).collect();
+            top.select_nth_unstable_by(5, |&a, &b| step[b].total_cmp(&step[a]));
+            for &id in &top[..5] {
+                logprob_gap = logprob_gap
+                    .max((log_softmax_at(step, id) - log_softmax_at(&verified, id)).abs());
+            }
+        }
+        println!(
+            "{kernel}: verification vs decode over {} rows: max |logit gap| {logit_gap:.4}, \
+             max top-5 log-prob gap {logprob_gap:.5} nats",
+            rows.len()
+        );
+        assert!(
+            logprob_gap < 0.05,
+            "{kernel}: top-5 log-probabilities drift {logprob_gap:.4} nats from decode"
+        );
+        resident.commit(1).unwrap();
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("TRITIUM_SALT_MMA_SMALL") };
+}
+
 /// A DFlash drafter conditioned on Bonsai's hidden states: speculative output
 /// must equal greedy decode, and the run reports how many drafted tokens are
 /// accepted (tau), plain and speculative throughput, and the draft and
