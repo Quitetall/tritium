@@ -15,7 +15,13 @@ MANIFEST_BLAKE3 = "9093a1a7f9a3422c399943782aadf4df6b11833cf2253db0db56ff2d9dedb
 VECTOR_BLAKE3 = "38b17f4c76c1d2f85cb35c713652a3d77627d02ba47933d2c8f31a88e0c594a7"
 MANIFEST_SHA256 = "05c70f733e28069879a651e5e6465b04ab559b5f5b0e3162692b67cc2236db2d"
 VECTOR_SHA256 = "eae8fab4778ad00f32a5ee0984ae6620960751029118dd9d7b97ffd36a502d0d"
-FAMILIES = ("cpu", "cuda", "rocm", "metal", "wgpu", "wasi", "mcu")
+# Release policy, not receipt format: the backend families v1.1 declares (ADR 0178 D1),
+# CPU as the reference path plus CUDA. The deferred families keep their identity rules
+# below, so a backend that returns under ADR 0178 D4 rejoins this tuple without a
+# receipt-schema change. A receipt binds its source revision, so the tuple at that
+# revision is the policy it was produced under.
+FAMILIES = ("cpu", "cuda")
+DEFERRED_FAMILIES = ("rocm", "metal", "wgpu", "wasi", "mcu")
 BACKEND_PREFIXES = {
     "cpu": "cpu.reference.v1",
     "cuda": "cuda.portable.v1:",
@@ -261,7 +267,7 @@ def validate(
     inventory = candidate_inventory(candidate)
     bundles = receipt["bundles"]
     if not isinstance(bundles, list) or len(bundles) != len(FAMILIES):
-        raise TrainingBackendReceiptError("all seven backend bundles are required")
+        raise TrainingBackendReceiptError("every declared backend bundle is required")
     identities = set()
     for ordinal, family in enumerate(FAMILIES):
         bundle = object_(bundles[ordinal], BUNDLE_FIELDS, f"bundles[{ordinal}]")

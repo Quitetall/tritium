@@ -7,7 +7,7 @@ Status: **PROPOSED** (2026-08-08)
   builds on the numerics stack ([ADR 0018](./0018-canonical-tree-reduction-order.md),
   [ADR 0022](./0022-twin-kernel-contract.md), [ADR 0023](./0023-relaxed-reduction-tier.md)),
   the resident decoder ([ADR 0013](./0013-v031-device-resident-forward.md)), the KV ladder
-  ([ADR 0020](./0020-kv-cache-precision-ladder.md)), paged KV ([ADR 0025](./0025-paged-kv-batch.md)),
+  ([ADR 0179](./0179-kv-cache-precision-ladder.md)), paged KV ([ADR 0025](./0025-paged-kv-batch.md)),
   and the spec-decode line ([ADR 0014](./0014-spec-decode-bastion.md),
   [ADR 0021](./0021-drafter-architecture.md) + Amendment 1,
   [ADR 0032](./0032-spec-decode-cost-model-and-next-levers.md) + Amendment 1); honors the
@@ -158,7 +158,7 @@ maintained (fusion reorders no sums).
 
 ### L6 — KV wiring gaps
 
-f16 KV is an accepted speed rung (+33–40% at ctx≈4K, ADR 0020-kv) but is **not wired
+f16 KV is an accepted speed rung (+33–40% at ctx≈4K, ADR 0179) but is **not wired
 through the fast paths**: the tree/spec graph route is gated to f32 KV (`tree.rs:152`;
 spec profiling ran f32 KV), and **paged + non-f32 KV is unbuilt**. i8 KV stays a memory
 rung (measured 72.5 vs f16's 103.2 tok/s — not a speed lever). fp8 KV: enum-only, absent —
@@ -270,7 +270,7 @@ wait.
 | rmsnorm relaxed-order (`rmsnorm_quant_i8_fast`) | round 21: +1.75% < 3% bar, deleted; cost is structural, not sum-order |
 | Persistent megakernel | ADR 0019 DEFERRED: boundaries already ~free under graphs; ~74 µs/token ≈ 3% projected. **Plan 0020 Track A's 2–4× claim is superseded by this measurement** and must not be revived without meeting 0019's exit conditions (ncu-shown inter-node bubbles) |
 | Ternary **drafter** LM head | ADR 0032: τ −24%; explicit do-not-build for the drafter (L2 above is the *target* head, different currency) |
-| i8 KV as a speed rung | ADR 0020-kv: 72.5 vs 103.2 tok/s — memory rung only |
+| i8 KV as a speed rung | ADR 0179: 72.5 vs 103.2 tok/s — memory rung only |
 | CUDA graphs as a further lever | fully shipped (M=1, batch, tree, draft-chain); ADR 0013: "gave no speedup" by itself — the residue is host-side (L1b) |
 
 **Adjacent, deliberately out of this campaign's scope:** LUT-family CPU kernels

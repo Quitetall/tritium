@@ -1168,7 +1168,7 @@ impl Drop for KvEnvGuard {
 }
 
 /// ADR 0036 L6 stage-1 gate: the SINGLE-SEQ tree-verify GRAPH route on the
-/// accepted f16 KV rung (ADR 0020 rung 1). Three teeth:
+/// accepted f16 KV rung (ADR 0179 rung 1). Three teeth:
 ///
 /// 1. **Route taken**: under `TRITIUM_KV=f16` the verify must run the
 ///    captured-graph route (`tree_graph_bucket_count() >= 1`), not the old
@@ -1183,7 +1183,7 @@ impl Drop for KvEnvGuard {
 ///    same order.
 ///
 /// f16-vs-f32 token identity is NOT asserted — the f16 tier is perplexity-
-/// gated vs f32 (each written K/V rounds once, ADR 0020), so the cross-rung
+/// gated vs f32 (each written K/V rounds once, ADR 0179), so the cross-rung
 /// stream comparison is reported for the record, not gated.
 #[cfg(feature = "cuda")]
 #[test]

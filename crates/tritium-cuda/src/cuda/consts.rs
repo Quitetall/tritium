@@ -99,7 +99,7 @@ pub(super) const KERNEL_NAME_RELU2_GATE: &str = "relu2_gate_f32";
 pub(super) const KERNEL_NAME_EMBED_G: &str = "embedding_gather_f32_g";
 pub(super) const KERNEL_NAME_ROPE_G: &str = "rope_apply_f32_g";
 pub(super) const KERNEL_NAME_KV_APPEND: &str = "kv_append_f32";
-/// f16-KV twins (ADR 0020 rung 1): selected into the SAME function handles at
+/// f16-KV twins (ADR 0179 rung 1): selected into the SAME function handles at
 /// build when the model runs with `TRITIUM_KV_F16=1`, so launch sites don't
 /// change. Suffix `_h` = `__half` KV element type; math identical.
 pub(super) const KERNEL_NAME_KV_APPEND_H: &str = "kv_append_h";
