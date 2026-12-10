@@ -1,4 +1,10 @@
-# ADR 0052 — Version SALT V2 tensor-master scale geometry
+# ADR 0188 — Version SALT V2 tensor-master scale geometry
+
+> **Renumbered 2026-12-09.** Formerly `0052-salt-v2-master-scale-geometry.md`.
+> ADR 0052 stays with the record committed first under that number,
+> [`0052-cuda-owner-stream-isolation.md`](./0052-cuda-owner-stream-isolation.md).
+> See the [renumbering table](./README.md#renumbered-records). Apart from renumbered
+> ADR references, the text below is unchanged.
 
 Status: **PROPOSED** (2026-10-09)
 

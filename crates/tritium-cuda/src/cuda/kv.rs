@@ -1,9 +1,9 @@
-//! KV-cache element dtype (ADR 0020 precision ladder) + env selection
+//! KV-cache element dtype (ADR 0179 precision ladder) + env selection
 //! (P2a split: move-only from `cuda/mod.rs`).
 
 use tritium_spec::BackendError;
 
-/// KV-cache element type for this process' decode models (ADR 0020 ladder).
+/// KV-cache element type for this process' decode models (ADR 0179 ladder).
 /// Selected by `TRITIUM_KV=f32|f16|i8` (legacy `TRITIUM_KV_F16=1` = f16).
 /// Every rung below f32 rounds each written K/V once, so outputs are
 /// perplexity-gated rather than bit-exact vs the f32 reference.

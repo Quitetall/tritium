@@ -1232,7 +1232,7 @@ __global__ void gqa_attention_decode_warp_g(const float* __restrict__ q,
 // f32 loads a float4 directly; f16 converts __half2 pairs (the former
 // kvh_load4 helper, hoisted here). The i8 rung is NOT a load codec: its inner
 // loop carries a per-(token, head, group) scale stream (a structurally
-// different contraction, tuning-sensitive per ADR 0020) — the _q8 kernels
+// different contraction, tuning-sensitive per ADR 0179) — the _q8 kernels
 // stay hand-written, justified in ADR 0022.
 // ONE 8-byte load (LDG.E.64), then the exact same two __half2->float2
 // conversions as the original pair-of-__half2 form — bit-identical results.
@@ -3067,7 +3067,7 @@ __global__ void gqa_attention_tree_fused_nb_h(
                                               n_slice);
 }
 
-// ─── f16 KV-cache twins (ADR 0020, rung 1) — every kernel that touches the
+// ─── f16 KV-cache twins (ADR 0179, rung 1) — every kernel that touches the
 // single-sequence KV arenas gets an `_h` twin whose ONLY change is the KV
 // element type: stores round once via __float2half_rn, loads widen via
 // __half2float, and every f32 fold keeps its order. The f32 originals are
@@ -3231,7 +3231,7 @@ __global__ void gqa_attention_tree_fused_ctrl_h(
       head_dim, scale, max_anc, m);
 }
 
-// ─── i8 KV-cache twins (ADR 0020, rung 2) — per-(token, kv-head, KV_QGROUP-
+// ─── i8 KV-cache twins (ADR 0179, rung 2) — per-(token, kv-head, KV_QGROUP-
 // dim group) DYNAMIC scales computed at append (absmax/127, the A8 activation
 // recipe); attention loads dequant to f32 (`(float)k8 * scale_g`) and then run
 // the IDENTICAL fold chains as the f32/f16 kernels. Scales live in a side
@@ -3273,7 +3273,7 @@ __device__ __forceinline__ void kv_quant_row_q8(const float* __restrict__ src_ro
   }
 }
 
-// ─── Ternary KV experiment ("KVTQ", ADR 0020 rung 3) — values quantize to
+// ─── Ternary KV experiment ("KVTQ", ADR 0179 rung 3) — values quantize to
 // {-s, 0, +s} per KV_QGROUP group and ride the SAME i8 lattice + scale arena
 // as rung 2 (code = trit·127, scale = fl(s/127) → dequant = trit·fl(s/127),
 // within a ulp of trit·s), so

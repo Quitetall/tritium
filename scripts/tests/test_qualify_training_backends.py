@@ -23,7 +23,7 @@ def artifact_ids(candidate: Path):
 
 
 class QualifyTrainingBackendsTests(unittest.TestCase):
-    def test_assembles_and_self_validates_all_seven_bundles(self):
+    def test_assembles_and_self_validates_every_declared_bundle(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             candidate, _, _ = fixture(root)
@@ -59,7 +59,7 @@ class QualifyTrainingBackendsTests(unittest.TestCase):
             f"{family}=artifact-{family}" for family in MODULE["FAMILIES"]
         ]
         self.assertEqual(tuple(parse_bindings(values)), MODULE["FAMILIES"])
-        with self.assertRaisesRegex(QualificationError, "all seven"):
+        with self.assertRaisesRegex(QualificationError, "every declared"):
             parse_bindings(values[:-1])
         with self.assertRaisesRegex(QualificationError, "unique"):
             parse_bindings([
