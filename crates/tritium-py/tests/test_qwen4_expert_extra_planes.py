@@ -24,9 +24,13 @@ SCRIPTS = ROOT / "scripts"
 FIXTURE_CONFIG = ROOT / "crates" / "tritium-nn" / "tests" / "fixtures" / "qwen4-35b-a3b-config.json"
 
 
+_SHIMMED = False
+
+
 def _ptq_module():
     """``tritium.torch.qwen4_ptq``; without the compiled extension, through a namespace shim."""
 
+    global _SHIMMED
     try:
         import tritium.torch.qwen4_ptq as module  # noqa: PLC0415
     except ImportError:
@@ -35,8 +39,17 @@ def _ptq_module():
             shim = types.ModuleType(name)
             shim.__path__ = [str(path)]
             sys.modules[name] = shim
+        _SHIMMED = True
         import tritium.torch.qwen4_ptq as module  # noqa: PLC0415
     return module
+
+
+def _swap_tritium_modules(modules: dict) -> dict:
+    """Replace every ``tritium`` / ``tritium.*`` entry of ``sys.modules``; return the old ones."""
+
+    previous = {name: sys.modules.pop(name) for name in list(sys.modules) if name.split(".")[0] == "tritium"}
+    sys.modules.update(modules)
+    return previous
 
 
 def _script(name: str):
@@ -50,6 +63,23 @@ ptq = _ptq_module()
 from tritium.torch.gpu_calibration import ExpertStatistics, GpuExpertStatistics  # noqa: E402
 from tritium.torch.gpu_ternary_fit import dequantize_planes  # noqa: E402
 from tritium.torch.layer_streamed_calibration import LayerStatistics  # noqa: E402
+
+# The shim must not outlive this module: a later module's ``import tritium`` would find it
+# and run instead of skipping (``conftest.py`` skips modules that need the extension).
+_SHIM_MODULES = _swap_tritium_modules({}) if _SHIMMED else None
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _shimmed_tritium():
+    global _SHIM_MODULES
+    if _SHIM_MODULES is None:
+        yield
+        return
+    previous = _swap_tritium_modules(_SHIM_MODULES)
+    try:
+        yield
+    finally:
+        _SHIM_MODULES = _swap_tritium_modules(previous)
 
 EXPERTS = 4
 HIDDEN = 256
