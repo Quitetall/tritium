@@ -71,6 +71,7 @@ from tritium.torch.gpu_ternary_fit import dequantize_planes  # noqa: E402
 from tritium.torch.qwen4_ptq import (  # noqa: E402
     LANGUAGE_PREFIX,
     LAYER_PREFIX,
+    Q8_LINEARS_EXTENSION,
     CompactRowEmbedding,
     Qwen4ChunkRunner,
     Qwen4LayerSource,
@@ -107,12 +108,27 @@ def parse_layers(spec, available):
     return out & set(available)
 
 
+# ``read_packed`` takes each tensor's stored planes as its whole weight. Under ``q8_0-linears``
+# that still holds for the planes it finds (the Q8_0 linears have none and stay bf16 here);
+# any other format extension (expert extra planes, ...) changes what the planes mean.
+PLANES_ONLY_EXTENSIONS = frozenset({Q8_LINEARS_EXTENSION})
+
+
+def refuse_unread_extensions(directory: Path, label: str) -> None:
+    path = directory / "tritium-ternary.json"
+    manifest = json.loads(path.read_text()) if path.exists() else {}
+    unread = sorted(set(manifest.get("extensions") or ()) - PLANES_ONLY_EXTENSIONS)
+    if unread:
+        raise SystemExit(f"{label}: {directory} declares format extensions {unread}, which this study does not read")
+
+
 class Config:
     def __init__(self, raw: dict, layers_total: int) -> None:
         self.label = raw["label"]
         self.ternary = Path(raw["ternary"]) if raw.get("ternary") else None
         available = []
         if self.ternary is not None:
+            refuse_unread_extensions(self.ternary, self.label)
             available = [i for i in range(layers_total) if (self.ternary / f"layer-{i:02d}.safetensors").exists()]
         self.layers = parse_layers(raw.get("layers"), available)
         self.families = set(raw.get("families", FAMILIES))
