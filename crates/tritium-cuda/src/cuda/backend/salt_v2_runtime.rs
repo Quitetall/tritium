@@ -326,12 +326,37 @@ fn salt_v2_mma_splits(total_rows: u32, k: u32, resident: u32) -> u32 {
         .unwrap_or(1)
 }
 
+/// Which tensor-core kernel serves a launch of at most 16 activation rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SmallRows {
+    /// `salt_v2_imma_rows16_f32`: int8 MMAs, activations split into three int8
+    /// limbs per 128-column group as the block stages them (the default).
+    Int8,
+    /// `salt_v2_mma_rows16_f32`: f16 hi/lo MMAs after a separate split launch.
+    F16,
+}
+
+impl SmallRows {
+    /// `TRITIUM_SALT_MMA_SMALL=f16` selects the f16 kernel; anything else the
+    /// int8 one. Read once per forward by the callers that loop over launches.
+    pub(super) fn from_env() -> Self {
+        if std::env::var("TRITIUM_SALT_MMA_SMALL").as_deref() == Ok("f16") {
+            Self::F16
+        } else {
+            Self::Int8
+        }
+    }
+}
+
 /// Tensor-core SALT V2 GEMM over a fused group: `m` (at most 64) activation rows
 /// of `k` floats in `input`, each tensor writing an `[m, rows]` output.
 ///
-/// Fast tier within RFC 0001: every product carries ~22 significant bits and the
-/// K-sum order is fixed by the weight shape, so outputs are close to, but not
-/// bit-identical with, the row-stream GEMV's, and do not depend on `m`.
+/// Fast tier within RFC 0001, not bit-identical with the row-stream GEMV. The
+/// f16 kernels carry ~22 significant bits per product; the int8 kernel that
+/// serves `m <= 16` by default rounds each activation to 23 bits with the sign
+/// relative to its 128-column group's peak and sums exactly in int32. Either way
+/// the K-sum order is fixed by the weight shape, so an activation row's outputs
+/// do not depend on `m` or on the other rows of the launch.
 /// Requires every tensor's row count to be a multiple of 16 (the caller checks).
 ///
 /// # Errors
@@ -347,6 +372,7 @@ pub(super) fn launch_salt_v2_mma_rows_on(
     k: u32,
     input: &CudaSlice<f32>,
     m: u32,
+    small: SmallRows,
 ) -> Result<(), BackendError> {
     if m == 0
         || m > SALT_V2_MMA_ROWS_MAX
@@ -373,6 +399,38 @@ pub(super) fn launch_salt_v2_mma_rows_on(
                 .map_err(|error| driver_err(name, &error))
         }
     };
+    let splits = salt_v2_mma_splits(total_rows, k, scratch.resident);
+    let grid = (total_rows.div_ceil(16 * SALT_V2_MMA_WARPS), splits, 1);
+    if m <= 16 && small == SmallRows::Int8 {
+        let mut builder = stream.launch_builder(&kernels.imma16);
+        builder
+            .arg(input)
+            .arg(descriptors)
+            .arg(&tensor_count)
+            .arg(&total_rows)
+            .arg(&k)
+            .arg(&m)
+            .arg(&mut scratch.partial);
+        run(
+            &mut builder,
+            LaunchConfig {
+                grid_dim: grid,
+                block_dim: (SALT_V2_MMA_WARPS * 32, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            "launch int8 tensor-core SALT V2 GEMM",
+        )?;
+        return reduce_splits(
+            stream,
+            kernels,
+            scratch,
+            descriptors,
+            tensor_count,
+            total_rows,
+            m,
+            splits,
+        );
+    }
     let mut builder = stream.launch_builder(&kernels.split_act);
     builder
         .arg(input)
@@ -395,7 +453,6 @@ pub(super) fn launch_salt_v2_mma_rows_on(
         "launch tensor-core GEMM activation split",
     )?;
 
-    let splits = salt_v2_mma_splits(total_rows, k, scratch.resident);
     let (function, staged_rows) = if m <= 16 {
         (&kernels.rows16, 16)
     } else {
@@ -415,12 +472,36 @@ pub(super) fn launch_salt_v2_mma_rows_on(
     run(
         &mut builder,
         LaunchConfig {
-            grid_dim: (total_rows.div_ceil(16 * SALT_V2_MMA_WARPS), splits, 1),
+            grid_dim: grid,
             block_dim: (SALT_V2_MMA_WARPS * 32, 1, 1),
             shared_mem_bytes: salt_v2_mma_shared_bytes(staged_rows),
         },
         "launch tensor-core SALT V2 GEMM",
     )?;
+    reduce_splits(
+        stream,
+        kernels,
+        scratch,
+        descriptors,
+        tensor_count,
+        total_rows,
+        m,
+        splits,
+    )
+}
+
+/// Sum a tensor-core GEMM's K-split partials into the outputs, when it split.
+#[allow(clippy::too_many_arguments)]
+fn reduce_splits(
+    stream: &CudaStream,
+    kernels: &SaltMmaKernels,
+    scratch: &SaltMmaScratch,
+    descriptors: &CudaSlice<u64>,
+    tensor_count: u32,
+    total_rows: u32,
+    m: u32,
+    splits: u32,
+) -> Result<(), BackendError> {
     if splits > 1 {
         let outputs = m * total_rows;
         let mut builder = stream.launch_builder(&kernels.reduce);
@@ -431,15 +512,19 @@ pub(super) fn launch_salt_v2_mma_rows_on(
             .arg(&total_rows)
             .arg(&m)
             .arg(&splits);
-        run(
-            &mut builder,
-            LaunchConfig {
-                grid_dim: (outputs.div_ceil(256), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            "launch tensor-core GEMM split reduce",
-        )?;
+        // SAFETY: `partial` holds `MAX_SPLITS * 64 * max_total_rows` floats (the
+        // caller checked `m` and the rows against it) and every descriptor's
+        // output takes `m * rows` floats.
+        #[allow(unsafe_code)]
+        unsafe {
+            builder
+                .launch(LaunchConfig {
+                    grid_dim: (outputs.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .map_err(|error| driver_err("launch tensor-core GEMM split reduce", &error))?;
+        }
     }
     Ok(())
 }
@@ -1108,6 +1193,30 @@ impl CudaBackend {
         activation: &[f32],
         m: usize,
     ) -> Result<Vec<f32>, BackendError> {
+        self.salt_v2_mma_probe(tensor, activation, m, SmallRows::Int8)
+    }
+
+    /// [`Self::salt_v2_forward_mma_probe`] with the f16 kernel at `m <= 16` too,
+    /// for comparing the two.
+    ///
+    /// # Errors
+    /// As [`Self::salt_v2_forward_mma_probe`].
+    pub fn salt_v2_forward_mma_f16_probe(
+        &self,
+        tensor: &SaltV2ResidentTensor,
+        activation: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        self.salt_v2_mma_probe(tensor, activation, m, SmallRows::F16)
+    }
+
+    fn salt_v2_mma_probe(
+        &self,
+        tensor: &SaltV2ResidentTensor,
+        activation: &[f32],
+        m: usize,
+        small: SmallRows,
+    ) -> Result<Vec<f32>, BackendError> {
         self.validate_salt_v2_resident_context(tensor)?;
         salt_v2_stream_dispatch(tensor.columns, tensor.scale_group_size, tensor.codec_tag)
             .ok_or_else(|| {
@@ -1154,6 +1263,7 @@ impl CudaBackend {
             narrow(tensor.columns)?,
             &input,
             narrow(m)?,
+            small,
         )?;
         self.stream
             .clone_dtoh(&output)

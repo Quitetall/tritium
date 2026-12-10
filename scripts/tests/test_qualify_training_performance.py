@@ -64,6 +64,10 @@ class QualifyTrainingPerformanceTests(unittest.TestCase):
                 receipt["backend_manifest_receipt_id"], backend["receipt_id"]
             )
             self.assertEqual(len(receipt["measurements"]), len(MODULE["FAMILIES"]))
+            self.assertEqual(
+                receipt["schema"], "tritium.training-performance-qualification.v2"
+            )
+            self.assertEqual(receipt["scope"], MODULE["scope_record"]())
             self.assertTrue((output / "traces/00-cpu.json").is_file())
 
     def test_rejects_raw_host_transfer(self):

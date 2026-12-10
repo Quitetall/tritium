@@ -9399,6 +9399,7 @@ pub(super) struct SaltMmaKernels {
     pub(super) split_act: CudaFunction,
     pub(super) rows16: CudaFunction,
     pub(super) rows64: CudaFunction,
+    pub(super) imma16: CudaFunction,
     pub(super) reduce: CudaFunction,
 }
 
@@ -9433,6 +9434,7 @@ impl SaltMmaKernels {
             split_act: get(KERNEL_NAME_SALT_V2_MMA_SPLIT_ACT)?,
             rows16,
             rows64,
+            imma16: get(KERNEL_NAME_SALT_V2_IMMA_ROWS16)?,
             reduce: get(KERNEL_NAME_SALT_V2_MMA_REDUCE)?,
             _module: module,
         })

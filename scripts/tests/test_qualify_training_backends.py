@@ -38,6 +38,9 @@ class QualifyTrainingBackendsTests(unittest.TestCase):
                 [bundle["family"] for bundle in receipt["bundles"]],
                 list(MODULE["FAMILIES"]),
             )
+            # New receipts use schema v2 and record the release scope they prove.
+            self.assertEqual(receipt["schema"], "tritium.training-backend-qualification.v2")
+            self.assertEqual(receipt["scope"], MODULE["scope_record"]())
 
     def test_rejects_swapped_family_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
