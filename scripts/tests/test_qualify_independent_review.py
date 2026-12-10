@@ -134,10 +134,23 @@ class QualifyIndependentReviewTests(unittest.TestCase):
             # registry-32-kinds-assertion-stale).
             self.assertEqual(len(ids), len(MODULE["KNOWN_KINDS"]) - 1)
             self.assertEqual(len(scope), 64)
+            # ADR 0178 defers browser WebGPU: its kind is optional, not required.
             document = json.loads(registry.read_bytes())
-            document["receipts"].pop()
+            complete = list(document["receipts"])
+            document["receipts"] = [
+                item for item in complete if item["kind"] != "browser-conformance"
+            ]
             write(registry, document)
-            with self.assertRaisesRegex(QualificationError, "every non-review kind"):
+            _, ids, _ = self.original(
+                registry, candidate, revision="a" * 40,
+                release="1.1.0-rc.0", digest_tool="tritium",
+            )
+            self.assertEqual(len(ids), len(MODULE["GATED_KINDS"]) - 1)
+            document["receipts"] = [
+                item for item in complete if item["kind"] != "backend-manifest"
+            ]
+            write(registry, document)
+            with self.assertRaisesRegex(QualificationError, "every gated non-review kind"):
                 self.original(
                     registry, candidate, revision="a" * 40,
                     release="1.1.0-rc.0", digest_tool="tritium",

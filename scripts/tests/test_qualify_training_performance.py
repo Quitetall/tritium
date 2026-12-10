@@ -63,7 +63,7 @@ class QualifyTrainingPerformanceTests(unittest.TestCase):
             self.assertEqual(
                 receipt["backend_manifest_receipt_id"], backend["receipt_id"]
             )
-            self.assertEqual(len(receipt["measurements"]), 7)
+            self.assertEqual(len(receipt["measurements"]), len(MODULE["FAMILIES"]))
             self.assertTrue((output / "traces/00-cpu.json").is_file())
 
     def test_rejects_raw_host_transfer(self):
@@ -84,7 +84,7 @@ class QualifyTrainingPerformanceTests(unittest.TestCase):
     def test_trace_cli_bindings_require_frozen_order(self):
         values = [f"{family}=/{family}.json" for family in MODULE["FAMILIES"]]
         self.assertEqual(tuple(parse_traces(values)), MODULE["FAMILIES"])
-        with self.assertRaisesRegex(QualificationError, "all seven"):
+        with self.assertRaisesRegex(QualificationError, "every declared"):
             parse_traces(values[:-1])
 
 

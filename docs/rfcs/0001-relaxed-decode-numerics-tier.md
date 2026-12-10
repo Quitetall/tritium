@@ -190,7 +190,7 @@ single-sequence remains the only bit-exact configuration.
   composition rule wording) and the healthz field is already shipped.
 - ROCm/Metal/wgpu: the env var is CUDA-only until a fast twin is ported;
   other backends reject `fast` loudly (the `TRITIUM_KV_F16` ops-note pattern,
-  ADR 0020).
+  ADR 0179).
 - ADR 0022's revisit math: fast twins are a new axis on the attention families.
   If consolidation triggers, tier becomes a template axis (ADR 0023 already
   said this) with the SASS re-proof procedure applying to the exact

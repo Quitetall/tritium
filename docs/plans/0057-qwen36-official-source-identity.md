@@ -1,6 +1,6 @@
 # Plan 0057 — Qwen3.6 official source identity registration
 
-- **Decision:** [ADR 0046](../adr/0046-qwen36-official-source-identity.md)
+- **Decision:** [ADR 0183](../adr/0183-qwen36-official-source-identity.md)
 - **Parent:** [ADR 0033](../adr/0033-v11-full-public-release.md), [plan 0043](./0043-salt-v2-sota-campaign.md)
 - **Status:** PROPOSED; verifier prototype and one local receipt exist, gate integration pending owner acceptance.
 - **Scope:** bind a measured Qwen3.6 semantic identity to the exact official checkpoint bytes without changing the source-admission receipt.
@@ -46,7 +46,7 @@
 
 ## Exit criteria
 
-- ADR 0046 accepted by the owner before the public gate/API is changed.
+- ADR 0183 accepted by the owner before the public gate/API is changed.
 - All local and CI tests pass; release registry has strict validators for both
   receipt types and rejects either one without the other.
 - The current exact source produces a reproducible pair of receipt IDs and a
