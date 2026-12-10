@@ -13,10 +13,19 @@ validate = MODULE["validate"]
 TrainingPerformanceError = MODULE["TrainingPerformanceError"]
 
 
-def fixture(root: Path):
+def resign(path: Path, receipt: dict) -> None:
+    unsigned = {key: value for key, value in receipt.items() if key != "receipt_id"}
+    receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(unsigned)).hexdigest()
+    path.write_bytes(canonical(receipt))
+
+
+def fixture(root: Path, *, legacy: bool = False):
+    """A passing receipt: schema v2 for the declared scope, or legacy schema v1."""
+
+    families = MODULE["V1_FAMILIES"] if legacy else MODULE["FAMILIES"]
     candidate_artifacts = []
     records = []
-    for ordinal, family in enumerate(MODULE["FAMILIES"]):
+    for ordinal, family in enumerate(families):
         path = root / f"{family}.json"
         path.write_bytes(canonical({"physical_device": f"{family}:device-{ordinal}"}))
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -41,7 +50,7 @@ def fixture(root: Path):
     traces.mkdir()
     cpu_median = 100.0
     for ordinal, (family, artifact) in enumerate(
-        zip(MODULE["FAMILIES"], records, strict=True)
+        zip(families, records, strict=True)
     ):
         median = cpu_median / (ordinal + 1)
         p95 = median * 1.2
@@ -67,7 +76,7 @@ def fixture(root: Path):
         measurements.append(
             {
                 "family": family,
-                "tier": "throughput" if ordinal < 5 else "bounded-latency",
+                "tier": MODULE["tier"](family),
                 "artifact": artifact, "physical_device": f"{family}:device-{ordinal}",
                 "warmup_iterations": 10, "sample_count": 30,
                 "cases_per_sample": 117, "median_ms": median,
@@ -85,7 +94,7 @@ def fixture(root: Path):
             }
         )
     receipt = {
-        "schema": MODULE["SCHEMA"], "result": "pass",
+        "schema": MODULE["SCHEMA_V1"] if legacy else MODULE["SCHEMA"], "result": "pass",
         "release": "1.1.0-rc.0", "source_revision": "a" * 40,
         "run_id": "training-performance-1",
         "candidate_manifest_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
@@ -93,6 +102,8 @@ def fixture(root: Path):
         "workload_id": "training-manifest-v2-full-117",
         "budget_id": "sha256:" + "9" * 64, "measurements": measurements,
     }
+    if not legacy:
+        receipt["scope"] = MODULE["scope_record"]()
     receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(receipt)).hexdigest()
     path = root / "receipt.json"
     path.write_bytes(canonical(receipt))
@@ -111,10 +122,64 @@ class TrainingPerformanceReceiptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             candidate, path, receipt = fixture(Path(raw))
             receipt["measurements"][1]["host_transfers"] = 1
-            unsigned = {key: value for key, value in receipt.items() if key != "receipt_id"}
-            receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(unsigned)).hexdigest()
-            path.write_bytes(canonical(receipt))
+            resign(path, receipt)
             with self.assertRaisesRegex(TrainingPerformanceError, "residency"):
+                validate(path, "a" * 40, "1.1.0-rc.0", candidate)
+
+    def test_scope_is_shared_with_the_backend_verifier(self):
+        scope = runpy.run_path(Path(__file__).resolve().parents[1] / "_release_scope.py")
+        backend = runpy.run_path(
+            Path(__file__).resolve().parents[1] / "verify-training-backend-receipt.py"
+        )
+        self.assertEqual(MODULE["FAMILIES"], scope["DECLARED_FAMILIES"])
+        self.assertEqual(MODULE["FAMILIES"], backend["FAMILIES"])
+        self.assertEqual(MODULE["V1_FAMILIES"], backend["V1_FAMILIES"])
+        self.assertEqual(MODULE["scope_record"](), backend["scope_record"]())
+
+    def test_v2_receipt_with_only_cpu_and_cuda_passes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            candidate, path, receipt = fixture(Path(raw))
+            self.assertEqual(
+                receipt["schema"], "tritium.training-performance-qualification.v2"
+            )
+            self.assertEqual(
+                [item["family"] for item in receipt["measurements"]], ["cpu", "cuda"]
+            )
+            validate(path, "a" * 40, "1.1.0-rc.0", candidate)
+
+    def test_v2_receipt_missing_cuda_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            candidate, path, receipt = fixture(Path(raw))
+            receipt["measurements"] = receipt["measurements"][:1]
+            resign(path, receipt)
+            with self.assertRaisesRegex(
+                TrainingPerformanceError, "every declared backend measurement .*: cpu, cuda"
+            ):
+                validate(path, "a" * 40, "1.1.0-rc.0", candidate)
+            receipt["scope"] = {
+                "decision": "ADR 0178", "families": ["cpu"],
+                "deferred_families": ["cuda", "rocm", "metal", "wgpu", "wasi", "mcu"],
+            }
+            resign(path, receipt)
+            with self.assertRaisesRegex(TrainingPerformanceError, "scope differs"):
+                validate(path, "a" * 40, "1.1.0-rc.0", candidate)
+
+    def test_v1_receipt_still_verifies_as_before_with_all_seven_families(self):
+        with tempfile.TemporaryDirectory() as raw:
+            candidate, path, receipt = fixture(Path(raw), legacy=True)
+            self.assertEqual(len(receipt["measurements"]), 7)
+            self.assertEqual(
+                [item["tier"] for item in receipt["measurements"]],
+                ["throughput"] * 5 + ["bounded-latency"] * 2,
+            )
+            self.assertEqual(
+                validate(path, "a" * 40, "1.1.0-rc.0", candidate), receipt
+            )
+            receipt["measurements"] = receipt["measurements"][:2]
+            resign(path, receipt)
+            with self.assertRaisesRegex(
+                TrainingPerformanceError, "every declared backend measurement .*mcu"
+            ):
                 validate(path, "a" * 40, "1.1.0-rc.0", candidate)
 
 

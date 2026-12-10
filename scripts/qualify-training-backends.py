@@ -19,6 +19,7 @@ VERIFIER = runpy.run_path(
 )
 SCHEMA = VERIFIER["SCHEMA"]
 FAMILIES = VERIFIER["FAMILIES"]
+scope_record = VERIFIER["scope_record"]
 MANIFEST_SHA256 = VERIFIER["MANIFEST_SHA256"]
 VECTOR_SHA256 = VERIFIER["VECTOR_SHA256"]
 canonical = VERIFIER["canonical"]
@@ -98,7 +99,7 @@ def assemble(
         "source_revision": source_revision, "run_id": run_id,
         "candidate_manifest_sha256": sha256(candidate),
         "manifest_sha256": MANIFEST_SHA256, "vectors_sha256": VECTOR_SHA256,
-        "bundles": bundles,
+        "scope": scope_record(), "bundles": bundles,
     }
     receipt["receipt_id"] = "sha256:" + hashlib.sha256(canonical(receipt)).hexdigest()
     stage.mkdir()

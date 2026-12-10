@@ -7,21 +7,27 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 from typing import Any
 
 
-SCHEMA = "tritium.training-backend-qualification.v1"
+SCOPE = runpy.run_path(str(Path(__file__).with_name("_release_scope.py")))
+# Schema v2 is current: it records the release scope it was produced under (ADR 0178,
+# amendment 1) and proves exactly the declared families. Schema v1 keeps its original,
+# frozen meaning: all seven families, in order. A v1 receipt still verifies as it did
+# and, proving a superset, still satisfies any declared scope.
+SCHEMA = "tritium.training-backend-qualification.v2"
+SCHEMA_V1 = "tritium.training-backend-qualification.v1"
+V1_FAMILIES = ("cpu", "cuda", "rocm", "metal", "wgpu", "wasi", "mcu")
 MANIFEST_BLAKE3 = "9093a1a7f9a3422c399943782aadf4df6b11833cf2253db0db56ff2d9dedb098"
 VECTOR_BLAKE3 = "38b17f4c76c1d2f85cb35c713652a3d77627d02ba47933d2c8f31a88e0c594a7"
 MANIFEST_SHA256 = "05c70f733e28069879a651e5e6465b04ab559b5f5b0e3162692b67cc2236db2d"
 VECTOR_SHA256 = "eae8fab4778ad00f32a5ee0984ae6620960751029118dd9d7b97ffd36a502d0d"
-# Release policy, not receipt format: the backend families v1.1 declares (ADR 0178 D1),
-# CPU as the reference path plus CUDA. The deferred families keep their identity rules
-# below, so a backend that returns under ADR 0178 D4 rejoins this tuple without a
-# receipt-schema change. A receipt binds its source revision, so the tuple at that
-# revision is the policy it was produced under.
-FAMILIES = ("cpu", "cuda")
-DEFERRED_FAMILIES = ("rocm", "metal", "wgpu", "wasi", "mcu")
+# Release policy comes from scripts/_release_scope.py, not from this file. Deferred
+# families keep their identity rules below, so a returning backend needs no change here.
+FAMILIES = SCOPE["DECLARED_FAMILIES"]
+DEFERRED_FAMILIES = SCOPE["DEFERRED_FAMILIES"]
+scope_record = SCOPE["scope_record"]
 BACKEND_PREFIXES = {
     "cpu": "cpu.reference.v1",
     "cuda": "cuda.portable.v1:",
@@ -31,10 +37,11 @@ BACKEND_PREFIXES = {
     "wasi": "wasm.portable.v1",
     "mcu": "mcu.portable.v1:",
 }
-FIELDS = {
+FIELDS_V1 = {
     "schema", "receipt_id", "result", "release", "source_revision", "run_id",
     "candidate_manifest_sha256", "manifest_sha256", "vectors_sha256", "bundles",
 }
+FIELDS = FIELDS_V1 | {"scope"}
 BUNDLE_FIELDS = {"family", "artifact"}
 ARTIFACT_FIELDS = {"id", "kind", "name", "bytes", "sha256", "blake3"}
 WIRE_FIELDS = {
@@ -239,6 +246,23 @@ def validate_bundle(
     return backend, physical
 
 
+def receipt_families(value: Any) -> tuple[str, ...]:
+    """Check the receipt's frozen field set; return the families its schema requires."""
+
+    schema = value.get("schema") if isinstance(value, dict) else None
+    receipt = object_(value, FIELDS_V1 if schema == SCHEMA_V1 else FIELDS, "receipt")
+    if schema == SCHEMA_V1:
+        return V1_FAMILIES
+    if schema != SCHEMA:
+        raise TrainingBackendReceiptError("receipt schema or result mismatch")
+    if receipt["scope"] != scope_record():
+        raise TrainingBackendReceiptError(
+            "receipt scope differs from the declared release scope "
+            f"({SCOPE['DECISION']}: {', '.join(FAMILIES)})"
+        )
+    return FAMILIES
+
+
 def validate(
     receipt_path: Path, revision: str, release: str, candidate: Path, repo: Path
 ) -> dict[str, Any]:
@@ -249,10 +273,11 @@ def validate(
     ):
         raise TrainingBackendReceiptError("receipt must be a bounded ordinary file")
     try:
-        receipt = object_(json.loads(receipt_path.read_bytes()), FIELDS, "receipt")
+        receipt = json.loads(receipt_path.read_bytes())
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise TrainingBackendReceiptError("receipt must contain UTF-8 JSON") from error
-    if receipt["schema"] != SCHEMA or receipt["result"] != "pass":
+    families = receipt_families(receipt)
+    if receipt["result"] != "pass":
         raise TrainingBackendReceiptError("receipt schema or result mismatch")
     if receipt["source_revision"] != revision or receipt["release"] != release:
         raise TrainingBackendReceiptError("receipt source or release is stale")
@@ -266,10 +291,12 @@ def validate(
     operations, vectors = source_contract(repo)
     inventory = candidate_inventory(candidate)
     bundles = receipt["bundles"]
-    if not isinstance(bundles, list) or len(bundles) != len(FAMILIES):
-        raise TrainingBackendReceiptError("every declared backend bundle is required")
+    if not isinstance(bundles, list) or len(bundles) != len(families):
+        raise TrainingBackendReceiptError(
+            f"every declared backend bundle is required: {', '.join(families)}"
+        )
     identities = set()
-    for ordinal, family in enumerate(FAMILIES):
+    for ordinal, family in enumerate(families):
         bundle = object_(bundles[ordinal], BUNDLE_FIELDS, f"bundles[{ordinal}]")
         if bundle["family"] != family:
             raise TrainingBackendReceiptError("backend family order differs from policy")
