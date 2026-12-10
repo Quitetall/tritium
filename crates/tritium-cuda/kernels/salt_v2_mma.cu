@@ -1101,6 +1101,435 @@ extern "C" __global__ void __launch_bounds__(256, 2)
   }
 }
 
+// ---------------------------------------------------------------------------
+// Small-m GEMM on the int8 tensor cores, version 2 (`TRITIUM_SALT_MMA_SMALL=imma2`).
+//
+// The arithmetic is `salt_v2_imma_rows16_f32`'s exactly: the same activation
+// quantization and limbs, the same exact int32 sums per plane, scale group and
+// row, and the same f32 fold in the same order, so the outputs are bit-identical
+// to it. What moves is where the work happens:
+//
+// * `salt_v2_imma2_split_act` quantizes and splits the activations once per
+//   launch, not once per block and tile, and writes each tile's three limbs
+//   already in MMA B-fragment order (a lane's eight bytes of a k32 step next to
+//   its neighbours') beside each row's group sums and scales. The GEMM loads the
+//   fragments straight from global memory; every block reads the same few KB per
+//   tile, so they stay in L1/L2. It has no shared memory and no barriers, so its
+//   warps never wait for each other.
+// * The scale-group split moves to the activations. Three of the eight k32 steps
+//   mix the two 128-column groups across lanes; the split writes each of them
+//   twice, once per group with the other group's columns zeroed, and the GEMM
+//   issues that step's MMA once per group on unmasked weights. (v1 masks the
+//   weights and, short of registers, rebuilds the masks on every step and limb.)
+// * One instantiation per n-tile count, so there are no runtime n-tile branches
+//   and m <= 8 issues no predicated-off MMAs.
+//
+// **K permutation.** Quad lane c owns words c, c + 4 and c + 8 of each plane-tile
+// and trits 240 + 4c .. 240 + 4c + 3 of word 12 (the tail), as in v1, but orders
+// its sixteen 4-trit registers so that the k32 steps take
+//   step 0: digits 0-3 of bytes 0, 1 of word c    step 1: bytes 2, 3 of word c
+//   step 2: digit 4 of word c | of word c + 4     step 3: bytes 0, 1 of word c + 4
+//   step 4: bytes 2, 3 of word c + 4              step 5: bytes 0, 1 of word c + 8
+//   step 6: bytes 2, 3 of word c + 8              step 7: digit 4 of word c + 8 | tail
+// (the first register of a step fills k slots 4c .. 4c + 3, the second
+// 16 + 4c ..). Steps 0-1 lie in scale group 0 on every lane, steps 5-7 in group 1,
+// and steps 2-4 mix them. `column` below is the map the split writes by.
+//
+// That is v1's count: five group-pure steps and three mixed, eleven MMAs per limb
+// and n-tile. The order only makes the mixed steps contiguous. Eleven is the floor
+// for this word ownership: lanes 0 and 1 hold 40 group-0 columns each, so at least
+// five steps touch group 0, and lane 3 holds 44 group-1 columns, so at least six
+// touch group 1; 5 + 6 touches over 8 steps leave at least three steps mixed.
+// Fewer MMAs would need a different word-to-lane ownership.
+namespace salt_imma2 {
+
+constexpr uint32_t kTile = 256;
+// Fragment slots per (tile, n-tile, limb): steps 0 and 1 (group 0), steps 2, 3
+// and 4 once per group, steps 5, 6 and 7 (group 1).
+constexpr uint32_t kSlots = 11;
+// A slot is 256 bytes, 8 per lane. Slots 2q and 2q + 1 (q < 5) interleave per
+// lane, 16 bytes each, so one 128-bit load fetches both; slot 10 follows alone.
+constexpr uint32_t kLimbWords = kSlots * 64U;  // 2816 bytes
+constexpr uint32_t kMaxNTiles = 2;
+constexpr uint32_t kTileWords = kMaxNTiles * 3U * kLimbWords;  // 16896 bytes per tile
+// Per (tile, n-tile): eight rows of {sum of group 0, sum of group 1, 2^-E0, 2^-E1}.
+constexpr uint32_t kMetaRows = kMaxNTiles * 8U;
+// A B3 word whose every digit is 1 (trit 0): the stand-in for a missing plane,
+// which the group sums then cancel, as v1's digit-1 registers do.
+constexpr uint32_t kZeroTritWord = 0x79797979U;
+
+// The k32 step and scale group of fragment slot `slot`.
+__host__ __device__ constexpr uint32_t slot_step(uint32_t slot) {
+  return slot < 2U ? slot : (slot < 8U ? 2U + (slot - 2U) / 2U : slot - 3U);
+}
+__host__ __device__ constexpr uint32_t slot_group(uint32_t slot) {
+  return slot < 2U ? 0U : (slot < 8U ? (slot - 2U) & 1U : 1U);
+}
+
+// Column (0..255 within the tile) of slot `i` of register `half` of k32 step
+// `step` on quad lane `c`.
+__host__ __device__ constexpr uint32_t column(uint32_t step, uint32_t c, uint32_t half, uint32_t i) {
+  if (step == 2U || (step == 7U && half == 0U)) {
+    // Digit 4 of byte i of word c + 4 * slot.
+    const uint32_t slot = step == 2U ? half : 2U;
+    return 20U * (c + 4U * slot) + 5U * i + 4U;
+  }
+  if (step == 7U) return 240U + 4U * c + i;  // the tail
+  const uint32_t slot = step < 2U ? 0U : (step < 5U ? 1U : 2U);
+  const uint32_t first = (step == 0U || step == 3U || step == 5U) ? 0U : 2U;
+  return 20U * (c + 4U * slot) + 5U * (first + half) + i;
+}
+
+// A row's sixteen digit registers in step order (2s, 2s + 1) from its words
+// c, c + 4, c + 8 and 12.
+__device__ __forceinline__ void decode_row(const uint32_t (&w)[4], uint32_t c, uint32_t (&a)[16]) {
+  uint32_t q[4];
+  uint32_t d0, d1, d2;
+  salt_imma::digits_word(w[0], q, d0);
+  a[0] = q[0];
+  a[1] = q[1];
+  a[2] = q[2];
+  a[3] = q[3];
+  salt_imma::digits_word(w[1], q, d1);
+  a[4] = d0;
+  a[5] = d1;
+  a[6] = q[0];
+  a[7] = q[1];
+  a[8] = q[2];
+  a[9] = q[3];
+  salt_imma::digits_word(w[2], q, d2);
+  a[10] = q[0];
+  a[11] = q[1];
+  a[12] = q[2];
+  a[13] = q[3];
+  a[14] = d2;
+  a[15] = salt_imma::digits_tail(w[3], c);
+}
+
+// Plane `p`'s words c, c + 4, c + 8 and 12 for both rows (a digit-1 stand-in
+// where a row has fewer planes).
+__device__ __forceinline__ void plane_words(uint32_t (&w)[2][4],
+                                            const uint32_t* __restrict__ words,
+                                            const uint32_t (&rank)[2],
+                                            const uint32_t (&planes)[2],
+                                            uint32_t p,
+                                            uint32_t c) {
+#pragma unroll
+  for (uint32_t r = 0; r < 2U; ++r) {
+    const uint32_t* plane = words + static_cast<size_t>(rank[r] + p) * 13U;
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) {
+      w[r][j] = p < planes[r] ? __ldg(plane + (j < 3U ? c + 4U * j : 12U)) : kZeroTritWord;
+    }
+  }
+}
+
+__device__ __forceinline__ int shift8(int x) {
+  return static_cast<int>(static_cast<uint32_t>(x) << 8U);
+}
+
+// One plane of one tile: decode both rows, run every n-tile's three limbs and
+// fold them into `out` in v1's order (n-tile, element, group 0 then group 1).
+template <uint32_t NT>
+__device__ __forceinline__ void plane(float (&out)[NT][4],
+                                      const uint32_t (&w)[2][4],
+                                      float2 scale0,
+                                      float2 scale1,
+                                      const uint32_t* __restrict__ tile_frags,
+                                      const uint4* __restrict__ tile_meta,
+                                      uint32_t lane,
+                                      uint32_t c) {
+  uint32_t a0[16];
+  uint32_t a1[16];
+  decode_row(w[0], c, a0);
+  decode_row(w[1], c, a1);
+#pragma unroll
+  for (uint32_t n = 0; n < NT; ++n) {
+    int acc[2][4];
+#pragma unroll
+    for (uint32_t grp = 0; grp < 2U; ++grp) {
+#pragma unroll
+      for (uint32_t e = 0; e < 4U; ++e) acc[grp][e] = 0;
+    }
+#pragma unroll
+    for (uint32_t limb = 0; limb < 3U; ++limb) {
+      if (limb > 0U) {
+#pragma unroll
+        for (uint32_t grp = 0; grp < 2U; ++grp) {
+#pragma unroll
+          for (uint32_t e = 0; e < 4U; ++e) acc[grp][e] = shift8(acc[grp][e]);
+        }
+      }
+      const uint32_t* base = tile_frags + (n * 3U + limb) * kLimbWords;
+      uint4 pair[5];
+#pragma unroll
+      for (uint32_t q = 0; q < 5U; ++q) pair[q] = __ldg(reinterpret_cast<const uint4*>(base) + q * 32U + lane);
+      const uint2 last = __ldg(reinterpret_cast<const uint2*>(base + 640U) + lane);
+#pragma unroll
+      for (uint32_t slot = 0; slot < kSlots; ++slot) {
+        const uint32_t s = slot_step(slot);
+        const uint32_t b0 = slot == 10U ? last.x : ((slot & 1U) ? pair[slot >> 1U].z : pair[slot >> 1U].x);
+        const uint32_t b1 = slot == 10U ? last.y : ((slot & 1U) ? pair[slot >> 1U].w : pair[slot >> 1U].y);
+        salt_imma::imma16832(acc[slot_group(slot)], a0[2U * s], a1[2U * s], a0[2U * s + 1U],
+                             a1[2U * s + 1U], b0, b1);
+      }
+    }
+    // Rows 2c and 2c + 1 of this n-tile: c0, c2 are row 2c, c1, c3 row 2c + 1.
+    const uint4 even = __ldg(tile_meta + n * 8U + 2U * c);
+    const uint4 odd = __ldg(tile_meta + n * 8U + 2U * c + 1U);
+#pragma unroll
+    for (uint32_t e = 0; e < 4U; ++e) {
+      const uint4 row = (e & 1U) ? odd : even;
+      const float2 w_scale = e < 2U ? scale0 : scale1;
+      out[n][e] = fmaf(static_cast<float>(acc[0][e] - static_cast<int>(row.x)),
+                       w_scale.x * __uint_as_float(row.z), out[n][e]);
+      out[n][e] = fmaf(static_cast<float>(acc[1][e] - static_cast<int>(row.y)),
+                       w_scale.y * __uint_as_float(row.w), out[n][e]);
+    }
+  }
+}
+
+// The GEMM body for 8 * NT activation rows. Same grid, warp-to-row map, K-splits
+// and output contract as `salt_v2_imma_rows16_f32`.
+template <uint32_t NT>
+__device__ __forceinline__ void rows(const uint32_t* __restrict__ frags,
+                                     const uint4* __restrict__ meta,
+                                     const salt_mma::Tensor* __restrict__ tensors,
+                                     uint32_t tensor_count,
+                                     uint32_t total_rows,
+                                     uint32_t k,
+                                     uint32_t m,
+                                     float* __restrict__ partial) {
+  const uint32_t tiles_per_row = k / kTile;
+  const uint32_t split = blockIdx.y;
+  const uint32_t splits = gridDim.y;
+  const uint32_t tile_begin = tiles_per_row * split / splits;
+  const uint32_t tile_end = tiles_per_row * (split + 1U) / splits;
+
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t g = lane >> 2U;
+  const uint32_t c = lane & 3U;
+  const uint32_t first_fused = (blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U)) * 16U;
+  // No barriers, so a warp past the last row has nothing to take part in.
+  if (first_fused >= total_rows) return;
+
+  uint32_t index = 0U;
+  while (index + 1U < tensor_count && first_fused >= tensors[index + 1U].first_row) ++index;
+  const salt_mma::Tensor t = tensors[index];
+  const uint32_t row0 = first_fused - t.first_row + g;
+  const uint32_t rows_of[2] = {row0, row0 + 8U};
+  const unsigned char* index_meta = reinterpret_cast<const unsigned char*>(t.index_metadata);
+  const uint32_t* words = reinterpret_cast<const uint32_t*>(t.payload);
+  const __half2* scale_pairs = reinterpret_cast<const __half2*>(t.scales);
+
+  uint32_t rank[2];
+  uint32_t planes[2];
+#pragma unroll
+  for (uint32_t r = 0; r < 2U; ++r) {
+    rank[r] = salt_mma::rank_at(t, rows_of[r] * tiles_per_row + tile_begin, c);
+    planes[r] = tile_begin < tile_end
+                    ? salt_mma::planes_of(index_meta, t.allocation_map_bytes, t.terminal_map_value,
+                                          rows_of[r] * tiles_per_row + tile_begin)
+                    : 0U;
+  }
+
+  float out[NT][4];
+#pragma unroll
+  for (uint32_t n = 0; n < NT; ++n) {
+#pragma unroll
+    for (uint32_t e = 0; e < 4U; ++e) out[n][e] = 0.0f;
+  }
+
+  // Plane 0's words run one tile ahead; further planes load when needed.
+  uint32_t held[2][4];
+  plane_words(held, words, rank, planes, 0U, c);
+  for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {
+    uint32_t next_rank[2];
+    uint32_t next_planes[2];
+#pragma unroll
+    for (uint32_t r = 0; r < 2U; ++r) {
+      next_rank[r] = rank[r] + planes[r];
+      next_planes[r] = tile + 1U < tile_end
+                           ? salt_mma::planes_of(index_meta, t.allocation_map_bytes, t.terminal_map_value,
+                                                 rows_of[r] * tiles_per_row + tile + 1U)
+                           : 0U;
+    }
+    uint32_t next_held[2][4];
+    plane_words(next_held, words, next_rank, next_planes, 0U, c);
+
+    const uint32_t* tile_frags = frags + static_cast<size_t>(tile) * kTileWords;
+    const uint4* tile_meta = meta + static_cast<size_t>(tile) * kMetaRows;
+    const uint32_t most = __reduce_max_sync(0xFFFFFFFFU, planes[0] > planes[1] ? planes[0] : planes[1]);
+    for (uint32_t p = 0; p < most; ++p) {
+      uint32_t w[2][4];
+      if (p == 0U) {
+#pragma unroll
+        for (uint32_t r = 0; r < 2U; ++r) {
+#pragma unroll
+          for (uint32_t j = 0; j < 4U; ++j) w[r][j] = held[r][j];
+        }
+      } else {
+        plane_words(w, words, rank, planes, p, c);
+      }
+      const float2 scale0 =
+          p < planes[0] ? __half22float2(scale_pairs[rank[0] + p]) : make_float2(0.0f, 0.0f);
+      const float2 scale1 =
+          p < planes[1] ? __half22float2(scale_pairs[rank[1] + p]) : make_float2(0.0f, 0.0f);
+      plane<NT>(out, w, scale0, scale1, tile_frags, tile_meta, lane, c);
+    }
+#pragma unroll
+    for (uint32_t r = 0; r < 2U; ++r) {
+      rank[r] = next_rank[r];
+      planes[r] = next_planes[r];
+#pragma unroll
+      for (uint32_t j = 0; j < 4U; ++j) held[r][j] = next_held[r][j];
+    }
+  }
+
+#pragma unroll
+  for (uint32_t n = 0; n < NT; ++n) {
+#pragma unroll
+    for (uint32_t e = 0; e < 4U; ++e) {
+      const uint32_t act_row = n * 8U + 2U * c + (e & 1U);
+      if (act_row >= m) continue;
+      const uint32_t row = rows_of[e < 2U ? 0 : 1];
+      if (splits == 1U) {
+        reinterpret_cast<float*>(t.output)[static_cast<size_t>(act_row) * t.rows + row] = out[n][e];
+      } else {
+        partial[(static_cast<size_t>(split) * m + act_row) * total_rows + t.first_row + row] =
+            out[n][e];
+      }
+    }
+  }
+}
+
+}  // namespace salt_imma2
+
+// Quantize and split up to 16 activation rows for the v2 GEMM, one block per
+// (tile, n-tile of eight rows), one warp per row. The quantization is v1's
+// (`salt_imma::quantize`): per row and 128-column group, 2^E brings the peak into
+// [2^21, 2^22) and each value rounds to an integer; the limbs are v1's `pack`.
+// Writes every row of the n-tile, zeros past `m`, so the GEMM never reads stale
+// fragments.
+extern "C" __global__ void __launch_bounds__(256)
+    salt_v2_imma2_split_act(const float* __restrict__ act,
+                            uint32_t* __restrict__ frags,
+                            uint4* __restrict__ meta,
+                            uint32_t m,
+                            uint32_t k) {
+  using namespace salt_imma2;
+  __shared__ int values[8][kTile];
+  const uint32_t tile = blockIdx.x;
+  const uint32_t n = blockIdx.y;
+  const uint32_t g = threadIdx.x >> 5U;
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t row = n * 8U + g;
+
+  float4 x[2] = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+  if (row < m) {
+    const float4* from =
+        reinterpret_cast<const float4*>(act + static_cast<size_t>(row) * k + static_cast<size_t>(tile) * kTile);
+    x[0] = __ldg(from + lane);
+    x[1] = __ldg(from + 32U + lane);
+  }
+  int sum[2];
+  float down[2];
+#pragma unroll
+  for (uint32_t grp = 0; grp < 2U; ++grp) {
+    const float v[4] = {x[grp].x, x[grp].y, x[grp].z, x[grp].w};
+    // The group's peak magnitude as float bits; inf and NaN (exponent 255) also
+    // mark the group not finite.
+    uint32_t peak = 0U;
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) peak = max(peak, __float_as_uint(v[j]) & 0x7FFFFFFFU);
+    peak = __reduce_max_sync(0xFFFFFFFFU, peak);
+    int e = 148 - static_cast<int>(peak >> 23U);
+    e = e > 126 ? 126 : e;
+    const float up = __int_as_float((127 + e) << 23);
+    down[grp] = peak < 0x7F800000U ? __int_as_float((127 - e) << 23) : __int_as_float(0x7FC00000);
+    int partial_sum = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < 4U; ++j) {
+      const int q = __float_as_int(fmaf(v[j], up, 12582912.0f)) - 0x4B400000;
+      values[g][grp * 128U + 4U * lane + j] = q;
+      partial_sum += q;
+    }
+    sum[grp] = __reduce_add_sync(0xFFFFFFFFU, partial_sum);
+  }
+  __syncwarp();
+
+  uint32_t* tile_frags = frags + static_cast<size_t>(tile) * kTileWords + n * 3U * kLimbWords;
+  // Lane pair (slot, c): the eight bytes GEMM lane 4g + c loads for `slot`.
+  for (uint32_t q = lane; q < kSlots * 4U; q += 32U) {
+    const uint32_t slot = q >> 2U;
+    const uint32_t c = q & 3U;
+    const uint32_t step = slot_step(slot);
+    const uint32_t grp = slot_group(slot);
+    uint32_t limb[2][3];
+#pragma unroll
+    for (uint32_t half = 0; half < 2U; ++half) {
+      int v[4];
+      int mid[4];
+      int top[4];
+#pragma unroll
+      for (uint32_t i = 0; i < 4U; ++i) {
+        const uint32_t col = column(step, c, half, i);
+        v[i] = (col >> 7U) == grp ? values[g][col] : 0;
+        // x = top * 2^16 + byte(mid) * 2^8 + byte(x), every limb in [-128, 127].
+        mid[i] = (v[i] + 128) >> 8;
+        top[i] = (mid[i] + 128) >> 8;
+      }
+      limb[half][0] = __byte_perm(__byte_perm(top[0], top[1], 0x0040U), __byte_perm(top[2], top[3], 0x0040U), 0x5410U);
+      limb[half][1] = __byte_perm(__byte_perm(mid[0], mid[1], 0x0040U), __byte_perm(mid[2], mid[3], 0x0040U), 0x5410U);
+      limb[half][2] = __byte_perm(__byte_perm(v[0], v[1], 0x0040U), __byte_perm(v[2], v[3], 0x0040U), 0x5410U);
+    }
+    const uint32_t reader = g * 4U + c;
+#pragma unroll
+    for (uint32_t l = 0; l < 3U; ++l) {
+      uint32_t* base = tile_frags + l * kLimbWords;
+      uint32_t* at = slot < 10U ? base + (slot >> 1U) * 128U + reader * 4U + (slot & 1U) * 2U
+                                : base + 640U + reader * 2U;
+      *reinterpret_cast<uint2*>(at) = make_uint2(limb[0][l], limb[1][l]);
+    }
+  }
+  if (lane == 0U) {
+    meta[(static_cast<size_t>(tile) * kMaxNTiles + n) * 8U + g] =
+        make_uint4(static_cast<uint32_t>(sum[0]), static_cast<uint32_t>(sum[1]),
+                   __float_as_uint(down[0]), __float_as_uint(down[1]));
+  }
+}
+
+// The v2 GEMM for m <= 8 (one n-tile) and m <= 16 (two). `frags`/`meta` are
+// `salt_v2_imma2_split_act`'s output for the same activation. Two blocks per SM,
+// as v1: both rows' sixteen digit registers, the accumulators, one limb's eleven
+// B fragments and the next tile's prefetched words do not fit the 80 registers
+// that three blocks would leave (ptxas for sm_89 spills 232-468 bytes, in the
+// plane loop). At two, both use 128 and only rows16 spills, 24 bytes outside
+// the loops.
+extern "C" __global__ void __launch_bounds__(256, 2)
+    salt_v2_imma2_rows8_f32(const uint32_t* __restrict__ frags,
+                            const uint4* __restrict__ meta,
+                            const salt_mma::Tensor* __restrict__ tensors,
+                            uint32_t tensor_count,
+                            uint32_t total_rows,
+                            uint32_t k,
+                            uint32_t m,
+                            float* __restrict__ partial) {
+  salt_imma2::rows<1U>(frags, meta, tensors, tensor_count, total_rows, k, m, partial);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    salt_v2_imma2_rows16_f32(const uint32_t* __restrict__ frags,
+                             const uint4* __restrict__ meta,
+                             const salt_mma::Tensor* __restrict__ tensors,
+                             uint32_t tensor_count,
+                             uint32_t total_rows,
+                             uint32_t k,
+                             uint32_t m,
+                             float* __restrict__ partial) {
+  salt_imma2::rows<2U>(frags, meta, tensors, tensor_count, total_rows, k, m, partial);
+}
+
 // Sum K-split partials in split order and scatter into each tensor's output.
 extern "C" __global__ void salt_v2_mma_reduce(const float* __restrict__ partial,
                                               const salt_mma::Tensor* __restrict__ tensors,
