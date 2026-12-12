@@ -27,20 +27,24 @@ _ROOT = Path(__file__).resolve().parents[1] / "python" / "tritium"
 _SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 
 
-def _pure_python_tritium() -> None:
+def _pure_python_tritium() -> bool:
+    """Make ``tritium.torch.*`` importable without the compiled extension; return whether
+    that took the namespace shim."""
+
     try:
         import tritium.torch  # noqa: F401
 
-        return
+        return False
     except ImportError:
         pass
     for name, path in (("tritium", _ROOT), ("tritium.torch", _ROOT / "torch")):
         module = types.ModuleType(name)
         module.__path__ = [str(path)]
         sys.modules[name] = module
+    return True
 
 
-_pure_python_tritium()
+_SHIMMED = _pure_python_tritium()
 
 from safetensors import safe_open  # noqa: E402
 from safetensors.torch import load_file, save_file  # noqa: E402
@@ -92,6 +96,32 @@ from tritium.torch.qwen4_ptq import (  # noqa: E402
     ternary_linear_filter,
 )
 from tritium.torch.ternary_corrections import planes_dense  # noqa: E402
+
+
+def _swap_tritium_modules(modules: dict) -> dict:
+    """Replace every ``tritium`` / ``tritium.*`` entry of ``sys.modules``; return the old ones."""
+
+    previous = {name: sys.modules.pop(name) for name in list(sys.modules) if name.split(".")[0] == "tritium"}
+    sys.modules.update(modules)
+    return previous
+
+
+# The shim must not outlive this module: a later module's ``import tritium`` would find it
+# and run instead of skipping (``conftest.py`` skips modules that need the extension).
+_SHIM_MODULES = _swap_tritium_modules({}) if _SHIMMED else None
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _shimmed_tritium():
+    global _SHIM_MODULES
+    if _SHIM_MODULES is None:
+        yield
+        return
+    previous = _swap_tritium_modules(_SHIM_MODULES)
+    try:
+        yield
+    finally:
+        _SHIM_MODULES = _swap_tritium_modules(previous)
 
 DEVICE = torch.device("cpu")
 SHARDS = 2
