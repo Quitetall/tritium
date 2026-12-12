@@ -33,10 +33,10 @@ class VerifyWorkflowSourceTests(unittest.TestCase):
         end = workflow.index("  workflow-lint:", start)
         job = workflow[start:end]
         self.assertNotIn("EmbarkStudios/cargo-deny-action@", job)
-        self.assertIn(
-            "uses: taiki-e/install-action@742a3317eac7bd62f91cd888b4eead5e784ba833",
-            job,
-        )
+        # The action must stay pinned to a full commit SHA; which SHA is left to
+        # dependency updates, while the tool, checksum and fallback checks below
+        # keep the gate's strength.
+        self.assertRegex(job, r"uses: taiki-e/install-action@[0-9a-f]{40}\n")
         self.assertIn("tool: cargo-deny@0.20.2", job)
         self.assertIn('checksum: "true"', job)
         self.assertIn("fallback: none", job)

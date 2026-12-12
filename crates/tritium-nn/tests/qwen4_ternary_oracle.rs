@@ -116,17 +116,17 @@ fn dequantization_reproduces_the_oracle_checksums() {
         };
         let (layer, stem) = rest.split_once('.').expect("layer index");
         let layer: usize = layer.parse().expect("layer");
-        if layer != 12 && layer != 15 {
+        // Expert extra planes are checked folded into their stack.
+        if (layer != 12 && layer != 15) || stem.ends_with(".extra_plane") {
             continue;
         }
         let shape: Vec<usize> = floats(&want["shape"]).iter().map(|&d| d as usize).collect();
         let cols = *shape.last().expect("cols");
         let rows = shape[..shape.len() - 1].iter().product();
-        // Ternary planes or, under the `q8_0-linears` extension, Q8_0.
+        // Ternary planes or, under the `q8_0-linears` extension, Q8_0; under
+        // `expert-extra-planes`, an expert stack with its extra planes.
         let values = checkpoint
-            .linear(layer, stem, rows, cols)
-            .expect("linear")
-            .dequantize()
+            .dequantize_linear(layer, stem, rows, cols)
             .expect("dequantize");
         assert_checksum(name, &values, want);
         // The `lowrank-correction` extension: the oracle checksums `W_hat` above and

@@ -22,6 +22,7 @@ mod qtea;
 mod qtea_cuda;
 mod qwen35_deltanet;
 mod qwen35_full_attention;
+mod qwen4_qsa;
 mod salt;
 mod salt_v2_host;
 mod tensor;
@@ -52,6 +53,10 @@ pub use q2::Q2Linear;
 pub use qtea::HostQteaLinear;
 #[cfg(feature = "cuda")]
 pub use qtea_cuda::CudaQteaLinear;
+pub use qwen4_qsa::{
+    Qwen4QsaGeometry, Qwen4QsaIndexer, Qwen4QsaIndexerCache, Qwen4QsaSelection,
+    qwen4_qsa_attention, qwen4_qsa_block_scores, qwen4_qsa_select, qwen4_qsa_top_blocks,
+};
 pub use qwen35_deltanet::{Qwen35DeltaNet, Qwen35DeltaNetCache, Qwen35DeltaNetWeights};
 pub use qwen35_full_attention::{
     Qwen35FullAttention, Qwen35FullAttentionCache, Qwen35FullAttentionWeights,

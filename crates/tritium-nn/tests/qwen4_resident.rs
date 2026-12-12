@@ -20,6 +20,26 @@
 //! corrections on every projection (format extension `lowrank-correction`; the
 //! host reference folds `U V` into the dense weights, the executor runs the two
 //! correction launches).
+//!
+//! The `expert_extra_planes` tests (ignored by default: they need the GPU and
+//! fail without one) repeat the host-reference and batched-prefill gates on a
+//! copy with the `expert-extra-planes` extension, selected experts at three
+//! planes: `cargo test -p tritium-nn --features cuda --test qwen4_resident --
+//! --ignored expert_extra_planes`. Their premise, that the extra planes move the
+//! host reference well past the parity tolerance, is checked without a device by
+//! `expert_extra_planes_move_the_host_reference`. The `lowrank_expert_extra_planes_*`
+//! tests repeat them with low-rank corrections on every projection as well (the
+//! routed experts' correction after their extra planes), and the `qsa_*` tests
+//! below include both extensions under indexed attention.
+//!
+//! The `qsa_*` tests (ignored: run them with `--ignored` on a free GPU) load the
+//! same checkpoint with the real indexer budget (2048 tokens, 4-token blocks)
+//! through `Qwen4TernaryResident::load_qsa` and check it past the budget: against
+//! the host runner with its QSA indexers bound, batched prefill against
+//! token-by-token feeding, and the dense regime against the dense executor.
+//! Two more drive the selection kernels directly, without a model: the top-k
+//! kernel on crafted tied scores and the score kernel on random keys, and the
+//! indexer kernels over a chunked sequence, each against the host reference.
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
@@ -269,6 +289,11 @@ fn lowrank_sites(kind: Qwen4MoeLayerType) -> Vec<(&'static str, Option<usize>, u
     sites
 }
 
+/// [`write_checkpoint_with`] without low-rank corrections.
+fn write_checkpoint(seed: u64, q8: bool) -> (PathBuf, PathBuf) {
+    write_checkpoint_with(seed, q8, 0)
+}
+
 /// Write a synthetic checkpoint and its bf16 source directory; return both. With
 /// `q8` the mixer projections and the shared expert are Q8_0. With `lowrank > 0`
 /// every projection of [`lowrank_sites`] also gets a rank-`lowrank` correction
@@ -448,6 +473,27 @@ fn write_checkpoint_with(seed: u64, q8: bool, lowrank: usize) -> (PathBuf, PathB
                     0.4,
                     0.0,
                 );
+                // The QSA indexer, from its own stream so every other weight is
+                // what it was before the indexer was written.
+                let mut index_rng = Rng(seed ^ 0x51a_1de0 ^ index as u64);
+                let index_dim = config.indexer.head_dim as usize;
+                let qk_width = (config.indexer.n_heads as usize + 1) * index_dim;
+                w.bf16(
+                    &mut index_rng,
+                    &format!("{p}.self_attn.indexer.index_qk_proj.weight"),
+                    &[qk_width, H],
+                    4.0 / (H as f32).sqrt(),
+                    0.0,
+                );
+                for norm in ["q_layernorm", "k_layernorm"] {
+                    w.bf16(
+                        &mut index_rng,
+                        &format!("{p}.self_attn.indexer.{norm}.weight"),
+                        &[index_dim],
+                        0.4,
+                        0.0,
+                    );
+                }
             }
         }
         w.ternary(
@@ -687,11 +733,11 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
         }
         dense(weight, rows, cols)
     };
+    // `dequantize_linear` folds in any expert extra planes; the correction comes
+    // after them.
     let experts = |layer: usize, stem: &str, rows: usize, cols: usize| {
         let mut weight = checkpoint
-            .ternary(layer, stem, EXPERTS * rows, cols)
-            .unwrap()
-            .dequantize()
+            .dequantize_linear(layer, stem, EXPERTS * rows, cols)
             .unwrap();
         if let Some(correction) = checkpoint
             .lowrank_experts(layer, stem, EXPERTS, rows, cols)
@@ -1007,7 +1053,12 @@ fn parity_with(q8: bool, lowrank: usize) {
         return;
     };
     let (dir, _source) = write_checkpoint_with(0x5eed, q8, lowrank);
-    let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    parity_of(&cuda, &dir, q8);
+}
+
+/// [`parity`] on the checkpoint at `dir`.
+fn parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path, q8: bool) {
+    let checkpoint = Qwen4TernaryCheckpoint::open(dir, None).unwrap();
     let host = host_model(&checkpoint);
     let (host_logits, host_states) = host_forward(&host, &TOKENS);
 
@@ -1017,7 +1068,7 @@ fn parity_with(q8: bool, lowrank: usize) {
         capture_layers: true,
         layers: None,
     };
-    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, cuda, None, &options).unwrap();
     let mut worst_layer = 0.0f64;
     let mut worst_logits = 0.0f64;
     let mut agree = 0usize;
@@ -1042,8 +1093,10 @@ fn parity_with(q8: bool, lowrank: usize) {
         agree += usize::from(argmax(&logits) == argmax(&host_logits[position]));
     }
     eprintln!(
-        "Qwen4 resident (q8 mixers: {q8}, low-rank: {lowrank}) vs host: worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 \
-         {worst_logits:.3e}, greedy agreement {agree}/{}",
+        "Qwen4 resident (q8 mixers: {q8}, low-rank: {}, extra planes: {}) vs host: worst layer-state \
+         rel L2 {worst_layer:.3e}, worst logits rel L2 {worst_logits:.3e}, greedy agreement {agree}/{}",
+        checkpoint.has_lowrank_corrections(),
+        (0..LAYERS).any(|layer| !checkpoint.extra_plane_experts(layer).is_empty()),
         TOKENS.len()
     );
     assert_eq!(agree, TOKENS.len(), "greedy disagreement");
@@ -1054,7 +1107,7 @@ fn parity_with(q8: bool, lowrank: usize) {
         capture_layers: false,
         layers: None,
     };
-    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, cuda, None, &options).unwrap();
     let mut graphed = Vec::new();
     for &token in &TOKENS {
         graphed.push(resident.step_logits(token).unwrap());
@@ -1124,13 +1177,18 @@ fn prefill_parity_with(q8: bool, lowrank: usize) {
         return;
     };
     let (dir, _source) = write_checkpoint_with(0xba7c, q8, lowrank);
-    let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    prefill_parity_of(&cuda, &dir);
+}
+
+/// [`prefill_parity`] on the checkpoint at `dir`.
+fn prefill_parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path) {
+    let checkpoint = Qwen4TernaryCheckpoint::open(dir, None).unwrap();
     let options = Qwen4ResidentLoadOptions {
         max_context: 64,
         capture_layers: false,
         layers: None,
     };
-    let mut resident = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut resident = Qwen4TernaryResident::load(&checkpoint, cuda, None, &options).unwrap();
     assert!(
         resident.executor().batched_prefill(),
         "batched prefill unavailable"
@@ -1183,4 +1241,882 @@ fn prefill_parity_with(q8: bool, lowrank: usize) {
     let generated = resident.generate(&TOKENS, 9).unwrap();
     let chain: Vec<u32> = want.iter().map(|row| argmax(row) as u32).collect();
     assert_eq!(generated, chain, "batched generate differs");
+}
+
+// ------------------------------------------------- expert extra planes
+
+/// Experts given one extra plane per layer: a few, none, every one, and two at
+/// the stack's ends.
+const EXTRA_PLANE_EXPERTS: [&[u32]; LAYERS] = [
+    &[1, 5, 6, 11],
+    &[],
+    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    &[0, 15],
+];
+
+/// Read back a safetensors file this test wrote.
+fn read_writer(path: &Path) -> Writer {
+    let bytes = fs::read(path).unwrap();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+    let data = &bytes[8 + header_len..];
+    let mut writer = Writer::default();
+    for (name, entry) in header.as_object().unwrap() {
+        let dtype = match entry["dtype"].as_str().unwrap() {
+            "U8" => "U8",
+            "F16" => "F16",
+            "BF16" => "BF16",
+            "I8" => "I8",
+            "I64" => "I64",
+            other => panic!("unexpected dtype {other}"),
+        };
+        let shape: Vec<usize> = entry["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dim| dim.as_u64().unwrap() as usize)
+            .collect();
+        let offsets = entry["data_offsets"].as_array().unwrap();
+        let (begin, end) = (
+            offsets[0].as_u64().unwrap() as usize,
+            offsets[1].as_u64().unwrap() as usize,
+        );
+        writer.add(name, dtype, &shape, data[begin..end].to_vec());
+    }
+    writer
+}
+
+/// Copy the checkpoint at `dir` to `<dir>-extra` with one extra plane for the
+/// experts of [`EXTRA_PLANE_EXPERTS`] (the `expert-extra-planes` extension): the
+/// slot map and, per projection, `[1, n, rows, cols / 4]` codes with scales a
+/// third of the stack's second plane, like the fit's refinement plane.
+fn add_extra_planes(dir: &Path, seed: u64) -> PathBuf {
+    let out = dir.with_file_name(format!(
+        "{}-extra",
+        dir.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::create_dir_all(&out).unwrap();
+    fs::copy(
+        dir.join("preserved.safetensors"),
+        out.join("preserved.safetensors"),
+    )
+    .unwrap();
+    let mut rng = Rng(seed);
+    for (layer, hot) in EXTRA_PLANE_EXPERTS.iter().enumerate() {
+        let name = format!("layer-{layer:02}.safetensors");
+        let mut w = read_writer(&dir.join(&name));
+        if !hot.is_empty() {
+            let p = format!("model.language_model.layers.{layer}.mlp.experts");
+            let mut slots = [-1i32; EXPERTS];
+            for (slot, &expert) in hot.iter().enumerate() {
+                slots[expert as usize] = slot as i32;
+            }
+            w.add(
+                &format!("{p}.extra_plane_slots"),
+                "I32",
+                &[EXPERTS],
+                slots.iter().flat_map(|slot| slot.to_le_bytes()).collect(),
+            );
+            for (stem, rows, cols) in [("gate_up_proj", 2 * INTER, H), ("down_proj", H, INTER)] {
+                let n = hot.len();
+                let trits = (0..n * rows * cols / 4)
+                    .map(|_| {
+                        (0..4).fold(0u8, |byte, pair| {
+                            byte | ((rng.below(3) as u8) << (pair * 2))
+                        })
+                    })
+                    .collect();
+                let scale = 2.0 / (cols as f32).sqrt();
+                let scales = (0..n * rows * cols / 128)
+                    .flat_map(|_| {
+                        f16::from_f32(scale * 0.08 * (0.75 + rng.next()))
+                            .to_bits()
+                            .to_le_bytes()
+                    })
+                    .collect();
+                w.add(
+                    &format!("{p}.{stem}.extra_plane.trits_d2"),
+                    "U8",
+                    &[1, n, rows, cols / 4],
+                    trits,
+                );
+                w.add(
+                    &format!("{p}.{stem}.extra_plane.scales"),
+                    "F16",
+                    &[1, n, rows, cols / 128],
+                    scales,
+                );
+            }
+        }
+        w.write(&out.join(name));
+    }
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("tritium-ternary.json")).unwrap()).unwrap();
+    let mut extensions = manifest["extensions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    extensions.push(json!("expert-extra-planes"));
+    manifest["extensions"] = json!(extensions);
+    manifest["expert_extra_planes"] = json!({
+        "planes": 1,
+        "experts_by_layer": EXTRA_PLANE_EXPERTS,
+    });
+    fs::write(out.join("tritium-ternary.json"), manifest.to_string()).unwrap();
+    out
+}
+
+/// The extra planes must matter to the host reference, or the device gates below
+/// would pass with them ignored.
+fn assert_extra_planes_matter(dir: &Path, extra: &Path) {
+    let plain = Qwen4TernaryCheckpoint::open(dir, None).unwrap();
+    let with_extra = Qwen4TernaryCheckpoint::open(extra, None).unwrap();
+    assert_eq!(with_extra.extra_plane_experts(0), EXTRA_PLANE_EXPERTS[0]);
+    let (plain_logits, _) = host_forward(&host_model(&plain), &TOKENS[..6]);
+    let (extra_logits, _) = host_forward(&host_model(&with_extra), &TOKENS[..6]);
+    let shift = plain_logits
+        .iter()
+        .zip(&extra_logits)
+        .map(|(plain, extra)| relative_l2(plain, extra))
+        .fold(0.0f64, f64::max);
+    eprintln!("expert extra planes move the host logits by rel L2 {shift:.3e}");
+    assert!(
+        shift > 1e-2,
+        "extra planes barely change the host model ({shift:.3e}): the gate would not see them"
+    );
+}
+
+/// The premise of the extra-plane device gates, checked on the host alone: it
+/// needs no device, so it is not ignored and runs in any `--features cuda` test
+/// run. Its own seeds (the device gates write their checkpoints concurrently).
+#[test]
+fn expert_extra_planes_move_the_host_reference() {
+    for q8 in [false, true] {
+        let (dir, _source) = write_checkpoint(0xe7a7, q8);
+        let extra = add_extra_planes(&dir, 0x3e7c);
+        assert_extra_planes_matter(&dir, &extra);
+    }
+}
+
+/// `expert-extra-planes` with `lowrank-correction` on the host: a copy of a
+/// checkpoint whose every projection (routed experts included) carries a
+/// correction keeps the corrections, declares both extensions, and its extra
+/// planes still move the host reference (folded before `U V`).
+#[test]
+fn expert_extra_planes_with_lowrank_corrections_on_the_host() {
+    let (dir, _source) = write_checkpoint_with(0xe7a8, false, 8);
+    let extra = add_extra_planes(&dir, 0x3e7d);
+    let checkpoint = Qwen4TernaryCheckpoint::open(&extra, None).unwrap();
+    assert!(checkpoint.has_lowrank_corrections());
+    for (layer, hot) in EXTRA_PLANE_EXPERTS.iter().enumerate() {
+        let corrected: Vec<&str> = checkpoint
+            .layer_lowrank(layer)
+            .unwrap()
+            .into_iter()
+            .map(|(stem, _)| stem)
+            .collect();
+        assert!(
+            corrected.contains(&"mlp.experts.gate_up_proj"),
+            "layer {layer}"
+        );
+        assert!(
+            corrected.contains(&"mlp.experts.down_proj"),
+            "layer {layer}"
+        );
+        assert_eq!(
+            checkpoint.expert_extra_planes(layer).unwrap().is_some(),
+            !hot.is_empty(),
+            "layer {layer}"
+        );
+    }
+    assert_extra_planes_matter(&dir, &extra);
+}
+
+fn extra_planes_parity(q8: bool) {
+    extra_planes_parity_with(q8, 0);
+}
+
+fn extra_planes_parity_with(q8: bool, lowrank: usize) {
+    let (dir, _source) = write_checkpoint_with(0xe7a5, q8, lowrank);
+    let extra = add_extra_planes(&dir, 0x3e7a);
+    // The host premise first, so a failure of it is not read as a device one.
+    assert_extra_planes_matter(&dir, &extra);
+    let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
+    parity_of(&cuda, &extra, q8);
+}
+
+fn extra_planes_prefill_parity(q8: bool) {
+    extra_planes_prefill_parity_with(q8, 0);
+}
+
+fn extra_planes_prefill_parity_with(q8: bool, lowrank: usize) {
+    let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
+    let (dir, _source) = write_checkpoint_with(0xe7a6, q8, lowrank);
+    let extra = add_extra_planes(&dir, 0x3e7b);
+    prefill_parity_of(&cuda, &extra);
+}
+
+/// `expert-extra-planes` with `lowrank-correction` on the device (plain and
+/// Q8_0 mixers): the routed experts' corrections run after the ragged stacks.
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn lowrank_expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity_with(false, 8);
+    extra_planes_parity_with(true, 8);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn lowrank_expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity_with(false, 8);
+    extra_planes_prefill_parity_with(true, 8);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity(false);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn q8_mixers_expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity(true);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity(false);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn q8_mixers_expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity(true);
+}
+
+// ------------------------------------------------------------------ QSA (GPU)
+
+/// The real indexer budget; the tiny config's 64 keeps the dense tests short.
+const QSA_BUDGET: usize = 2048;
+
+/// A checkpoint whose config carries the real indexer budget (`q8`: its Q8_0
+/// variant, the `q8_0-linears` extension).
+fn write_qsa_checkpoint(seed: u64, q8: bool) -> Qwen4TernaryCheckpoint {
+    write_qsa_checkpoint_with(seed, q8, false, 0)
+}
+
+/// [`write_qsa_checkpoint`], with `extra_planes` the copy that gives the experts
+/// of [`EXTRA_PLANE_EXPERTS`] an extra plane (`expert-extra-planes`).
+fn write_qsa_checkpoint_with(
+    seed: u64,
+    q8: bool,
+    extra_planes: bool,
+    lowrank: usize,
+) -> Qwen4TernaryCheckpoint {
+    let (dir, source) = write_checkpoint_with(seed, q8, lowrank);
+    let path = source.join("config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["text_config"]["indexer_budget"] = json!(QSA_BUDGET);
+    fs::write(&path, config.to_string()).unwrap();
+    let dir = if extra_planes {
+        let extra = add_extra_planes(&dir, seed ^ 0xe7a_91a5);
+        assert_extra_planes_matter(&dir, &extra);
+        extra
+    } else {
+        dir
+    };
+    let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    assert_eq!(checkpoint.text().indexer.budget as usize, QSA_BUDGET);
+    checkpoint
+}
+
+/// The host runner of `checkpoint` with every attention layer's QSA indexer bound.
+fn qsa_host_runner(checkpoint: &Qwen4TernaryCheckpoint) -> tritium_nn::Qwen4MoeTextRunner {
+    let model = host_model(checkpoint);
+    let geometry = tritium_nn::Qwen4QsaGeometry::from_config(&model.config).unwrap();
+    let indexers = model
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| match layer.mixer {
+            Qwen4MoeMixer::DeltaNet(_) => None,
+            Qwen4MoeMixer::Attention(_) => {
+                let f32s = |suffix: &str, shape: &[usize]| {
+                    checkpoint
+                        .layer_f32(index, &format!("self_attn.indexer.{suffix}"), shape)
+                        .unwrap()
+                };
+                Some(
+                    tritium_nn::Qwen4QsaIndexer::new(
+                        geometry,
+                        dense(
+                            f32s("index_qk_proj.weight", &[geometry.qk_width(), H]),
+                            geometry.qk_width(),
+                            H,
+                        ),
+                        f32s("q_layernorm.weight", &[geometry.head_dim]),
+                        f32s("k_layernorm.weight", &[geometry.head_dim]),
+                    )
+                    .unwrap(),
+                )
+            }
+        })
+        .collect();
+    tritium_nn::Qwen4MoeTextRunner::new(
+        &model.config,
+        tritium_nn::Qwen4MoeWeights {
+            embedding: Box::new(model.embedding),
+            layers: model.layers,
+            final_mixer: model.final_mixer,
+            lm_head: model.lm_head,
+        },
+        Box::new(CpuBackend::new()),
+    )
+    .unwrap()
+    .with_qsa_indexers(indexers)
+    .unwrap()
+}
+
+/// `count` synthetic prompt tokens (EOS every 509 tokens resets the PLE window).
+fn qsa_tokens(count: usize) -> Vec<u32> {
+    (0..count)
+        .map(|index| {
+            if index % 509 == 508 {
+                EOS
+            } else {
+                ((index * 7919 + index / 13) % (VOCAB - 1)) as u32
+            }
+        })
+        .collect()
+}
+
+/// Contexts to test: `TRITIUM_QWEN4_QSA_CONTEXTS` (comma-separated), default
+/// 1k (within the dense limit), 4k and 16k.
+fn qsa_contexts() -> Vec<usize> {
+    std::env::var("TRITIUM_QWEN4_QSA_CONTEXTS").map_or_else(
+        |_| vec![1024, 4096, 16384],
+        |list| {
+            list.split(',')
+                .map(|value| value.trim().parse().expect("TRITIUM_QWEN4_QSA_CONTEXTS"))
+                .collect()
+        },
+    )
+}
+
+/// The QSA executor against the host runner with indexers, every position of
+/// a 1k, 4k and 16k sequence. Within the dense limit (`budget + 3` tokens) the
+/// gate is the dense parity gate; past it a near-tie block score can rank
+/// differently on the device (hidden states differ by ~1e-4 relative), which
+/// swaps a block of the selection, so the gate there is statistical:
+/// provisional thresholds, to be tightened from the first GPU run's numbers.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0001, false, false, 0, &qsa_contexts());
+}
+
+/// QSA with the `q8_0-linears` extension: the Q8_0 mixers and shared expert
+/// feed the indexer and attention exactly as the ternary ones do, so the same
+/// gate holds past the budget (one 4k sequence).
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_q8_mixers_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0004, true, false, 0, &[4096]);
+}
+
+/// QSA with the `expert-extra-planes` extension (on the Q8_0 variant too): the
+/// ragged expert stacks run under indexed attention, against the host runner
+/// whose experts fold the same extra planes in.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_expert_extra_planes_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0005, false, true, 0, &[4096]);
+    qsa_parity(0x95a_0006, true, true, 0, &[4096]);
+}
+
+/// [`qsa_parity`] with `lowrank-correction` on every projection, with and without
+/// expert extra planes: the corrections run under indexed attention too.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_lowrank_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0007, false, false, 8, &[4096]);
+    qsa_parity(0x95a_0008, true, true, 8, &[4096]);
+}
+
+fn qsa_parity(seed: u64, q8: bool, extra_planes: bool, lowrank: usize, contexts: &[usize]) {
+    let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
+        eprintln!("skipping Qwen4 QSA parity: no CUDA device");
+        return;
+    };
+    let checkpoint = write_qsa_checkpoint_with(seed, q8, extra_planes, lowrank);
+    let dense_limit = QSA_BUDGET + 3;
+    for &context in contexts {
+        let tokens = qsa_tokens(context);
+        let runner = qsa_host_runner(&checkpoint);
+        let mut cache = runner.new_cache(context).unwrap();
+        let mut host = Vec::with_capacity(context * VOCAB);
+        for chunk in tokens.chunks(512) {
+            host.extend(runner.forward_all(chunk, &mut cache).unwrap());
+        }
+        let options = Qwen4ResidentLoadOptions {
+            max_context: context,
+            capture_layers: false,
+            layers: None,
+        };
+        let mut resident =
+            Qwen4TernaryResident::load_qsa(&checkpoint, &cuda, None, &options).unwrap();
+        assert_eq!(resident.executor().max_context(), context);
+        let (mut dense_worst, mut dense_agree, mut dense_count) = (0.0f64, 0usize, 0usize);
+        let (mut sparse_worst, mut sparse_sum, mut sparse_agree, mut sparse_count) =
+            (0.0f64, 0.0f64, 0usize, 0usize);
+        for (position, &token) in tokens.iter().enumerate() {
+            let logits = resident.step_logits(token).unwrap();
+            let want = &host[position * VOCAB..(position + 1) * VOCAB];
+            let error = relative_l2(&logits, want);
+            let agree = usize::from(argmax(&logits) == argmax(want));
+            if position < dense_limit {
+                dense_worst = dense_worst.max(error);
+                dense_agree += agree;
+                dense_count += 1;
+                assert!(
+                    error < 1e-3,
+                    "context {context}, dense position {position}: logits relative L2 {error:.3e}"
+                );
+            } else {
+                sparse_worst = sparse_worst.max(error);
+                sparse_sum += error;
+                sparse_agree += agree;
+                sparse_count += 1;
+            }
+        }
+        let sparse_mean = sparse_sum / sparse_count.max(1) as f64;
+        eprintln!(
+            "QSA context {context}: dense positions {dense_count} (worst rel L2 {dense_worst:.3e}, \
+             greedy {dense_agree}/{dense_count}); sparse positions {sparse_count} (worst rel L2 \
+             {sparse_worst:.3e}, mean {sparse_mean:.3e}, greedy {sparse_agree}/{sparse_count})"
+        );
+        assert!(
+            dense_agree * 100 >= dense_count * 99,
+            "context {context}: dense greedy agreement {dense_agree}/{dense_count}"
+        );
+        if sparse_count > 0 {
+            assert!(
+                sparse_mean < 5e-3 && sparse_worst < 5e-2,
+                "context {context}: sparse logits mean rel L2 {sparse_mean:.3e}, worst \
+                 {sparse_worst:.3e}"
+            );
+            assert!(
+                sparse_agree * 100 >= sparse_count * 97,
+                "context {context}: sparse greedy agreement {sparse_agree}/{sparse_count}"
+            );
+        }
+    }
+}
+
+/// The QSA executor's batched prefill against its own token-by-token feeding
+/// past the budget: the logits after a 4k prompt and 8 greedy steps must be
+/// bit-identical (the selection kernels are deterministic, and a decode step
+/// is the one-row chunk of the same kernels), for several chunk sizes; graph
+/// replay against eager launches likewise.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_batched_prefill_is_bit_identical_to_token_by_token() {
+    let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
+        eprintln!("skipping Qwen4 QSA batched prefill: no CUDA device");
+        return;
+    };
+    let checkpoint = write_qsa_checkpoint(0x95a_0002, false);
+    let tokens = qsa_tokens(4096);
+    let options = Qwen4ResidentLoadOptions {
+        max_context: tokens.len() + 16,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut resident = Qwen4TernaryResident::load_qsa(&checkpoint, &cuda, None, &options).unwrap();
+    assert!(resident.executor().batched_prefill());
+    let continuation = |resident: &mut Qwen4TernaryResident, first: &[f32]| {
+        let mut logits = vec![first.to_vec()];
+        let mut next = argmax(first) as u32;
+        for _ in 0..8 {
+            let row = resident.step_logits(next).unwrap();
+            next = argmax(&row) as u32;
+            logits.push(row);
+        }
+        logits
+    };
+    let token_by_token = |resident: &mut Qwen4TernaryResident| {
+        resident.reset().unwrap();
+        for &token in &tokens[..tokens.len() - 1] {
+            resident.feed(token).unwrap();
+        }
+        let last = resident.step_logits(tokens[tokens.len() - 1]).unwrap();
+        continuation(resident, &last)
+    };
+    let want = token_by_token(&mut resident);
+    resident.executor_mut().set_graphs(false);
+    assert!(
+        token_by_token(&mut resident) == want,
+        "QSA eager launches differ from graph replay"
+    );
+    resident.executor_mut().set_graphs(true);
+    for chunk in [tritium_cuda::QWEN4_PREFILL_CHUNK, 7, 1] {
+        resident.executor_mut().set_prefill_chunk(chunk);
+        resident.reset().unwrap();
+        let last = resident.prefill_logits(&tokens).unwrap();
+        let got = continuation(&mut resident, &last);
+        for (step, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                got == want,
+                "chunk {chunk}, step {step}: QSA batched prefill differs from token-by-token \
+                 (relative L2 {:.3e})",
+                relative_l2(got, want)
+            );
+        }
+        eprintln!("QSA chunk {chunk}: 4096-token prefill and 8 greedy steps bit-identical");
+    }
+}
+
+/// Within the dense limit the QSA executor selects every token: its logits must
+/// match the dense executor's (the attention kernel runs `q35_attention`'s
+/// arithmetic; the two are compiled in different modules, so the gate allows
+/// rounding but reports whether they are bit-identical).
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_resident_within_the_dense_limit_matches_the_dense_executor() {
+    let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
+        eprintln!("skipping Qwen4 QSA dense regime: no CUDA device");
+        return;
+    };
+    let checkpoint = write_qsa_checkpoint(0x95a_0003, false);
+    let tokens = qsa_tokens(QSA_BUDGET);
+    let options = Qwen4ResidentLoadOptions {
+        max_context: QSA_BUDGET,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut dense = Qwen4TernaryResident::load(&checkpoint, &cuda, None, &options).unwrap();
+    let mut qsa = Qwen4TernaryResident::load_qsa(&checkpoint, &cuda, None, &options).unwrap();
+    let (mut worst, mut identical) = (0.0f64, 0usize);
+    for (position, &token) in tokens.iter().enumerate() {
+        let want = dense.step_logits(token).unwrap();
+        let got = qsa.step_logits(token).unwrap();
+        identical += usize::from(got == want);
+        let error = relative_l2(&got, &want);
+        worst = worst.max(error);
+        assert!(
+            error < 1e-5,
+            "position {position}: QSA vs dense executor relative L2 {error:.3e}"
+        );
+    }
+    eprintln!(
+        "QSA vs dense executor over {} positions: {identical} bit-identical, worst rel L2 \
+         {worst:.3e}",
+        tokens.len()
+    );
+}
+
+/// Crafted block scores for the top-k probe: `complete` scores of `pattern`,
+/// then 9.0 up to `n` columns (past the row's complete blocks, never
+/// candidates). Every score is `>= 0` or NaN, as the score kernel writes them.
+fn qsa_crafted_scores(rng: &mut Rng, pattern: usize, complete: usize, n: usize) -> Vec<f32> {
+    let mut row = vec![9.0f32; n];
+    for (block, value) in row[..complete].iter_mut().enumerate() {
+        *value = match pattern {
+            // Every score zero: the lowest blocks win.
+            0 => 0.0,
+            // Three values: ties at every digit of the radix select.
+            1 => [0.0, 0.25, 0.5][rng.below(3) as usize],
+            // Positive values over sixty binades.
+            2 => (rng.next() + 0.5).max(1e-30) * 2f32.powi(rng.below(60) as i32 - 30),
+            // NaN, inf, a few 2.0, then 1.0 and -0.0 beside +0.0.
+            3 => match block % 97 {
+                5 => f32::NAN,
+                11 => f32::INFINITY,
+                _ if block % 7 == 3 => 2.0,
+                _ if block % 2 == 0 => -0.0,
+                _ => 1.0,
+            },
+            // One binade: keys that differ only in their lowest radix digits.
+            _ => f32::from_bits(1.0f32.to_bits() + rng.below(300) as u32),
+        };
+    }
+    row
+}
+
+/// The QSA selection kernels alone against the host reference, through the
+/// `CudaBackend::qwen4_qsa_*_probe` entry points (the real geometry: 4 heads of
+/// 128, budget 2048, 4-token blocks).
+///
+/// - `q4r_qsa_topk_rows` on crafted scores (all zeros, three-valued rows,
+///   positives over sixty binades, NaN / inf / `-0.0` rows, keys that differ only
+///   in their lowest bits) over 25 to 40,000 complete blocks: the selection must
+///   be `qwen4_qsa_select`'s, token for token, ties included.
+/// - `q4r_qsa_scores_rows` on random queries and block keys: within rounding of
+///   `qwen4_qsa_block_scores` (the device sums a warp's lanes in another order),
+///   rows inside the dense limit untouched; and the top-k kernel over the
+///   device's own scores must select what the host rule selects over them.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_selection_kernels_match_the_host_reference() {
+    let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
+        eprintln!("skipping Qwen4 QSA selection kernels: no CUDA device");
+        return;
+    };
+    let (heads, head_dim, ratio) = (4usize, 128usize, 4usize);
+    let geometry = tritium_nn::Qwen4QsaGeometry {
+        hidden: H,
+        heads,
+        head_dim,
+        budget: QSA_BUDGET,
+        compress_ratio: ratio,
+        rotary_dim: 64,
+        rope_theta: 1e7,
+        rms_norm_eps: 1e-6,
+    };
+    geometry.validate().unwrap();
+    let host_select = |position: usize, row: &[f32]| -> Vec<i32> {
+        let complete = (position + 1) / ratio;
+        match tritium_nn::qwen4_qsa_select(&geometry, position, &row[..complete]).unwrap() {
+            tritium_nn::Qwen4QsaSelection::Dense => Vec::new(),
+            tritium_nn::Qwen4QsaSelection::Sparse(tokens) => {
+                tokens.into_iter().map(|token| token as i32).collect()
+            }
+        }
+    };
+
+    // Top-k on crafted scores.
+    let n = 40_000usize;
+    let positions = [
+        100usize, 2050, 2051, 2052, 2054, 4097, 6001, 16_383, 65_538, 159_999,
+    ];
+    let mut rng = Rng(0x95a_0004);
+    let mut scores = Vec::with_capacity(positions.len() * n);
+    for (row, &position) in positions.iter().enumerate() {
+        scores.extend(qsa_crafted_scores(
+            &mut rng,
+            row % 5,
+            (position + 1) / ratio,
+            n,
+        ));
+    }
+    let got = cuda
+        .qwen4_qsa_topk_probe(&scores, &positions, QSA_BUDGET, ratio)
+        .unwrap();
+    for (row, &position) in positions.iter().enumerate() {
+        let want = host_select(position, &scores[row * n..(row + 1) * n]);
+        assert!(
+            got[row] == want,
+            "top-k row {row} (position {position}, pattern {}): device and host selections \
+             differ at {:?}",
+            row % 5,
+            got[row]
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(got[row].len().min(want.len()))
+        );
+    }
+    eprintln!(
+        "QSA top-k kernel: {} crafted rows selected exactly as the host",
+        positions.len()
+    );
+
+    // Scores on random queries and keys, then top-k over the device's scores.
+    let n = 4096usize;
+    let positions = [2050usize, 2051, 2054, 8191, 12_002, 16_383];
+    let width = heads * head_dim;
+    let query: Vec<f32> = (0..positions.len() * width).map(|_| rng.next()).collect();
+    let blocks: Vec<f32> = (0..n * head_dim).map(|_| rng.next()).collect();
+    let device = cuda
+        .qwen4_qsa_scores_probe(
+            &query, &blocks, &positions, heads, head_dim, QSA_BUDGET, ratio,
+        )
+        .unwrap();
+    let mut worst = 0.0f32;
+    for (row, &position) in positions.iter().enumerate() {
+        let got = &device[row * n..(row + 1) * n];
+        let complete = (position + 1) / ratio;
+        if geometry.is_dense(position) {
+            assert!(
+                got.iter().all(|&score| score.to_bits() == 0),
+                "row {row}: a dense row must be skipped"
+            );
+            continue;
+        }
+        let mut want = vec![0.0f32; complete];
+        tritium_nn::qwen4_qsa_block_scores(
+            &query[row * width..(row + 1) * width],
+            &blocks[..complete * head_dim],
+            heads,
+            head_dim,
+            &mut want,
+        )
+        .unwrap();
+        let scale = want.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+        for (block, (&g, &w)) in got[..complete].iter().zip(&want).enumerate() {
+            let error = (g - w).abs() / scale;
+            worst = worst.max(error);
+            assert!(
+                error < 1e-5,
+                "row {row}, block {block}: device score {g} vs host {w}"
+            );
+        }
+        assert!(
+            got[complete..].iter().all(|&score| score.to_bits() == 0),
+            "row {row}: columns past the complete blocks must be untouched"
+        );
+    }
+    let selected = cuda
+        .qwen4_qsa_topk_probe(&device, &positions, QSA_BUDGET, ratio)
+        .unwrap();
+    for (row, &position) in positions.iter().enumerate() {
+        assert!(
+            selected[row] == host_select(position, &device[row * n..(row + 1) * n]),
+            "row {row} (position {position}): device top-k over device scores differs from the \
+             host rule"
+        );
+    }
+    eprintln!(
+        "QSA score kernel: worst relative difference {worst:.3e}; top-k over device scores \
+         matches the host rule"
+    );
+}
+
+/// The indexer kernels after `index_qk_proj` (`q4r_qsa_query_rows`,
+/// `q4r_qsa_compress_rows`, `q4r_qsa_tail_rows`, then scores and top-k) against
+/// the host `Qwen4QsaIndexer`, through `CudaBackend::qwen4_qsa_indexer_probe`.
+/// Both read the same projection output (the host indexer's projection is the
+/// identity), 6,144 tokens of the real geometry fed as 256-row prefill chunks,
+/// short chunks and single decode steps, so the pooled keys and the unfinished
+/// block cross chunk boundaries. Every block score must match the host's within
+/// rounding (a key pooled from the wrong tokens or rotated at the wrong position
+/// moves its scores by far more), and the device's selection must be the host
+/// rule's selection over the device's scores, exactly.
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_indexer_kernels_match_the_host_indexer() {
+    let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
+        eprintln!("skipping Qwen4 QSA indexer kernels: no CUDA device");
+        return;
+    };
+    let (heads, head_dim, ratio, rotary_dim) = (4usize, 128usize, 4usize, 64usize);
+    let (rope_theta, eps) = (1e7f32, 1e-6f32);
+    let width = (heads + 1) * head_dim;
+    let tokens = 6144usize;
+    let geometry = tritium_nn::Qwen4QsaGeometry {
+        hidden: width,
+        heads,
+        head_dim,
+        budget: QSA_BUDGET,
+        compress_ratio: ratio,
+        rotary_dim,
+        rope_theta,
+        rms_norm_eps: eps,
+    };
+    let mut rng = Rng(0x95a_0005);
+    let qk: Vec<f32> = (0..tokens * width).map(|_| rng.next() * 2.0).collect();
+    let q_norm: Vec<f32> = (0..head_dim).map(|_| rng.next() * 0.5).collect();
+    let k_norm: Vec<f32> = (0..head_dim).map(|_| rng.next() * 0.5).collect();
+    let identity: Vec<f32> = (0..width * width)
+        .map(|index| f32::from(u8::from(index / width == index % width)))
+        .collect();
+    let indexer = tritium_nn::Qwen4QsaIndexer::new(
+        geometry,
+        dense(identity, width, width),
+        q_norm.clone(),
+        k_norm.clone(),
+    )
+    .unwrap();
+    let backend = CpuBackend::new();
+    let mut cache = indexer.new_cache(tokens).unwrap();
+    let positions: Vec<usize> = (0..tokens).collect();
+    let (host_selections, host_scores) = indexer
+        .forward_scored(&backend, &qk, &positions, &mut cache)
+        .unwrap();
+
+    // 256-row chunks to the budget, then short chunks and decode steps that
+    // leave blocks unfinished across calls, then 256-row chunks again.
+    let mut chunks = vec![tritium_cuda::QWEN4_PREFILL_CHUNK; QSA_BUDGET / 256];
+    chunks.extend([3, 1, 1, 1, 7, 1, 2, 5, 1, 1, 1, 1]);
+    let mut fed: usize = chunks.iter().sum();
+    while fed < tokens {
+        let next = (tokens - fed).min(tritium_cuda::QWEN4_PREFILL_CHUNK);
+        chunks.push(next);
+        fed += next;
+    }
+    let qsa = tritium_cuda::Qwen4ResidentQsaSpec {
+        heads,
+        head_dim,
+        budget: QSA_BUDGET,
+        compress_ratio: ratio,
+        indexers: Vec::new(),
+    };
+    let indexer_spec = tritium_cuda::Qwen4ResidentIndexerSpec {
+        qk_proj: &[],
+        q_norm: &q_norm,
+        k_norm: &k_norm,
+    };
+    let (device_scores, device_selections) = cuda
+        .qwen4_qsa_indexer_probe(
+            &qk,
+            &qsa,
+            &indexer_spec,
+            rotary_dim,
+            rope_theta,
+            eps,
+            &chunks,
+        )
+        .unwrap();
+    let blocks = tokens / ratio;
+    assert_eq!(device_scores.len(), tokens * blocks);
+    assert_eq!(device_selections.len(), tokens);
+    let (mut worst, mut sparse, mut same_as_host) = (0.0f32, 0usize, 0usize);
+    for token in 0..tokens {
+        let got_scores = &device_scores[token * blocks..(token + 1) * blocks];
+        let got = &device_selections[token];
+        if geometry.is_dense(token) {
+            assert!(
+                host_selections[token] == tritium_nn::Qwen4QsaSelection::Dense && got.is_empty(),
+                "token {token}: within the dense limit both must select every token"
+            );
+            assert!(got_scores.iter().all(|&score| score.to_bits() == 0));
+            continue;
+        }
+        sparse += 1;
+        let complete = (token + 1) / ratio;
+        let want_scores = &host_scores[token];
+        assert_eq!(want_scores.len(), complete);
+        let scale = want_scores
+            .iter()
+            .fold(0.0f32, |acc, value| acc.max(value.abs()));
+        for (block, (&g, &w)) in got_scores[..complete].iter().zip(want_scores).enumerate() {
+            let error = (g - w).abs() / scale;
+            worst = worst.max(error);
+            assert!(
+                error < 1e-4,
+                "token {token}, block {block}: device score {g} vs host {w}"
+            );
+        }
+        let rule = match tritium_nn::qwen4_qsa_select(&geometry, token, &got_scores[..complete])
+            .unwrap()
+        {
+            tritium_nn::Qwen4QsaSelection::Sparse(selected) => selected,
+            tritium_nn::Qwen4QsaSelection::Dense => unreachable!("token {token} is sparse"),
+        };
+        assert!(
+            got.iter()
+                .map(|&index| index as u32)
+                .eq(rule.iter().copied()),
+            "token {token}: device selection differs from the host rule over the device's scores"
+        );
+        same_as_host += usize::from(host_selections[token].tokens(token) == rule);
+    }
+    eprintln!(
+        "QSA indexer kernels over {tokens} tokens ({} chunks): {sparse} sparse rows, worst score \
+         relative difference {worst:.3e}, selection equal to the host's own on \
+         {same_as_host}/{sparse}",
+        chunks.len()
+    );
 }

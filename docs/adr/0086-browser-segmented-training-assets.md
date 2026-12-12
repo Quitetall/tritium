@@ -1,5 +1,10 @@
 # Browser training with segmented assets and atomic lifecycle state
 
+> **Amended by [ADR 0178](./0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> browser WebGPU training is deferred from v1.1. The physical Chrome, Firefox and macOS
+> Safari requirements below do not gate v1.1; they apply if this proposal is accepted for
+> the release in which the browser lane returns (ADR 0178 D4). The text below is unchanged.
+
 Status: **PROPOSED** (2026-10-14). Decider: Brian Lam. No owner acceptance,
 public activation, empirical clearance, or new model-support claim is recorded.
 Extends ADR 0033 and plans 0049/0050; follows ADR 0085's distinction between

@@ -24,6 +24,7 @@ pub use qtea::{
 };
 pub(super) mod qwen35_resident;
 pub(super) mod qwen4_resident;
+mod salt_v2_ragged_upload;
 mod salt_v2_reader_upload;
 mod salt_v2_runtime;
 mod semantic;
@@ -7164,7 +7165,7 @@ impl CudaBackend {
         } = *spec;
         let q_width = n_head * head_dim;
         let kv_width = n_head_kv * head_dim;
-        // ADR 0020 rung 1: f16 KV opt-in. The f16 attention twins are float4-
+        // ADR 0179 rung 1: f16 KV opt-in. The f16 attention twins are float4-
         // shaped (half4 loads), so the same geometry gate as the split
         // attention applies.
         let kv_dtype = kv_dtype_from_env()?;
@@ -9397,6 +9398,12 @@ pub(super) struct SaltMmaKernels {
     pub(super) split_act: CudaFunction,
     pub(super) rows16: CudaFunction,
     pub(super) rows64: CudaFunction,
+    pub(super) imma16: CudaFunction,
+    /// Version 2 of the int8 GEMM: the activation split, then the GEMM for at
+    /// most 8 and 16 activation rows.
+    pub(super) imma2_split: CudaFunction,
+    pub(super) imma2_rows8: CudaFunction,
+    pub(super) imma2_rows16: CudaFunction,
     pub(super) reduce: CudaFunction,
 }
 
@@ -9427,10 +9434,26 @@ impl SaltMmaKernels {
                 50,
             )
             .map_err(|e| driver_err("set tensor-core SALT V2 carveout", &e))?;
+        // The v2 int8 GEMM uses no shared memory: all of the unified array as L1,
+        // which caches the fragments every block of a launch reads.
+        let imma2 = |name: &str| {
+            let function = get(name)?;
+            function
+                .set_attribute(
+                    sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    0,
+                )
+                .map_err(|e| driver_err("set int8 tensor-core SALT V2 carveout", &e))?;
+            Ok::<_, BackendError>(function)
+        };
         Ok(Self {
             split_act: get(KERNEL_NAME_SALT_V2_MMA_SPLIT_ACT)?,
             rows16,
             rows64,
+            imma16: get(KERNEL_NAME_SALT_V2_IMMA_ROWS16)?,
+            imma2_split: get(KERNEL_NAME_SALT_V2_IMMA2_SPLIT_ACT)?,
+            imma2_rows8: imma2(KERNEL_NAME_SALT_V2_IMMA2_ROWS8)?,
+            imma2_rows16: imma2(KERNEL_NAME_SALT_V2_IMMA2_ROWS16)?,
             reduce: get(KERNEL_NAME_SALT_V2_MMA_REDUCE)?,
             _module: module,
         })

@@ -1,5 +1,15 @@
 # 0049 — Portable training manifest and native backend conformance
 
+> **Amended by [ADR 0178](../adr/0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
+> v1.1 requires actual-target receipts from CPU and CUDA only. The ROCm, Metal and wgpu
+> adapters (slice 4), the WASI and MCU constrained targets (slice 5) and their seven-target
+> receipts are deferred and no longer block v1.1. The backend and performance verifiers
+> require the declared families only, `DECLARED_FAMILIES = ("cpu", "cuda")` in
+> `scripts/_release_scope.py`. Under ADR 0178 amendment 1, new receipts use schema v2
+> (`tritium.training-backend-qualification.v2`, `tritium.training-performance-qualification.v2`),
+> which records that scope; the v1 schemas described below keep their seven-family meaning
+> and still verify. The text below is unchanged.
+
 Status: **IN PROGRESS** (2026-07-20)
 
 ### Evidence refresh — 2026-10-05

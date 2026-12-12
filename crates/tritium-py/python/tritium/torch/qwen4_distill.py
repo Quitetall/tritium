@@ -83,6 +83,7 @@ from .qwen4_corrections import (
 from .qwen4_ptq import (
     CHECKPOINT_FORMAT,
     LANGUAGE_PREFIX,
+    DISTILLED_DENSE_EXTENSION,
     LAYER_PREFIX,
     LowRankCorrected,
     Q8Linear,
@@ -95,9 +96,9 @@ from .ternary_corrections import fit_lowrank_correction, planes_dense
 
 Pathish = Union[str, Path]
 
-#: Manifest extension: the bf16 tensors listed in ``distilled_dense`` were trained and
-#: differ from the source checkpoint; readers must take them from the layer files.
-DISTILLED_DENSE_EXTENSION = "distilled-dense"
+# ``DISTILLED_DENSE_EXTENSION`` (from :mod:`.qwen4_ptq`): the bf16 tensors listed in
+# ``distilled_dense`` were trained and differ from the source checkpoint; readers must take
+# them from the layer files.
 DISTILL_ALGORITHM = "tritium.qwen4-blockwise-distill-1"
 #: Manifest extensions :func:`layer_overrides` implements (the distiller's start checkpoint
 #: is read through it). Anything else is refused, so a checkpoint feature this reader does

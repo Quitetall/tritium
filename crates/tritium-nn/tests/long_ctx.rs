@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Prefills near the context limit and times decode there — the regime where
-//! attention is KV-bandwidth-bound and the ADR 0020 f16 rung should pay
+//! attention is KV-bandwidth-bound and the ADR 0179 f16 rung should pay
 //! (short-context decode is latency-bound and gains nothing).
 
 #![cfg(feature = "cuda")]
