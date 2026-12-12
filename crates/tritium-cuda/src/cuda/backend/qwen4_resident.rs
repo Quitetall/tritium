@@ -42,6 +42,9 @@
 
 use std::sync::Arc;
 
+use super::qwen4_rotation::{
+    DeviceRotation, Qwen4ResidentLayerRotation, Qwen4ResidentRotation, RotationScratch,
+};
 use super::salt_v2_runtime::{
     SALT_STREAM_DESCRIPTOR_WORDS, salt_stream_descriptor, salt_v2_stream_dispatch,
 };
@@ -322,14 +325,21 @@ impl Qwen4ResidentQsaSpec<'_> {
 }
 
 /// The optional parts of a resident build that are not weights, for
-/// [`CudaBackend::build_qwen4_resident_with`]. The default is the dense
-/// executor of [`CudaBackend::build_qwen4_resident`]. (Weight-borne extensions
-/// travel in the [`Qwen4ResidentSpec`] itself.)
+/// [`CudaBackend::build_qwen4_resident_with`]. The default is the dense,
+/// unrotated executor of [`CudaBackend::build_qwen4_resident`]. (Weight-borne
+/// extensions, Q8_0 linears, expert extra planes and low-rank corrections,
+/// travel in the [`Qwen4ResidentSpec`] itself.) Every combination is supported.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Qwen4ResidentOptions<'s, 'a> {
     /// QSA (indexed) attention past the indexer budget: `None` runs dense
     /// attention with the context capped at [`QWEN4_RESIDENT_MAX_CONTEXT`].
     pub qsa: Option<&'s Qwen4ResidentQsaSpec<'a>>,
+    /// Online input rotations (`hadamard-rotation`): empty, or one entry per
+    /// layer. A rotated site's ternary projections (expert extra planes
+    /// included: they are rows of the same ragged stack) read `R x` from
+    /// scratch; Q8_0 projections, low-rank corrections and every other reader
+    /// of the site's input keep reading `x`.
+    pub rotations: &'s [Qwen4ResidentLayerRotation],
 }
 
 /// Everything the executor needs, borrowed for the build.
@@ -761,6 +771,8 @@ pub struct Qwen4Resident {
     _final_params: Vec<CudaSlice<f32>>,
     _ple: Vec<CudaSlice<u16>>,
     _ple_params: Vec<CudaSlice<f32>>,
+    /// Rotated-input scratch (decode, then prefill), when a layer is rotated.
+    _rotation: Vec<RotationScratch>,
     /// QSA scratch (decode, then the batched prefill's), when built with QSA.
     _qsa: Vec<QsaBuffers>,
     buffers: Buffers,
@@ -862,12 +874,44 @@ impl CudaBackend {
         spec: &Qwen4ResidentSpec<'_>,
         qsa: &Qwen4ResidentQsaSpec<'_>,
     ) -> Result<Qwen4Resident, BackendError> {
-        self.build_qwen4_resident_with(spec, &Qwen4ResidentOptions { qsa: Some(qsa) })
+        self.build_qwen4_resident_with(
+            spec,
+            &Qwen4ResidentOptions {
+                qsa: Some(qsa),
+                ..Qwen4ResidentOptions::default()
+            },
+        )
+    }
+
+    /// [`Self::build_qwen4_resident`] for a checkpoint with online input
+    /// rotations (`hadamard-rotation`): `rotations` is empty or holds one entry
+    /// per layer. A rotated site's ternary projections read `R x`, computed
+    /// into scratch just before them; Q8_0 projections and every other reader
+    /// of the site's input keep reading `x`.
+    ///
+    /// # Errors
+    /// As [`Self::build_qwen4_resident`], or a rotation whose width is not its
+    /// site's input width.
+    pub fn build_qwen4_resident_rotated(
+        &self,
+        spec: &Qwen4ResidentSpec<'_>,
+        rotations: &[Qwen4ResidentLayerRotation],
+    ) -> Result<Qwen4Resident, BackendError> {
+        self.build_qwen4_resident_with(
+            spec,
+            &Qwen4ResidentOptions {
+                rotations,
+                ..Qwen4ResidentOptions::default()
+            },
+        )
     }
 
     /// Build a device-resident Qwen4-MoE decoder with `options`: the one
-    /// builder behind [`Self::build_qwen4_resident`] and
-    /// [`Self::build_qwen4_resident_qsa`], for any combination of the options.
+    /// builder behind [`Self::build_qwen4_resident`],
+    /// [`Self::build_qwen4_resident_qsa`] and
+    /// [`Self::build_qwen4_resident_rotated`], for any combination of the
+    /// options (QSA, online input rotations; low-rank corrections and expert
+    /// extra planes come with the spec's tensors).
     ///
     /// # Errors
     /// As the builders of the options it is given.
@@ -878,6 +922,7 @@ impl CudaBackend {
         options: &Qwen4ResidentOptions<'_, '_>,
     ) -> Result<Qwen4Resident, BackendError> {
         let qsa = options.qsa;
+        let rotations = options.rotations;
         let h = spec.hidden;
         let c = spec.hc_count;
         let r = spec.lowrank;
@@ -940,6 +985,35 @@ impl CudaBackend {
         {
             return Err(invalid("resident Qwen4 PLE geometry is inconsistent"));
         }
+        if !rotations.is_empty() && rotations.len() != spec.layers.len() {
+            return Err(invalid(format!(
+                "resident Qwen4 has {} layer rotations for {} layers",
+                rotations.len(),
+                spec.layers.len()
+            )));
+        }
+        for (index, (rotation, layer)) in rotations.iter().zip(&spec.layers).enumerate() {
+            let out_width = match layer.mixer {
+                Qwen4ResidentMixerSpec::DeltaNet { .. } => value_width,
+                Qwen4ResidentMixerSpec::Attention { .. } => query_width,
+            };
+            for (site, site_rotation, width) in [
+                ("mixer input", &rotation.mixer_in, h),
+                ("mixer output", &rotation.mixer_out, out_width),
+                ("expert input", &rotation.experts_in, h),
+                ("expert down", &rotation.experts_down, inter),
+            ] {
+                if let Some(site_rotation) = site_rotation
+                    && site_rotation.width() != width
+                {
+                    return Err(invalid(format!(
+                        "resident Qwen4 layer {index} {site} rotation is {} wide, expected {width}",
+                        site_rotation.width()
+                    )));
+                }
+            }
+        }
+        let rotated = rotations.iter().any(|rotation| !rotation.is_identity());
         if let Some(qsa) = qsa
             && (qsa.heads == 0
                 || qsa.head_dim == 0
@@ -1085,6 +1159,7 @@ impl CudaBackend {
         let k_prep_rows = kernels.raw(resolve(&module, "q4r_deltanet_prep_rows")?);
         let k_attn_prep_rows = kernels.raw(resolve(q35, "q35_attn_prep_rows")?);
         let k_attention_rows = kernels.raw(resolve(q35, "q35_attention_rows")?);
+        let k_fwht = kernels.raw(resolve(q35, "q35_signed_fwht_rows")?);
         let moe = &self.qwen4_moe_module;
         let k_router = kernels.raw(resolve(moe, "q4_router_topk")?);
         let k_swiglu = kernels.raw(resolve(moe, "q4_expert_swiglu")?);
@@ -1242,6 +1317,46 @@ impl CudaBackend {
             })
         } else {
             None
+        };
+        // Rotated-input scratch: one row for decode, a chunk for the prefill.
+        let rotation_scratch = |rows: usize| -> Result<RotationScratch, BackendError> {
+            Ok(RotationScratch {
+                input: zeros(rows * h, "allocate Qwen4 rotated input")?,
+                mixer_out: zeros(
+                    rows * value_width.max(query_width),
+                    "allocate Qwen4 rotated mixer output",
+                )?,
+                expert_act: zeros(
+                    rows * slots * inter,
+                    "allocate Qwen4 rotated expert activations",
+                )?,
+            })
+        };
+        let rot_buffers = if rotated {
+            Some(rotation_scratch(1)?)
+        } else {
+            None
+        };
+        let rot_rows = if rotated && rows_buffers.is_some() {
+            Some(rotation_scratch(chunk)?)
+        } else {
+            None
+        };
+        let upload_rotation = |rotation: Option<&Qwen4ResidentRotation>,
+                               params: &mut Vec<CudaSlice<f32>>|
+         -> Result<Option<DeviceRotation>, BackendError> {
+            let Some(rotation) = rotation else {
+                return Ok(None);
+            };
+            let signs = upload_f32(rotation.signs(), rotation.width(), "rotation signs")?;
+            let device = DeviceRotation {
+                signs: dptr(&signs, stream),
+                width: rotation.width(),
+                block: rotation.block(),
+                scale: rotation.scale(),
+            };
+            params.push(signs);
+            Ok(Some(device))
         };
         // QSA scratch: one query row for decode, a chunk for the batched prefill.
         let qsa_buffers = match qsa {
@@ -1424,6 +1539,56 @@ impl CudaBackend {
                     q8(planner, tensor, input, *output, phase)?;
                 }
             }
+            Ok(descriptors)
+        };
+        // `R x` of `rows` rows at `input` into `scratch` (the `hadamard-rotation`
+        // extension), returning what the site's ternary GEMVs read: `scratch`, or
+        // `input` itself when the site is not rotated.
+        let rotate = |planner: &mut Planner<'_>,
+                      rotation: Option<DeviceRotation>,
+                      input: sys::CUdeviceptr,
+                      scratch: Option<&CudaSlice<f32>>,
+                      rows: usize,
+                      phase: Qwen4ResidentPhase|
+         -> Result<sys::CUdeviceptr, BackendError> {
+            let Some(rotation) = rotation else {
+                return Ok(input);
+            };
+            let scratch = scratch.ok_or_else(|| invalid("rotated site without scratch"))?;
+            let (slices, threads, shared) = rotation.launch_shape()?;
+            let output = dptr(scratch, stream);
+            planner.launch(
+                k_fwht,
+                (slices, to_u32(rows, "rotated rows")?, 1),
+                (threads, 1, 1),
+                shared,
+                vec![
+                    Arg::Ptr(input),
+                    Arg::Ptr(output),
+                    Arg::Ptr(rotation.signs),
+                    Arg::I32(to_i32(rotation.width, "rotation width")?),
+                    Arg::I32(to_i32(rotation.block, "rotation block")?),
+                    Arg::F32(rotation.scale),
+                    Arg::I32(0),
+                ],
+                phase,
+            );
+            Ok(output)
+        };
+        // `project` with the ternary members on `rotated` and the Q8_0 ones on
+        // `input` (the same launches, in the same order, when they are equal).
+        let project_split = |planner: &mut Planner<'_>,
+                             members: &[(&Qwen4ResidentLinear, sys::CUdeviceptr)],
+                             rotated: sys::CUdeviceptr,
+                             input: sys::CUdeviceptr,
+                             phase: Qwen4ResidentPhase|
+         -> Result<Option<CudaSlice<u64>>, BackendError> {
+            let (ternary, q8_members): (Vec<_>, Vec<_>) = members
+                .iter()
+                .copied()
+                .partition(|(linear, _)| matches!(linear, Qwen4ResidentLinear::Ternary(_)));
+            let descriptors = project(planner, &ternary, rotated, phase)?;
+            project(planner, &q8_members, input, phase)?;
             Ok(descriptors)
         };
         // x += w * y in place on the state buffer at `state` (the pending update,
@@ -1661,6 +1826,54 @@ impl CudaBackend {
                     q8_rows(ops, tensor, input, k, *output, rows, phase)?;
                 }
             }
+            Ok(descriptors)
+        };
+        // `rotate` for prompt rows: `rows_per_token` rows of each of the chunk's
+        // tokens, each row the decode launch's arithmetic.
+        let rotate_rows = |ops: &mut Vec<RowsOp>,
+                           rotation: Option<DeviceRotation>,
+                           input: sys::CUdeviceptr,
+                           scratch: Option<&CudaSlice<f32>>,
+                           rows_per_token: usize,
+                           phase: Qwen4ResidentPhase|
+         -> Result<sys::CUdeviceptr, BackendError> {
+            let Some(rotation) = rotation else {
+                return Ok(input);
+            };
+            let scratch = scratch.ok_or_else(|| invalid("rotated site without scratch"))?;
+            let (slices, threads, shared) = rotation.launch_shape()?;
+            let output = dptr(scratch, stream);
+            ops.push(RowsOp {
+                function: k_fwht,
+                grid: Box::new(move |m| (slices, per_rows(m * rows_per_token, 1), 1)),
+                block: (threads, 1, 1),
+                shared: Box::new(move |_| shared),
+                args: vec![
+                    fixed(Arg::Ptr(input)),
+                    fixed(Arg::Ptr(output)),
+                    fixed(Arg::Ptr(rotation.signs)),
+                    fixed(Arg::I32(to_i32(rotation.width, "rotation width")?)),
+                    fixed(Arg::I32(to_i32(rotation.block, "rotation block")?)),
+                    fixed(Arg::F32(rotation.scale)),
+                    fixed(Arg::I32(0)),
+                ],
+                phase,
+            });
+            Ok(output)
+        };
+        // `project_split` for prompt rows.
+        let project_rows_split = |ops: &mut Vec<RowsOp>,
+                                  members: &[(&Qwen4ResidentLinear, sys::CUdeviceptr)],
+                                  rotated: sys::CUdeviceptr,
+                                  input: sys::CUdeviceptr,
+                                  phase: Qwen4ResidentPhase|
+         -> Result<Option<CudaSlice<u64>>, BackendError> {
+            let (ternary, q8_members): (Vec<_>, Vec<_>) = members
+                .iter()
+                .copied()
+                .partition(|(linear, _)| matches!(linear, Qwen4ResidentLinear::Ternary(_)));
+            let descriptors = project_rows(ops, &ternary, rotated, phase)?;
+            project_rows(ops, &q8_members, input, phase)?;
             Ok(descriptors)
         };
         // `hyper` for prompt rows: state update, norms and xn in place
@@ -1996,6 +2209,13 @@ impl CudaBackend {
             let mut tensors = Vec::new();
             let mut q8_tensors: Vec<Arc<Qwen4Q8ResidentTensor>> = Vec::new();
             let mut states = Vec::new();
+            let identity = Qwen4ResidentLayerRotation::default();
+            let site_rotations = rotations.get(index).unwrap_or(&identity);
+            let rot_mixer_in = upload_rotation(site_rotations.mixer_in.as_ref(), &mut params)?;
+            let rot_mixer_out = upload_rotation(site_rotations.mixer_out.as_ref(), &mut params)?;
+            let rot_experts_in = upload_rotation(site_rotations.experts_in.as_ref(), &mut params)?;
+            let rot_experts_down =
+                upload_rotation(site_rotations.experts_down.as_ref(), &mut params)?;
             let mut corrections = LayerCorrections::new(&layer.lowrank_corrections, index)?;
             let mut keep = |linear: &Qwen4ResidentLinear| match linear {
                 Qwen4ResidentLinear::Ternary(tensor) => tensors.push(Arc::clone(tensor)),
@@ -2183,12 +2403,21 @@ impl CudaBackend {
                     check_linear(qkv, conv_width, h, "DeltaNet qkv")?;
                     check_linear(z, value_width, h, "DeltaNet z")?;
                     check_linear(out, h, value_width, "DeltaNet out")?;
-                    descriptors.extend(project(
+                    let mixer_in = rotate(
+                        &mut planner,
+                        rot_mixer_in,
+                        mixed,
+                        rot_buffers.as_ref().map(|scratch| &scratch.input),
+                        1,
+                        Qwen4ResidentPhase::DeltaNetProjection,
+                    )?;
+                    descriptors.extend(project_split(
                         &mut planner,
                         &[
                             (qkv, dptr(&buffers.qkv, stream)),
                             (z, dptr(&buffers.z, stream)),
                         ],
+                        mixer_in,
                         mixed,
                         Qwen4ResidentPhase::DeltaNetProjection,
                     )?);
@@ -2247,10 +2476,20 @@ impl CudaBackend {
                         ],
                         Qwen4ResidentPhase::DeltaNetCore,
                     );
-                    descriptors.extend(project(
+                    let gated = dptr(&buffers.gated, stream);
+                    let mixer_out = rotate(
+                        &mut planner,
+                        rot_mixer_out,
+                        gated,
+                        rot_buffers.as_ref().map(|scratch| &scratch.mixer_out),
+                        1,
+                        Qwen4ResidentPhase::DeltaNetProjection,
+                    )?;
+                    descriptors.extend(project_split(
                         &mut planner,
                         &[(out, dptr(&buffers.branch, stream))],
-                        dptr(&buffers.gated, stream),
+                        mixer_out,
+                        gated,
                         Qwen4ResidentPhase::DeltaNetProjection,
                     )?);
                     corrector.decode(
@@ -2268,9 +2507,18 @@ impl CudaBackend {
                     )?;
                     if let Some(rb) = &rows_buffers {
                         let n = chunk;
-                        descriptors.extend(project_rows(
+                        let rows_in = rotate_rows(
+                            &mut rows_ops,
+                            rot_mixer_in,
+                            dptr(&rb.mixed, stream),
+                            rot_rows.as_ref().map(|scratch| &scratch.input),
+                            1,
+                            Qwen4ResidentPhase::DeltaNetProjection,
+                        )?;
+                        descriptors.extend(project_rows_split(
                             &mut rows_ops,
                             &[(qkv, dptr(&rb.qkv, stream)), (z, dptr(&rb.z, stream))],
+                            rows_in,
                             dptr(&rb.mixed, stream),
                             Qwen4ResidentPhase::DeltaNetProjection,
                         )?);
@@ -2394,9 +2642,18 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::DeltaNetCore,
                         });
-                        descriptors.extend(project_rows(
+                        let rows_out = rotate_rows(
+                            &mut rows_ops,
+                            rot_mixer_out,
+                            dptr(&rb.gated, stream),
+                            rot_rows.as_ref().map(|scratch| &scratch.mixer_out),
+                            1,
+                            Qwen4ResidentPhase::DeltaNetProjection,
+                        )?;
+                        descriptors.extend(project_rows_split(
                             &mut rows_ops,
                             &[(out, dptr(&rb.branch, stream))],
+                            rows_out,
                             dptr(&rb.gated, stream),
                             Qwen4ResidentPhase::DeltaNetProjection,
                         )?);
@@ -2434,13 +2691,22 @@ impl CudaBackend {
                     check_linear(k, kv_width, h, "attention k")?;
                     check_linear(v, kv_width, h, "attention v")?;
                     check_linear(o, h, query_width, "attention o")?;
-                    descriptors.extend(project(
+                    let mixer_in = rotate(
+                        &mut planner,
+                        rot_mixer_in,
+                        mixed,
+                        rot_buffers.as_ref().map(|scratch| &scratch.input),
+                        1,
+                        Qwen4ResidentPhase::AttentionProjection,
+                    )?;
+                    descriptors.extend(project_split(
                         &mut planner,
                         &[
                             (q, dptr(&buffers.fused_query, stream)),
                             (k, dptr(&buffers.key, stream)),
                             (v, dptr(&buffers.value, stream)),
                         ],
+                        mixer_in,
                         mixed,
                         Qwen4ResidentPhase::AttentionProjection,
                     )?);
@@ -2571,10 +2837,20 @@ impl CudaBackend {
                         ],
                         Qwen4ResidentPhase::AttentionCore,
                     );
-                    descriptors.extend(project(
+                    let attended = dptr(&buffers.attended, stream);
+                    let mixer_out = rotate(
+                        &mut planner,
+                        rot_mixer_out,
+                        attended,
+                        rot_buffers.as_ref().map(|scratch| &scratch.mixer_out),
+                        1,
+                        Qwen4ResidentPhase::AttentionProjection,
+                    )?;
+                    descriptors.extend(project_split(
                         &mut planner,
                         &[(o, dptr(&buffers.branch, stream))],
-                        dptr(&buffers.attended, stream),
+                        mixer_out,
+                        attended,
                         Qwen4ResidentPhase::AttentionProjection,
                     )?);
                     corrector.decode(
@@ -2591,13 +2867,22 @@ impl CudaBackend {
                         Qwen4ResidentPhase::AttentionProjection,
                     )?;
                     if let Some(rb) = &rows_buffers {
-                        descriptors.extend(project_rows(
+                        let rows_in = rotate_rows(
+                            &mut rows_ops,
+                            rot_mixer_in,
+                            dptr(&rb.mixed, stream),
+                            rot_rows.as_ref().map(|scratch| &scratch.input),
+                            1,
+                            Qwen4ResidentPhase::AttentionProjection,
+                        )?;
+                        descriptors.extend(project_rows_split(
                             &mut rows_ops,
                             &[
                                 (q, dptr(&rb.fused_query, stream)),
                                 (k, dptr(&rb.key, stream)),
                                 (v, dptr(&rb.value, stream)),
                             ],
+                            rows_in,
                             dptr(&rb.mixed, stream),
                             Qwen4ResidentPhase::AttentionProjection,
                         )?);
@@ -2701,9 +2986,18 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::AttentionCore,
                         });
-                        descriptors.extend(project_rows(
+                        let rows_out = rotate_rows(
+                            &mut rows_ops,
+                            rot_mixer_out,
+                            dptr(&rb.attended, stream),
+                            rot_rows.as_ref().map(|scratch| &scratch.mixer_out),
+                            1,
+                            Qwen4ResidentPhase::AttentionProjection,
+                        )?;
+                        descriptors.extend(project_rows_split(
                             &mut rows_ops,
                             &[(o, dptr(&rb.branch, stream))],
+                            rows_out,
                             dptr(&rb.attended, stream),
                             Qwen4ResidentPhase::AttentionProjection,
                         )?);
@@ -2849,10 +3143,21 @@ impl CudaBackend {
                 );
                 Ok(())
             };
+            rotate(
+                &mut planner,
+                rot_experts_in,
+                mixed,
+                rot_buffers.as_ref().map(|scratch| &scratch.input),
+                1,
+                Qwen4ResidentPhase::Experts,
+            )?;
             expert_launch(
                 &mut planner,
                 &gate_up_desc,
-                &buffers.mixed,
+                match (&rot_experts_in, &rot_buffers) {
+                    (Some(_), Some(scratch)) => &scratch.input,
+                    _ => &buffers.mixed,
+                },
                 &buffers.expert_gate_up,
                 2 * inter,
                 0,
@@ -2960,10 +3265,21 @@ impl CudaBackend {
                 ],
                 Qwen4ResidentPhase::MoeGlue,
             );
+            rotate(
+                &mut planner,
+                rot_experts_down,
+                dptr(&buffers.expert_act, stream),
+                rot_buffers.as_ref().map(|scratch| &scratch.expert_act),
+                slots,
+                Qwen4ResidentPhase::Experts,
+            )?;
             expert_launch(
                 &mut planner,
                 &down_desc,
-                &buffers.expert_act,
+                match (&rot_experts_down, &rot_buffers) {
+                    (Some(_), Some(scratch)) => &scratch.expert_act,
+                    _ => &buffers.expert_act,
+                },
                 &buffers.expert_out,
                 h,
                 inter,
@@ -3101,10 +3417,21 @@ impl CudaBackend {
                     });
                     Ok(())
                 };
+                rotate_rows(
+                    &mut rows_ops,
+                    rot_experts_in,
+                    dptr(&rb.mixed, stream),
+                    rot_rows.as_ref().map(|scratch| &scratch.input),
+                    1,
+                    Qwen4ResidentPhase::Experts,
+                )?;
                 experts_rows(
                     &mut rows_ops,
                     &gate_up_desc,
-                    &rb.mixed,
+                    match (&rot_experts_in, &rot_rows) {
+                        (Some(_), Some(scratch)) => &scratch.input,
+                        _ => &rb.mixed,
+                    },
                     &rb.expert_gate_up,
                     2 * inter,
                     slots,
@@ -3152,10 +3479,21 @@ impl CudaBackend {
                     ],
                     phase: Qwen4ResidentPhase::MoeGlue,
                 });
+                rotate_rows(
+                    &mut rows_ops,
+                    rot_experts_down,
+                    dptr(&rb.expert_act, stream),
+                    rot_rows.as_ref().map(|scratch| &scratch.expert_act),
+                    slots,
+                    Qwen4ResidentPhase::Experts,
+                )?;
                 experts_rows(
                     &mut rows_ops,
                     &down_desc,
-                    &rb.expert_act,
+                    match (&rot_experts_down, &rot_rows) {
+                        (Some(_), Some(scratch)) => &scratch.expert_act,
+                        _ => &rb.expert_act,
+                    },
                     &rb.expert_out,
                     h,
                     1,
@@ -3309,6 +3647,7 @@ impl CudaBackend {
                 all.extend(ple_conv_state);
                 all
             },
+            _rotation: rot_buffers.into_iter().chain(rot_rows).collect(),
             _qsa: qsa_buffers.map_or_else(Vec::new, |(decode, prefill)| {
                 let mut all = vec![decode];
                 all.extend(prefill);

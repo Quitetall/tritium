@@ -453,6 +453,12 @@ def main(argv=None) -> int:
         or args.layer_expert_rank not in args.expert_ranks
     ):
         raise SystemExit("--layer-rank must be in --ranks and --joint-ranks, --layer-expert-rank in --expert-ranks")
+    manifest_path = Path(args.ternary) / "tritium-ternary.json"
+    if manifest_path.exists():
+        extensions = set(json.loads(manifest_path.read_text()).get("extensions") or ())
+        if extensions - {"q8_0-linears"}:
+            # The proxy compares plain stored planes with the bf16 weights.
+            raise SystemExit(f"--ternary must be a plain GPTQ checkpoint; it declares {sorted(extensions)}")
     torch.set_num_threads(args.threads)
     torch.set_grad_enabled(False)
     device = torch.device("cpu")
