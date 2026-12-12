@@ -6,7 +6,7 @@
 # behaves identically here and on a contributor's machine. `follow-web-links` is
 # off in book.toml, so the gate is deterministic and offline: it never flakes on a
 # third-party 5xx, and only the links Tritium owns (relative links to chapters and
-# within the book tree) are checked. CPU-only, on every push + PR.
+# within the book tree) are checked. CPU-only, on every promotion into green.
 name: docs
 
 permissions:
@@ -16,10 +16,11 @@ concurrency:
   group: docs-${{ github.ref }}
   cancel-in-progress: true
 
+# Green's CI (ADR 0191): promotion pull requests into green and manual dispatch.
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [green]
+  workflow_dispatch:
 
 jobs:
   mdbook:

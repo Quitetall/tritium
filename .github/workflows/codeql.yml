@@ -16,10 +16,13 @@
 # ubuntu-24.04 lane.
 name: CodeQL
 
+# Promotion pull requests into green and pushes to main (ADR 0191): main's push
+# keeps the default branch's code-scanning baseline current.
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [green]
   schedule:
     # Wednesday 03:00 UTC — deliberately offset from the Monday fuzz (ci.yml) and sanitizer
     # (sanitizers.yml) crons so the three heavy scheduled lanes do not contend.

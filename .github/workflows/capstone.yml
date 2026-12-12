@@ -9,12 +9,12 @@ name: capstone (cpu e2e smoke)
 # a GPU fine-tune that recovers accuracy/PPL) needs fenced hardware this lane
 # does NOT have; the script documents each deferral inline and in its summary.
 #
-# Fast, deterministic, no GPU, no model download. Green on every push.
+# Fast, deterministic, no GPU, no model download. Runs on every promotion into green.
 
+# Green's CI (ADR 0191): promotion pull requests into green and manual dispatch.
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [green]
   workflow_dispatch:
 
 env:
