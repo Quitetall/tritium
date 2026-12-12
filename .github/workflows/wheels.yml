@@ -42,6 +42,8 @@ on:
         type: boolean
         default: false
   pull_request:
+    # Promotions into green only (ADR 0191).
+    branches: [green]
     # Build-only smoke: a release (or dispatch) builds the full matrix; on PRs we
     # keep the packaging path honest without running it on every commit to main.
     paths:

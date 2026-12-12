@@ -21,7 +21,8 @@ gate. Small bug fixes may go directly to a pull request.
 
 ## Development workflow
 
-Use a focused branch and include tests that fail before the change. The normal
+Use a focused `agent/<task>` branch off `yellow` (see Branches) and include tests
+that fail before the change. The normal
 CPU gate is:
 
 ```sh
@@ -45,9 +46,13 @@ every skipped optional dependency or hardware lane, and every remaining blocker.
 GPU, browser, model, package, and deployment claims require receipts from the
 declared physical target; a skipped test is not a pass.
 
-A pre-push hook that runs the fast gates (fmt, workspace clippy, and — when
-the push touches them — the GPU-feature clippy legs) against the **pushed
-commit's tree** is versioned in `.githooks/`. Enable it once per clone:
+The pre-push hook in `.githooks/` refuses pushes to `green` and `main` and runs
+`tools/fast_gate.sh` (`just gate`): `cargo fmt --all --check`, the public API
+projection check, clippy on the crates the diff touches and the changed Python
+test files, on the **committed tree** in a scratch worktree. The workspace
+clippy and the GPU-feature clippy legs run in green's CI and in
+`just green-gate`. Enable the hooks once per clone (`just push` passes them
+explicitly):
 
 ```sh
 git config core.hooksPath .githooks
@@ -69,11 +74,10 @@ Windows executables. Missing prerequisites are explicitly skipped; native Window
 CI still proves the platform test/lint result. A plain cross-target `cargo check`
 does not catch those lints.
 
-It checks the commit being pushed, not your working tree, so uncommitted work
-never affects the verdict. `TRITIUM_PREPUSH_FMT_ONLY=1 git push` runs just the
-format check; `git push --no-verify` bypasses the hook entirely (CI still runs
-the same gates). The first run compiles the workspace into a dedicated cache
-under `$XDG_CACHE_HOME/tritium-prepush` (default `~/.cache/tritium-prepush`)
+The fast gate checks the commit being pushed, not your working tree, so
+uncommitted work never affects the verdict; `git push --no-verify` bypasses it
+(green's CI still runs every gate). The first run compiles into a dedicated
+cache under `$XDG_CACHE_HOME/tritium-prepush` (default `~/.cache/tritium-prepush`)
 and is slow; later runs are incremental.
 
 Code behind the GPU-toolkit features (`cuda`, `nccl`, `rocm`, `wgpu`) can be
@@ -90,9 +94,38 @@ that breaks a feature combination you cannot build locally is caught at review
 time, not on someone's hardware later. Check-only builds can never load a
 kernel — they are for compilation evidence only, never for runtime claims.
 
+## Branches
+
+LamQuant, Ranger and Tritium share one branch model, the same `just` recipes
+and a byte-identical `tools/promote.sh` (owner decision 2026-12-12).
+
+| Branch | Gets work by | Requirement | Moves by |
+| --- | --- | --- | --- |
+| `yellow` | a pull request from `agent/<task>`, merged with a merge commit (`gh pr merge --merge --delete-branch`) | the local diff-sized gate (`tools/fast_gate.sh`, run by `.githooks/pre-push` and `just gate`); no required remote CI | the pull request's merge |
+| `green` | a pinned pull request `promote/<sha>` into green, opened by `just promote yellow green --apply` | green's required checks, run by the green CI on that exact SHA (`just green-gate` runs the gate locally) | `just promote yellow green --apply --sha SHA`: `tools/promote.sh` fast-forwards the ref |
+| `main` | the owner's approval | nothing more: the SHA already passed on green | `just promote green main --apply`, fast-forward only |
+
+- Work: `just start NAME` (a worktree off `origin/yellow` on branch
+  `agent/NAME`), `just commit MSG`, `just push` (the pre-push hook runs the
+  gate), `just pr TITLE BODY`, merge, `just done NAME`. `just sync` merges
+  `origin/yellow` into the branch.
+- Never push to `green` or `main`; the pre-push hook refuses. Never squash or
+  rebase: the repository allows merge commits only, so yellow's first-parent
+  history is one merge per pull request.
+- `tools/promote.sh` is a dry run unless given `--apply`. It refuses a
+  non-fast-forward or a failed required check (exit 1) and waits on a required
+  check that is missing or still running (exit 3).
+- A red green run: `just bisect GOOD BAD` runs the green gate over yellow's
+  first-parent merges; revert the culprit merge on yellow. Never patch green.
+- Branch protection: yellow requires a pull request (no approvals, no checks).
+  Green and main require the green checks, admins included, with no pull
+  request requirement, no force-push and no deletion. Dependabot targets yellow.
+
+Here green's required checks are `ci-required`, `docs-required`, `capstone-required` and `CodeQL` (`ci.yml`, `docs.yml`, `capstone.yml`, `codeql.yml` on the promotion pull request); `tools/green_gate.sh` is their compile-and-lint core. ADR 0191 records the decision.
+
 ## Pull requests
 
-A pull request should contain one coherent change and explain:
+A pull request into `yellow` should contain one coherent change and explain:
 
 1. the user-visible outcome and contract affected;
 2. the tests and exact commands run;

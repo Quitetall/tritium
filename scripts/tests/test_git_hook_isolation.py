@@ -50,6 +50,9 @@ class GitHookIsolationTests(unittest.TestCase):
                 (source / "scripts").mkdir()
                 for name in ("generate-api-diff.py", "_qualification_git.py", "check-semver.sh"):
                     shutil.copyfile(ROOT / "scripts" / name, source / "scripts" / name)
+                # The hook runs the checkout's own tools/fast_gate.sh (ADR 0191).
+                (source / "tools").mkdir()
+                shutil.copyfile(ROOT / "tools/fast_gate.sh", source / "tools/fast_gate.sh")
                 native = source / "crates/tritium-py/src"
                 native.mkdir(parents=True)
                 (native / "lib.rs").write_text(
@@ -95,13 +98,14 @@ class GitHookIsolationTests(unittest.TestCase):
                         "GIT_COMMON_DIR": str(source / ".git"),
                     })
                 completed = subprocess.run(
-                    ["sh", str(ROOT / ".githooks/pre-push")],
+                    ["bash", str(ROOT / ".githooks/pre-push")],
                     input=f"refs/heads/candidate {candidate} refs/heads/candidate {initial}\n",
                     cwd=source, env=hook_env, capture_output=True, text=True, timeout=60,
                 )
                 if stale:
                     self.assertNotEqual(completed.returncode, 0, "stale pushed API projection was admitted")
-                    self.assertIn("public API projection", completed.stderr)
+                    self.assertIn("public API projection", completed.stdout + completed.stderr)
+                    self.assertIn(candidate[:12], completed.stderr)
                 else:
                     self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 self.assertEqual(git("branch", "--show-current").decode().strip(), "owner")
