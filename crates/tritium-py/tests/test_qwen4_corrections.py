@@ -627,3 +627,35 @@ def test_routed_corrections_with_extra_planes_are_refused():
             script.check_calibration_combination(options, hot)
         with pytest.raises(ValueError, match="extra planes"):
             correct_stage(torch.nn.Module(), None, extra, {}, None, options)
+
+
+def test_rotation_with_corrections_or_extra_planes_is_refused_in_calibrate():
+    """``--rotate`` composes in the format and the readers but not yet in ``calibrate``:
+    the corrections would fit ``W R^T`` against the unrotated weights (and drop the
+    rotation record of a tuned fit), and the joint extra-plane fit has no rotated form."""
+
+    from tritium.torch.qwen4_rotation import RotatedTensorFit, RotationPlan
+
+    script = _script()
+    plan = RotationPlan(seed=1)
+    script.check_calibration_combination(CorrectionOptions(), [[], []], plan)
+    script.check_calibration_combination(CorrectionOptions(lowrank_rank=8), [[], []], None)
+    for options, extra in (
+        (CorrectionOptions(lowrank_rank=8), [[], []]),
+        (CorrectionOptions(scale_tune=True, tune_experts=False), [[], []]),
+        (CorrectionOptions(lowrank_expert_rank=4), [[], []]),
+        (CorrectionOptions(), [[1], []]),
+    ):
+        with pytest.raises(SystemExit, match="--rotate"):
+            script.check_calibration_combination(options, extra, plan)
+    rotated = [
+        RotatedTensorFit(
+            "linear_attn.in_proj_qkv.weight",
+            MultiPlaneFit(torch.zeros(1, 2, 128), torch.ones(1, 2, 1), torch.zeros(2), torch.zeros(2, 1)),
+            0.1,
+            rotation=plan.rotation(0, "linear_attn.in_proj_qkv", 128),
+        )
+    ]
+    assert rotated[0].rotation is not None
+    with pytest.raises(ValueError, match="rotated"):
+        correct_stage(torch.nn.Module(), None, rotated, {}, None, CorrectionOptions(lowrank_rank=8))

@@ -177,7 +177,8 @@ the shared expert's joint 32 at or below EoRA 32 on both layers. The records car
   the objective before and after, and the bytes.
 * Readers refuse anything they do not understand:
   * Rust `Qwen4TernaryCheckpoint::open` refuses any extension other than
-    `q8_0-linears`, `expert-extra-planes` and `lowrank-correction`.
+    `q8_0-linears`, `expert-extra-planes`, `lowrank-correction` and
+    `hadamard-rotation`.
   * `Qwen4TernaryCheckpoint::linear` returns `W_hat` alone. The correction comes
     from `lowrank` / `lowrank_experts` (one stem) or `layer_lowrank` (every
     correction of a layer, which the resident loader uses).
@@ -258,6 +259,11 @@ the shared expert's joint 32 at or below EoRA 32 on both layers. The records car
   stack's `P` planes alone; `correct_stage` refuses the same.
 * **QSA**: independent of the weights; the corrections run under indexed attention
   unchanged (`qsa_lowrank_resident_matches_the_host_runner_past_the_budget`).
+* **`hadamard-rotation`**: `U` / `V` act on the unrotated input, `W = unrotate(W_hat')
+  + U V` (the executor's correction launches read the site's input, not the rotated
+  scratch). `calibrate` refuses `--rotate` with any correction for now: the stage fits
+  against the unrotated weights, and a tuned fit would lose its rotation record;
+  `correct_stage` refuses rotated fits.
 
 ## Tests (CPU)
 

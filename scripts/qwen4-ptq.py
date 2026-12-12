@@ -75,7 +75,6 @@ from tritium.torch.qwen4_ptq import (
     TernaryCheckpointWriter,
     check_extensions,
     check_layer_extra_planes,
-    dequantized_overrides,
     expert_extra_planes_manifest,
     experts_filter,
     fit_layer_expert_extra_planes,
@@ -83,9 +82,19 @@ from tritium.torch.qwen4_ptq import (
     gather_ngram_rows,
     load_text_config,
     ngram_row_ids,
-    read_ternary_layer,
     unpack_trits_d2,
     ternary_linear_filter,
+)
+from tritium.torch.qwen4_rotation import (  # noqa: E402
+    MANIFEST_NAME,
+    RotatedCheckpointWriter,
+    RotationPlan,
+    dequantized_layer,
+    fit_layer_rotated,
+    qwen4_input_widths,
+    read_manifest,
+    read_rotations,
+    unrotate_chunked,
 )
 from tritium.torch.qwen4_corrections import (  # noqa: E402
     JOINT_ORDER,
@@ -280,6 +289,20 @@ def parse_layer_planes(spec, layers: int, default: int) -> list:
     return planes
 
 
+def rotation_plan(args) -> Optional[RotationPlan]:
+    """The ``--rotate`` Hadamard rotation plan (``None`` without the flag)."""
+
+    if not args.rotate:
+        return None
+    full = lambda value: None if value in (None, 0) else value  # noqa: E731
+    return RotationPlan(
+        seed=args.rotation_seed,
+        mixer_block=full(args.rotation_mixer_block),
+        mlp_block=full(args.rotation_mlp_block),
+        sites=tuple(args.rotation_sites) if args.rotation_sites else RotationPlan.sites,
+    )
+
+
 def parse_extra_plane_experts(specs, layers: int, experts: int) -> list:
     """``--extra-plane-experts`` -> one ascending expert list per layer.
 
@@ -316,7 +339,24 @@ def calibrate(args) -> None:
     ids = data["input_ids"][: args.sequences].long()
     runner = Qwen4ChunkRunner(config, ids, args.chunk, device)
     source = Qwen4LayerSource(config, checkpoint, ngram_rows=load_ngram_rows(args.ngram_rows))
-    writer = TernaryCheckpointWriter(args.out, args.model)
+    plan = rotation_plan(args)
+    corrections = correction_options(args)
+    extra_by_layer = parse_extra_plane_experts(
+        args.extra_plane_experts, config.num_hidden_layers, config.num_experts
+    )
+    # Before anything is written to --out.
+    check_calibration_combination(corrections, extra_by_layer, plan)
+    stale = Path(args.out) / MANIFEST_NAME
+    if plan is None and stale.exists():
+        # A previous run's manifest (possibly with rotation records) must not describe
+        # the layers this run writes while it runs; the final manifest replaces it.
+        log(f"removing the previous run's {stale}")
+        stale.unlink()
+    writer = (
+        TernaryCheckpointWriter(args.out, args.model)
+        if plan is None
+        else RotatedCheckpointWriter(args.out, args.model, plan, qwen4_input_widths(config))
+    )
     layers = args.layers or config.num_hidden_layers
     log(f"calibration tokens {ids.numel()} ({tuple(ids.shape)}), chunks {runner.chunks}, layers {layers}")
     layer_planes = parse_layer_planes(args.layer_planes, config.num_hidden_layers, args.planes)
@@ -326,16 +366,8 @@ def calibrate(args) -> None:
     }
     options = layer_options[args.planes] if args.planes in layer_options else next(iter(layer_options.values()))
     log(f"fit options {options}, planes by layer {layer_planes}, stages {not args.no_stages}")
-    corrections = CorrectionOptions(
-        scale_tune=args.scale_tune,
-        tune=ScaleTuneOptions(steps=args.scale_tune_steps, lr=args.scale_tune_lr),
-        lowrank_rank=args.lowrank_rank,
-        lowrank_expert_rank=args.lowrank_expert_rank,
-        expert_tokens=args.correction_expert_tokens,
-        expert_prior_tokens=args.expert_prior_tokens,
-        expert_tie_groups=not args.expert_untied_scales,
-        tune_experts=not args.no_expert_scale_tune,
-    )
+    if plan is not None:
+        log(f"rotation {json.dumps(plan.describe(qwen4_input_widths(config)))}")
     if corrections.enabled:
         log(f"corrections {corrections}")
     samplers = {}
@@ -356,9 +388,6 @@ def calibrate(args) -> None:
             )
         return layer
 
-    extra_by_layer = parse_extra_plane_experts(
-        args.extra_plane_experts, config.num_hidden_layers, config.num_experts
-    )
     for index, experts in enumerate(extra_by_layer):
         if experts and layer_planes[index] + args.extra_planes > 3:
             raise SystemExit(
@@ -369,7 +398,6 @@ def calibrate(args) -> None:
             f"expert extra planes: {args.extra_planes} on {sum(map(len, extra_by_layer))} experts, "
             f"per layer {[len(experts) for experts in extra_by_layer]}"
         )
-    check_calibration_combination(corrections, extra_by_layer)
     summary = []
     pending = dict(fits=[], record={}, tensors={}, corrections={}, slots=None)
 
@@ -383,11 +411,15 @@ def calibrate(args) -> None:
             if corrections.enabled
             else None
         )
-        fits, slots = fit_layer_expert_extra_planes(
-            layer, statistics, layer_options[layer_planes[index]], extra_by_layer[index], args.extra_planes
-        )
-        if slots is not None:
-            pending["slots"] = slots
+        if plan is None:
+            fits, slots = fit_layer_expert_extra_planes(
+                layer, statistics, layer_options[layer_planes[index]], extra_by_layer[index], args.extra_planes
+            )
+            if slots is not None:
+                pending["slots"] = slots
+        else:
+            # check_calibration_combination refused extra planes and corrections.
+            fits = fit_layer_rotated(layer, statistics, layer_options[layer_planes[index]], plan)
         if corrections.enabled:
             samples = samplers[index].take()
             if statistics.final:
@@ -466,9 +498,11 @@ def calibrate(args) -> None:
         linear_filter=ternary_linear_filter,
         expert_filter=experts_filter,
         diagonal=True,
-        block=args.gptq,
+        # A rotated fit needs the rotated diagonal, which depends on the input's
+        # off-diagonal second moments: G128 blocks always, full Grams for wider blocks.
+        block=args.gptq or plan is not None,
         # The corrections tune each mixer linear under its full input second moment.
-        full=corrections.enabled,
+        full=corrections.enabled or (plan is not None and plan.needs_full_gram()),
         propagate="quantized",
         stages=None if args.no_stages else [MIXER_STAGE, MLP_STAGE],
     )
@@ -511,7 +545,13 @@ def calibrate(args) -> None:
                 statistic="diagonal input second moment E[x^2]"
                 + ("; G128 block second moments for GPTQ" if args.gptq else "")
                 + f"; routed experts: routed tokens shrunk toward the layer's pooled routed tokens "
-                f"({args.expert_prior_tokens:g} pseudo-tokens)",
+                f"({args.expert_prior_tokens:g} pseudo-tokens)"
+                + (
+                    ""
+                    if plan is None
+                    else "; rotated sites fit on R S R^T (full Gram for blocks wider than 128, "
+                    "else the G128 blocks)"
+                ),
             ),
             planes=args.planes if len(set(layer_planes)) == 1 else "per layer",
             planes_by_layer=layer_planes[: layers],
@@ -535,21 +575,60 @@ def calibrate(args) -> None:
     log(f"done: load {timings.load:.1f}s forward {timings.forward:.1f}s callback {timings.callback:.1f}s")
 
 
-def check_calibration_combination(corrections: CorrectionOptions, extra_by_layer) -> None:
+def correction_options(args) -> CorrectionOptions:
+    """The ``calibrate`` post-fit corrections of ``args``."""
+
+    return CorrectionOptions(
+        scale_tune=args.scale_tune,
+        tune=ScaleTuneOptions(steps=args.scale_tune_steps, lr=args.scale_tune_lr),
+        lowrank_rank=args.lowrank_rank,
+        lowrank_expert_rank=args.lowrank_expert_rank,
+        expert_tokens=args.correction_expert_tokens,
+        expert_prior_tokens=args.expert_prior_tokens,
+        expert_tie_groups=not args.expert_untied_scales,
+        tune_experts=not args.no_expert_scale_tune,
+    )
+
+
+def check_calibration_combination(
+    corrections: CorrectionOptions, extra_by_layer, plan: Optional[RotationPlan] = None
+) -> None:
     """Refuse ``calibrate`` options that would silently drop part of what they ask for.
 
-    Supported together: ``q8_0`` linears (none in ``calibrate``), per-layer planes, GPTQ,
-    the mixer and shared-expert corrections (``--scale-tune`` with
-    ``--no-expert-scale-tune``, ``--lowrank-rank``) and ``--extra-plane-experts``.
-    Refused: ``--extra-plane-experts`` with routed-expert corrections (routed
-    ``--scale-tune``, ``--lowrank-expert-rank``): they tune or correct a stack's ``P``
-    planes alone, so they would drop the extra planes from what calibration propagates
-    and fit against the wrong ``W_hat``."""
+    Supported together: per-layer planes, GPTQ, the mixer and shared-expert corrections
+    (``--scale-tune`` with ``--no-expert-scale-tune``, ``--lowrank-rank``) and
+    ``--extra-plane-experts``; ``--rotate`` with per-layer planes and GPTQ. (Q8_0 linears
+    come after ``calibrate``, from ``scripts/qwen4-q8-mixers.py``.) Refused:
+
+    * ``--extra-plane-experts`` with routed-expert corrections (routed ``--scale-tune``,
+      ``--lowrank-expert-rank``): they tune or correct a stack's ``P`` planes alone, so
+      they would drop the extra planes from what calibration propagates and fit against
+      the wrong ``W_hat``.
+    * ``--rotate`` with any correction: the corrections fit ``W_hat`` against the bf16
+      weights under the input second moment, while a rotated fit holds ``W R^T``; the
+      stage would mix the two bases and drop the rotation record of a tuned fit.
+    * ``--rotate`` with ``--extra-plane-experts``: the joint ``P + X`` fit of a hot expert
+      is not implemented in the rotated basis.
+
+    The checkpoint format and every reader compose all of these (``W = unrotate(stack
+    planes, then extra planes) + U V``, with ``U`` / ``V`` on the unrotated input); only
+    this writer does not produce the refused combinations yet."""
 
     if any(extra_by_layer) and corrections.corrects_routed:
         raise SystemExit(
             "--extra-plane-experts does not compose with routed-expert corrections: pass "
             "--no-expert-scale-tune with --scale-tune, and no --lowrank-expert-rank"
+        )
+    if plan is not None and corrections.enabled:
+        raise SystemExit(
+            "--rotate does not compose with --scale-tune / --lowrank-rank / --lowrank-expert-rank "
+            "in calibrate yet: the corrections would fit the rotated planes against the unrotated "
+            "weights"
+        )
+    if plan is not None and any(extra_by_layer):
+        raise SystemExit(
+            "--rotate does not compose with --extra-plane-experts in calibrate yet: the joint "
+            "extra-plane fit is not implemented in the rotated basis"
         )
 
 
@@ -697,7 +776,8 @@ def evaluate(args) -> None:
             restore = {}
             entry = dict(ternary=index in quantized[label])
             if entry["ternary"]:
-                dense = dequantized_overrides(read_ternary_layer(directories[labels.index(label)], index))
+                # Rotated tensors (hadamard-rotation) come back folded to W.
+                dense = dequantized_layer(directories[labels.index(label)], index, device=device)
                 for name, value in dense.items():
                     parameters[name].data.copy_(value.to(device))
                 del dense
@@ -934,9 +1014,11 @@ def oracle(args) -> None:
     config = load_text_config(args.model)
     checkpoint = SafetensorsCheckpoint(args.model)
     ternary = Path(args.ternary)
-    manifest = json.loads((ternary / "tritium-ternary.json").read_text())
-    # Every layer-file tensor is read (distilled-dense included); refuse what is not handled.
-    distill.check_extensions(manifest, EVALUATE_EXTENSIONS, where=str(ternary))
+    # Refuses an unknown format, rotation records without the extension (or on expert
+    # extra planes), and extensions this oracle does not read (it reads every layer-file tensor, so
+    # distilled-dense bf16 tensors are included).
+    manifest = read_manifest(ternary)
+    check_extensions(manifest)  # an extension this oracle does not read would go unseen
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     prompts = list(args.prompt or ORACLE_PROMPTS)
     sequences = [tokenizer(prompt, add_special_tokens=False)["input_ids"] for prompt in prompts]
@@ -1044,7 +1126,13 @@ def oracle(args) -> None:
         for index in range(config.num_hidden_layers):
             state = layer_state(index)
             if step == 0:
+                # Of the stored planes (extra planes folded in), as the Rust reader sees
+                # them, and the low-rank factors beside them.
                 record_checksums(index, state)
+            # W = unrotate(stored planes, then extra planes) + U V: the rotation is
+            # undone first, the corrections act on the unrotated input.
+            for name, rotation in read_rotations(ternary, index, manifest).items():
+                state[name] = unrotate_chunked(rotation, state[name], device=device)
             fold_lowrank_corrections(state)
             layer = source.load_layer(index, device, state)
             del state
@@ -1162,6 +1250,33 @@ def main(argv=None) -> int:
         nargs="+",
         default=None,
         help="per-layer plane counts overriding --planes, e.g. 11-23=3",
+    )
+    p.add_argument(
+        "--rotate",
+        action="store_true",
+        help="Hadamard incoherence processing: fit W R^T and record R (hadamard-rotation)",
+    )
+    p.add_argument("--rotation-seed", type=lambda text: int(text, 0), default=RotationPlan.seed)
+    p.add_argument(
+        "--rotation-mixer-block",
+        type=int,
+        default=128,
+        help="Walsh-Hadamard block of the mixer sites (0 = the input width; wider than 128 "
+        "captures full input Grams)",
+    )
+    p.add_argument(
+        "--rotation-mlp-block",
+        type=int,
+        default=128,
+        help="Walsh-Hadamard block of the MLP sites (a power of two dividing 128: the routed "
+        "experts share the site and have G128 statistics only)",
+    )
+    p.add_argument(
+        "--rotation-sites",
+        nargs="+",
+        default=None,
+        choices=("mixer_in", "mixer_out", "mlp_in", "mlp_down"),
+        help="rotate only these input sites (any subset; the others are fitted unrotated)",
     )
     p.add_argument("--scale-tune", action="store_true", help="frozen-trit Adam tuning of the f16 scales")
     p.add_argument("--scale-tune-steps", type=int, default=300)

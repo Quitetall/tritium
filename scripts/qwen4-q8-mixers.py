@@ -20,6 +20,13 @@ The manifest keeps format ``tritium.qwen4-ternary-ptq-safetensors-v2`` and adds
 loader that does not know the extension fails on the first missing ``.trits_d2``.
 See ``docs/research/qwen4-q8-mixers-2026-12-05.md``.
 
+A rotated input checkpoint (``hadamard-rotation``, :mod:`tritium.torch.qwen4_rotation`)
+composes: a converted linear's entry is replaced, which drops its rotation record, so it
+reads the unrotated input; ``replaced_relative_error`` is measured after folding the
+replaced planes (``W R^T``) back to ``W``; and the manifest's rotation plan no longer
+lists the converted linears. The manifest is read with ``qwen4_rotation.read_manifest``,
+which refuses stray rotation records and extensions that do not compose with rotation.
+
 Example::
 
     nice python scripts/qwen4-q8-mixers.py --ternary /mnt/2tb/models/qwen4-35b-a3b-ternary-ptq \
@@ -56,12 +63,12 @@ from tritium.torch.qwen4_int8 import (  # noqa: E402
     q8_0_quantize,
 )
 from tritium.torch.qwen4_ptq import (  # noqa: E402
-    CHECKPOINT_FORMAT,
     LAYER_PREFIX,
     TERNARY_LINEARS,
     SafetensorsCheckpoint,
     unpack_trits_d2,
 )
+from tritium.torch.qwen4_rotation import ROTATION_EXTENSION, read_manifest, read_rotations  # noqa: E402
 
 EXTENSION = "q8_0-linears"
 FAMILIES = {
@@ -83,7 +90,12 @@ def relative(error: torch.Tensor, reference: torch.Tensor) -> float:
     return float(error.double().norm() / reference.double().norm().clamp_min(1e-30))
 
 
-def convert_layer(index: int, ternary: Path, out: Path, source: SafetensorsCheckpoint, modules) -> dict:
+def convert_layer(
+    index: int, ternary: Path, out: Path, source: SafetensorsCheckpoint, modules, rotations=None
+) -> dict:
+    """Convert layer ``index``; ``rotations`` maps rotated layer-relative names to their
+    :class:`~tritium.torch.qwen4_rotation.HadamardRotation` (``read_rotations``)."""
+
     from safetensors import safe_open
     from safetensors.torch import save_file
 
@@ -110,13 +122,19 @@ def convert_layer(index: int, ternary: Path, out: Path, source: SafetensorsCheck
         tensors[name + Q8_0_SUFFIX] = q
         tensors[name + Q8_0_SCALES_SUFFIX] = d
         reference = bf16.float()
+        replaced = dequantize_planes(trits, scales)
+        rotation = (rotations or {}).get(f"{module}.weight")
+        if rotation is not None:
+            # The planes hold W R^T (hadamard-rotation): compare them with W in the input basis.
+            replaced = rotation.unrotate_weight(replaced)
         records[name] = dict(
             shape=list(bf16.shape),
             format="q8_0",
             block=Q8_0_BLOCK,
             relative_error=relative(q8_0_dequantize(q, d) - reference, reference),
             replaced_planes=int(trits.shape[0]),
-            replaced_relative_error=relative(dequantize_planes(trits, scales) - reference, reference),
+            replaced_relative_error=relative(replaced - reference, reference),
+            **({} if rotation is None else dict(replaced_rotation=rotation.record())),
             q_bytes=int(q.numel()),
             scale_bytes=int(d.numel() * 2),
         )
@@ -129,6 +147,26 @@ def convert_layer(index: int, ternary: Path, out: Path, source: SafetensorsCheck
     save_file(tensors, str(temporary), metadata=metadata)
     temporary.replace(out / f"layer-{index:02d}.safetensors")
     return records
+
+
+def drop_from_rotation_plan(plan: dict, modules) -> None:
+    """Remove Q8_0 linears from a ``hadamard-rotation`` plan: they are rebuilt from the bf16
+    ``W`` and read the unrotated input, so the plan's sites and width audit must not list
+    them as rotated."""
+
+    sites = plan.get("sites")
+    if isinstance(sites, dict):
+        kept = {site: [m for m in members if m not in modules] for site, members in sites.items()}
+        plan["sites"] = {site: members for site, members in kept.items() if members}
+    audit = plan.get("input_widths")
+    if isinstance(audit, dict):
+        for module in modules:
+            if module in audit:
+                audit[module].update(
+                    rotated=False,
+                    block=None,
+                    reason="stored as Q8_0 (q8_0-linears): reads the unrotated input",
+                )
 
 
 def main(argv=None) -> int:
@@ -147,9 +185,12 @@ def main(argv=None) -> int:
     if not families or any(family not in FAMILIES for family in families):
         raise SystemExit(f"--families must name some of {sorted(FAMILIES)}")
     modules = [module for family in families for module in FAMILIES[family]]
-    manifest = json.loads((ternary / "tritium-ternary.json").read_text())
-    if manifest.get("format") != CHECKPOINT_FORMAT:
-        raise SystemExit(f"{ternary}: format {manifest.get('format')!r}, expected {CHECKPOINT_FORMAT}")
+    try:
+        manifest = read_manifest(ternary)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    if manifest.get("in_progress"):
+        raise SystemExit(f"{ternary}: its calibration is still writing layers")
     if EXTENSION in manifest.get("extensions", ()):
         raise SystemExit(f"{ternary} already has Q8_0 linears")
     if out.exists() and any(out.iterdir()):
@@ -164,7 +205,7 @@ def main(argv=None) -> int:
     started = time.perf_counter()
     totals = dict(q_bytes=0, scale_bytes=0, replaced_bytes=0)
     for index in layers:
-        records = convert_layer(index, ternary, out, source, modules)
+        records = convert_layer(index, ternary, out, source, modules, read_rotations(ternary, index, manifest))
         entries = manifest["layers"][str(index)]
         for name, record in records.items():
             old = entries.get(name, {})
@@ -184,6 +225,8 @@ def main(argv=None) -> int:
     for name in ("calibration-summary.json",):
         if (ternary / name).exists():
             shutil.copy2(ternary / name, out / name)
+    if ROTATION_EXTENSION in manifest.get("extensions", ()):
+        drop_from_rotation_plan(manifest.get("rotation", {}), modules)
     manifest["extensions"] = sorted(set(manifest.get("extensions", [])) | {EXTENSION})
     manifest["q8_0_linears"] = modules
     manifest["q8_0_scheme"] = Q8_SCHEME

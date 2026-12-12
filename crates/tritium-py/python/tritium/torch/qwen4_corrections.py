@@ -460,7 +460,9 @@ def correct_stage(
 
     With expert extra planes in ``fits`` (``expert-extra-planes``) only the mixers and the
     shared expert may be corrected: raises ``ValueError`` if ``options`` corrects the routed
-    experts (:attr:`CorrectionOptions.corrects_routed`)."""
+    experts (:attr:`CorrectionOptions.corrects_routed`). Raises ``ValueError`` on rotated
+    fits (``hadamard-rotation``): they hold ``W R^T`` while the corrections fit against
+    the unrotated weights, and a tuned fit would lose its rotation record."""
 
     extra = [item.name for item in fits if item.name.endswith(EXTRA_PLANE_SUFFIX)]
     if extra and options.corrects_routed:
@@ -469,6 +471,9 @@ def correct_stage(
             "stack's planes; leave the routed experts uncorrected (no routed scale tuning, no "
             "lowrank_expert_rank)"
         )
+    rotated = [item.name for item in fits if getattr(item, "rotation", None) is not None]
+    if rotated and options.enabled:
+        raise ValueError(f"corrections of rotated fits ({rotated}) are not defined: fit them unrotated")
     modules = dict(layer.named_modules())
     fits = list(fits)
     index_of = {item.name: position for position, item in enumerate(fits)}

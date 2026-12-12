@@ -15,11 +15,13 @@
 //!
 //! each for the plain checkpoint and for its Q8_0 variant (format extension
 //! `q8_0-linears`: mixer projections and the shared expert as int8 with an f16
-//! scale per 32 columns, the shared expert outside the expert stack), and the
-//! host-reference and batched-prefill checks again for both with low-rank
-//! corrections on every projection (format extension `lowrank-correction`; the
-//! host reference folds `U V` into the dense weights, the executor runs the two
-//! correction launches).
+//! scale per 32 columns, the shared expert outside the expert stack), and for both
+//! with online input rotations (format extension `hadamard-rotation`: the stored
+//! planes are `W R^T`, the executor feeds them `R x`, the host reference runs the
+//! folded `W`), and the host-reference and batched-prefill checks again for both
+//! with low-rank corrections on every projection (format extension
+//! `lowrank-correction`; the host reference folds `U V` into the dense weights, the
+//! executor runs the two correction launches on the unrotated input).
 //!
 //! The `expert_extra_planes` tests (ignored by default: they need the GPU and
 //! fail without one) repeat the host-reference and batched-prefill gates on a
@@ -30,7 +32,10 @@
 //! `expert_extra_planes_move_the_host_reference`. The `lowrank_expert_extra_planes_*`
 //! tests repeat them with low-rank corrections on every projection as well (the
 //! routed experts' correction after their extra planes), and the `qsa_*` tests
-//! below include both extensions under indexed attention.
+//! below include both extensions under indexed attention. The `rotated_*` tests
+//! with extra planes and low-rank corrections run every weight-borne extension
+//! at once (`rotated_expert_extra_planes_with_lowrank_corrections_on_the_host`
+//! checks the folding order without a device).
 //!
 //! The `qsa_*` tests (ignored: run them with `--ignored` on a free GPU) load the
 //! same checkpoint with the real indexer budget (2048 tokens, 4-token blocks)
@@ -51,11 +56,11 @@ use serde_json::{Value, json};
 use tritium_cpu::CpuBackend;
 use tritium_nn::{
     DenseLinear, Projection, Qwen4ExpertStore, Qwen4F32Embedding, Qwen4HyperConnection,
-    Qwen4MoeCheckpointConfig, Qwen4MoeLayer, Qwen4MoeLayerType, Qwen4MoeMixer, Qwen4MoeRouter,
-    Qwen4MoeTextConfig, Qwen4Ple, Qwen4PleNgramHasher, Qwen4PleWeights, Qwen4ResidentLoadOptions,
-    Qwen4SparseMoe, Qwen4TernaryCheckpoint, Qwen4TernaryResident, Qwen35DeltaNet,
-    Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionWeights, SwiGluExpertStore,
-    SwiGluMlp, qwen4_mixer_config,
+    Qwen4InputRotation, Qwen4MoeCheckpointConfig, Qwen4MoeLayer, Qwen4MoeLayerType, Qwen4MoeMixer,
+    Qwen4MoeRouter, Qwen4MoeTextConfig, Qwen4Ple, Qwen4PleNgramHasher, Qwen4PleWeights,
+    Qwen4ResidentLoadOptions, Qwen4SparseMoe, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
+    Qwen35DeltaNet, Qwen35DeltaNetWeights, Qwen35FullAttention, Qwen35FullAttentionWeights,
+    SwiGluExpertStore, SwiGluMlp, qwen4_mixer_config,
 };
 use tritium_spec::TernaryBackend;
 
@@ -695,6 +700,99 @@ fn write_checkpoint_with(seed: u64, q8: bool, lowrank: usize) -> (PathBuf, PathB
     (dir, source)
 }
 
+/// Declare the `hadamard-rotation` extension on a written checkpoint: every
+/// ternary linear's stored planes are now `W R^T`, with one rotation per input
+/// site (varying blocks across layers), and the host reference folds them back
+/// with `input_basis_weights`. The Q8_0 linears of the `q8` variant (mixers and
+/// the shared expert) stay unrotated; the routed experts are rotated in both,
+/// except that layer 1 leaves `mlp_down` and layer 2 leaves `mlp_in` unrotated.
+fn add_rotations(dir: &Path, q8: bool) {
+    let path = dir.join("tritium-ternary.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let config = tiny_config();
+    let dn = &config.delta_net;
+    let value_width = (dn.num_value_heads * dn.value_head_dim) as usize;
+    let fa = &config.full_attention;
+    let query_width = (fa.num_heads * fa.head_dim) as usize;
+    let mut layers = serde_json::Map::new();
+    for layer in 0..LAYERS {
+        let deltanet = matches!(config.layer_types[layer], Qwen4MoeLayerType::DeltaNet);
+        let mixer_in_block = if layer % 2 == 0 { H } else { 128 };
+        let down_block = if layer % 2 == 0 { 64 } else { INTER };
+        // (stem, rows, width, block, site)
+        let mut members: Vec<(&str, usize, usize, usize, u64)> = vec![
+            ("mlp.experts.gate_up_proj", EXPERTS * 2 * INTER, H, 128, 2),
+            ("mlp.experts.down_proj", EXPERTS * H, INTER, down_block, 3),
+        ];
+        if !q8 {
+            if deltanet {
+                members.extend([
+                    ("linear_attn.in_proj_qkv.weight", 0, H, mixer_in_block, 0),
+                    (
+                        "linear_attn.in_proj_z.weight",
+                        value_width,
+                        H,
+                        mixer_in_block,
+                        0,
+                    ),
+                    (
+                        "linear_attn.out_proj.weight",
+                        H,
+                        value_width,
+                        value_width,
+                        1,
+                    ),
+                ]);
+            } else {
+                members.extend([
+                    (
+                        "self_attn.q_proj.weight",
+                        2 * query_width,
+                        H,
+                        mixer_in_block,
+                        0,
+                    ),
+                    ("self_attn.k_proj.weight", 0, H, mixer_in_block, 0),
+                    ("self_attn.v_proj.weight", 0, H, mixer_in_block, 0),
+                    ("self_attn.o_proj.weight", H, query_width, 256, 1),
+                ]);
+            }
+            members.extend([
+                ("mlp.shared_expert.gate_proj.weight", INTER, H, 128, 2),
+                ("mlp.shared_expert.up_proj.weight", INTER, H, 128, 2),
+                (
+                    "mlp.shared_expert.down_proj.weight",
+                    H,
+                    INTER,
+                    down_block,
+                    3,
+                ),
+            ]);
+        }
+        // The MLP sites are independent (`--rotation-sites mlp_in` or `mlp_down`):
+        // layer 1 rotates only the expert input, layer 2 only the expert down input.
+        members.retain(|&(_, _, _, _, site)| !matches!((layer, site), (1, 3) | (2, 2)));
+        let mut entries = serde_json::Map::new();
+        for (stem, rows, width, block, site) in members {
+            let seed = 0x5eed_0000_u64 + 16 * layer as u64 + site;
+            let rotation = Qwen4InputRotation::new(width, block, seed).unwrap();
+            entries.insert(
+                format!("model.language_model.layers.{layer}.{stem}"),
+                json!({"shape": [rows, width], "planes": PLANES, "rotation": rotation.record()}),
+            );
+        }
+        layers.insert(layer.to_string(), Value::Object(entries));
+    }
+    manifest["layers"] = Value::Object(layers);
+    let mut extensions: Vec<Value> = manifest["extensions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    extensions.push(json!("hadamard-rotation"));
+    manifest["extensions"] = Value::Array(extensions);
+    fs::write(&path, manifest.to_string()).unwrap();
+}
+
 fn dense(data: Vec<f32>, n_out: usize, k_in: usize) -> Projection {
     Projection::Dense(DenseLinear::new_exact(data, n_out, k_in).unwrap())
 }
@@ -724,20 +822,18 @@ fn host_model(checkpoint: &Qwen4TernaryCheckpoint) -> HostModel {
     // Every projection with its low-rank correction (if any) folded in.
     let ternary = |layer: usize, stem: &str, rows: usize, cols: usize| {
         let mut weight = checkpoint
-            .linear(layer, stem, rows, cols)
-            .unwrap()
-            .dequantize()
+            .input_basis_weights(layer, stem, rows, cols)
             .unwrap();
         if let Some(correction) = checkpoint.lowrank(layer, stem, rows, cols).unwrap() {
             correction.fold_into(&mut weight).unwrap();
         }
         dense(weight, rows, cols)
     };
-    // `dequantize_linear` folds in any expert extra planes; the correction comes
-    // after them.
+    // `input_basis_weights` folds in any expert extra planes and undoes any
+    // rotation; the correction (on the unrotated input) comes after both.
     let experts = |layer: usize, stem: &str, rows: usize, cols: usize| {
         let mut weight = checkpoint
-            .dequantize_linear(layer, stem, EXPERTS * rows, cols)
+            .input_basis_weights(layer, stem, EXPERTS * rows, cols)
             .unwrap();
         if let Some(correction) = checkpoint
             .lowrank_experts(layer, stem, EXPERTS, rows, cols)
@@ -1034,25 +1130,40 @@ fn q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
 }
 
 #[test]
+fn rotated_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(false, 0, true);
+}
+
+#[test]
+fn rotated_q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token() {
+    parity_with(true, 0, true);
+}
+
+#[test]
 fn lowrank_resident_matches_the_host_reference_per_layer_and_per_token() {
-    parity_with(false, 8);
+    parity_with(false, 8, false);
 }
 
 #[test]
 fn q8_mixers_lowrank_resident_matches_the_host_reference_per_layer_and_per_token() {
-    parity_with(true, 8);
+    parity_with(true, 8, false);
 }
 
 fn parity(q8: bool) {
-    parity_with(q8, 0);
+    parity_with(q8, 0, false);
 }
 
-fn parity_with(q8: bool, lowrank: usize) {
+fn parity_with(q8: bool, lowrank: usize, rotate: bool) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 resident parity: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint_with(0x5eed, q8, lowrank);
+    // Rotated runs write their own directory (tests may run in parallel).
+    let (dir, _source) =
+        write_checkpoint_with(if rotate { 0x0007_5eed } else { 0x5eed }, q8, lowrank);
+    if rotate {
+        add_rotations(&dir, q8);
+    }
     parity_of(&cuda, &dir, q8);
 }
 
@@ -1093,8 +1204,10 @@ fn parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path, q8: bool) {
         agree += usize::from(argmax(&logits) == argmax(&host_logits[position]));
     }
     eprintln!(
-        "Qwen4 resident (q8 mixers: {q8}, low-rank: {}, extra planes: {}) vs host: worst layer-state \
-         rel L2 {worst_layer:.3e}, worst logits rel L2 {worst_logits:.3e}, greedy agreement {agree}/{}",
+        "Qwen4 resident (q8 mixers: {q8}, rotated: {}, low-rank: {}, extra planes: {}) vs host: \
+         worst layer-state rel L2 {worst_layer:.3e}, worst logits rel L2 {worst_logits:.3e}, greedy \
+         agreement {agree}/{}",
+        checkpoint.has_rotations(),
         checkpoint.has_lowrank_corrections(),
         (0..LAYERS).any(|layer| !checkpoint.extra_plane_experts(layer).is_empty()),
         TOKENS.len()
@@ -1158,25 +1271,39 @@ fn q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
 }
 
 #[test]
+fn rotated_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(false, 0, true);
+}
+
+#[test]
+fn rotated_q8_mixers_batched_prefill_is_bit_identical_to_token_by_token() {
+    prefill_parity_with(true, 0, true);
+}
+
+#[test]
 fn lowrank_batched_prefill_is_bit_identical_to_token_by_token() {
-    prefill_parity_with(false, 8);
+    prefill_parity_with(false, 8, false);
 }
 
 #[test]
 fn q8_mixers_lowrank_batched_prefill_is_bit_identical_to_token_by_token() {
-    prefill_parity_with(true, 8);
+    prefill_parity_with(true, 8, false);
 }
 
 fn prefill_parity(q8: bool) {
-    prefill_parity_with(q8, 0);
+    prefill_parity_with(q8, 0, false);
 }
 
-fn prefill_parity_with(q8: bool, lowrank: usize) {
+fn prefill_parity_with(q8: bool, lowrank: usize, rotate: bool) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 batched prefill: no CUDA device");
         return;
     };
-    let (dir, _source) = write_checkpoint_with(0xba7c, q8, lowrank);
+    let (dir, _source) =
+        write_checkpoint_with(if rotate { 0x0007_ba7c } else { 0xba7c }, q8, lowrank);
+    if rotate {
+        add_rotations(&dir, q8);
+    }
     prefill_parity_of(&cuda, &dir);
 }
 
@@ -1433,12 +1560,29 @@ fn expert_extra_planes_with_lowrank_corrections_on_the_host() {
 }
 
 fn extra_planes_parity(q8: bool) {
-    extra_planes_parity_with(q8, 0);
+    extra_planes_parity_with(q8, 0, false);
 }
 
-fn extra_planes_parity_with(q8: bool, lowrank: usize) {
-    let (dir, _source) = write_checkpoint_with(0xe7a5, q8, lowrank);
-    let extra = add_extra_planes(&dir, 0x3e7a);
+/// The checkpoint the extra-plane gates run: `write_checkpoint_with(seed, q8,
+/// lowrank)`, rotated when `rotate` (its own directory), then copied with extra
+/// planes. Returns the base and the copy.
+fn extra_planes_checkpoint(
+    seed: u64,
+    q8: bool,
+    lowrank: usize,
+    rotate: bool,
+) -> (PathBuf, PathBuf) {
+    let (dir, _source) =
+        write_checkpoint_with(if rotate { seed ^ 0x0007_0000 } else { seed }, q8, lowrank);
+    if rotate {
+        add_rotations(&dir, q8);
+    }
+    let extra = add_extra_planes(&dir, seed ^ 0x3e7a_0000);
+    (dir, extra)
+}
+
+fn extra_planes_parity_with(q8: bool, lowrank: usize, rotate: bool) {
+    let (dir, extra) = extra_planes_checkpoint(0xe7a5, q8, lowrank, rotate);
     // The host premise first, so a failure of it is not read as a device one.
     assert_extra_planes_matter(&dir, &extra);
     let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
@@ -1446,14 +1590,82 @@ fn extra_planes_parity_with(q8: bool, lowrank: usize) {
 }
 
 fn extra_planes_prefill_parity(q8: bool) {
-    extra_planes_prefill_parity_with(q8, 0);
+    extra_planes_prefill_parity_with(q8, 0, false);
 }
 
-fn extra_planes_prefill_parity_with(q8: bool, lowrank: usize) {
+fn extra_planes_prefill_parity_with(q8: bool, lowrank: usize, rotate: bool) {
     let cuda = tritium_cuda::CudaBackend::new(0).expect("a CUDA device");
-    let (dir, _source) = write_checkpoint_with(0xe7a6, q8, lowrank);
-    let extra = add_extra_planes(&dir, 0x3e7b);
+    let (_dir, extra) = extra_planes_checkpoint(0xe7a6, q8, lowrank, rotate);
     prefill_parity_of(&cuda, &extra);
+}
+
+/// `hadamard-rotation` with `expert-extra-planes` and `lowrank-correction` on the
+/// host: the extra planes are planes of their stack's `W R^T` (they take its
+/// rotation, `input_basis_weights` folds them before undoing it), the
+/// corrections act on the unrotated input, and the extra planes still move the
+/// host reference. A rotation record on an extra-plane entry is refused.
+#[test]
+fn rotated_expert_extra_planes_with_lowrank_corrections_on_the_host() {
+    let (dir, extra) = extra_planes_checkpoint(0xe7a9, false, 8, true);
+    let checkpoint = Qwen4TernaryCheckpoint::open(&extra, None).unwrap();
+    assert!(checkpoint.has_rotations() && checkpoint.has_lowrank_corrections());
+    let (layer, hot) = EXTRA_PLANE_EXPERTS
+        .iter()
+        .enumerate()
+        .find(|(layer, hot)| {
+            !hot.is_empty()
+                && checkpoint
+                    .rotation(*layer, "mlp.experts.gate_up_proj")
+                    .is_some()
+        })
+        .expect("a rotated layer with extra planes");
+    let rotation = checkpoint
+        .rotation(layer, "mlp.experts.gate_up_proj")
+        .unwrap();
+    let (rows, cols) = (EXPERTS * 2 * INTER, H);
+    let mut want = checkpoint
+        .dequantize_linear(layer, "mlp.experts.gate_up_proj", rows, cols)
+        .unwrap();
+    rotation.unrotate_rows(&mut want).unwrap();
+    let got = checkpoint
+        .input_basis_weights(layer, "mlp.experts.gate_up_proj", rows, cols)
+        .unwrap();
+    assert_eq!(
+        got, want,
+        "layer {layer}: extra planes, then the rotation undone"
+    );
+    let stack_only = Qwen4TernaryCheckpoint::open(&dir, None)
+        .unwrap()
+        .input_basis_weights(layer, "mlp.experts.gate_up_proj", rows, cols)
+        .unwrap();
+    let per_expert = rows / EXPERTS;
+    for expert in 0..EXPERTS {
+        let range = expert * per_expert * cols..(expert + 1) * per_expert * cols;
+        assert_eq!(
+            got[range.clone()] != stack_only[range],
+            hot.contains(&(expert as u32)),
+            "layer {layer} expert {expert}"
+        );
+    }
+    assert_extra_planes_matter(&dir, &extra);
+
+    let path = extra.join("tritium-ternary.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let stack = format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj");
+    let record = manifest["layers"][layer.to_string()][&stack].clone();
+    manifest["layers"][layer.to_string()][format!("{stack}.extra_plane")] = record;
+    let refused = extra.with_file_name(format!(
+        "{}-refused",
+        extra.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::create_dir_all(&refused).unwrap();
+    for entry in fs::read_dir(&extra).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), refused.join(entry.file_name())).unwrap();
+    }
+    fs::write(refused.join("tritium-ternary.json"), manifest.to_string()).unwrap();
+    let error = Qwen4TernaryCheckpoint::open(&refused, None).unwrap_err();
+    assert!(error.to_string().contains("extra planes"), "{error}");
 }
 
 /// `expert-extra-planes` with `lowrank-correction` on the device (plain and
@@ -1461,15 +1673,32 @@ fn extra_planes_prefill_parity_with(q8: bool, lowrank: usize) {
 #[test]
 #[ignore = "needs a CUDA device; run with --ignored"]
 fn lowrank_expert_extra_planes_resident_matches_the_host_reference() {
-    extra_planes_parity_with(false, 8);
-    extra_planes_parity_with(true, 8);
+    extra_planes_parity_with(false, 8, false);
+    extra_planes_parity_with(true, 8, false);
 }
 
 #[test]
 #[ignore = "needs a CUDA device; run with --ignored"]
 fn lowrank_expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
-    extra_planes_prefill_parity_with(false, 8);
-    extra_planes_prefill_parity_with(true, 8);
+    extra_planes_prefill_parity_with(false, 8, false);
+    extra_planes_prefill_parity_with(true, 8, false);
+}
+
+/// Every weight-borne extension at once on the device: rotated sites,
+/// expert extra planes in the rotated ragged stacks, and low-rank corrections
+/// on the unrotated inputs (plain and Q8_0 mixers).
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn rotated_lowrank_expert_extra_planes_resident_matches_the_host_reference() {
+    extra_planes_parity_with(false, 8, true);
+    extra_planes_parity_with(true, 8, true);
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run with --ignored"]
+fn rotated_lowrank_expert_extra_planes_batched_prefill_is_bit_identical_to_token_by_token() {
+    extra_planes_prefill_parity_with(false, 8, true);
+    extra_planes_prefill_parity_with(true, 8, true);
 }
 
 #[test]
@@ -1504,7 +1733,7 @@ const QSA_BUDGET: usize = 2048;
 /// A checkpoint whose config carries the real indexer budget (`q8`: its Q8_0
 /// variant, the `q8_0-linears` extension).
 fn write_qsa_checkpoint(seed: u64, q8: bool) -> Qwen4TernaryCheckpoint {
-    write_qsa_checkpoint_with(seed, q8, false, 0)
+    write_qsa_checkpoint_with(seed, q8, false, 0, false)
 }
 
 /// [`write_qsa_checkpoint`], with `extra_planes` the copy that gives the experts
@@ -1514,8 +1743,12 @@ fn write_qsa_checkpoint_with(
     q8: bool,
     extra_planes: bool,
     lowrank: usize,
+    rotate: bool,
 ) -> Qwen4TernaryCheckpoint {
     let (dir, source) = write_checkpoint_with(seed, q8, lowrank);
+    if rotate {
+        add_rotations(&dir, q8);
+    }
     let path = source.join("config.json");
     let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     config["text_config"]["indexer_budget"] = json!(QSA_BUDGET);
@@ -1614,7 +1847,7 @@ fn qsa_contexts() -> Vec<usize> {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0001, false, false, 0, &qsa_contexts());
+    qsa_parity(0x95a_0001, false, false, 0, false, &qsa_contexts());
 }
 
 /// QSA with the `q8_0-linears` extension: the Q8_0 mixers and shared expert
@@ -1623,7 +1856,7 @@ fn qsa_resident_matches_the_host_runner_past_the_budget() {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_q8_mixers_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0004, true, false, 0, &[4096]);
+    qsa_parity(0x95a_0004, true, false, 0, false, &[4096]);
 }
 
 /// QSA with the `expert-extra-planes` extension (on the Q8_0 variant too): the
@@ -1632,8 +1865,8 @@ fn qsa_q8_mixers_resident_matches_the_host_runner_past_the_budget() {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_expert_extra_planes_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0005, false, true, 0, &[4096]);
-    qsa_parity(0x95a_0006, true, true, 0, &[4096]);
+    qsa_parity(0x95a_0005, false, true, 0, false, &[4096]);
+    qsa_parity(0x95a_0006, true, true, 0, false, &[4096]);
 }
 
 /// [`qsa_parity`] with `lowrank-correction` on every projection, with and without
@@ -1641,16 +1874,33 @@ fn qsa_expert_extra_planes_resident_matches_the_host_runner_past_the_budget() {
 #[test]
 #[ignore = "GPU: run with --ignored on a free CUDA device"]
 fn qsa_lowrank_resident_matches_the_host_runner_past_the_budget() {
-    qsa_parity(0x95a_0007, false, false, 8, &[4096]);
-    qsa_parity(0x95a_0008, true, true, 8, &[4096]);
+    qsa_parity(0x95a_0007, false, false, 8, false, &[4096]);
+    qsa_parity(0x95a_0008, true, true, 8, false, &[4096]);
 }
 
-fn qsa_parity(seed: u64, q8: bool, extra_planes: bool, lowrank: usize, contexts: &[usize]) {
+/// [`qsa_parity`] on rotated checkpoints: the online rotations under indexed
+/// attention, alone and with expert extra planes and low-rank corrections
+/// (`Qwen4ResidentOptions` with both QSA and rotations).
+#[test]
+#[ignore = "GPU: run with --ignored on a free CUDA device"]
+fn qsa_rotated_resident_matches_the_host_runner_past_the_budget() {
+    qsa_parity(0x95a_0009, false, false, 0, true, &[4096]);
+    qsa_parity(0x95a_000a, true, true, 8, true, &[4096]);
+}
+
+fn qsa_parity(
+    seed: u64,
+    q8: bool,
+    extra_planes: bool,
+    lowrank: usize,
+    rotate: bool,
+    contexts: &[usize],
+) {
     let Ok(cuda) = tritium_cuda::CudaBackend::new(0) else {
         eprintln!("skipping Qwen4 QSA parity: no CUDA device");
         return;
     };
-    let checkpoint = write_qsa_checkpoint_with(seed, q8, extra_planes, lowrank);
+    let checkpoint = write_qsa_checkpoint_with(seed, q8, extra_planes, lowrank, rotate);
     let dense_limit = QSA_BUDGET + 3;
     for &context in contexts {
         let tokens = qsa_tokens(context);

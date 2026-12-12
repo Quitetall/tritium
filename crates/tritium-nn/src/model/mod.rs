@@ -38,6 +38,7 @@ pub use qtea_load_config::QteaLoadConfig;
 mod qwen35;
 mod qwen4_moe;
 mod qwen4_moe_gguf;
+mod qwen4_rotation;
 mod qwen4_ternary;
 #[cfg(feature = "host-qtea")]
 pub use qtea::HostQteaModelLimits;
@@ -91,6 +92,10 @@ pub use qwen4_moe::{
 };
 pub use qwen4_moe_gguf::{
     Qwen4MoeGgufLanguageModel, Qwen4MoeGgufLoadReceipt, qwen4_gguf_ple_table_in_memory,
+};
+pub use qwen4_rotation::{
+    QWEN4_ROTATION_EXTENSION, QWEN4_ROTATION_KIND, QWEN4_ROTATION_SIGN_GENERATOR,
+    Qwen4InputRotation, qwen4_rotation_signs,
 };
 pub use qwen4_ternary::QWEN4_DISTILLED_DENSE_EXTENSION;
 pub use qwen4_ternary::{QWEN4_EXPERT_EXTRA_PLANES_EXTENSION, Qwen4ExpertExtraPlanes};

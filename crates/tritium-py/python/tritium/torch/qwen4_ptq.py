@@ -128,9 +128,19 @@ EXPERT_EXTRA_PLANES_EXTENSION = "expert-extra-planes"
 LOWRANK_EXTENSION = "lowrank-correction"
 LOWRANK_U_SUFFIX = ".lowrank_u"
 LOWRANK_V_SUFFIX = ".lowrank_v"
+#: The Hadamard rotations of :mod:`.qwen4_rotation`. :func:`read_ternary_layer` returns a
+#: rotated tensor's stored planes (``W R^T``); readers that need the weights in the input
+#: basis go through :func:`.qwen4_rotation.dequantized_layer`.
+ROTATION_EXTENSION = "hadamard-rotation"
 #: Trained bf16 tensors in the layer files (:mod:`.qwen4_distill`); the planes read as before.
 DISTILLED_DENSE_EXTENSION = "distilled-dense"
-KNOWN_EXTENSIONS = (Q8_LINEARS_EXTENSION, EXPERT_EXTRA_PLANES_EXTENSION, LOWRANK_EXTENSION, DISTILLED_DENSE_EXTENSION)
+KNOWN_EXTENSIONS = (
+    Q8_LINEARS_EXTENSION,
+    EXPERT_EXTRA_PLANES_EXTENSION,
+    LOWRANK_EXTENSION,
+    ROTATION_EXTENSION,
+    DISTILLED_DENSE_EXTENSION,
+)
 EXTRA_PLANE_SUFFIX = ".extra_plane"
 EXTRA_PLANE_SLOTS = EXPERTS_MODULE + ".extra_plane_slots"
 NO_EXTRA_PLANE = -1
