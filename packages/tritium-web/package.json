@@ -38,7 +38,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
-    "@noble/hashes": "2.4.0",
+    "@noble/hashes": "2.5.0",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   },
