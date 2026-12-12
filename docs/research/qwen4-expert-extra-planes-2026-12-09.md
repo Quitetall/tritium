@@ -352,8 +352,11 @@ Composition tests: `test_expert_extra_planes_compose_with_mixer_and_shared_corre
 (`test_qwen4_corrections.py`); `expert_extra_planes_with_lowrank_corrections_on_the_host`
 and the ignored GPU gates `lowrank_expert_extra_planes_*` and
 `qsa_lowrank_resident_matches_the_host_runner_past_the_budget`
-(`tests/qwen4_resident.rs`). Rotation is still to merge: run a checkpoint with
-`add_extra_planes` applied to a rotated one after it.
+(`tests/qwen4_resident.rs`). Rotation (merged after): extra planes take their
+stack's rotation; `rotated_expert_extra_planes_with_lowrank_corrections_on_the_host`
+runs a checkpoint with `add_extra_planes` applied to a rotated one, and `calibrate`
+refuses `--rotate` with `--extra-plane-experts` until the joint fit has a rotated
+form (see `docs/research/qwen4-rotation-2026-12-09.md`).
 
 The caveat from 2026-12-05 still applies: experts are fitted on the ternary
 mixer's output, while the deployed mixer is Q8.

@@ -247,10 +247,9 @@ def mmlu(args) -> None:
         Qwen4ChunkRunner,
         Qwen4LayerSource,
         SafetensorsCheckpoint,
-        dequantized_overrides,
         load_text_config,
-        read_ternary_layer,
     )
+    from tritium.torch.qwen4_rotation import dequantized_layer
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -336,7 +335,8 @@ def mmlu(args) -> None:
         for label, directory in zip(labels, directories):
             if index not in quantized[label]:
                 continue
-            dense = dequantized_overrides(read_ternary_layer(directory, index))
+            # Folds hadamard-rotation tensors back to W (and refuses what it cannot read).
+            dense = dequantized_layer(directory, index, device=device)
             originals = {name: parameters[name].data for name in dense}
             for name, value in dense.items():
                 parameters[name].data = value.to(device)

@@ -44,6 +44,19 @@
 //! [`Qwen4TernaryCheckpoint::dequantize_linear`] returns), and the correction
 //! comes after them.
 //!
+//! **Rotation extension** (`"extensions": ["hadamard-rotation"]`, written by
+//! `tritium.torch.qwen4_rotation`; see [`crate::Qwen4InputRotation`]). A linear whose
+//! manifest entry carries a `rotation` record stores the planes of `W R^T`
+//! (`R = H_block D`, orthogonal) and runs on `R x`;
+//! [`Qwen4TernaryCheckpoint::rotation`] gives its rotation and
+//! [`Qwen4TernaryCheckpoint::input_basis_weights`] the folded weight `W`.
+//!
+//! **Composition.** The extensions combine. A linear's weight in the input
+//! basis is `W = unrotate(stack planes, then any expert extra planes) + U V`:
+//! the extra planes are planes of the same `W R^T` as their stack (no rotation
+//! record of their own), and `U` / `V` act on the unrotated input. A Q8_0
+//! linear carries neither a rotation nor extra planes.
+//!
 //! **Resident form** (`--features cuda`, [`Qwen4TernaryResident`]). Ternary
 //! linears become SALT V2 B3 tensors with all `P` planes per tile (3.5 bits per
 //! weight at P = 2). Each layer's routed experts and its shared expert are packed
@@ -66,6 +79,7 @@ use tritium_format::expert_extra_planes::{
 };
 use tritium_format::multiplane_d2::{MultiplaneD2Shape, dequantize_d2_planes};
 
+use super::qwen4_rotation::{QWEN4_ROTATION_EXTENSION, Qwen4InputRotation, manifest_rotations};
 use crate::error::NnError;
 use crate::layers::{Qwen4PleEmbeddingTable, Qwen4PleNgramHasher};
 use crate::qwen4_moe_config::{Qwen4MoeCheckpointConfig, Qwen4MoeTextConfig};
@@ -497,6 +511,8 @@ pub struct Qwen4TernaryCheckpoint {
     extra_planes: Option<ExtraPlanesManifest>,
     layers: Vec<SafetensorsFile>,
     preserved: SafetensorsFile,
+    /// Per layer, the `hadamard-rotation` records by layer-relative tensor name.
+    rotations: Vec<HashMap<String, Qwen4InputRotation>>,
     /// The manifest declares [`QWEN4_LOWRANK_EXTENSION`].
     lowrank: bool,
 }
@@ -533,6 +549,7 @@ impl Qwen4TernaryCheckpoint {
                             QWEN4_Q8_EXTENSION
                                 | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION
                                 | QWEN4_LOWRANK_EXTENSION
+                                | QWEN4_ROTATION_EXTENSION
                         )
                     )
                 })
@@ -593,6 +610,7 @@ impl Qwen4TernaryCheckpoint {
                 planes_by_layer.len()
             )));
         }
+        let rotations = manifest_rotations(&manifest, layer_count)?;
         let declared = manifest["extensions"].as_array().is_some_and(|list| {
             list.iter()
                 .any(|extension| extension.as_str() == Some(QWEN4_EXPERT_EXTRA_PLANES_EXTENSION))
@@ -615,6 +633,7 @@ impl Qwen4TernaryCheckpoint {
             extra_planes,
             layers,
             preserved,
+            rotations,
             lowrank,
         })
     }
@@ -703,6 +722,56 @@ impl Qwen4TernaryCheckpoint {
                 .map(|pair| u16::from_le_bytes(*pair))
                 .collect(),
         })
+    }
+
+    /// The input rotation of tensor `stem` of layer `layer` (the
+    /// `hadamard-rotation` extension), or `None` when it is stored unrotated.
+    #[must_use]
+    pub fn rotation(&self, layer: usize, stem: &str) -> Option<Qwen4InputRotation> {
+        self.rotations
+            .get(layer)
+            .and_then(|records| records.get(stem))
+            .copied()
+    }
+
+    /// Whether any tensor of the checkpoint is stored rotated.
+    #[must_use]
+    pub fn has_rotations(&self) -> bool {
+        self.rotations.iter().any(|records| !records.is_empty())
+    }
+
+    /// Dense f32 `[rows, cols]` weights of linear `stem` of layer `layer` in the
+    /// input basis: [`Self::dequantize_linear`] (any expert extra planes folded
+    /// in), with any rotation undone (`W = (W R^T) R`, each stored row `w'`
+    /// mapped to `R^T w'`). This is `W_hat`: a low-rank correction
+    /// ([`Self::lowrank`], [`Self::lowrank_experts`]) acts on the unrotated
+    /// input and is added to it, not to the stored planes.
+    ///
+    /// # Errors
+    /// As [`Self::dequantize_linear`], or a rotation wider than `cols`.
+    pub fn input_basis_weights(
+        &self,
+        layer: usize,
+        stem: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, NnError> {
+        let mut weights = self.dequantize_linear(layer, stem, rows, cols)?;
+        if let Some(rotation) = self.rotation(layer, stem) {
+            if self.is_q8(layer, stem) {
+                return Err(NnError::MissingTensor(format!(
+                    "layer {layer} {stem}: a Q8_0 linear carries a rotation"
+                )));
+            }
+            if rotation.width() != cols {
+                return Err(NnError::MissingTensor(format!(
+                    "layer {layer} {stem}: a {}-wide rotation on {cols} columns",
+                    rotation.width()
+                )));
+            }
+            rotation.unrotate_rows(&mut weights)?;
+        }
+        Ok(weights)
     }
 
     /// Whether layer `layer` stores `stem` as Q8_0 (`<stem>.q8_0`).
@@ -1440,9 +1509,9 @@ mod resident {
     use crate::qwen4_moe_config::Qwen4MoeLayerType;
     use rayon::prelude::*;
     use tritium_cuda::{
-        CudaBackend, Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerSpec,
-        Qwen4ResidentLinear, Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec,
-        Qwen4ResidentSharedExpert, Qwen4ResidentSpec, SaltV2ResidentTensor,
+        CudaBackend, Qwen4Resident, Qwen4ResidentHyperSpec, Qwen4ResidentLayerRotation,
+        Qwen4ResidentLayerSpec, Qwen4ResidentLinear, Qwen4ResidentMixerSpec, Qwen4ResidentPleSpec,
+        Qwen4ResidentRotation, Qwen4ResidentSharedExpert, Qwen4ResidentSpec, SaltV2ResidentTensor,
     };
     use tritium_cuda::{Qwen4ResidentIndexerSpec, Qwen4ResidentOptions, Qwen4ResidentQsaSpec};
     use tritium_format::expert_extra_planes::{
@@ -1456,6 +1525,77 @@ mod resident {
             text.layer_types.get(index),
             Some(Qwen4MoeLayerType::DeltaNet)
         )
+    }
+
+    /// The online input rotations of layer `index` (the `hadamard-rotation`
+    /// extension): each input site's ternary projections must share one rotation
+    /// (they read one rotated activation); its Q8_0 projections must have none.
+    fn site_rotations(
+        checkpoint: &Qwen4TernaryCheckpoint,
+        index: usize,
+        deltanet: bool,
+    ) -> Result<Qwen4ResidentLayerRotation, NnError> {
+        let site = |stems: &[&str]| -> Result<Option<Qwen4ResidentRotation>, NnError> {
+            let mut shared: Option<Option<Qwen4InputRotation>> = None;
+            for &stem in stems {
+                let rotation = checkpoint.rotation(index, stem);
+                if checkpoint.is_q8(index, stem) {
+                    if rotation.is_some() {
+                        return Err(NnError::MissingConfig(format!(
+                            "layer {index} {stem}: a Q8_0 linear carries a rotation"
+                        )));
+                    }
+                    continue;
+                }
+                match shared {
+                    None => shared = Some(rotation),
+                    Some(previous) if previous == rotation => {}
+                    Some(_) => {
+                        return Err(NnError::MissingConfig(format!(
+                            "layer {index}: {stems:?} read one input but differ in rotation"
+                        )));
+                    }
+                }
+            }
+            shared
+                .flatten()
+                .map(|rotation| {
+                    Qwen4ResidentRotation::new(rotation.block(), rotation.signs())
+                        .map_err(backend_error)
+                })
+                .transpose()
+        };
+        let (mixer_in, mixer_out): (&[&str], &[&str]) = if deltanet {
+            (
+                &[
+                    "linear_attn.in_proj_qkv.weight",
+                    "linear_attn.in_proj_z.weight",
+                ],
+                &["linear_attn.out_proj.weight"],
+            )
+        } else {
+            (
+                &[
+                    "self_attn.q_proj.weight",
+                    "self_attn.k_proj.weight",
+                    "self_attn.v_proj.weight",
+                ],
+                &["self_attn.o_proj.weight"],
+            )
+        };
+        Ok(Qwen4ResidentLayerRotation {
+            mixer_in: site(mixer_in)?,
+            mixer_out: site(mixer_out)?,
+            experts_in: site(&[
+                "mlp.experts.gate_up_proj",
+                "mlp.shared_expert.gate_proj.weight",
+                "mlp.shared_expert.up_proj.weight",
+            ])?,
+            experts_down: site(&[
+                "mlp.experts.down_proj",
+                "mlp.shared_expert.down_proj.weight",
+            ])?,
+        })
     }
 
     /// How to build a [`Qwen4TernaryResident`].
@@ -1903,7 +2043,9 @@ mod resident {
             };
 
             let mut layers = Vec::with_capacity(layer_count);
+            let mut layer_rotations = Vec::with_capacity(layer_count);
             for index in 0..layer_count {
+                layer_rotations.push(site_rotations(checkpoint, index, is_deltanet(text, index))?);
                 let ternary = |stem: &str, rows: usize, cols: usize| {
                     checkpoint
                         .linear(index, stem, rows, cols)
@@ -2247,6 +2389,7 @@ mod resident {
             });
             let build = Qwen4ResidentOptions {
                 qsa: qsa_spec.as_ref(),
+                rotations: &layer_rotations,
             };
             let executor = cuda
                 .build_qwen4_resident_with(&spec, &build)
