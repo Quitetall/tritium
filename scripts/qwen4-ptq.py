@@ -59,6 +59,7 @@ use_pure_python_tritium()
 
 from tritium.torch.layer_streamed_calibration import LayerStreamedCalibrator  # noqa: E402
 from tritium.torch.qwen4_ptq import (
+    KNOWN_EXTENSIONS,
     EXTRA_PLANE_SLOTS,
     EXTRA_PLANE_SUFFIX,
     GPTQ_ALGORITHM,
@@ -112,9 +113,13 @@ from tritium.torch.qwen4_corrections import (  # noqa: E402
     snapshot_references,
 )
 from tritium.torch.ternary_corrections import ScaleTuneOptions  # noqa: E402
+from tritium.torch import qwen4_distill as distill  # noqa: E402
 
 STARTED = time.time()
 NOISE_LABEL = "bf16-nondet"
+#: Manifest extensions ``evaluate`` reads; a checkpoint with any other is refused.
+EVALUATE_EXTENSIONS = KNOWN_EXTENSIONS
+FORCED_SUFFIX = "@forced"
 
 
 def log(message: str) -> None:
@@ -720,12 +725,25 @@ def evaluate(args) -> None:
         if args.ternary_layers is not None:
             layers = [index for index in layers if index < args.ternary_layers]
         quantized[label] = layers
+    manifests = {}
+    for label, directory in zip(labels, directories):
+        manifest = distill.read_manifest(directory) if (directory / "tritium-ternary.json").exists() else {}
+        try:
+            distill.check_extensions(manifest, EVALUATE_EXTENSIONS, where=str(directory))
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        manifests[label] = manifest
+    # --forced-routing: each config also runs with the reference forward's expert indices
+    # and weights at every layer (the error study's ``route: forced``).
+    forced = {label: label + FORCED_SUFFIX for label in labels} if args.forced_routing else {}
+    stream_labels = labels + list(forced.values())
+    base_label = dict({label: label for label in labels}, **{name: label for label, name in forced.items()})
     log(f"eval tokens {ids.numel()} ({tuple(ids.shape)}), ternary layers {quantized}")
 
     embed = source.dense(LANGUAGE_PREFIX + "embed_tokens.weight", device)
     reference = [runner.embed(embed, chunk) for chunk in range(runner.chunks)]
     del embed
-    streams = {label: [chunk.clone() for chunk in reference] for label in labels}
+    streams = {label: [chunk.clone() for chunk in reference] for label in stream_labels}
     # The noise floor: a second bf16 stream on default (nondeterministic) kernels. Its
     # KL / top-1 / PPL against the deterministic reference is what any config is judged against.
     noise_stream = [chunk.clone() for chunk in reference] if noise else None
@@ -743,7 +761,7 @@ def evaluate(args) -> None:
         layer = source.load_layer(index, device, state)
         del state
         loaded = time.perf_counter()
-        with deterministic_algorithms(det):
+        with deterministic_algorithms(det), (distill.record_routes(layer) if forced else contextlib.nullcontext()) as routes:
             new_reference = [runner.forward_layer(layer, h, c) for c, h in enumerate(reference)]
         record = dict(layer=index, type=config.layer_types[index], configs={})
         if noise:
@@ -755,6 +773,7 @@ def evaluate(args) -> None:
         ordered = sorted(labels, key=lambda label: index in quantized[label])
         parameters = dict(layer.named_parameters())
         for label in ordered:
+            restore = {}
             entry = dict(ternary=index in quantized[label])
             if entry["ternary"]:
                 # Rotated tensors (hadamard-rotation) come back folded to W.
@@ -762,6 +781,8 @@ def evaluate(args) -> None:
                 for name, value in dense.items():
                     parameters[name].data.copy_(value.to(device))
                 del dense
+                # distilled-dense: trained bf16 tensors replace the source's, for this label only.
+                restore = distill.apply_distilled_dense(parameters, directories[labels.index(label)], index, manifests[label])
                 numerator = denominator = 0.0
                 for c, h in enumerate(reference):
                     with deterministic_algorithms(det):
@@ -776,6 +797,18 @@ def evaluate(args) -> None:
             denominator = sum(_norm(r) for r in new_reference)
             entry["stream_relative_error"] = math.sqrt(numerator / denominator)
             record["configs"][label] = entry
+            if label in forced:
+                pinned = []
+                for c, h in enumerate(streams[forced[label]]):
+                    with deterministic_algorithms(det), distill.forced_routes(layer, routes[c]):
+                        pinned.append(runner.forward_layer(layer, h, c))
+                streams[forced[label]] = pinned
+                numerator = sum(_norm(q - r) for q, r in zip(pinned, new_reference))
+                record["configs"][forced[label]] = dict(
+                    ternary=entry["ternary"], stream_relative_error=math.sqrt(numerator / denominator)
+                )
+                del pinned
+            distill.restore_parameters(parameters, restore)
         reference = new_reference
         record["seconds"] = round(time.perf_counter() - started, 1)
         record["load_seconds"] = round(loaded - started, 1)
@@ -790,13 +823,13 @@ def evaluate(args) -> None:
     mixer, lm_head = source.head(device)
     lm_head = lm_head.float()  # fp32 logits: a bf16 ``mixed @ lm_head.T`` is a small noise source of its own
     keys = ("tokens", "kl", "top1", "nll_reference", "nll_ternary", "predicted")
-    compared = labels + ([NOISE_LABEL] if noise else [])
+    compared = stream_labels + ([NOISE_LABEL] if noise else [])
     totals = {label: {} for label in compared}
     slice_tokens = args.logit_slice
     for c in range(runner.chunks):
         chunk_ids = runner.ids(c).to(device)
         mixed_reference = mixer(reference[c])
-        mixed = {label: mixer(streams[label][c]) for label in labels}
+        mixed = {label: mixer(streams[label][c]) for label in stream_labels}
         if noise:
             mixed[NOISE_LABEL] = mixer(noise_stream[c])
         for row in range(chunk_ids.shape[0]):
@@ -832,14 +865,15 @@ def evaluate(args) -> None:
         )
 
     results = {}
-    for label, directory in zip(labels, directories):
+    for label in stream_labels:
+        directory = directories[labels.index(base_label[label])]
         overall = dict.fromkeys(keys, 0)
         for bucket in totals[label].values():
             for key in keys:
                 overall[key] += bucket[key]
         results[label] = dict(
             ternary=str(directory),
-            ternary_layers=quantized[label],
+            ternary_layers=quantized[base_label[label]],
             overall=finish(overall),
             by_source={name: finish(bucket) for name, bucket in totals[label].items()},
         )
@@ -865,9 +899,10 @@ def evaluate(args) -> None:
         deterministic_reference=det,
         logits_dtype="float32",
         noise_floor=noise_floor,
+        forced_routing=bool(forced),
     )
     Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
-    for label in labels:
+    for label in stream_labels:
         log(json.dumps({label: dict(overall=results[label]["overall"], by_source=results[label]["by_source"])}))
         line = results[label]["overall"]
         text = (f"{label}: KL {line['mean_kl_bf16_to_ternary']:.4f} top1 {line['top1_agreement']:.4f} "
@@ -980,7 +1015,8 @@ def oracle(args) -> None:
     checkpoint = SafetensorsCheckpoint(args.model)
     ternary = Path(args.ternary)
     # Refuses an unknown format, rotation records without the extension (or on expert
-    # extra planes), and extensions this oracle does not read.
+    # extra planes), and extensions this oracle does not read (it reads every layer-file tensor, so
+    # distilled-dense bf16 tensors are included).
     manifest = read_manifest(ternary)
     check_extensions(manifest)  # an extension this oracle does not read would go unseen
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -1311,6 +1347,11 @@ def main(argv=None) -> int:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="extra nondeterministic bf16 stream; its KL/top-1/PPL vs the reference is the noise floor",
+    )
+    p.add_argument(
+        "--forced-routing",
+        action="store_true",
+        help="also report each config as LABEL@forced: expert indices and weights pinned to the reference's",
     )
     p.set_defaults(func=evaluate)
 
