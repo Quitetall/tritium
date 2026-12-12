@@ -121,8 +121,8 @@ class PromoteTest(unittest.TestCase):
     def remote_tip(self, branch):
         return run(["git", "rev-parse", branch], self.remote, env=self.env)
 
-    def check(self, name, conclusion, at="2026-12-12T01:00:00Z", status="completed"):
-        return {"name": name, "status": status, "conclusion": conclusion, "at": at}
+    def check(self, name, conclusion, at="2026-12-12T01:00:00Z", status="completed", id=1):
+        return {"id": id, "name": name, "status": status, "conclusion": conclusion, "at": at}
 
     # --- verdict -------------------------------------------------------------
 
@@ -165,6 +165,21 @@ class PromoteTest(unittest.TestCase):
         self.set_state(classic={"green": ["gate"]}, open_pr=7,
                        check_runs=[self.check("gate", "failure", "2026-12-12T01:00:00Z"),
                                    self.check("gate", None, "2026-12-12T02:00:00Z", status="in_progress")])
+        self.assertEqual(self.promote("yellow", "green").returncode, 3)
+
+    def test_orphaned_older_run_in_progress_does_not_block(self):
+        # Codemagic once left two runs of a check in progress beside the one that passed,
+        # all started in the same second; the newest (highest id) decides.
+        self.set_state(classic={"green": ["ios"]}, open_pr=7,
+                       check_runs=[self.check("ios", "success", id=30),
+                                   self.check("ios", None, status="in_progress", id=20),
+                                   self.check("ios", None, status="in_progress", id=10)])
+        self.assertEqual(self.promote("yellow", "green").returncode, 0)
+
+    def test_newer_run_in_progress_waits(self):
+        self.set_state(classic={"green": ["gate"]}, open_pr=7,
+                       check_runs=[self.check("gate", "success", "2026-12-12T01:00:00Z", id=1),
+                                   self.check("gate", None, "2026-12-12T02:00:00Z", status="queued", id=2)])
         self.assertEqual(self.promote("yellow", "green").returncode, 3)
 
     def test_failed_required_check_exits_1(self):

@@ -163,7 +163,7 @@ required="$(printf '%s\n%s\n' "$classic" "$ruled" | sed '/^$/d' | sort -u)"
 # Only the fields the verdict reads: a raw listing can outgrow one environment
 # variable (E2BIG) once a SHA has a few dozen runs.
 checks="$("$gh_bin" api --paginate "repos/$repo/commits/$sha/check-runs?filter=all&per_page=100" \
-  --jq '.check_runs[] | {name, status, conclusion, at: (.completed_at // .started_at // "")}')" ||
+  --jq '.check_runs[] | {id, name, status, conclusion, at: (.started_at // "")}')" ||
   refuse "gh could not read the check runs on ${sha:0:12}"
 statuses="$("$gh_bin" api --paginate "repos/$repo/commits/$sha/statuses?per_page=100" \
   --jq '.[] | {context, state, at: (.updated_at // .created_at // "")}')" ||
@@ -177,7 +177,9 @@ def objects(text):
     # `gh api --paginate --jq` prints one JSON object per line.
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
-results = {}  # context -> [(time, state, detail)]
+# As GitHub does, the newest check run of a name decides (started_at, then id): an
+# app that leaves an older run stuck in progress does not hold the verdict back.
+results = {}  # context -> [(order, state, detail)]
 for run in objects(os.environ["CHECKS"]):
     if run.get("status") != "completed":
         state = "pending"
@@ -188,7 +190,7 @@ for run in objects(os.environ["CHECKS"]):
     else:
         state = "failure"
     detail = f"check run {run.get('conclusion') or run.get('status')}"
-    results.setdefault(run.get("name"), []).append((run.get("at") or "", state, detail))
+    results.setdefault(run.get("name"), []).append(((run.get("at") or "", run.get("id") or 0), state, detail))
 # A commit status is a stream (pending, then success): only its newest entry counts.
 newest = {}
 for st in objects(os.environ["STATUSES"]):
@@ -196,7 +198,7 @@ for st in objects(os.environ["STATUSES"]):
         newest[st.get("context")] = st
 for context, st in newest.items():
     state = {"success": "success", "pending": "pending"}.get(st.get("state"), "failure")
-    results.setdefault(context, []).append((st.get("at") or "", state, f"status {st.get('state')}"))
+    results.setdefault(context, []).append(((st.get("at") or "", 0), state, f"status {st.get('state')}"))
 
 code = 0
 for context in [c for c in os.environ["REQUIRED"].splitlines() if c]:
@@ -205,12 +207,12 @@ for context in [c for c in os.environ["REQUIRED"].splitlines() if c]:
     if not ran:
         print(f"missing  {context}" + (" (only skipped)" if seen else ""))
         code = code or 3
-    elif any(r[1] == "pending" for r in ran):
-        # A run still in progress decides, whatever finished before it.
+        continue
+    _, state, detail = max(ran, key=lambda r: r[0])
+    if state == "pending":
         print(f"pending  {context}")
         code = code or 3
     else:
-        _, state, detail = max(ran, key=lambda r: r[0])
         print(f"{'green' if state == 'success' else 'red':<8} {context} ({detail})")
         if state != "success":
             code = 1
