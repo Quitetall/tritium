@@ -96,6 +96,13 @@ pub const QWEN4_EXPERT_EXTRA_PLANES_EXTENSION: &str = EXPERT_EXTRA_PLANES_EXTENS
 /// The routed-expert projections that may carry extra planes.
 const EXPERT_STEMS: [&str; 2] = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"];
 
+/// The manifest extension declaring trained bf16 tensors (router, norms,
+/// hyper-connections) that differ from the source checkpoint. Every bf16 tensor
+/// is read from the layer files already, so the extension changes nothing here;
+/// it tells readers that take dense tensors from the source to take these from
+/// the layer files instead (`scripts/qwen4-distill.py`).
+pub const QWEN4_DISTILLED_DENSE_EXTENSION: &str = "distilled-dense";
+
 /// Columns per Q8_0 scale.
 const Q8_BLOCK: usize = 32;
 
@@ -550,6 +557,7 @@ impl Qwen4TernaryCheckpoint {
                                 | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION
                                 | QWEN4_LOWRANK_EXTENSION
                                 | QWEN4_ROTATION_EXTENSION
+                                | QWEN4_DISTILLED_DENSE_EXTENSION
                         )
                     )
                 })
@@ -2772,6 +2780,37 @@ mod q8_checkpoint_tests {
         // Slots LSB first: code 0b10 (+1), then 0b01 (0): w = 0.5, 0, 0.5, 0, ...
         let weights = out.dequantize().unwrap();
         assert_eq!(&weights[..4], &[0.5, 0.0, 0.5, 0.0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn distilled_dense_tensors_are_read_from_the_layer_file() {
+        let dir = std::env::temp_dir().join(format!("qwen4-distilled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write(
+            &dir,
+            json!([QWEN4_Q8_EXTENSION, QWEN4_DISTILLED_DENSE_EXTENSION]),
+        );
+        // A trained router, stored in the layer file as every bf16 tensor is.
+        let router: Vec<u16> = (0..4 * 8)
+            .map(|i| half::bf16::from_f32(0.25 * i as f32 - 3.0).to_bits())
+            .collect();
+        safetensors(
+            &dir.join("layer-00.safetensors"),
+            &[(
+                "model.language_model.layers.0.mlp.gate.weight",
+                "BF16",
+                vec![4, 8],
+                router.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            )],
+        );
+        let checkpoint = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+        assert_eq!(
+            checkpoint
+                .layer_bf16(0, "mlp.gate.weight", &[4, 8])
+                .unwrap(),
+            router
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
