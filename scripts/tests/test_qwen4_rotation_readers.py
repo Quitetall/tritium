@@ -16,8 +16,13 @@ from pathlib import Path
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("safetensors")
+try:  # not ``pytest.importorskip``: unittest discovery (compatibility-matrix) imports this without torch
+    import safetensors  # noqa: F401
+    import torch
+except ImportError:
+    torch = None
+
+pytestmark = pytest.mark.skipif(torch is None, reason="needs torch and safetensors")
 
 TESTS = Path(__file__).resolve().parent
 SCRIPTS = TESTS.parent
