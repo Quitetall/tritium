@@ -1491,10 +1491,33 @@ fn lower_sampling(req: &ChatRequest) -> Sampling {
     }
 }
 
+// The shared wire DTO permits extra fields and defaults temperature to 1.
+// This route accepts only the documented subset and defaults to greedy.
+// Let Axum enforce the body limit and decode once, without a second JSON tree.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Qwen4Chat {
+    model: String,
+    messages: Vec<ChatMessage>,
+    chat_template_kwargs: Option<crate::dto::ChatTemplateKwargs>,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<crate::dto::StreamOptions>,
+    #[serde(default)]
+    logprobs: bool,
+    top_logprobs: Option<u8>,
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: f32,
+    top_p: Option<f32>,
+    seed: Option<u64>,
+    stop: Option<StopField>,
+}
+
 async fn qwen4_chat(
     state: State<AppState>,
     headers: axum::http::HeaderMap,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Result<Json<Qwen4Chat>, JsonRejection>,
 ) -> Response {
     if !headers
         .get(header::CONTENT_TYPE)
@@ -1514,58 +1537,23 @@ async fn qwen4_chat(
             None,
         );
     }
-    let Ok(bytes) = body else {
-        return api_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_request_error",
-            "cannot read bounded request body",
-            None,
-        );
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return json_rejection(e),
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid chat request",
+                None,
+            );
+        }
     };
-    // Deserialize directly to preserve duplicate-field checks. A second pass
-    // distinguishes an omitted temperature from an explicit sampling request.
-    let Ok(mut req) = serde_json::from_slice::<ChatRequest>(&bytes) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid chat request",
-            None,
-        );
-    };
-    let fields = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-    if let Some(key) = fields.as_object().and_then(|o| {
-        o.keys().find(|key| {
-            !matches!(
-                key.as_str(),
-                "model"
-                    | "messages"
-                    | "chat_template_kwargs"
-                    | "stream"
-                    | "stream_options"
-                    | "max_tokens"
-                    | "temperature"
-                    | "stop"
-                    | "logprobs"
-                    | "top_logprobs"
-                    | "seed"
-                    | "top_p"
-                    | "top_k"
-            )
-        })
-    }) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "unsupported Qwen4 generation option",
-            Some(key),
-        );
-    }
-    if (fields.get("temperature").is_some() && req.temperature != 0.)
+    if req.temperature != 0.
         || req.top_p.is_some()
         || req.seed.is_some()
         || req.logprobs
         || req.top_logprobs.is_some()
-        || fields.get("top_k").is_some()
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1574,12 +1562,23 @@ async fn qwen4_chat(
             Some("temperature"),
         );
     }
-    req.temperature = 0.;
-    req.chat_template_kwargs
-        .get_or_insert_with(Default::default)
-        .enable_thinking
-        .get_or_insert(false);
-    chat_completions(state, Ok(Json(req))).await
+    let mut controls = req.chat_template_kwargs.unwrap_or_default();
+    controls.enable_thinking.get_or_insert(false);
+    let request = ChatRequest {
+        model: req.model,
+        messages: req.messages,
+        chat_template_kwargs: Some(controls),
+        stream: req.stream,
+        stream_options: req.stream_options,
+        logprobs: false,
+        top_logprobs: None,
+        max_tokens: req.max_tokens,
+        temperature: 0.,
+        top_p: None,
+        seed: None,
+        stop: req.stop,
+    };
+    chat_completions(state, Ok(Json(request))).await
 }
 
 async fn chat_completions(

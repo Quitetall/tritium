@@ -1544,9 +1544,9 @@ mod tests {
     #[test]
     fn config_file_rejects_unknown_keys_before_startup() {
         let path = std::env::temp_dir().join(format!(
-            "tritium-serve-config-{}-{}.json",
+            "tritium-serve-config-{}-{:?}.json",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current().id()
         ));
         std::fs::write(&path, br#"{"queue-cap":4,"unknown-key":true}"#).unwrap();
         let args = vec!["--config".to_owned(), path.to_string_lossy().into_owned()];

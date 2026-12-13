@@ -308,114 +308,7 @@ enum Command {
         .conflicts_with_all(["model", "calib", "calib_tokens", "fold_alpha",
             "no_rotation", "activation_aware", "gptq_decay", "gptq_scale_refit",
             "gptq_decay_ramp", "dense_container", "planes", "group", "grid"])))]
-    Convert {
-        /// Hugging Face model directory (config.json + safetensors shards).
-        #[arg(long, alias = "input", required_unless_present = "conversion_plan")]
-        model: Option<PathBuf>,
-        /// Explicit typed-plan conversion through the shared engine (ADR0063 candidate).
-        #[command(flatten)]
-        plan: Box<convert_plan::PlanArgs>,
-        /// New output directory: legacy files, or model.trit + evidence.jsonl with --plan.
-        #[arg(long, alias = "output")]
-        out: PathBuf,
-        /// Calibration corpus for the salience fold: either a corpus JSON with a `train_ids`
-        /// array, or a UTF-8 text file tokenized with the model's own tokenizer. Without it the
-        /// fold is skipped and the result matches `tritium quantize`.
-        #[arg(long)]
-        calib: Option<PathBuf>,
-        /// Calibration tokens to use (rounded down to whole 512-token windows).
-        #[arg(long, default_value_t = 4096)]
-        calib_tokens: usize,
-        /// Salience-fold strength. 0.75 is the value every published SALT number used.
-        ///
-        /// Requires `--calib`, because there is no salience to fold without activation statistics.
-        /// Pass `--fold-alpha 0` to convert without it.
-        ///
-        /// The fold is **conditional on rotation**, not independent of it. Measured on
-        /// SmolLM2-135M, WikiText-2 full 32,768-token split, all four corners:
-        ///
-        /// | config | T=3 | T=4 |
-        /// |---|---|---|
-        /// | fold + rotation (the default) | **1.071x** | **1.013x** |
-        /// | rotation only | 1.167x | 1.018x |
-        /// | fold only | 1.297x | 1.029x |
-        /// | neither | 1.246x | 1.023x |
-        ///
-        /// Read the third row against the fourth: with no Hadamard the fold makes the artifact
-        /// WORSE, because it deliberately distorts weights (51% worse weight-space error) to
-        /// protect the channels activations excite, and the rotation is what re-conditions that
-        /// distortion for the ladder's rigid 1/3 spacing. So `--no-rotation --fold-alpha 0.75` is
-        /// the worst of the four and prints a warning; rotation is on by default, which is why
-        /// this is 0.75 again.
-        #[arg(long, default_value_t = 0.75)]
-        fold_alpha: f64,
-        /// Fit in the original basis instead of the Hadamard-rotated one.
-        ///
-        /// Rotation is on by default because it is worth **21.1% at T=3** (1.071x fp against
-        /// 1.297x) and because the salience fold depends on it — the fold deliberately distorts
-        /// weights and the Hadamard is what re-conditions them for the ladder's rigid 1/3 spacing.
-        /// A rotated artifact is a version-2 bundle, which readers that cannot rotate reject
-        /// outright rather than silently computing `W·H·x`. Pass this only to reproduce the old
-        /// unrotated artifact.
-        #[arg(long)]
-        no_rotation: bool,
-        /// Choose each weight's code in the ACTIVATION metric instead of rounding to the nearest
-        /// ladder point.
-        ///
-        /// Rounding minimizes `‖W − Ŵ‖²`, but the loss sees `W·x`, not `W`. This fits
-        /// `‖(W − Ŵ)·X‖²` with GPTQ error compensation, a discrete search over the trit moves, and
-        /// closed-form refits of each group's step. Same bits, same container, same file size.
-        ///
-        /// Measured on SmolLM2-135M at T=3: **−0.64% perplexity**. Requires `--calib`, and costs one
-        /// Gram per projection input plus a fit per tensor, so conversion takes markedly longer.
-        ///
-        /// Give it as much calibration text as you can spare: this family is limited by Gram
-        /// estimation, not by the fitter. A Gram from fewer tokens than a projection's input width
-        /// is rank-deficient by construction and makes the fit WORSE.
-        #[arg(long)]
-        activation_aware: bool,
-        /// How much of each column's rounding error `--activation-aware` propagates forward.
-        ///
-        /// `auto` (the default) sets it per tensor from the calibration size and the tensor's
-        /// input width: a Gram estimated from few tokens relative to its width is rank-deficient,
-        /// and pushing its full correction into later columns then does harm. Measured on
-        /// SmolLM2-135M at the default 4,096 calibration tokens, decay takes GPTQ's gain at T=2
-        /// from −2.5% to −9.8%, and at 2,048 tokens it turns a +4.6% loss into a −7.4% gain.
-        /// Through this command and `ModelRunner` (T=3, g256, rotated, 4,096 tokens): nearest
-        /// point 30.3090, plain GPTQ 30.2738, auto decay 30.1105 — −0.54% against plain GPTQ.
-        /// Pass `1` for plain GPTQ.
-        #[arg(long, default_value = "auto", value_parser = parse_decay)]
-        gptq_decay: DecayArg,
-        /// Where to perform the one-scale-per-group GPTQ scale refit.
-        ///
-        /// `post-pass` is the existing default. `in-loop` refits a completed group before
-        /// propagating errors into later groups; it is an experimental L-C arm and requires
-        /// `--activation-aware`.
-        #[arg(long, value_enum, default_value_t = ScaleRefitArg::PostPass)]
-        gptq_scale_refit: ScaleRefitArg,
-        /// Ramp the decay over the column order — full propagation at the first column, the decay
-        /// only at the last — instead of applying it uniformly. Wins by a further ~1% at 16k
-        /// calibration tokens and loses at 4k; leave it off unless calibration is generous.
-        #[arg(long)]
-        gptq_decay_ramp: bool,
-        /// Write the padded TQ2_0 bundle instead of the entropy-coded `TSLJ` one.
-        ///
-        /// The loaded model is identical either way: `TSLJ` decodes to byte-identical TQ2_0 rows at
-        /// load. Only the file differs. On a T=3 SmolLM2-135M the padded bundle is 7.965 bpw and
-        /// `TSLJ` is 4.577 — TQ2_0 stores a trit in 2 bits where log2(3) suffices and pads every
-        /// row to whole 256-trit blocks. Use this only for a consumer that reads TQ2_0 files.
-        #[arg(long)]
-        dense_container: bool,
-        /// Plane count. 4 measures 1.024x fp on SmolLM2-360M without any fold; 3 measures 1.335x.
-        #[arg(long, default_value_t = 4)]
-        planes: usize,
-        /// Scale-group width. Must be a multiple of 256 (one f16 scale per TQ2_0 block).
-        #[arg(long, default_value_t = 256)]
-        group: usize,
-        /// Delta candidates per group for the ladder's `s0` grid search.
-        #[arg(long, default_value_t = 16)]
-        grid: usize,
-    },
+    Convert(ConvertArgs),
     /// Quantize through an explicit typed model plan, or write a legacy SALT bundle.
     #[command(group(clap::ArgGroup::new("conversion_source")
         .args(["source_shard", "original_captured_stage"])
@@ -426,71 +319,186 @@ enum Command {
         .multiple(false)
         .conflicts_with_all(["input", "bpw", "scale_group", "sensitivity", "fisher",
             "format", "ladder", "planes", "group", "grid", "rotate"])))]
-    Quantize {
-        /// Path to the fp16/bf16/f32 `.safetensors` source model.
-        #[arg(long, alias = "model", required_unless_present = "conversion_plan")]
-        input: Option<PathBuf>,
-        /// Explicit typed-plan receiver shared with convert; no legacy recipe remapping.
-        #[command(flatten)]
-        plan: Box<convert_plan::PlanArgs>,
-        /// Legacy SALT bundle file, or a new model.trit/evidence.jsonl directory with a plan.
-        #[arg(long, alias = "out")]
-        output: PathBuf,
-        /// Target average bits-per-weight (`1.585` = all base ternary … `~4.75` at T=3).
-        /// Applies to `--ladder itf` only (default 2.0 there); the geometric
-        /// ladder derives its rate from `--planes` and REJECTS this flag.
-        #[arg(long)]
-        bpw: Option<f64>,
-        /// Base-plane scale granularity: `block` (per-256-block) or `tensor` (per-tensor,
-        /// for a BitNet b1.58 master). `--ladder itf` only (default `block`).
-        #[arg(long, value_enum)]
-        scale_group: Option<quantize::ScaleGroupArg>,
-        /// Plane-allocation sensitivity: `uniform` (allocate purely by reconstruction-error
-        /// reduction) or `energy` (weight `‖w‖²` proxy — spend planes on high-energy groups).
-        #[arg(long, value_enum, default_value_t = SaltSensitivityArg::Uniform)]
-        sensitivity: SaltSensitivityArg,
-        /// Optional diagonal-Fisher sensitivity sidecar: a `.safetensors` file mapping each
-        /// weight-tensor name to its per-weight Fisher `E[(∂L/∂w)²]` (same shape as the weight).
-        /// When set it OVERRIDES `--sensitivity`, allocating planes by loss curvature per tile
-        /// (plan 0039) — spend bits where the loss is sensitive, not merely where magnitude is.
-        #[arg(long)]
-        fisher: Option<PathBuf>,
-        /// Output container: `sidecar` (single-file `.tslb` bundle) or `gguf`
-        /// (GGUF container holding the SALT rows).
-        #[arg(long, value_enum, default_value_t = quantize::OutputFormat::Sidecar)]
-        format: quantize::OutputFormat,
-        /// Fitter. `geometric` (default) is the balanced-ternary ladder: one anchor per group,
-        /// `s_p = s0*3^-(p-1)`. `itf` is the previous free-scale fit, kept for reproducing
-        /// published numbers and because it beats the ladder below 3 planes.
-        #[arg(long, value_enum, default_value_t = quantize_ladder::LadderArg::Geometric)]
-        ladder: quantize_ladder::LadderArg,
-        /// Plane count for `--ladder geometric`. 4 measures 1.024x fp on SmolLM2-360M in the
-        /// configuration this command can write (no calibration fold, no rotation); 3 measures
-        /// 1.335x. Below 3 the ladder is refused — see the error text.
-        #[arg(long, default_value_t = 4)]
-        planes: usize,
-        /// Scale-group width for `--ladder geometric`. Must be a multiple of 256: a TQ2_0 block
-        /// carries one f16 scale per 256 trits, so a smaller group would need two anchors in one
-        /// block.
-        #[arg(long, default_value_t = 256)]
-        group: usize,
-        /// Delta candidates per group for the ladder's `s0` grid search.
-        #[arg(long, default_value_t = 16)]
-        grid: usize,
-        /// Fit `--ladder geometric` in the Hadamard-rotated basis and record it in the bundle.
-        ///
-        /// Off by default here, unlike `convert`, because this command's other two containers
-        /// cannot carry the rotation: only `--format sidecar` writes a version-2 bundle, and
-        /// passing this with a progressive bundle or a SALT GGUF is refused rather than written
-        /// silently wrong.
-        ///
-        /// Worth taking when the container allows it. Measured on SmolLM2-135M, WikiText-2 full
-        /// split, in the no-fold configuration this command ships: **1.167x fp with rotation
-        /// against 1.246x without at T=3** — and rotation is what the ladder's rigid 1/3 spacing
-        /// needs, which is why the unrotated `--planes 2` case is 323x fp and refused outright.
-        #[arg(long)]
-        rotate: bool,
-    },
+    Quantize(QuantizeArgs),
+}
+
+// Keep the large option sets in their own clap builders. Inlining them into
+// the root command exhausts the Windows main-thread stack in debug builds.
+#[derive(Debug, clap::Args)]
+struct ConvertArgs {
+    /// Hugging Face model directory (config.json + safetensors shards).
+    #[arg(long, alias = "input", required_unless_present = "conversion_plan")]
+    model: Option<PathBuf>,
+    /// Explicit typed-plan conversion through the shared engine (ADR0063 candidate).
+    #[command(flatten)]
+    plan: Box<convert_plan::PlanArgs>,
+    /// New output directory: legacy files, or model.trit + evidence.jsonl with --plan.
+    #[arg(long, alias = "output")]
+    out: PathBuf,
+    /// Calibration corpus for the salience fold: either a corpus JSON with a `train_ids`
+    /// array, or a UTF-8 text file tokenized with the model's own tokenizer. Without it the
+    /// fold is skipped and the result matches `tritium quantize`.
+    #[arg(long)]
+    calib: Option<PathBuf>,
+    /// Calibration tokens to use (rounded down to whole 512-token windows).
+    #[arg(long, default_value_t = 4096)]
+    calib_tokens: usize,
+    /// Salience-fold strength. 0.75 is the value every published SALT number used.
+    ///
+    /// Requires `--calib`, because there is no salience to fold without activation statistics.
+    /// Pass `--fold-alpha 0` to convert without it.
+    ///
+    /// The fold is **conditional on rotation**, not independent of it. Measured on
+    /// SmolLM2-135M, WikiText-2 full 32,768-token split, all four corners:
+    ///
+    /// | config | T=3 | T=4 |
+    /// |---|---|---|
+    /// | fold + rotation (the default) | **1.071x** | **1.013x** |
+    /// | rotation only | 1.167x | 1.018x |
+    /// | fold only | 1.297x | 1.029x |
+    /// | neither | 1.246x | 1.023x |
+    ///
+    /// Read the third row against the fourth: with no Hadamard the fold makes the artifact
+    /// WORSE, because it deliberately distorts weights (51% worse weight-space error) to
+    /// protect the channels activations excite, and the rotation is what re-conditions that
+    /// distortion for the ladder's rigid 1/3 spacing. So `--no-rotation --fold-alpha 0.75` is
+    /// the worst of the four and prints a warning; rotation is on by default, which is why
+    /// this is 0.75 again.
+    #[arg(long, default_value_t = 0.75)]
+    fold_alpha: f64,
+    /// Fit in the original basis instead of the Hadamard-rotated one.
+    ///
+    /// Rotation is on by default because it is worth **21.1% at T=3** (1.071x fp against
+    /// 1.297x) and because the salience fold depends on it — the fold deliberately distorts
+    /// weights and the Hadamard is what re-conditions them for the ladder's rigid 1/3 spacing.
+    /// A rotated artifact is a version-2 bundle, which readers that cannot rotate reject
+    /// outright rather than silently computing `W·H·x`. Pass this only to reproduce the old
+    /// unrotated artifact.
+    #[arg(long)]
+    no_rotation: bool,
+    /// Choose each weight's code in the ACTIVATION metric instead of rounding to the nearest
+    /// ladder point.
+    ///
+    /// Rounding minimizes `‖W − Ŵ‖²`, but the loss sees `W·x`, not `W`. This fits
+    /// `‖(W − Ŵ)·X‖²` with GPTQ error compensation, a discrete search over the trit moves, and
+    /// closed-form refits of each group's step. Same bits, same container, same file size.
+    ///
+    /// Measured on SmolLM2-135M at T=3: **−0.64% perplexity**. Requires `--calib`, and costs one
+    /// Gram per projection input plus a fit per tensor, so conversion takes markedly longer.
+    ///
+    /// Give it as much calibration text as you can spare: this family is limited by Gram
+    /// estimation, not by the fitter. A Gram from fewer tokens than a projection's input width
+    /// is rank-deficient by construction and makes the fit WORSE.
+    #[arg(long)]
+    activation_aware: bool,
+    /// How much of each column's rounding error `--activation-aware` propagates forward.
+    ///
+    /// `auto` (the default) sets it per tensor from the calibration size and the tensor's
+    /// input width: a Gram estimated from few tokens relative to its width is rank-deficient,
+    /// and pushing its full correction into later columns then does harm. Measured on
+    /// SmolLM2-135M at the default 4,096 calibration tokens, decay takes GPTQ's gain at T=2
+    /// from −2.5% to −9.8%, and at 2,048 tokens it turns a +4.6% loss into a −7.4% gain.
+    /// Through this command and `ModelRunner` (T=3, g256, rotated, 4,096 tokens): nearest
+    /// point 30.3090, plain GPTQ 30.2738, auto decay 30.1105 — −0.54% against plain GPTQ.
+    /// Pass `1` for plain GPTQ.
+    #[arg(long, default_value = "auto", value_parser = parse_decay)]
+    gptq_decay: DecayArg,
+    /// Where to perform the one-scale-per-group GPTQ scale refit.
+    ///
+    /// `post-pass` is the existing default. `in-loop` refits a completed group before
+    /// propagating errors into later groups; it is an experimental L-C arm and requires
+    /// `--activation-aware`.
+    #[arg(long, value_enum, default_value_t = ScaleRefitArg::PostPass)]
+    gptq_scale_refit: ScaleRefitArg,
+    /// Ramp the decay over the column order — full propagation at the first column, the decay
+    /// only at the last — instead of applying it uniformly. Wins by a further ~1% at 16k
+    /// calibration tokens and loses at 4k; leave it off unless calibration is generous.
+    #[arg(long)]
+    gptq_decay_ramp: bool,
+    /// Write the padded TQ2_0 bundle instead of the entropy-coded `TSLJ` one.
+    ///
+    /// The loaded model is identical either way: `TSLJ` decodes to byte-identical TQ2_0 rows at
+    /// load. Only the file differs. On a T=3 SmolLM2-135M the padded bundle is 7.965 bpw and
+    /// `TSLJ` is 4.577 — TQ2_0 stores a trit in 2 bits where log2(3) suffices and pads every
+    /// row to whole 256-trit blocks. Use this only for a consumer that reads TQ2_0 files.
+    #[arg(long)]
+    dense_container: bool,
+    /// Plane count. 4 measures 1.024x fp on SmolLM2-360M without any fold; 3 measures 1.335x.
+    #[arg(long, default_value_t = 4)]
+    planes: usize,
+    /// Scale-group width. Must be a multiple of 256 (one f16 scale per TQ2_0 block).
+    #[arg(long, default_value_t = 256)]
+    group: usize,
+    /// Delta candidates per group for the ladder's `s0` grid search.
+    #[arg(long, default_value_t = 16)]
+    grid: usize,
+}
+
+#[derive(Debug, clap::Args)]
+struct QuantizeArgs {
+    /// Path to the fp16/bf16/f32 `.safetensors` source model.
+    #[arg(long, alias = "model", required_unless_present = "conversion_plan")]
+    input: Option<PathBuf>,
+    /// Explicit typed-plan receiver shared with convert; no legacy recipe remapping.
+    #[command(flatten)]
+    plan: Box<convert_plan::PlanArgs>,
+    /// Legacy SALT bundle file, or a new model.trit/evidence.jsonl directory with a plan.
+    #[arg(long, alias = "out")]
+    output: PathBuf,
+    /// Target average bits-per-weight (`1.585` = all base ternary … `~4.75` at T=3).
+    /// Applies to `--ladder itf` only (default 2.0 there); the geometric
+    /// ladder derives its rate from `--planes` and REJECTS this flag.
+    #[arg(long)]
+    bpw: Option<f64>,
+    /// Base-plane scale granularity: `block` (per-256-block) or `tensor` (per-tensor,
+    /// for a BitNet b1.58 master). `--ladder itf` only (default `block`).
+    #[arg(long, value_enum)]
+    scale_group: Option<quantize::ScaleGroupArg>,
+    /// Plane-allocation sensitivity: `uniform` (allocate purely by reconstruction-error
+    /// reduction) or `energy` (weight `‖w‖²` proxy — spend planes on high-energy groups).
+    #[arg(long, value_enum, default_value_t = SaltSensitivityArg::Uniform)]
+    sensitivity: SaltSensitivityArg,
+    /// Optional diagonal-Fisher sensitivity sidecar: a `.safetensors` file mapping each
+    /// weight-tensor name to its per-weight Fisher `E[(∂L/∂w)²]` (same shape as the weight).
+    /// When set it OVERRIDES `--sensitivity`, allocating planes by loss curvature per tile
+    /// (plan 0039) — spend bits where the loss is sensitive, not merely where magnitude is.
+    #[arg(long)]
+    fisher: Option<PathBuf>,
+    /// Output container: `sidecar` (single-file `.tslb` bundle) or `gguf`
+    /// (GGUF container holding the SALT rows).
+    #[arg(long, value_enum, default_value_t = quantize::OutputFormat::Sidecar)]
+    format: quantize::OutputFormat,
+    /// Fitter. `geometric` (default) is the balanced-ternary ladder: one anchor per group,
+    /// `s_p = s0*3^-(p-1)`. `itf` is the previous free-scale fit, kept for reproducing
+    /// published numbers and because it beats the ladder below 3 planes.
+    #[arg(long, value_enum, default_value_t = quantize_ladder::LadderArg::Geometric)]
+    ladder: quantize_ladder::LadderArg,
+    /// Plane count for `--ladder geometric`. 4 measures 1.024x fp on SmolLM2-360M in the
+    /// configuration this command can write (no calibration fold, no rotation); 3 measures
+    /// 1.335x. Below 3 the ladder is refused — see the error text.
+    #[arg(long, default_value_t = 4)]
+    planes: usize,
+    /// Scale-group width for `--ladder geometric`. Must be a multiple of 256: a TQ2_0 block
+    /// carries one f16 scale per 256 trits, so a smaller group would need two anchors in one
+    /// block.
+    #[arg(long, default_value_t = 256)]
+    group: usize,
+    /// Delta candidates per group for the ladder's `s0` grid search.
+    #[arg(long, default_value_t = 16)]
+    grid: usize,
+    /// Fit `--ladder geometric` in the Hadamard-rotated basis and record it in the bundle.
+    ///
+    /// Off by default here, unlike `convert`, because this command's other two containers
+    /// cannot carry the rotation: only `--format sidecar` writes a version-2 bundle, and
+    /// passing this with a progressive bundle or a SALT GGUF is refused rather than written
+    /// silently wrong.
+    ///
+    /// Worth taking when the container allows it. Measured on SmolLM2-135M, WikiText-2 full
+    /// split, in the no-fold configuration this command ships: **1.167x fp with rotation
+    /// against 1.246x without at T=3** — and rotation is what the ladder's rigid 1/3 spacing
+    /// needs, which is why the unrotated `--planes 2` case is 323x fp and refused outright.
+    #[arg(long)]
+    rotate: bool,
 }
 
 impl Command {
@@ -521,18 +529,18 @@ impl Command {
             Self::Report { report } => match report {
                 ReportCommand::Sparsity { .. } => "report.sparsity",
                 ReportCommand::Decode { .. } => "report.decode",
-                ReportCommand::Compare { .. } => "report.compare",
+                ReportCommand::Compare(_) => "report.compare",
                 ReportCommand::Ttft { .. } => "report.ttft",
                 ReportCommand::Parity { .. } => "report.parity",
                 ReportCommand::Salt { .. } => "report.salt",
-                ReportCommand::SaltModel { .. } => "report.salt-model",
+                ReportCommand::SaltModel(_) => "report.salt-model",
             },
             Self::Release { .. } => "release",
             Self::Evidence { .. } => "evidence",
             Self::Repack { .. } => "repack",
             Self::Transport { .. } => "transport",
-            Self::Convert { .. } => "convert",
-            Self::Quantize { .. } => "quantize",
+            Self::Convert(_) => "convert",
+            Self::Quantize(_) => "quantize",
         }
     }
 }
@@ -591,36 +599,7 @@ enum ReportCommand {
     /// decode ×N (order-stable) + prefill/ttft, plus environment capture
     /// (GPU, driver, VRAM co-residency) — the JSON that docs/BENCHMARKS.md
     /// numbers must reproduce from.
-    Compare {
-        /// Path to the `.gguf` model file.
-        #[arg(long, alias = "input")]
-        model: PathBuf,
-        /// Path to a JSON file holding the input token IDs.
-        #[arg(long)]
-        tokens: PathBuf,
-        /// Backend name from the runtime registry.
-        #[arg(long, default_value = "cuda")]
-        backend: String,
-        /// Cycle/truncate the token file to exactly this prompt length
-        /// (512 = the pp512 ledger shape). 0 = use the file as-is.
-        #[arg(long, default_value_t = 512)]
-        prompt_len: usize,
-        /// Timed decode steps per decode repetition.
-        #[arg(long, default_value_t = 256)]
-        decode_steps: usize,
-        /// Untimed decode warmup steps after prefill.
-        #[arg(long, default_value_t = 16)]
-        warmup: usize,
-        /// Decode repetitions (median reported).
-        #[arg(long, default_value_t = 3)]
-        reps: usize,
-        /// Prefill runs for the ttft p50.
-        #[arg(long, default_value_t = 5)]
-        runs: usize,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = ReportFormat::Both)]
-        format: ReportFormat,
-    },
+    Compare(CompareArgs),
     /// CPU-vs-CUDA greedy parity.
     Parity {
         /// Path to the `.gguf` model file.
@@ -663,29 +642,64 @@ enum ReportCommand {
     /// SALT reconstruction-fidelity over a real fp safetensors master: quantize every
     /// 2D weight at each bpw budget and report whole-model (± per-tensor) error
     /// (Uniform vs sensitivity-allocated). Needs the fp master, not a quantized model.
-    SaltModel {
-        /// Path to the fp (bf16/f16/f32) safetensors master.
-        #[arg(long, alias = "model")]
-        input: PathBuf,
-        /// Comma-separated bpw budgets, e.g. `1.585,2.0,2.5,3.0`.
-        #[arg(long)]
-        budgets: String,
-        /// Sensitivity proxy for plane allocation.
-        #[arg(long, value_enum, default_value_t = SaltSensitivityArg::Uniform)]
-        sensitivity: SaltSensitivityArg,
-        /// Base-plane scale granularity.
-        #[arg(long, value_enum, default_value_t = quantize::ScaleGroupArg::Block)]
-        scale_group: quantize::ScaleGroupArg,
-        /// Only quantize the first N 2D tensors (0 = all) — a quick smoke on huge models.
-        #[arg(long, default_value_t = 0)]
-        limit: usize,
-        /// Include the per-tensor breakdown in the report.
-        #[arg(long, default_value_t = false)]
-        per_tensor: bool,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = ReportFormat::Both)]
-        format: ReportFormat,
-    },
+    SaltModel(SaltModelArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct CompareArgs {
+    /// Path to the `.gguf` model file.
+    #[arg(long, alias = "input")]
+    model: PathBuf,
+    /// Path to a JSON file holding the input token IDs.
+    #[arg(long)]
+    tokens: PathBuf,
+    /// Backend name from the runtime registry.
+    #[arg(long, default_value = "cuda")]
+    backend: String,
+    /// Cycle/truncate the token file to exactly this prompt length
+    /// (512 = the pp512 ledger shape). 0 = use the file as-is.
+    #[arg(long, default_value_t = 512)]
+    prompt_len: usize,
+    /// Timed decode steps per decode repetition.
+    #[arg(long, default_value_t = 256)]
+    decode_steps: usize,
+    /// Untimed decode warmup steps after prefill.
+    #[arg(long, default_value_t = 16)]
+    warmup: usize,
+    /// Decode repetitions (median reported).
+    #[arg(long, default_value_t = 3)]
+    reps: usize,
+    /// Prefill runs for the ttft p50.
+    #[arg(long, default_value_t = 5)]
+    runs: usize,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ReportFormat::Both)]
+    format: ReportFormat,
+}
+
+#[derive(Debug, clap::Args)]
+struct SaltModelArgs {
+    /// Path to the fp (bf16/f16/f32) safetensors master.
+    #[arg(long, alias = "model")]
+    input: PathBuf,
+    /// Comma-separated bpw budgets, e.g. `1.585,2.0,2.5,3.0`.
+    #[arg(long)]
+    budgets: String,
+    /// Sensitivity proxy for plane allocation.
+    #[arg(long, value_enum, default_value_t = SaltSensitivityArg::Uniform)]
+    sensitivity: SaltSensitivityArg,
+    /// Base-plane scale granularity.
+    #[arg(long, value_enum, default_value_t = quantize::ScaleGroupArg::Block)]
+    scale_group: quantize::ScaleGroupArg,
+    /// Only quantize the first N 2D tensors (0 = all) — a quick smoke on huge models.
+    #[arg(long, default_value_t = 0)]
+    limit: usize,
+    /// Include the per-tensor breakdown in the report.
+    #[arg(long, default_value_t = false)]
+    per_tensor: bool,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ReportFormat::Both)]
+    format: ReportFormat,
 }
 
 /// Report output format.
@@ -840,7 +854,7 @@ fn main() -> anyhow::Result<()> {
                     let ids = generate::read_token_file(&tokens)?;
                     report::decode(&model, &ids, &backend, decode_steps, warmup, format)?;
                 }
-                ReportCommand::Compare {
+                ReportCommand::Compare(CompareArgs {
                     model,
                     tokens,
                     backend,
@@ -850,7 +864,7 @@ fn main() -> anyhow::Result<()> {
                     reps,
                     runs,
                     format,
-                } => {
+                }) => {
                     let ids = generate::read_token_file(&tokens)?;
                     report::compare(
                         &model,
@@ -892,7 +906,7 @@ fn main() -> anyhow::Result<()> {
                     sensitivity,
                     format,
                 } => report::salt(&input, rows, k, &budgets, sensitivity, format)?,
-                ReportCommand::SaltModel {
+                ReportCommand::SaltModel(SaltModelArgs {
                     input,
                     budgets,
                     sensitivity,
@@ -900,7 +914,7 @@ fn main() -> anyhow::Result<()> {
                     limit,
                     per_tensor,
                     format,
-                } => report::salt_model(
+                }) => report::salt_model(
                     &input,
                     &budgets,
                     sensitivity,
@@ -910,7 +924,7 @@ fn main() -> anyhow::Result<()> {
                     format,
                 )?,
             },
-            Command::Convert {
+            Command::Convert(ConvertArgs {
                 model,
                 plan,
                 out,
@@ -926,7 +940,7 @@ fn main() -> anyhow::Result<()> {
                 planes,
                 group,
                 grid,
-            } => {
+            }) => {
                 if plan.enabled() {
                     convert_plan::run(&plan, &out)?;
                 } else {
@@ -959,7 +973,7 @@ fn main() -> anyhow::Result<()> {
                     )?;
                 }
             }
-            Command::Quantize {
+            Command::Quantize(QuantizeArgs {
                 input,
                 plan,
                 output,
@@ -973,7 +987,7 @@ fn main() -> anyhow::Result<()> {
                 group,
                 grid,
                 rotate,
-            } => {
+            }) => {
                 if plan.enabled() {
                     convert_plan::run(&plan, &output)?;
                 } else {
@@ -1063,7 +1077,7 @@ mod tests {
         ];
         let cli = Cli::try_parse_from(base).expect("typed convert");
         assert!(
-            matches!(cli.command, Command::Convert { model: None, plan, .. } if plan.enabled())
+            matches!(cli.command, Command::Convert(ConvertArgs { model: None, plan, .. }) if plan.enabled())
         );
         for extra in [
             vec!["--model", "model"],
@@ -1125,7 +1139,7 @@ mod tests {
         ];
         let cli = Cli::try_parse_from(base).expect("typed quantize");
         assert!(
-            matches!(cli.command, Command::Quantize { input: None, plan, .. } if plan.enabled())
+            matches!(cli.command, Command::Quantize(QuantizeArgs { input: None, plan, .. }) if plan.enabled())
         );
         for extra in [
             vec!["--input", "weights"],
@@ -1163,7 +1177,7 @@ mod tests {
             "tritium", "quantize", "--input", "weights", "--output", "bundle",
         ];
         assert!(matches!(Cli::try_parse_from(legacy).unwrap().command,
-            Command::Quantize { input: Some(_), plan, .. } if !plan.enabled()));
+            Command::Quantize(QuantizeArgs { input: Some(_), plan, .. }) if !plan.enabled()));
         for extra in [
             vec!["--asset", "config.json=config.json"],
             vec!["--max-plan-bytes", "10"],
@@ -1203,11 +1217,11 @@ mod tests {
         assert_eq!(cli.run_id.as_deref(), Some("convert-merge-probe"));
         assert!(matches!(
             cli.command,
-            Command::Convert {
+            Command::Convert(ConvertArgs {
                 gptq_scale_refit: ScaleRefitArg::InLoop,
                 gptq_decay: DecayArg(Some(decay)),
                 ..
-            } if decay.to_bits() == 0.5_f64.to_bits()
+            }) if decay.to_bits() == 0.5_f64.to_bits()
         ));
     }
 
