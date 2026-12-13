@@ -23,8 +23,8 @@ export TRITIUM_CHECK_ONLY=1
 step "clippy cuda" cargo clippy --locked -p tritium-cuda --features nccl,device-loss-qualification --all-targets -- -D warnings
 step "clippy rocm" cargo clippy --locked -p tritium-rocm --features rocm --all-targets -- -D warnings
 step "clippy wgpu" cargo clippy --locked -p tritium-wgpu --features register --all-targets -- -D warnings
-step "clippy cuda consumers" cargo clippy --locked -p tritium-nn -p tritium-cli -p tritium-py -p tritium-salt -p tritium-benches \
-    --features tritium-nn/cuda,tritium-cli/nccl,tritium-py/cuda,tritium-salt/cuda,tritium-benches/cuda --all-targets -- -D warnings
+step "clippy cuda consumers" cargo clippy --locked -p tritium-ai -p tritium-nn -p tritium-cli -p tritium-py -p tritium-salt -p tritium-benches \
+    --features tritium-ai/cuda,tritium-nn/cuda,tritium-cli/nccl,tritium-py/cuda,tritium-salt/cuda,tritium-benches/cuda --all-targets -- -D warnings
 step "clippy wgpu/rocm consumers" cargo clippy --locked -p tritium-cli -p tritium-benches \
     --features tritium-cli/wgpu,tritium-cli/rocm,tritium-benches/wgpu,tritium-benches/rocm --all-targets -- -D warnings
 step "clippy serve" cargo clippy --locked -p tritium-serve --features cuda,e2e,device-loss-qualification --all-targets -- -D warnings
