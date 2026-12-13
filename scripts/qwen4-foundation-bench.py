@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Plan 0060: bounded, local, non-qualifying Qwen4 inference pilot."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import math
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qwen4_bench as qb
+
+ROOT = Path(__file__).resolve().parents[1]
+CHAT = ROOT / "scripts/data/qwen4-chat-sanity.jsonl"
+PILOT = "tritium.qwen4-foundation-pilot.v1"
+PROMPT = "Count from 1 to 200 in decimal, one number per line. No other text."
+DIGESTS = {
+    "chat": "7f1b438e25d9cb614bd3fc642d7c275da7e939d3105a5cffb90aa5c437c746e0",
+    "gsm8k": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
+}
+REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+MANIFESTS = {
+    "3ac4de7fbcae1fe26431ff55bc0c4e1decfd38d365fe210bb8d96153e80b48b8": "P2 + Q8",
+    "85c92060939d393c5921bd8db9317a37af6f8697cc289d0b179e39482e46c85c": "P2",
+}
+ASSETS = {
+    "ple-int8.json": "9ce8aa9b2fcce6c53b08001d783565e5f3c1661bd997688deb4492272ad87109",
+    "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "tokenizer_config.json": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+    "chat_template.jinja": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+}
+
+
+def tasks(data):
+    for name, path in (("gsm8k", data / "gsm8k/test.parquet"), ("chat", CHAT)):
+        if qb.sha256_file(path) != DIGESTS[name]:
+            raise ValueError(f"{name} differs from pilot v1")
+    rows = [dict(id=f"count/{i}", messages=[dict(role="user", content=PROMPT)],
+                 max_new_tokens=128) for i in range(6)]
+    rows.extend(qb.chat_tasks(CHAT))
+    rows.extend(qb.gsm8k_tasks(data, limit=8, max_new_tokens=512))
+    if len(rows) != 34 or len({row["id"] for row in rows}) != 34:
+        raise ValueError("unexpected pilot task inventory")
+    return rows
+
+
+def summarize(requests, rows):
+    if len(rows) != len(requests):
+        raise ValueError("incomplete response inventory")
+    scores = {"chat": [], "gsm8k": []}
+    repeats = []
+    for req, row in zip(requests, rows):
+        if row.get("event") != "response" or row["id"] != req["id"]:
+            raise ValueError(f"request mismatch at {req['id']}")
+        result = row["result"]
+        n = result["completion_tokens"]
+        elapsed, first = result["elapsed_seconds"], result["first_token_seconds"]
+        visible = row["first_visible_seconds"]
+        finish = result["finish_reason"]
+        if (not isinstance(n, int) or not 0 <= n <= req["max_new_tokens"]
+                or not 0 < result["prompt_tokens"] <= 2048 - req["max_new_tokens"]
+                or finish not in ("stop", "length")
+                or (finish == "length" and n != req["max_new_tokens"])
+                or not math.isfinite(elapsed) or elapsed <= 0
+                or (first is None) != (n == 0)
+                or (first is not None and not 0 <= first <= elapsed)
+                or (visible is None) != (not result["text"])
+                or (visible is not None and not 0 <= visible <= elapsed + 0.01)):
+            raise ValueError(f"invalid timing, usage or finish at {req['id']}")
+        kind = row["id"].split("/")[0]
+        if kind == "count":
+            if n < 2 or not result["text"] or elapsed <= first:
+                raise ValueError("insufficient tokens for throughput")
+            signature = (result["text"], n, result["prompt_tokens"], finish)
+            if repeats and signature != repeats[0][0]:
+                raise ValueError("greedy repeat diverged")
+            repeats.append((signature, dict(ttft_s=first, visible_s=visible, elapsed_s=elapsed,
+                                             post_first_tok_s=(n - 1) / (elapsed - first))))
+        else:
+            score = qb.SCORERS[kind](req, dict(output_text=result["text"], finish=finish))
+            scores[kind].append(dict(id=req["id"], finish=finish, **score))
+    if len(repeats) != 6:
+        raise ValueError("expected first request and five warm repeats")
+    (text, tokens, prompt_tokens, finish), cold = repeats[0]
+    warm = {k: statistics.median(row[k] for _, row in repeats[1:]) for k in cold}
+    return dict(first=cold, warm_median=warm, prompt_tokens=prompt_tokens,
+                completion_tokens=tokens, finish=finish, tasks={
+                    key: dict(correct=sum(bool(s["correct"]) for s in samples),
+                              n=len(samples), truncated=sum(s["finish"] == "length" for s in samples),
+                              samples=samples) for key, samples in scores.items()})
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True, timeout=10).strip()
+
+
+def write(path, obj):
+    with path.open("x") as f:
+        json.dump(obj, f, indent=2, allow_nan=False)
+        f.write("\n")
+
+
+def gpu():
+    return command("nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total,memory.free",
+                   "--format=csv,noheader,nounits")
+
+
+def run(args):
+    requests = tasks(args.data)
+    paths = [args.binary.resolve(), args.checkpoint.resolve(), args.ple_int8.resolve()]
+    binary, checkpoint, table = paths
+    source = Path(json.loads((checkpoint / "tritium-ternary.json").read_text())["source"]).resolve()
+    assets = [checkpoint / "tritium-ternary.json", table / "ple-int8.json",
+              source / "config.json", source / "generation_config.json",
+              *(source / "tokenizer-compat" / name for name in
+                ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"))]
+    metadata = source / ".cache/huggingface/download"
+    revisions = [p.read_text().splitlines()[0] for p in sorted(metadata.glob("model-*.safetensors.metadata"))]
+    if revisions != [REVISION] * 33:
+        raise ValueError("expected original Qwen4 source revision metadata for 33 shards")
+    if command("git", "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("run from a clean checkout")
+    out = args.out
+    inputs = {str(p): qb.sha256_file(p) for p in assets}
+    profile = MANIFESTS.get(inputs[str(assets[0])])
+    if not profile or any(inputs[str(p)] != ASSETS[p.name] for p in assets[1:]):
+        raise ValueError("checkpoint manifest or source assets differ from pilot v1")
+    out.mkdir(parents=True, exist_ok=False)
+    run_info = dict(schema=PILOT, qualification=False, started=datetime.datetime.now(
+        datetime.timezone.utc).isoformat(), revision=command("git", "rev-parse", "HEAD"),
+        source_metadata_revision=REVISION, binary_sha256=qb.sha256_file(binary),
+        machine=platform.node(), kernel=platform.release(), gpu_csv=gpu(),
+        asset_sha256=inputs, dataset_sha256=DIGESTS, argv=list(map(str, paths)),
+        rayon=os.environ.get("RAYON_NUM_THREADS"), cuda_visible=os.environ.get("CUDA_VISIBLE_DEVICES"))
+    write(out / "run.json", run_info)
+    with (out / "requests.jsonl").open("x") as f:
+        for task in requests:
+            f.write(json.dumps({k: task[k] for k in ("id", "messages", "max_new_tokens")}) + "\n")
+    print(f"{out}: loading {checkpoint.name}", flush=True)
+    peak_gpu = peak_rss = None
+    start = time.monotonic()
+    with (out / "requests.jsonl").open() as stdin, (out / "raw.jsonl").open("x") as stdout, (
+            out / "stderr.log").open("x") as stderr, (out / "memory.csv").open("x") as samples:
+        samples.write("elapsed_s,process_gpu_mib\n")
+        child = subprocess.Popen(paths, stdin=stdin, stdout=stdout, stderr=stderr)
+        try:
+            while child.poll() is None:
+                elapsed = time.monotonic() - start
+                if elapsed >= 510:
+                    raise TimeoutError("pilot exceeded 510 seconds")
+                try:
+                    for line in Path(f"/proc/{child.pid}/status").read_text().splitlines():
+                        if line.startswith("VmHWM:"):
+                            peak_rss = max(peak_rss or 0, int(line.split()[1]))
+                except FileNotFoundError:
+                    pass
+                snapshot = command("nvidia-smi", "--query-compute-apps=pid,used_memory",
+                                   "--format=csv,noheader,nounits")
+                for line in snapshot.splitlines():
+                    pid, mib = line.split(",", 1)
+                    if pid.strip() == str(child.pid) and mib.strip().isdigit():
+                        peak_gpu = max(peak_gpu or 0, int(mib))
+                        samples.write(f"{elapsed:.3f},{int(mib)}\n")
+                        samples.flush()
+                time.sleep(0.5)
+            if child.returncode:
+                raise RuntimeError(f"probe exited {child.returncode}; see {out / 'stderr.log'}")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+    if {str(p): qb.sha256_file(p) for p in assets} != inputs:
+        raise ValueError("asset identity changed during run")
+    ready, *responses = [json.loads(line) for line in (out / "raw.jsonl").read_text().splitlines()]
+    info = ready["info"]
+    if (ready["event"] != "ready" or ready["device"] != {"Cuda": 0} or ready["context"] != 2048
+            or info["format"] != profile
+            or info["location"] != dict(path=str(checkpoint), source=str(source), ple_int8=str(table))
+            or set(info["stop_ids"]) != set(qb.STOP_IDS)):
+        raise ValueError("probe did not load the requested model profile")
+    report = summarize(requests, responses)
+    report.update(schema=PILOT, qualification=False, ready=ready, process_gpu_mib_sampled_peak=peak_gpu,
+                  process_rss_kib_sampled_hwm=peak_rss, requests_sha256=qb.sha256_file(out / "requests.jsonl"),
+                  raw_sha256=qb.sha256_file(out / "raw.jsonl"), run_sha256=qb.sha256_file(out / "run.json"))
+    write(out / "summary.json", report)
+    print(json.dumps({k: report[k] for k in ("first", "warm_median", "completion_tokens")}))
+    for name, scores in report["tasks"].items():
+        print(f"{name}: {scores['correct']}/{scores['n']} ({scores['truncated']} truncated)")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("binary", "checkpoint", "ple-int8", "out"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument("--data", type=Path, default=qb.DATA_DIR)
+    run(parser.parse_args())

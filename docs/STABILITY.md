@@ -12,6 +12,9 @@ as "the documented evolving 1.x tier" — a tier that was documented nowhere.
 
 ## Status of this document
 
+[ADR 0193](adr/0193-inference-api-freeze.md) adds a v1.1 feature freeze to
+the Foundation inference API. The broader tiers below still apply.
+
 Tiers are declared here as of 2026-09-03 and are being applied incrementally.
 Until a crate's header states its tier, treat this table as the authority.
 

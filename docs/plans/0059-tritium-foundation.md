@@ -89,6 +89,10 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
 
 ## Progress
 
+- 2026-12-13: [API freeze](../adr/0193-inference-api-freeze.md) at
+  `e208fcbf`. Continue acceptance and [benchmarking](0060-qwen4-benchmarks.md)
+  without expanding the user-facing surface.
+
 - P0–P1: scope and compatibility inventory recorded. The user-facing guide is
   [Quickstart](../book/src/quickstart.md), with lifecycle details in
   [Serving](../book/src/serving.md). Keep examples there, decisions in the ADR,
