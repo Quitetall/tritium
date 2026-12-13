@@ -71,6 +71,15 @@ without orphans. Preserve existing numerical and performance gates. Record
 device-specific proof and skipped checks separately. Test LAMU after standalone
 acceptance through the standard API.
 
+With the matching CLI and wheel installed, start a managed model with
+`tritium serve NAME --detach --context 2048`. Once `tritium ps` reports it
+loaded, run `python scripts/foundation-smoke.py NAME --context 2048`. This
+compares one prompt through the connected CLI, streamed Python, buffered HTTP
+and SSE, including usage and finish reason. Stop it with `tritium stop NAME`.
+For direct Rust, run the opt-in tests in `crates/tritium-ai/tests/foundation.rs`
+with the model-specific environment variables documented there. Do not count
+shared-worker agreement as independent device or numerical parity.
+
 Excluded from Foundation: MCP, skills, LAMU extensions, GUI/TUI projects, agents,
 tools, RAG, memory databases, multi-model scheduling, distributed inference,
 multimodality, additional architectures, new algorithms, training redesign,
@@ -88,11 +97,18 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
   PyO3 wheel and server. The local registry only removes references. No weight
   deletion or cache purge command is available.
 - P4: the CPU BitNet smoke exercised the CLI, Rust sessions, installed Python
-  without Torch, HTTP and detached idle/reload. The GPU and device parity
-  matrix remains independent work.
-- P5: Qwen4 metadata for P2 and P2 + Q8, source chat rendering and both PLE
-  layouts have local checks. The CUDA executor uses the existing resident path.
-  Compare both profiles and both stops across interfaces before closing P5.
-- P9: open. Exercise a clean pinned download and published-format candidate
-  installs, validate the book, and attach device-specific receipts. These
+  without Torch, HTTP and detached idle/reload. The first CUDA run timed out
+  during the cold autotune sweep at 110 seconds. With `TRITIUM_IMMA_TUNE=load`
+  and an empty tuning cache, the RTX 4090 returned the same `Hello!` as CPU
+  (8 input / 2 output, length). Full numerical parity remains separate work.
+- P5: local RTX 4090 development smoke (2026-12-13, context 256). Direct
+  P2 with original BF16 PLE responded to `Hello` and stopped. The mixed
+  P2 + Q8 checkpoint with file-backed INT8 PLE served the CLI, Torch-free
+  Python wheel, HTTP and SSE on a shared CUDA worker. The four clients agreed
+  on both a length-limited greeting (24 input / 12 output) and a natural stop
+  (37 input / 1 output, `4` for `What is 2 + 2? Reply with just the digit.`).
+  REPL save/clear/load/retry restored the previous answer. Still compare
+  token IDs and both stop IDs across the full profile/interface matrix.
+- P9: open. The book builds with the pinned link checker. Exercise a clean
+  pinned download and published-format installs and attach device receipts. These
   development checks do not clear any v1.1 release or model-quality gate.

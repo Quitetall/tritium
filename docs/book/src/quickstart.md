@@ -36,6 +36,10 @@ tritium serve bitnet:2b
 
 Use the [serving guide](serving.md) to send a request or reuse the model in
 another process. Text or JSON goes to stdout and diagnostics go to stderr.
+On the first CUDA run, BitNet can spend time testing kernel configurations
+before the first token. To skip that search, try
+`TRITIUM_IMMA_TUNE=load tritium run bitnet:2b "Hello"`. See the
+[environment reference](environment.md) for the tuning policies.
 
 ## Load an existing Qwen4 model
 

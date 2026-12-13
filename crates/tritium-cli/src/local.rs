@@ -333,6 +333,8 @@ pub(crate) fn serve(
             "TRITIUM_AUTH_TOKEN",
             "TRITIUM_AUTH_TOKENS",
             "CUDA_VISIBLE_DEVICES",
+            "TRITIUM_IMMA_TUNE",
+            "XDG_CACHE_HOME",
             "RAYON_NUM_THREADS",
         ] {
             if std::env::var_os(key).is_some() {
