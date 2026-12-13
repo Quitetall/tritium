@@ -16,6 +16,7 @@ step() { printf '== %s\n' "$1"; local t=$SECONDS; shift; "$@"; printf '   %ss\n'
 
 step "fmt" cargo fmt --all --check
 step "public API projection" python3 scripts/generate-api-diff.py --check
+step "Foundation inference freeze" python3 scripts/check-inference-freeze.py
 step "workspace clippy" cargo clippy --locked --workspace --all-targets -- -D warnings
 # Keep in sync with the gpu-feature-check lane in .github/workflows/ci.yml.
 export TRITIUM_CHECK_ONLY=1
