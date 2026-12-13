@@ -121,22 +121,31 @@ class Model(AbstractContextManager):
 class Session:
     def __init__(self, model, system):
         self.model = model
-        self._history = [] if system is None else [("system", system)]
+        self._conversation = model._native.session(system)
 
     def _request(self, prompt):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("expected a non-empty prompt")
-        return self._history + [("user", prompt)]
+        return self._conversation
 
-    def send(self, prompt, *, max_tokens=256):
-        messages = self._request(prompt)
-        value = self.model._native.respond(messages, max_tokens, None)
-        result = GenerationResult(**json.loads(value))
-        self._history = messages + [("assistant", result.text)]
+    def _respond(self, conversation, prompt, max_tokens, publish=None, cancelled=None):
+        value, history = conversation.respond(
+            self.model._native, prompt, max_tokens, publish, cancelled
+        )
+        return GenerationResult(**json.loads(value)), history
+
+    def _commit(self, previous, result, history):
+        if self._conversation is not previous:
+            raise RuntimeError("conversation changed during generation")
+        self._conversation = history
         return result
 
+    def send(self, prompt, *, max_tokens=256):
+        previous = self._request(prompt)
+        return self._commit(previous, *self._respond(previous, prompt, max_tokens))
+
     def stream(self, prompt, *, max_tokens=256):
-        messages = self._request(prompt)
+        previous = self._request(prompt)
         events = Queue(maxsize=8)
         cancelled = Event()
 
@@ -151,8 +160,7 @@ class Session:
 
         def produce():
             try:
-                value = self.model._native.respond(messages, max_tokens, publish)
-                publish(GenerationResult(**json.loads(value)))
+                publish(self._respond(previous, prompt, max_tokens, publish, cancelled.is_set))
             except BaseException as error:
                 publish(error)
 
@@ -163,9 +171,8 @@ class Session:
                 item = events.get()
                 if isinstance(item, BaseException):
                     raise item
-                if isinstance(item, GenerationResult):
-                    self._history = messages + [("assistant", item.text)]
-                    yield Chunk("", item)
+                if isinstance(item, tuple):
+                    yield Chunk("", self._commit(previous, *item))
                     return
                 yield Chunk(item)
         finally:

@@ -81,18 +81,47 @@ impl _TextModel {
         let model = self.model.take();
         py.detach(|| drop(model))
     }
+    fn session(&self, system: Option<String>) -> _Conversation {
+        _Conversation {
+            messages: system
+                .map(|content| ChatMessage {
+                    role: "system".into(),
+                    content,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+// Own messages, never the model: closing the Python handle can release weights
+// even while conversations survive. A response produces a candidate history.
+// Python installs it only when the caller receives the terminal result.
+#[pyclass(module = "tritium._tritium", frozen)]
+struct _Conversation {
+    messages: Vec<ChatMessage>,
+}
+
+#[pymethods]
+impl _Conversation {
     fn respond(
         &self,
         py: Python<'_>,
-        messages: Vec<(String, String)>,
+        owner: &_TextModel,
+        prompt: String,
         limit: usize,
         callback: Option<Py<PyAny>>,
-    ) -> PyResult<String> {
-        let model = self.model.clone().ok_or_else(|| error("model is closed"))?;
-        let messages = messages
-            .into_iter()
-            .map(|(role, content)| ChatMessage { role, content })
-            .collect::<Vec<_>>();
+        cancelled: Option<Py<PyAny>>,
+    ) -> PyResult<(String, Self)> {
+        let model = owner
+            .model
+            .clone()
+            .ok_or_else(|| error("model is closed"))?;
+        let mut messages = self.messages.clone();
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: prompt,
+        });
         py.detach(move || {
             let failure = OnceCell::new();
             let response = model.respond(
@@ -112,18 +141,32 @@ impl _TextModel {
                     if failure.get().is_some() {
                         return true;
                     }
-                    if let Err(e) = Python::attach(|py| py.check_signals()) {
-                        let _ = failure.set(e);
-                        return true;
+                    match Python::attach(|py| {
+                        py.check_signals()?;
+                        match &cancelled {
+                            Some(check) => check.call0(py)?.is_truthy(py),
+                            None => Ok(false),
+                        }
+                    }) {
+                        Ok(stop) => stop,
+                        Err(e) => {
+                            let _ = failure.set(e);
+                            true
+                        }
                     }
-                    false
                 },
             );
             if let Some(e) = failure.into_inner() {
                 return Err(e);
             }
             Python::attach(|py| py.check_signals())?;
-            serde_json::to_string(&response.map_err(error)?).map_err(error)
+            let result = response.map_err(error)?;
+            let value = serde_json::to_string(&result).map_err(error)?;
+            messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: result.text,
+            });
+            Ok((value, Self { messages }))
         })
     }
 }
@@ -131,6 +174,7 @@ impl _TextModel {
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<_Artifact>()?;
     module.add_class::<_TextModel>()?;
+    module.add_class::<_Conversation>()?;
     module.add_function(wrap_pyfunction!(_list_models, module)?)?;
     Ok(())
 }
