@@ -54,12 +54,13 @@ class Qwen4PilotTests(unittest.TestCase):
                    source_metadata_revision=PILOT["REVISION"], pre_read=True, revision="commit",
                    binary_sha256="binary", machine="fixture", kernel="kernel",
                    cuda_visible="0", rayon="8", gpu_csv="gpu,uuid,driver,total,22000")
-        table = dict(bytes=20800466144, seconds=110, blake3="0" * 64)
+        table = dict(bytes=20800466144, seconds=110, blake3=PILOT["PLE_BLAKE3"])
         ready = dict(device={"Cuda": 0}, context=2048, event="ready", pre_read=table)
         expected = key(run, ready)
         self.assertEqual(expected, key(dict(run, gpu_csv="gpu,uuid,driver,total,21999"), ready))
         self.assertNotEqual(expected, key(dict(run, binary_sha256="different"), ready))
-        self.assertNotEqual(expected, key(run, dict(ready, pre_read=dict(table, blake3="1" * 64))))
+        with self.assertRaisesRegex(ValueError, "invalid table"):
+            key(run, dict(ready, pre_read=dict(table, blake3="1" * 64)))
         with self.assertRaises(ValueError):
             key(dict(run, pre_read=False), ready)
 

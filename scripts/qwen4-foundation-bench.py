@@ -27,6 +27,7 @@ DIGESTS = {
     "gsm8k": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
 }
 REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+PLE_BLAKE3 = "aeb37f8e59eecd37f77e4cc7268d60376eea602a476b5bd105e679f6e510af7e"
 MANIFESTS = {
     "3ac4de7fbcae1fe26431ff55bc0c4e1decfd38d365fe210bb8d96153e80b48b8": "P2 + Q8",
     "85c92060939d393c5921bd8db9317a37af6f8697cc289d0b179e39482e46c85c": "P2",
@@ -137,7 +138,7 @@ def comparison_key(run, ready):
             or ready["context"] != 2048 or ready["event"] != "ready"):
         raise ValueError("not a pre-read development pilot")
     table = ready["pre_read"]
-    if (table["bytes"] != 20800466144 or len(table["blake3"]) != 64
+    if (table["bytes"] != 20800466144 or table["blake3"] != PLE_BLAKE3
             or not 0 < table["seconds"] < math.inf):
         raise ValueError("invalid table observation")
     if len(run["gpu_csv"].splitlines()) != 1:
@@ -156,6 +157,8 @@ def replay(directory, requests):
     ready, *responses = [json.loads(line) for line in (directory / "raw.jsonl").read_text().splitlines()]
     key = comparison_key(run, ready)
     info = ready["info"]
+    if run["argv"][2] != info["location"]["ple_int8"]:
+        raise ValueError("recorded table location mismatch")
     assets = {Path(path).name: digest for path, digest in run["asset_sha256"].items()}
     if MANIFESTS.get(assets.pop("tritium-ternary.json")) != info["format"] or assets != ASSETS:
         raise ValueError("pilot asset or profile mismatch")
@@ -174,6 +177,9 @@ def compare(directories, data):
     records = [replay(path, requests) for path in directories]
     if records[0][0] != records[1][0]:
         raise ValueError("mismatched binary, source, machine, GPU, settings or table")
+    tables = {r["ready"]["info"]["location"]["ple_int8"] for _, r, _ in records}
+    if len(tables) != 1:
+        raise ValueError("mismatched table location")
     if [row["result"]["prompt_tokens"] for row in records[0][2]] != [
             row["result"]["prompt_tokens"] for row in records[1][2]]:
         raise ValueError("prompt token counts differ")
@@ -241,12 +247,15 @@ def run(args):
         env = os.environ.copy()
         env.pop("TRITIUM_PILOT_PRE_READ", None)
         if args.pre_read:
-            env["TRITIUM_PILOT_PRE_READ"] = "1"
+            env["TRITIUM_PILOT_PRE_READ"] = PLE_BLAKE3
         child = subprocess.Popen(paths, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
         try:
             while child.poll() is None:
                 elapsed = time.monotonic() - start
                 if elapsed >= 540:
+                    write(out / "timeout.json", dict(qualification=False, elapsed_s=elapsed,
+                                                     process_rss_kib_sampled_hwm=peak_rss,
+                                                     process_gpu_mib_sampled_peak=peak_gpu))
                     raise TimeoutError("pilot exceeded 540 seconds")
                 try:
                     for line in Path(f"/proc/{child.pid}/status").read_text().splitlines():
@@ -275,6 +284,8 @@ def run(args):
     info = ready["info"]
     if bool(ready.get("pre_read")) != args.pre_read:
         raise ValueError("unexpected table cache regime")
+    if args.pre_read:
+        comparison_key(run_info, ready)
     if (ready["event"] != "ready" or ready["device"] != {"Cuda": 0} or ready["context"] != 2048
             or info["format"] != profile
             or info["location"] != dict(path=str(checkpoint), source=str(source), ple_int8=str(table))

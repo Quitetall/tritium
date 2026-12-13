@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A separate benchmark regime, never an implicit change to Model::load.
     // Read sequentially after checkpoint upload so loading cannot evict the
     // table again. No mlock and no system-wide page cache manipulation.
-    let pre_read = if std::env::var_os("TRITIUM_PILOT_PRE_READ").is_some() {
+    let pre_read = if let Some(expected) = std::env::var_os("TRITIUM_PILOT_PRE_READ") {
         let start = Instant::now();
         let mut file = std::fs::File::open(
             table
@@ -59,9 +59,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if bytes != file.metadata()?.len() {
             return Err("incomplete INT8 table read".into());
         }
+        let digest = hash.finalize().to_hex().to_string();
+        if expected != std::ffi::OsStr::new(&digest) {
+            return Err("INT8 table digest mismatch".into());
+        }
         Some(
             json!({"seconds":start.elapsed().as_secs_f64(), "bytes":bytes,
-            "blake3":hash.finalize().to_hex().to_string()}),
+            "blake3":digest}),
         )
     } else {
         None
