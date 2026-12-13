@@ -1,0 +1,84 @@
+# 0059 — Tritium Foundation
+
+Status: **IN PROGRESS**. Scope locked 2026-12-13 by [ADR 0192](../adr/0192-unified-developer-experience.md).
+Part of [plan 0044](0044-v11-full-public-release.md). The first journey is load → chat → serve.
+
+## Seven commitments
+
+1. **Install and diagnose.** Linux x86-64 standalone CLI, pytritium inference
+   wheel without Torch, embeddable Rust facade without Python or HTTP. Report
+   versions, device support, conflicting installs and storage through `doctor`.
+2. **Resolve models.** Accept local files, directories, aliases and supported
+   Hub downloads. `list`, `add`, `show`, `verify`, `pull` and `remove` share
+   one registry. Reference local files in place. Pin downloads by revision and
+   file identity, resume safely and check integrity. Only explicit purge can
+   delete managed downloads. Validate required assets before allocating weights.
+3. **Embed in Rust.** Artifact::open and info inspect offline. Model::load and
+   its builder select device and context. Model generates and streams, Session
+   holds independent chat state, Runtime owns resources. Expose usage, finish
+   reason, available timings, capabilities and structured errors.
+4. **Embed in Python.** Bind the same operations through PyO3. The new convenience
+   surface is `open`, `load`, `devices`, `list_models` and `doctor`. Support
+   context managers, explicit close and GIL release during native execution.
+5. **Run and chat.** `tritium run MODEL [PROMPT]` accepts text or stdin. With
+   an interactive terminal and no prompt it opens `tritium chat MODEL`.
+   Stream UTF-8 text to stdout, diagnostics and load stages to stderr. Support
+   single-shot `--json`, Ctrl+C cancel and Ctrl+D exit. REPL commands are
+   /help, /info, /stats, /context, /system (reset), /clear, /retry, /save,
+   /load and /exit. Explicit transcript files carry messages and configuration
+   identity. Never serialize KV state.
+6. **Serve.** `tritium serve MODEL` reuses the existing server, one model per
+   instance at 127.0.0.1:8080. Preserve the [engine contract](../serving/engine-contract.md),
+   authentication, limits, bounded queues, graceful shutdown, models, buffered
+   and streaming chat completions, health, readiness and metrics. Default Qwen4
+   to greedy. Refuse unsupported explicit options before dispatch.
+7. **Manage residency.** `serve --detach`, `ps`, `stop`. Auto reuses a compatible
+   local instance or runs directly. `--direct` forces independent execution and
+   `--connect` requires a managed match. Bind artifact, profile, device, context
+   and execution options to the instance. Serialize startup. Default idle eviction
+   after ten minutes, accept durations, zero and forever. Keep the endpoint alive
+   for reload and drain before stop. Never evict active work.
+
+## Compatibility inventory and implementation order
+
+| Phase | Existing implementation to reuse | Exit check |
+|---|---|---|
+| P0 | ADRs 0033, 0044, 0178 and 0191 | Scope, roadmap and book agree on the current target |
+| P1 | CLI generate/inspect, Python Model/QwenModel and torch.load, server probe, Qwen4 JSONL example | Map each below and keep existing callers working |
+| P2 | GGUF reader, Qwen4TernaryCheckpoint, tokenizer and config readers | Same metadata and actionable refusals before allocation |
+| P3 | ModelRunner, LoadedModel, Generator and source chat renderer | One stream with buffered collection, isolated history and cancellation |
+| P4 | BitNet 2B4T I2_S GGUF | CPU and CUDA references agree under their numerical contract |
+| P5 | Resident Qwen4-35B-A3B | CUDA two-plane and Q8 mixer/shared variants, exact BF16 and file-backed INT8 PLE, both stop tokens and source prompt parity |
+| P6 | Existing tritium binary and pull cache | Direct CLI journey, registration and diagnostics |
+| P7 | tritium-serve and its probe | Same requests over HTTP and managed lifecycle |
+| P8 | PyO3 extension and Rust facade | Installed Python stream in fewer than ten lines and Rust with one dependency |
+| P9 | Candidate packages, examples, mdBook | Clean install, real models and cross-interface checks |
+
+Keep exact-ID generate and GGUF inspect as script adapters. Keep explicit
+bundle, converted, typed and QTEA admission on the standalone server. Keep
+framework-specific training/load routines in tritium.torch. The Qwen4 benchmark
+and product must share executor logic. No fallback to raw IDs for text requests.
+
+## Acceptance and limits
+
+Run doctor, pull and chat with bitnet:2b in a clean install. Register local
+Qwen4 without loader flags. Compare prompt IDs, greedy tokens, stop behavior,
+usage and buffered versus streamed delivery across CLI, Rust, Python and HTTP
+on each supported device and profile. Test invalid assets, device mismatch,
+memory refusal, interrupted requests followed by reuse, context overflow,
+independent conversations, concurrent startup, idle release/reload and shutdown
+without orphans. Preserve existing numerical and performance gates. Record
+device-specific proof and skipped checks separately. Test LAMU after standalone
+acceptance through the standard API.
+
+Excluded from Foundation: MCP, skills, LAMU extensions, GUI/TUI projects, agents,
+tools, RAG, memory databases, multi-model scheduling, distributed inference,
+multimodality, additional architectures, new algorithms, training redesign,
+automatic conversion, framework rewrites, marketplaces, cloud services, unrelated
+kernel campaigns, large fitting runs and paid compute. Route new requests to the
+backlog under ADR 0192. No stage completion implies release or quality approval.
+
+## Progress
+
+- P0–P1 scope and interface inventory recorded. Subsequent phases require
+  implementation and acceptance evidence before closure.

@@ -18,7 +18,7 @@ methodology follows the v0.30 performance ADR; see the
 | `accessible` | `tutorial` | `HuggingFaceTB/SmolLM2-135M-Instruct` | candidate artifact + admitted receipt ancestry |
 | `accessible` | `recipe` | `HuggingFaceTB/SmolLM2-1.7B` | candidate artifact + admitted receipt ancestry |
 | `native-reference` | `native` | `microsoft/bitnet-b1.58-2B-4T` | candidate artifact + admitted receipt ancestry |
-| `flagship` | `language+mtp` | `Qwen/Qwen3.6-27B` | candidate artifact + admitted receipt ancestry |
+| `flagship` | `language+mtp` | `Qwen/Qwen4-35B-A3B` | candidate artifact + admitted receipt ancestry |
 
 No row authorizes a measured quality, speed, memory, energy, compression or
 SOTA statement by itself. Such statements must be projected from admitted

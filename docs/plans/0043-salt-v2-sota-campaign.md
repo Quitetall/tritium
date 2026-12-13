@@ -1,5 +1,10 @@
 # 0043 — SALT V2 implementation and SOTA campaign
 
+> **2026-12-13 · [ADR 0192](../adr/0192-unified-developer-experience.md)**
+> Qwen4-35B-A3B supersedes prior flagship selections for language and MTP.
+> Earlier model pins, inventories and measurements remain historical. Qwen4
+> requires fresh admission and qualification before any release claim.
+
 Status: **IN PROGRESS** (Qwen family/MTP fixture, resumable tensor-master driver,
 exact physical nested allocation, selected-package structural admission,
 bounded canonical package writing, and source/evidence-bound 135M smoke executor

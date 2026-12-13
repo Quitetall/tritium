@@ -8,7 +8,7 @@ source checkout or compiler and strict-reloads its hard artifact.
 
 This example exercises Tritium's GGUF compatibility loader and chat server. It
 does **not** run Tritium SALT PTQ or refinement, and it is not the planned
-Qwen3.6 ternary release artifact. Use it to try the existing chat path; use the
+Qwen4 ternary release artifact. Use it to try the existing chat path or follow the
 [installed-wheel QAT tutorial](./tutorial-pytorch-qat.md) to exercise Tritium's
 current differentiable training API. Whole-model flagship conversion and its
 quality/runtime gates are still release work.

@@ -1,5 +1,10 @@
 # Plan 0057 — Qwen3.6 official source identity registration
 
+> **2026-12-13 · [ADR 0192](../adr/0192-unified-developer-experience.md)**
+> Qwen4-35B-A3B supersedes prior flagship selections for language and MTP.
+> Earlier model pins, inventories and measurements remain historical. Qwen4
+> requires fresh admission and qualification before any release claim.
+
 - **Decision:** [ADR 0183](../adr/0183-qwen36-official-source-identity.md)
 - **Parent:** [ADR 0033](../adr/0033-v11-full-public-release.md), [plan 0043](./0043-salt-v2-sota-campaign.md)
 - **Status:** PROPOSED; verifier prototype and one local receipt exist, gate integration pending owner acceptance.
