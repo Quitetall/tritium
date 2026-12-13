@@ -43,7 +43,7 @@ quality as one auditable artifact lifecycle—not as an informal `bits=2` label.
 | `accessible` | `tutorial` | `HuggingFaceTB/SmolLM2-135M-Instruct` | candidate artifact + admitted receipt ancestry |
 | `accessible` | `recipe` | `HuggingFaceTB/SmolLM2-1.7B` | candidate artifact + admitted receipt ancestry |
 | `native-reference` | `native` | `microsoft/bitnet-b1.58-2B-4T` | candidate artifact + admitted receipt ancestry |
-| `flagship` | `language+mtp` | `Qwen/Qwen3.6-27B` | candidate artifact + admitted receipt ancestry |
+| `flagship` | `language+mtp` | `Qwen/Qwen4-35B-A3B` | candidate artifact + admitted receipt ancestry |
 
 This table is an admission inventory, not a support or SOTA claim. A row
 becomes releasable only when its exact candidate artifact, immutable source
@@ -199,10 +199,10 @@ physical device claims additionally require target receipts.
 ## Evidence and limitations
 
 The v1.0 codebase has real BitNet b1.58 2B4T CPU/CUDA evidence recorded in the
-[changelog](CHANGELOG.md). The v1.1 flagship target is a separately labeled
-Qwen3.6-27B language-plus-MTP additive-PTQ/refinement campaign. It is not a
-completed SOTA claim until its frozen quality, retention, runtime, memory, and
-reproduction gates pass.
+[changelog](CHANGELOG.md). The v1.1 flagship is Qwen4-35B-A3B, including its
+language model and MTP drafter. The [Foundation plan](docs/plans/0059-tritium-foundation.md)
+tracks local inference. Qualification still requires separate PTQ and refinement
+evidence for quality, retention, runtime, memory and reproduction.
 
 The `scripts/release-status` validator consumes an explicit candidate manifest
 and evidence registry and refuses incomplete gates. This working tree does not
@@ -210,7 +210,7 @@ yet contain a sign-off candidate/registry. Current work-order blockers include:
 
 - whole-model Qwen/MTP quality and performance evidence is not yet admitted;
 - public wheel/crate/npm/container artifacts are not activated;
-- browser support awaits physical Chrome, Firefox, and Safari receipts;
+- browser qualification is deferred under [ADR 0178](docs/adr/0178-cuda-only-v11-release-scope.md);
 - whole-model Qwen/MTP inference and clean-wheel ONNX Runtime generation
   receipts remain open;
 - trainable whole-model ONNX is intentionally deferred to v1.3;

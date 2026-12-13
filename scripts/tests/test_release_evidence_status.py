@@ -353,6 +353,7 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
                 "bytes": s34_model.stat().st_size, "sha256": sha256(s34_model),
             }
             conversion = {
+                "source": {"model_id": MODULE["FLAGSHIP_MODEL"]},
                 "receipt_id": "sha256:" + "1" * 64, "run_id": "conversion-er-1",
                 "tracks": [
                     {"artifact": near_artifact}, {"artifact": near_artifact},
@@ -364,6 +365,7 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
                 "anchor_artifact": wheel_artifact,
             }
             quality = {
+                "model_id": MODULE["FLAGSHIP_MODEL"],
                 "receipt_id": "sha256:" + "3" * 64, "run_id": "quality-er-1",
                 "artifact": near_artifact, "evaluation_id": "sha256:" + "9" * 64,
             }
@@ -509,6 +511,7 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
                 "bytes": model_path.stat().st_size, "sha256": sha256(model_path),
             }
             conversion = {
+                "source": {"model_id": MODULE["FLAGSHIP_MODEL"]},
                 "receipt_id": "sha256:" + "a" * 64, "run_id": "conversion-onnx-1",
                 "tracks": [{"artifact": model_artifact} for _ in range(3)],
             }
@@ -519,7 +522,7 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
             onnx = {
                 "receipt_id": "sha256:" + "b" * 64, "run_id": "onnx-1",
                 "artifact": onnx_artifact, "model_artifact_id": "qwen-refined",
-                "model": {"conversion_mode": "refined", "profile": "near-lossless-v1"},
+                "model": {"model_id": MODULE["FLAGSHIP_MODEL"], "conversion_mode": "refined", "profile": "near-lossless-v1"},
             }
             conversion_path = evidence_root / "conversion-onnx.json"
             onnx_receipt_path = evidence_root / "onnx.json"
@@ -566,6 +569,7 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
             receipt = {
                 "receipt_id": "sha256:" + "5" * 64,
                 "run_id": "qwen-conversion-1",
+                "source": {"model_id": MODULE["FLAGSHIP_MODEL"]},
                 "tracks": [
                     {
                         "artifact": {
@@ -602,10 +606,12 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
             quality = {
                 "receipt_id": "sha256:" + "6" * 64,
                 "run_id": "qwen-quality-1", "artifact": receipt["tracks"][2]["artifact"],
+                "model_id": MODULE["FLAGSHIP_MODEL"],
             }
             tasks = {
                 "receipt_id": "sha256:" + "7" * 64,
                 "run_id": "qwen-tasks-1", "artifact": receipt["tracks"][2]["artifact"],
+                "model_id": MODULE["FLAGSHIP_MODEL"],
             }
             quality_entry = entry(
                 quality_path, quality, kind="quality", parents=[receipt["receipt_id"]]
@@ -639,10 +645,12 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
             runtime = {
                 "receipt_id": "sha256:" + "8" * 64,
                 "run_id": "qwen-runtime-1", "artifact": receipt["tracks"][2]["artifact"],
+                "model_id": MODULE["FLAGSHIP_MODEL"],
             }
             physical = {
                 "receipt_id": "sha256:" + "9" * 64,
                 "run_id": "qwen-physical-1", "artifact": receipt["tracks"][2]["artifact"],
+                "model_id": MODULE["FLAGSHIP_MODEL"],
             }
             runtime_entry = entry(
                 runtime_path, runtime, kind="runtime", parents=[receipt["receipt_id"]]
@@ -667,6 +675,11 @@ class ReleaseEvidenceStatusTests(unittest.TestCase):
                 report = evaluate(registry_path, candidate, document)
             flagship = next(row for row in report["rows"] if row["id"] == "flagship-qwen")
             self.assertEqual(flagship["status"], "PASS")
+            for record in (receipt["source"], quality, tasks, runtime, physical):
+                with mock.patch.dict(record, model_id="Qwen/Qwen3.6-27B"), mock.patch.dict(
+                    evaluate.__globals__, validators
+                ), self.assertRaisesRegex(EvidenceError, "requires flagship Qwen/Qwen4-35B-A3B"):
+                    evaluate(registry_path, candidate, document)
 
     def test_zoo_community_requires_evidence_ancestry_and_candidate_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:

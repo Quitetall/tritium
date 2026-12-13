@@ -1,5 +1,10 @@
 # ADR 0020 — v1.x Capstone: SALT-Distillation Ternarization of a SOTA Model (binding public-release gate)
 
+> **2026-12-13 · [ADR 0192](0192-unified-developer-experience.md)**
+> Qwen4-35B-A3B supersedes prior flagship selections for language and MTP.
+> Earlier model pins, inventories and measurements remain historical. Qwen4
+> requires fresh admission and qualification before any release claim.
+
 - **Status:** Proposed — **binding gate on the public v1.0 launch**
 - **Date:** 2026-07-07
 - **Deciders:** Brian Lam

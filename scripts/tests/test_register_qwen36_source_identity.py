@@ -136,6 +136,11 @@ def test_registers_identity_as_exact_admission_child_and_validates_registry(
     base, candidate, admission, identity_path, output, identity = setup_case(
         tmp_path, monkeypatch
     )
+    with pytest.raises(MODULE.RegistrationError, match="requires flagship Qwen/Qwen4-35B-A3B"):
+        MODULE.register(base, candidate, admission, identity_path, output)
+    assert not output.exists()
+    # Retain coverage of the historical registration and lineage contract.
+    monkeypatch.setitem(MODULE.RELEASE_STATUS["evaluate"].__globals__, "FLAGSHIP_MODEL", identity["repository"])
     report = MODULE.register(base, candidate, admission, identity_path, output)
 
     assert output.is_file()

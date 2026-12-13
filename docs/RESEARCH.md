@@ -6,6 +6,17 @@ held every ADR and plan, and records were to be promoted here one at a time once
 decision shipped. In practice nothing was promoted, the two copies drifted, and some
 records existed only as uncommitted files. One tracked copy fixes that.
 
+## Documentation ownership
+
+The README gives the shortest working path. The [book](book/src/SUMMARY.md)
+teaches tasks. Keep command defaults in CLI help, language signatures in
+Rustdoc and Python reference docs, and executable examples in the examples
+tree. Include examples in the book and test them against installed candidates.
+The compatibility generator owns the supported matrix. The changelog owns
+migrations. Update affected guides in the same PR as behavior changes and
+publish versioned guides with releases. Keep future syntax in plans until
+it works. Preserve unique work in the former mirror during reconciliation.
+
 ## Where things are
 
 | Path | Holds |

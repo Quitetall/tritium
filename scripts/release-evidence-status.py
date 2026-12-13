@@ -68,6 +68,7 @@ ZOO_COMMUNITY_RECEIPT = runpy.run_path(
     Path(__file__).with_name("verify-zoo-community-receipt.py")
 )
 validate_model_zoo = ZOO_COMMUNITY_RECEIPT["validate_zoo"]
+FLAGSHIP_MODEL = ZOO_COMMUNITY_RECEIPT["FLAGSHIP_MODEL"]
 validate_generated_claims = ZOO_COMMUNITY_RECEIPT["validate_claims"]
 validate_governance_docs = ZOO_COMMUNITY_RECEIPT["validate_governance"]
 ZooCommunityError = ZOO_COMMUNITY_RECEIPT["ZooCommunityError"]
@@ -1276,6 +1277,26 @@ def evaluate(
             raise EvidenceError(
                 f"{kind} startup receipt differs from runtime parent"
             )
+
+    # ADR 0192. Historical validators remain useful for replay. A validated
+    # receipt for a different checkpoint cannot advance the current gates.
+    # Check after ancestry so malformed parent chains retain their diagnostics.
+    for receipt_id, kind in kinds.items():
+        receipt = validated_receipts[receipt_id]
+        if kind == "source-admission":
+            model_id = receipt["receipt"].get("repository")
+        elif kind == "official-source-identity":
+            model_id = receipt.get("repository")
+        elif kind == "conversion-refinement":
+            model_id = receipt.get("source", {}).get("model_id")
+        elif kind == "onnx-inference":
+            model_id = receipt.get("model", {}).get("model_id")
+        elif kind in {"quality", "task-retention", "runtime", "physical-bytes"}:
+            model_id = receipt.get("model_id")
+        else:
+            continue
+        if model_id != FLAGSHIP_MODEL:
+            raise EvidenceError(f"{kind} requires flagship {FLAGSHIP_MODEL} (ADR 0192)")
 
     rows = [_gate_row(gate_id, required, evidence) for gate_id, required in GATES]
     ready = all(row["status"] == "PASS" for row in rows)

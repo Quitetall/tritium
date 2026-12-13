@@ -183,6 +183,10 @@ def test_release_evaluator_accepts_exact_official_identity_parent(
     }
     registry_path = evidence_root / "registry.json"
     write(registry_path, registry)
+    with pytest.raises(release_module["EvidenceError"], match="requires flagship Qwen/Qwen4-35B-A3B"):
+        release_module["evaluate"](registry_path, candidate, candidate_document)
+    # Replay the original gate under its historical target only.
+    monkeypatch.setitem(release_module["evaluate"].__globals__, "FLAGSHIP_MODEL", identity["repository"])
     report = release_module["evaluate"](
         registry_path, candidate, candidate_document
     )

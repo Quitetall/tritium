@@ -69,11 +69,12 @@ REVIEW_FIELDS = {
     "independent_from_maintainers", "unstaffed_channels_advertised", "result",
 }
 REVIEWER_FIELDS = {"id", "organization"}
+FLAGSHIP_MODEL = "Qwen/Qwen4-35B-A3B"
 EXPECTED_MODELS = (
     ("accessible", "tutorial", "HuggingFaceTB/SmolLM2-135M-Instruct"),
     ("accessible", "recipe", "HuggingFaceTB/SmolLM2-1.7B"),
     ("native-reference", "native", "microsoft/bitnet-b1.58-2B-4T"),
-    ("flagship", "language+mtp", "Qwen/Qwen3.6-27B"),
+    ("flagship", "language+mtp", FLAGSHIP_MODEL),
 )
 CLAIM_DOCUMENTS = (
     "README.md",

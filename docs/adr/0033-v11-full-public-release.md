@@ -1,5 +1,10 @@
 # ADR 0033 — Tritium v1.1 full public release: ternary research platform
 
+> **2026-12-13 · [ADR 0192](0192-unified-developer-experience.md)**
+> Qwen4-35B-A3B supersedes prior flagship selections for language and MTP.
+> Earlier model pins, inventories and measurements remain historical. Qwen4
+> requires fresh admission and qualification before any release claim.
+
 > **Amended by [ADR 0178](./0178-cuda-only-v11-release-scope.md) (decided 2026-11-19, recorded 2026-12-09):**
 > v1.1 declares two backends, CPU (the reference path) and CUDA. Metal, ROCm and MCU are
 > deferred, and so are native wgpu, WASI/WASM and browser WebGPU training; their evidence no

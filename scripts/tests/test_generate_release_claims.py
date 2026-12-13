@@ -13,6 +13,8 @@ class GenerateReleaseClaimsTests(unittest.TestCase):
         MODULE["check"](ROOT)
 
     def test_generated_blocks_cover_exact_frozen_ladder(self):
+        self.assertEqual(MODULE["EXPECTED_MODELS"][-1],
+                         ("flagship", "language+mtp", "Qwen/Qwen4-35B-A3B"))
         rendered = MODULE["blocks"]()
         for relative in MODULE["DOCUMENTS"]:
             block = rendered[relative]

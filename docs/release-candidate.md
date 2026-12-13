@@ -1,5 +1,10 @@
 # Local release-candidate evidence
 
+> **2026-12-13 · [ADR 0192](adr/0192-unified-developer-experience.md)**
+> Qwen4-35B-A3B supersedes prior flagship selections for language and MTP.
+> Earlier model pins, inventories and measurements remain historical. Qwen4
+> requires fresh admission and qualification before any release claim.
+
 Tritium admits unpublished release artifacts without treating their presence as
 release readiness. `scripts/assemble-release-candidate.py` creates deterministic
 artifact identities and SLSA provenance. `scripts/release-status` then rehashes

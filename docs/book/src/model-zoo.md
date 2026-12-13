@@ -21,7 +21,7 @@ code wins.
 | `accessible` | `tutorial` | `HuggingFaceTB/SmolLM2-135M-Instruct` | candidate artifact + admitted receipt ancestry |
 | `accessible` | `recipe` | `HuggingFaceTB/SmolLM2-1.7B` | candidate artifact + admitted receipt ancestry |
 | `native-reference` | `native` | `microsoft/bitnet-b1.58-2B-4T` | candidate artifact + admitted receipt ancestry |
-| `flagship` | `language+mtp` | `Qwen/Qwen3.6-27B` | candidate artifact + admitted receipt ancestry |
+| `flagship` | `language+mtp` | `Qwen/Qwen4-35B-A3B` | candidate artifact + admitted receipt ancestry |
 
 The generated ladder names release targets only. The model-zoo receipt
 binds exact revisions, tokenizer digests, cards, candidate artifacts and
