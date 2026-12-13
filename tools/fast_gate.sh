@@ -94,6 +94,7 @@ check_tip() {
         cd "$WT"
         step "fmt (${tip:0:12})" cargo fmt --all --check
         step "public API projection" python3 scripts/generate-api-diff.py --check
+        step "Foundation inference freeze" python3 scripts/check-inference-freeze.py
         if ((workspace)); then
             step "clippy --workspace" cargo clippy --locked --workspace --all-targets -- -D warnings
         elif ((${#rs[@]})); then

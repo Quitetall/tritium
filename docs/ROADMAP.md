@@ -21,6 +21,10 @@ earlier Qwen targets. BitNet is the lightweight reference.
 
 ## Current scope
 
+The [Foundation API is frozen](adr/0193-inference-api-freeze.md) at
+`e208fcbf`. Run [Qwen4 development benchmarks](plans/0060-qwen4-benchmarks.md)
+alongside Stage 1 acceptance. This does not advance the Stage 5 release gates.
+
 Foundation starts on Linux x86-64. Follow [plan 0059](plans/0059-tritium-foundation.md)
 for live progress, supported model/device pairs and explicit exclusions. Use the
 [book](book/src/SUMMARY.md) for commands available today. New requests outside

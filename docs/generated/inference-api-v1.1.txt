@@ -1,0 +1,148 @@
+[rust/lib]
+#[derive(Debug)] #[non_exhaustive] pub enum Error { Invalid(String), Io(std::io::Error), Json(serde_json::Error), Model(tritium_nn::NnError), Generation(tritium_serve::GenError), Cancelled, }
+pub mod managed;
+pub use artifact::{Artifact, Location, ModelInfo, list_models, remove};
+pub use model::{ ChatMessage, Device, Execution, GenerationResult, Model, Runtime, Session, TextTokenizer, };
+pub type Result<T> = std::result::Result<T, Error>;
+[rust/artifact]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)] #[serde(deny_unknown_fields)] #[non_exhaustive] pub struct Location { pub path: PathBuf, pub source: Option<PathBuf>, pub ple_int8: Option<PathBuf>, }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)] #[non_exhaustive] pub struct ModelInfo { pub location: Location, pub architecture: String, pub format: String, pub layers: u32, pub context_limit: usize, pub checkpoint_bytes: u64, pub embedding_bytes: u64, pub stop_ids: Vec<u32>, pub cuda_required: bool, pub greedy_only: bool, pub local_id: String, }
+#[derive(Debug)] pub struct Artifact { }
+impl Artifact
+pub fn open(input: impl AsRef<Path>) -> Result<Self>
+pub fn local(path: &Path, source: Option<&Path>, ple_int8: Option<&Path>) -> Result<Self>
+pub fn info(&self) -> &ModelInfo
+pub fn verify(&self, expected: Option<&str>) -> Result<String>
+pub fn register(&self, name: &str) -> Result<()>
+pub fn list_models() -> Result<Vec<String>>
+pub fn remove(name: &str) -> Result<()>
+[rust/model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)] pub enum Device { #[default] Auto, Cpu, Cuda(usize), }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] pub enum Execution { #[default] Auto, Direct, Connect, }
+#[derive(Debug, Default, Clone, Copy)] pub struct Runtime { }
+impl Runtime
+pub fn execution(mut self, policy: Execution) -> Self
+pub fn device(mut self, device: Device) -> Self
+pub fn context_length(mut self, n: usize) -> Self
+pub fn load(self, input: impl AsRef<Path>) -> Result<Model>
+pub fn open(self, artifact: Artifact) -> Result<Model>
+pub struct Model { }
+#[derive(Debug, Serialize)] pub struct GenerationResult { pub text: String, pub finish_reason: String, pub prompt_tokens: usize, pub completion_tokens: usize, pub elapsed_seconds: f64, pub first_token_seconds: Option<f64>, }
+impl Model
+pub fn builder() -> Runtime
+pub fn load(input: impl AsRef<Path>) -> Result<Self>
+pub fn info(&self) -> &ModelInfo
+pub fn device(&self) -> Device
+pub fn context_length(&self) -> usize
+pub fn generate(&self, prompt: &str) -> Result<GenerationResult>
+pub fn stream( &self, prompt: &str, max_tokens: usize, emit: impl FnMut(&str) -> bool, ) -> Result<GenerationResult>
+pub fn chat(&self) -> Session<'_>
+pub fn into_parts(self) -> Result<(Box<dyn Generator>, TextTokenizer, ChatTemplate)>
+pub fn respond( &self, messages: &[ChatMessage], max_tokens: usize, mut emit: impl FnMut(&str) -> bool, cancelled: &dyn Fn() -> bool, ) -> Result<GenerationResult>
+#[derive(Debug)] pub struct Session<'a> { }
+impl Session<'_>
+pub fn messages(&self) -> &[ChatMessage]
+pub fn clear(&mut self)
+pub fn tokens(&self) -> Result<usize>
+pub fn save(&self, path: &Path) -> Result<()>
+pub fn restore(&mut self, path: &Path) -> Result<()>
+pub fn retry( &mut self, limit: usize, emit: impl FnMut(&str) -> bool, cancelled: &dyn Fn() -> bool, ) -> Result<GenerationResult>
+pub fn set_system(&mut self, text: &str)
+pub fn send(&mut self, prompt: &str) -> Result<GenerationResult>
+pub fn stream( &mut self, prompt: &str, limit: usize, emit: impl FnMut(&str) -> bool, cancelled: &dyn Fn() -> bool, ) -> Result<GenerationResult>
+pub use tritium_serve::dto::ChatMessage;
+pub type TextTokenizer = Arc<dyn Tokenizer + Send + Sync>;
+[rust/managed]
+#[derive(Debug)] pub struct Lease { }
+impl Lease
+pub fn acquire(info: &ModelInfo) -> Result<Self>
+pub fn start( &mut self, model: crate::Model, name: String, port: u16, ttl: Option<Duration>, stop: Arc<AtomicBool>, ) -> Result<( Box<dyn Generator>, crate::TextTokenizer, tritium_serve::ChatTemplate, )>
+pub fn instances() -> Result<Vec<String>>
+pub fn stop(name: &str) -> Result<()>
+[python]
+root devices as devices exported=True
+root doctor as doctor exported=True
+root list_models as list_models exported=True
+root load as load exported=True
+root open as open exported=True
+@dataclass(frozen=True)
+class GenerationResult()
+GenerationResult.text: str
+GenerationResult.finish_reason: str
+GenerationResult.prompt_tokens: int
+GenerationResult.completion_tokens: int
+GenerationResult.elapsed_seconds: float
+GenerationResult.first_token_seconds: float | None
+@dataclass(frozen=True)
+class Chunk()
+Chunk.text: str
+Chunk.result: GenerationResult | None = None
+def devices()
+def list_models()
+def doctor()
+class Artifact(AbstractContextManager)
+def Artifact.__init__(self, path)
+def Artifact.info(self)
+def Artifact.verify(self, expected=None)
+def Artifact.load(self, *, device='auto', context_length=None, execution='auto')
+def Artifact.close(self)
+def Artifact.__exit__(self, *exc)
+def open(path)
+def load(path, *, device='auto', context_length=None, execution='auto')
+class Model(AbstractContextManager)
+def Model.__init__(self, native, info)
+def Model.info(self)
+def Model.close(self)
+def Model.__exit__(self, *exc)
+def Model.chat(self, *, system=None)
+def Model.generate(self, prompt, *, max_tokens=256)
+def Model.stream(self, prompt, *, max_tokens=256)
+class Session()
+def Session.__init__(self, model, system)
+def Session.send(self, prompt, *, max_tokens=256)
+def Session.stream(self, prompt, *, max_tokens=256)
+[cli]
+Doctor,
+#[cfg(target_os = "linux")] Ps,
+#[cfg(target_os = "linux")] Stop { name: String },
+Add { name: String, #[command(flatten)] location: local::Source, },
+List,
+Remove { name: String },
+Show { #[command(flatten)] location: local::Source, },
+Verify { #[command(flatten)] location: local::Source, #[arg(long)] expected: Option<String>, },
+Run { #[command(flatten)] options: local::Options, prompt: Option<String>, #[arg(long)] json: bool, },
+Chat { #[command(flatten)] options: local::Options, },
+Serve { #[command(flatten)] options: local::Options, #[arg(long, default_value_t = 8080)] port: u16, #[arg(long)] detach: bool, #[arg(long)] keep_alive: Option<String>, },
+Pull { repo: String, #[arg(long)] file: Option<String>, #[arg(long, default_value = "main")] revision: String, },
+pub(crate) struct Source { model: PathBuf, #[arg(long)] source: Option<PathBuf>, #[arg(long)] ple_int8: Option<PathBuf>, }
+pub(crate) struct Options { #[command(flatten)] source: Source, #[arg(long, default_value = "auto")] device: Device, #[arg(long, conflicts_with = "connect")] direct: bool, #[arg(long)] connect: bool, #[arg(long)] context: Option<usize>, #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=4096))] max_tokens: u32, }
+REPL /clear /context /exit /help /info /load /retry /save /stats /system
+[http]
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct ChatMessage { pub role: String, pub content: String, }
+#[derive(Debug, Clone, Deserialize, Serialize)] #[serde(untagged)] #[non_exhaustive] pub enum StopField { One(String), Many(Vec<String>), }
+impl StopField
+pub fn into_vec(self) -> Vec<String>
+#[derive(Debug, Clone, Copy, Default, Serialize)] pub struct ChatTemplateKwargs { #[serde(skip_serializing_if = "Option::is_none")] pub enable_thinking: Option<bool>, }
+#[derive(Debug, Clone, Deserialize)] pub struct ChatRequest { pub model: String, pub messages: Vec<ChatMessage>, #[serde(default)] pub chat_template_kwargs: Option<ChatTemplateKwargs>, #[serde(default)] pub stream: bool, #[serde(default)] pub stream_options: Option<StreamOptions>, #[serde(default)] pub logprobs: bool, #[serde(default)] pub top_logprobs: Option<u8>, #[serde(default)] pub max_tokens: Option<u32>, #[serde(default = "default_temperature")] pub temperature: f32, #[serde(default)] pub top_p: Option<f32>, #[serde(default)] pub seed: Option<u64>, #[serde(default)] pub stop: Option<StopField>, }
+#[derive(Debug, Clone, Serialize)] pub struct Usage { pub prompt_tokens: usize, pub completion_tokens: usize, pub total_tokens: usize, }
+#[derive(Debug, Clone, Serialize)] pub struct Choice { pub index: u32, pub message: ChatMessage, pub finish_reason: String, #[serde(skip_serializing_if = "Option::is_none")] pub logprobs: Option<ChoiceLogprobs>, }
+#[derive(Debug, Clone, Serialize)] pub struct ChoiceLogprobs { pub content: Vec<TokenLogprob>, }
+#[derive(Debug, Clone, Serialize)] pub struct TokenLogprob { pub token: String, pub logprob: f32, pub bytes: Vec<u8>, pub top_logprobs: Vec<TopLogprob>, }
+#[derive(Debug, Clone, Serialize)] pub struct TopLogprob { pub token: String, pub logprob: f32, pub bytes: Vec<u8>, }
+#[derive(Debug, Clone, Serialize)] pub struct ChatCompletion { pub id: String, pub object: &'static str, pub created: u64, pub model: String, pub choices: Vec<Choice>, pub usage: Usage, }
+#[derive(Debug, Clone, Default, Serialize)] pub struct Delta { #[serde(skip_serializing_if = "Option::is_none")] pub role: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub content: Option<String>, }
+#[derive(Debug, Clone, Serialize)] pub struct ChunkChoice { pub index: u32, pub delta: Delta, #[serde(skip_serializing_if = "Option::is_none")] pub finish_reason: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub logprobs: Option<ChoiceLogprobs>, }
+#[derive(Debug, Clone, Serialize)] pub struct ChatChunk { pub id: String, pub object: &'static str, pub created: u64, pub model: String, pub choices: Vec<ChunkChoice>, #[serde(skip_serializing_if = "Option::is_none")] pub usage: Option<Usage>, }
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)] pub struct StreamOptions { #[serde(default)] pub include_usage: bool, }
+#[derive(Debug, Clone, Serialize)] pub struct ModelEntry { pub id: String, pub object: &'static str, pub created: u64, pub owned_by: &'static str, }
+#[derive(Debug, Clone, Serialize)] pub struct ModelList { pub object: &'static str, pub data: Vec<ModelEntry>, }
+#[derive(Debug, Clone, Serialize)] pub struct ApiErrorBody { pub message: String, #[serde(rename = "type")] pub kind: String, #[serde(skip_serializing_if = "Option::is_none")] pub param: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub code: Option<String>, }
+#[derive(Debug, Clone, Serialize)] pub struct ApiError { pub error: ApiErrorBody, }
+impl ApiError
+pub fn new(kind: &str, message: impl Into<String>, param: Option<&str>) -> Self
+[routes]
+/v1/chat/completions post
+/v1/models get
+/healthz get
+/readyz get
+/metrics get
