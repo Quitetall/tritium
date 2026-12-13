@@ -35,6 +35,34 @@ quality as one auditable artifact lifecycle—not as an informal `bits=2` label.
 > [compatibility matrix](docs/compatibility.md) is authoritative: `pending` is
 > not support, and no public registry artifact is claimed before activation.
 
+## Chat with a local model
+
+From this checkout on Linux x86-64, install the CLI and start with the small
+BitNet reference. For Qwen4, add `--features cuda` to the install command.
+
+```sh
+cargo install --locked --path crates/tritium-cli
+tritium doctor
+tritium pull bitnet:2b
+tritium run bitnet:2b "What is a ternary weight?"
+tritium chat bitnet:2b
+```
+
+Type `/exit`, then run `tritium serve bitnet:2b` for a local API at
+`http://127.0.0.1:8080/v1`. Already have a checkpoint? Register it once,
+without copying any weights:
+
+```sh
+tritium add qwen4 /path/to/qwen4-35b-a3b-ternary-ptq
+tritium show qwen4
+tritium chat qwen4
+```
+
+Qwen4-35B-A3B is the flagship. Its two-plane inference path needs CUDA and
+the source tokenizer and embedding assets. See the [quickstart](docs/book/src/quickstart.md)
+for the exact layout, Python and Rust examples, and [serving](docs/book/src/serving.md)
+to reuse one loaded model across clients. These are source-tree features.
+
 <!-- BEGIN TRITIUM GENERATED RELEASE CLAIMS -->
 ### Audited v1.1 model ladder
 
@@ -167,8 +195,8 @@ artifacts are authorized and published.
 
 ### Install from crates.io (release candidate)
 
-Only prerelease versions are published, so `cargo install` needs the explicit
-version:
+For a published candidate, pin the exact version. The following commands are
+release examples; use the source install above for the new inference commands.
 
 ```sh
 cargo install tritium-cli --version 1.1.0-rc.2            # the `tritium` tool

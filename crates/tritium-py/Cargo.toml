@@ -23,6 +23,7 @@ name = "tritium"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+tritium-ai.workspace = true
 # Loads the model and runs greedy generation; backend-generic via the registry.
 tritium-nn = { workspace = true }
 # The registry the helpers walk to pull a `cpu` backend out by name.
@@ -70,7 +71,7 @@ rustix = { version = "1", features = ["fs"] }
 default = []
 extension-module = ["pyo3/extension-module"]
 onnx = ["dep:ort", "dep:tritium-onnx"]
-cuda = ["dep:tritium-cuda", "tritium-cuda/cuda", "tritium-nn/cuda"]
+cuda = ["dep:tritium-cuda", "tritium-cuda/cuda", "tritium-nn/cuda", "tritium-ai/cuda"]
 
 [lints]
 workspace = true

@@ -42,66 +42,7 @@ use crate::worker::{
     spawn_worker,
 };
 
-/// How `/v1/chat/completions` renders `messages` into the prompt string
-/// handed to the tokenizer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum ChatTemplate {
-    /// Join message contents with newlines (the id-passthrough MVP: clients
-    /// send integer token ids, roles carry no wire meaning).
-    #[default]
-    Concat,
-    /// The official BitNet/LLaMA-3-family template the `transformers`
-    /// reference uses: `{Role}: {content}<|eot_id|>` per message, then the
-    /// `Assistant: ` generation prompt. BOS comes from the tokenizer's
-    /// encode. Requires a real BPE tokenizer (the special tokens must map
-    /// to their control ids).
-    RoleEot,
-    /// Qwen chat format: one `<|im_start|>role` block per message, terminated
-    /// by `<|im_end|>`, followed by assistant generation prefix.
-    QwenIm,
-}
-
-impl ChatTemplate {
-    /// Render `(role, content)` messages into the prompt string.
-    pub fn render<'a>(self, messages: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-        match self {
-            ChatTemplate::Concat => messages
-                .map(|(_, content)| content)
-                .collect::<Vec<_>>()
-                .join("\n"),
-            ChatTemplate::RoleEot => {
-                let mut out = String::new();
-                for (role, content) in messages {
-                    // Jinja `capitalize`: first char uppercased, REST
-                    // lowercased ("USER" -> "User", matching transformers).
-                    let mut cs = role.chars();
-                    if let Some(c) = cs.next() {
-                        out.extend(c.to_uppercase());
-                        out.push_str(&cs.as_str().to_lowercase());
-                    }
-                    out.push_str(": ");
-                    out.push_str(content.trim());
-                    out.push_str("<|eot_id|>");
-                }
-                out.push_str("Assistant: ");
-                out
-            }
-            ChatTemplate::QwenIm => {
-                let mut out = String::new();
-                for (role, content) in messages {
-                    out.push_str("<|im_start|>");
-                    out.push_str(role);
-                    out.push('\n');
-                    out.push_str(content.trim());
-                    out.push_str("<|im_end|>\n");
-                }
-                out.push_str("<|im_start|>assistant\n");
-                out
-            }
-        }
-    }
-}
+use crate::ChatTemplate;
 
 /// Server configuration.
 #[derive(Debug, Clone)]
@@ -134,6 +75,8 @@ pub struct ServeConfig {
     pub kv_pool_tokens: Option<usize>,
     /// How chat messages render into the prompt (see [`ChatTemplate`]).
     pub chat_template: ChatTemplate,
+    /// Require greedy text requests and default source thinking off for Qwen4.
+    pub qwen4_greedy: bool,
 }
 
 impl Default for ServeConfig {
@@ -147,6 +90,7 @@ impl Default for ServeConfig {
             auth_token: None,
             kv_pool_tokens: None,
             chat_template: ChatTemplate::default(),
+            qwen4_greedy: false,
         }
     }
 }
@@ -1047,7 +991,14 @@ fn build_router_inner(
         metrics: metrics_state.clone(),
     };
     let mut router = Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
+        .route(
+            "/v1/chat/completions",
+            if cfg.qwen4_greedy {
+                post(qwen4_chat)
+            } else {
+                post(chat_completions)
+            },
+        )
         .route("/v1/models", get(models))
         .route("/healthz", get(health))
         .route("/readyz", get(readiness))
@@ -1540,6 +1491,97 @@ fn lower_sampling(req: &ChatRequest) -> Sampling {
     }
 }
 
+async fn qwen4_chat(
+    state: State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+    {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            "content-type must be application/json",
+            None,
+        );
+    }
+    let Ok(bytes) = body else {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "cannot read bounded request body",
+            None,
+        );
+    };
+    // Deserialize directly to preserve duplicate-field checks. A second pass
+    // distinguishes an omitted temperature from an explicit sampling request.
+    let Ok(mut req) = serde_json::from_slice::<ChatRequest>(&bytes) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid chat request",
+            None,
+        );
+    };
+    let fields = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+    if let Some(key) = fields.as_object().and_then(|o| {
+        o.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "model"
+                    | "messages"
+                    | "chat_template_kwargs"
+                    | "stream"
+                    | "stream_options"
+                    | "max_tokens"
+                    | "temperature"
+                    | "stop"
+                    | "logprobs"
+                    | "top_logprobs"
+                    | "seed"
+                    | "top_p"
+                    | "top_k"
+            )
+        })
+    }) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported Qwen4 generation option",
+            Some(key),
+        );
+    }
+    if (fields.get("temperature").is_some() && req.temperature != 0.)
+        || req.top_p.is_some()
+        || req.seed.is_some()
+        || req.logprobs
+        || req.top_logprobs.is_some()
+        || fields.get("top_k").is_some()
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Qwen4 supports greedy generation only. Omit sampling and logprobs or use temperature 0",
+            Some("temperature"),
+        );
+    }
+    req.temperature = 0.;
+    req.chat_template_kwargs
+        .get_or_insert_with(Default::default)
+        .enable_thinking
+        .get_or_insert(false);
+    chat_completions(state, Ok(Json(req))).await
+}
+
 async fn chat_completions(
     State(st): State<AppState>,
     request: Result<Json<ChatRequest>, JsonRejection>,
@@ -1909,7 +1951,14 @@ async fn nonstream_response(
                         logprob_rows.push(lp);
                     }
                 }
-                let piece = detok.push(t);
+                let Ok(piece) = detok.push(t, false) else {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "token decoding failed",
+                        None,
+                    );
+                };
                 if !piece.is_empty() {
                     let (emit, hit) = matcher.feed(&piece);
                     text.push_str(&emit);
@@ -1920,7 +1969,17 @@ async fn nonstream_response(
                 }
             }
             GenEvent::Done(reason) => {
-                fr = reason;
+                let Ok(tail) = detok.push(eos, true) else {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "token decoding failed",
+                        None,
+                    );
+                };
+                let (emit, hit) = matcher.feed(&tail);
+                text.push_str(&emit);
+                fr = if hit { FinishReason::Stop } else { reason };
                 text.push_str(&matcher.flush());
                 break;
             }
@@ -2068,7 +2127,10 @@ fn stream_response(
                             pending_rows.push(lp);
                         }
                     }
-                    let text = detok.push(t);
+                    let Ok(text) = detok.push(t, false) else {
+                        errored = true;
+                        break;
+                    };
                     if !text.is_empty() {
                         let (emit, hit) = matcher.feed(&text);
                         if !emit.is_empty() {
@@ -2089,7 +2151,19 @@ fn stream_response(
                         }
                     }
                 }
-                GenEvent::Done(fr) => { finish = fr; break; }
+                GenEvent::Done(fr) => {
+                    let Ok(tail) = detok.push(detok_eos, true) else {
+                        errored = true;
+                        break;
+                    };
+                    let (emit, hit) = matcher.feed(&tail);
+                    if !emit.is_empty() {
+                        yield Ok(sse_data(&content_chunk(&id, created, &model, &emit)));
+                    }
+                    stopped_by_string = hit;
+                    finish = if hit { FinishReason::Stop } else { fr };
+                    break;
+                }
                 // Surface a backend error distinctly (finish_reason "error"), not a
                 // clean "stop" — a streaming client must be able to detect failure.
                 GenEvent::Error(_) => { errored = true; break; }
@@ -3126,6 +3200,43 @@ mod tests {
              <|im_start|>user\nhello<|im_end|>\n\
              <|im_start|>assistant\n"
         );
+    }
+
+    #[tokio::test]
+    async fn qwen4_refuses_sampling_and_unknown_options_before_generation() {
+        let cfg = ServeConfig {
+            qwen4_greedy: true,
+            ..Default::default()
+        };
+        let (router, _) = build_router(
+            Box::new(BackendFail),
+            Arc::new(crate::IdPassthroughTokenizer::default()),
+            cfg,
+        );
+        for option in [
+            r#""temperature":0.5"#,
+            r#""top_p":0.9"#,
+            r#""seed":22"#,
+            r#""logprobs":true"#,
+            r#""frequency_penalty":1"#,
+            r#""temperature":0,"temperature":1"#,
+        ] {
+            let request = Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"model":"tritium","messages":[{{"role":"user","content":"1"}}],{option}}}"#
+                )))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("Qwen4") || message == "invalid chat request",
+                "{message}"
+            );
+        }
     }
 
     #[test]

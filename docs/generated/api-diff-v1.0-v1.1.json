@@ -36,12 +36,17 @@
       "conv1d_forward",
       "conv1d_vjp",
       "convert_model_plan",
+      "devices",
+      "doctor",
       "fsq_forward",
       "fsq_vjp",
+      "list_models",
+      "load",
       "lsq_forward",
       "lsq_vjp",
       "nn",
       "onnx",
+      "open",
       "portable",
       "qtea",
       "salt",
@@ -56,7 +61,7 @@
       "ternary_matmul"
     ]
   },
-  "report_id": "sha256:65cfbf8ca729e510111066fb62b07dde79729af3cd8bb8623a2a9269c503d118",
+  "report_id": "sha256:6bcb7c5a89d056d698d5b458cf738f5c7de55a78f259c5b29b982a8b0d0c6543",
   "rust": {
     "frozen_crates": [
       "tritium-core",

@@ -15,7 +15,8 @@
 //! - **campaign / salt / release** — offline teacher targets, resumable
 //!   SALT V2 synthesis workflows, and release-candidate verification.
 //!
-//! Serving is the separate `tritium-serve` binary.
+//! - **run / chat / serve** — share text generation, aliases, and an optional
+//!   managed instance. The standalone deployment server remains available.
 //!
 //! Errors are surfaced through [`anyhow`]: a missing, short, or corrupt GGUF file
 //! prints a clean message and exits non-zero rather than panicking.
@@ -58,6 +59,7 @@ mod hestia_gate;
 mod hex;
 mod inspect;
 mod inspect_trit;
+mod local;
 mod migrate;
 #[cfg(feature = "cuda")]
 mod nvml_probe;
@@ -77,11 +79,11 @@ mod transport;
 /// Used as the default stop token for `generate` when `--eos` is not given.
 const DEFAULT_EOS: u32 = 128_001;
 
-/// `tritium`: inspect ternary GGUF models and list available compute backends.
+/// `tritium`: run, chat with, serve and convert local ternary models.
 #[derive(Parser, Debug)]
 #[command(
     name = "tritium",
-    about = "Inspect ternary GGUF models and list available compute backends.",
+    about = "Run, chat with, serve and convert local ternary models.",
     version
 )]
 struct Cli {
@@ -102,6 +104,62 @@ struct Cli {
 /// The `tritium` subcommands.
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Check the CLI build and available devices.
+    Doctor,
+    /// List managed models and their residency.
+    #[cfg(target_os = "linux")]
+    Ps,
+    /// Ask a locally managed instance to drain and stop.
+    #[cfg(target_os = "linux")]
+    Stop { name: String },
+    /// Register local weights by reference without copying them.
+    Add {
+        name: String,
+        #[command(flatten)]
+        location: local::Source,
+    },
+    /// List registered model names.
+    List,
+    /// Forget an alias without deleting weights.
+    Remove { name: String },
+    /// Inspect local checkpoint metadata and dependencies without GPU allocation.
+    Show {
+        #[command(flatten)]
+        location: local::Source,
+    },
+    /// Hash the full local inventory. Supply --expected to check a trusted BLAKE3 digest.
+    Verify {
+        #[command(flatten)]
+        location: local::Source,
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Generate from a prompt or stdin. On an interactive terminal, open chat.
+    Run {
+        #[command(flatten)]
+        options: local::Options,
+        prompt: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a streaming conversation. Type /help for commands.
+    Chat {
+        #[command(flatten)]
+        options: local::Options,
+    },
+    /// Serve a local text model over the OpenAI chat completions protocol.
+    Serve {
+        #[command(flatten)]
+        options: local::Options,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Run under the Linux user service manager.
+        #[arg(long)]
+        detach: bool,
+        /// Unload idle weights after 10m, 30s, 0 or forever (managed mode).
+        #[arg(long)]
+        keep_alive: Option<String>,
+    },
     /// Explicit experimental QTEA inspection and unqualified candidate fitting.
     Qtea {
         #[command(subcommand)]
@@ -438,6 +496,19 @@ enum Command {
 impl Command {
     fn evidence_name(&self) -> &'static str {
         match self {
+            Self::Doctor => "doctor",
+            #[cfg(target_os = "linux")]
+            Self::Ps => "ps",
+            #[cfg(target_os = "linux")]
+            Self::Stop { .. } => "stop",
+            Self::Add { .. } => "add",
+            Self::List => "list",
+            Self::Remove { .. } => "remove",
+            Self::Show { .. } => "show",
+            Self::Verify { .. } => "verify",
+            Self::Run { .. } => "run",
+            Self::Chat { .. } => "chat",
+            Self::Serve { .. } => "serve",
             Self::Inspect { .. } => "inspect",
             Self::Qtea { .. } => "qtea",
             Self::InspectTrit { .. } => "inspect-trit",
@@ -644,6 +715,40 @@ fn main() -> anyhow::Result<()> {
         evidence::EvidenceSession::start(cli.evidence, cli.evidence_out, cli.run_id, command_name)?;
     let command_result = (|| -> anyhow::Result<()> {
         match cli.command {
+            Command::Doctor => local::doctor(),
+            #[cfg(target_os = "linux")]
+            Command::Ps => {
+                for instance in tritium_ai::managed::instances()? {
+                    println!("{instance}")
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Command::Stop { name } => tritium_ai::managed::stop(&name)?,
+            Command::Add { name, location } => location.open()?.register(&name)?,
+            Command::Remove { name } => tritium_ai::remove(&name)?,
+            Command::List => {
+                for name in tritium_ai::list_models()? {
+                    println!("{name}")
+                }
+            }
+            Command::Show { location } => {
+                println!("{}", serde_json::to_string_pretty(location.open()?.info())?)
+            }
+            Command::Verify { location, expected } => {
+                println!("{}", location.open()?.verify(expected.as_deref())?)
+            }
+            Command::Run {
+                options,
+                prompt,
+                json,
+            } => local::run(options, prompt, json, false)?,
+            Command::Chat { options } => local::run(options, None, false, true)?,
+            Command::Serve {
+                options,
+                port,
+                detach,
+                keep_alive,
+            } => local::serve(options, port, detach, keep_alive.as_deref())?,
             Command::Inspect { path } => inspect::run(&path)?,
             Command::Qtea { qtea } => qtea_campaign::run(qtea)?,
             Command::InspectTrit { args } => inspect_trit::run(*args)?,

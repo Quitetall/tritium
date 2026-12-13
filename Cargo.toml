@@ -5,6 +5,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/tritium-ai",
     "crates/tritium-build-info", # source identity for receipt-producing build scripts
     "crates/tritium-core",
     "crates/tritium-schema",   # accepted ADR 0044 cross-language schema vocabulary
@@ -59,6 +60,8 @@ categories = ["science", "hardware-support", "mathematics"]
 
 # Shared dependency versions — crates opt in with `dep.workspace = true`.
 [workspace.dependencies]
+tritium-ai = { path = "crates/tritium-ai", version = "1.1.0-rc.2" }
+tritium-serve = { path = "crates/tritium-serve", version = "1.1.0-rc.2" }
 # internal crates (path + caret version, bumped in lockstep with the workspace version at each
 # minor release). The explicit version is required for `cargo publish` (crates.io forbids bare path
 # deps) and lets cargo-deny keep `wildcards = "deny"` meaningful for *external* deps.

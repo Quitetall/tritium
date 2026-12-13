@@ -35,6 +35,7 @@
 #![allow(unreachable_pub)] // pyo3's `#[pymethods]` expansion emits `pub` items.
 
 mod hf_assets;
+mod inference;
 mod kronecker;
 mod model_calibration;
 mod model_conversion;
@@ -397,6 +398,7 @@ fn backend_for_device(device: &str) -> Result<Box<dyn TernaryBackend>, String> {
 /// the CPU backend visible to the runtime registry that [`Model::load`] / [`ternary_matmul`] consult.
 #[pymodule]
 fn _tritium(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    inference::register(m)?;
     m.add_class::<model_calibration::NativeSourceObservation>()?;
     m.add_class::<model_calibration::NativeCalibrationBuilder>()?;
     m.add_class::<model_calibration::NativeCalibrationCache>()?;

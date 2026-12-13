@@ -1,6 +1,6 @@
 # Generated v1.0 to v1.1 API diff
 
-Report identity: `sha256:65cfbf8ca729e510111066fb62b07dde79729af3cd8bb8623a2a9269c503d118`
+Report identity: `sha256:6bcb7c5a89d056d698d5b458cf738f5c7de55a78f259c5b29b982a8b0d0c6543`
 
 This is a structural source report for candidate `1.1.0-rc.2`
 against `v1.0.0`. It is not a package-install or runtime receipt.
@@ -52,12 +52,17 @@ Added in v1.1:
 - `conv1d_forward`
 - `conv1d_vjp`
 - `convert_model_plan`
+- `devices`
+- `doctor`
 - `fsq_forward`
 - `fsq_vjp`
+- `list_models`
+- `load`
 - `lsq_forward`
 - `lsq_vjp`
 - `nn`
 - `onnx`
+- `open`
 - `portable`
 - `qtea`
 - `salt`

@@ -1,42 +1,111 @@
 # Quickstart
 
-For differentiable PyTorch training from a binary wheel, use the
-[installed-wheel QAT tutorial](./tutorial-pytorch-qat.md). It runs without a
-source checkout or compiler and strict-reloads its hard artifact.
+## First conversation
 
-## Legacy GGUF chat smoke test
-
-This example exercises Tritium's GGUF compatibility loader and chat server. It
-does **not** run Tritium SALT PTQ or refinement, and it is not the planned
-Qwen4 ternary release artifact. Use it to try the existing chat path or follow the
-[installed-wheel QAT tutorial](./tutorial-pytorch-qat.md) to exercise Tritium's
-current differentiable training API. Whole-model flagship conversion and its
-quality/runtime gates are still release work.
-
-### Start a GGUF model in three commands
+Use a checkout containing the Foundation commands on Linux x86-64. Install
+with Cargo and put Cargo's bin directory on PATH. The default CLI runs BitNet
+on CPU. For NVIDIA, add `--features cuda` to the install command (requires nvcc).
 
 ```sh
-cargo build --release -p tritium-cli -p tritium-serve --features tritium-serve/cuda
-target/release/tritium pull microsoft/bitnet-b1.58-2B-4T-gguf
-target/release/tritium-serve \
-  --model ~/.cache/tritium-models/microsoft--bitnet-b1.58-2B-4T-gguf/ggml-model-i2_s.gguf \
-  --backend cuda
+cargo install --locked --path crates/tritium-cli
+tritium doctor
+tritium pull bitnet:2b
+tritium run bitnet:2b "Hello"
+tritium chat bitnet:2b
 ```
 
-Then talk to it — the tokenizer travels inside the GGUF, so this is real text
-over the OpenAI wire (point LM Studio, Open WebUI or `curl` at it):
+`pull bitnet:2b` downloads a pinned GGUF, checks its SHA-256 and registers
+the alias. Already have the file? Replace the pull step with
+`tritium add bitnet:2b ./ggml-model-i2_s.gguf`. The tokenizer is in the GGUF.
+An existing path also works anywhere you see an alias. Registration stores
+paths under `$XDG_CONFIG_HOME/tritium/models` (default `~/.config/tritium/models`).
+`tritium list` shows the aliases. `tritium remove NAME` forgets a registration
+and leaves the files in place.
+
+In chat, try `/help`, `/info`, `/stats` and `/context`. Use `/retry` for the last
+completed turn. Ctrl+C interrupts an answer. `/clear` starts over and
+`/system TEXT` resets with new instructions. `/save FILE` creates a new **plain
+text JSON** transcript containing messages and local model metadata, never KV
+state. Keep it private. `/load FILE` checks the artifact and context. Exit with
+Ctrl+D or `/exit`. For scripts, pipe a prompt to `run` or pass it as an argument:
 
 ```sh
-curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
-  -d '{"model":"tritium","messages":[{"role":"user","content":"What is the capital of France?"}]}'
+tritium run bitnet:2b "Hello" --max-tokens 32 --json
+tritium serve bitnet:2b
 ```
 
-No GPU? Use `--backend cpu` — but note the server binary is feature-gated: build it with `cargo build --release -p tritium-serve --features tritium-serve/serve` (the bare `-p tritium-serve` build completes while silently producing no binary). No
-network exposure by default: the server binds loopback; `--host` beyond
-loopback refuses to start unless `TRITIUM_AUTH_TOKEN` or the comma-separated
-rotation set `TRITIUM_AUTH_TOKENS` is set. Expensive generation routes use a
-fixed-cardinality per-key token bucket by default (`--rate-limit-rpm 120`,
-`--rate-limit-burst 8`; set RPM to `0` only for a trusted local deployment).
+Use the [serving guide](serving.md) to send a request or reuse the model in
+another process. Text or JSON goes to stdout and diagnostics go to stderr.
+On the first CUDA run, BitNet can spend time testing kernel configurations
+before the first token. To skip that search, try
+`TRITIUM_IMMA_TUNE=load tritium run bitnet:2b "Hello"`. See the
+[environment reference](environment.md) for the tuning policies.
+
+## Load an existing Qwen4 model
+
+Use a **Tritium two-plane checkpoint** of Qwen4-35B-A3B, optionally with Q8
+mixers and shared expert. A dense Hugging Face download alone will not work.
+Keep the checkpoint's manifest, preserved weights and 40 layer shards together.
+The referenced source directory supplies config, generation settings,
+`tokenizer-compat/` (tokenizer JSON, tokenizer config and chat template) and
+the BF16 n-gram table. If the source moved, pass `--source DIR` to `add`.
+For an existing file-backed INT8 table, add `--ple-int8 DIR` at registration.
+
+```sh
+tritium add qwen4 /path/to/qwen4-35b-a3b-ternary-ptq
+tritium show qwen4
+tritium chat qwen4 --device cuda --context 2048
+```
+
+`show` checks metadata and dependencies without loading GPU weights. `verify`
+reads the full inventory, including source shards when using the BF16 table.
+Compare its BLAKE3 inventory digest with a trusted value via
+`tritium verify NAME --expected DIGEST`. A digest by itself does not prove origin.
+Generation requires CUDA, at least 18 GiB free VRAM and sufficient host memory.
+The source template defaults to thinking off. Use greedy decoding and stay
+within the displayed context limit, including the requested new tokens.
+
+## Python
+
+In an activated virtual environment with maturin, run
+`maturin develop --release --locked -m crates/tritium-py/Cargo.toml` from the
+checkout. Torch is optional for inference.
+
+```python
+import tritium as tt
+
+with tt.load("bitnet:2b") as model:
+    chat = model.chat()
+    for chunk in chat.stream("Hello", max_tokens=32):
+        print(chunk.text, end="", flush=True)
+    print(chunk.result.finish_reason)
+```
+
+For a single response use `model.generate("Hello").text`. Call `model.chat()`
+again for a fresh conversation. `tt.open(name).info()` inspects a checkpoint,
+`tt.list_models()` shows aliases, and `tt.doctor()` checks the installation.
+See the [QAT tutorial](tutorial-pytorch-qat.md) for PyTorch training.
+
+## Rust
+
+Add a single path dependency on `crates/tritium-ai` in your project. Enable
+its `cuda` feature for direct GPU execution. No Python or HTTP server is required.
+
+```rust,ignore
+use tritium_ai::Model;
+
+fn main() -> tritium_ai::Result<()> {
+    let model = Model::load("bitnet:2b")?;
+    println!("{}", model.generate("Hello")?.text);
+    Ok(())
+}
+```
+
+## Existing deployment and tool interfaces
+
+The standalone `tritium-serve` binary remains available for explicit deployment
+profiles. The following container example assumes the legacy Hub cache layout
+from `tritium pull microsoft/bitnet-b1.58-2B-4T-gguf`.
 
 ### Docker
 
@@ -75,8 +144,8 @@ SPDX/SLSA-v1-attested OCI archive plus exact CycloneDX transport inventory. See
 ## Building from source
 
 Tritium builds with Cargo only — no CMake. The default build is CPU-only;
-backends and frontends are gated behind feature flags so the lean build stays
-free of CUDA, `wgpu`, the framework adapters, and the server stack.
+the CLI includes local HTTP serving. The Rust facade alone does not enable the
+HTTP stack. GPU backends and framework adapters have their own feature flags.
 
 ## Build and test
 

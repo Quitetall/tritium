@@ -1,10 +1,6 @@
 //! SSE helpers: incremental detokenization, stop-string matching, chunk builders.
 //! Pure logic (serde_json only); the axum `Event` wrapping lives in `router.rs`.
 
-use std::sync::Arc;
-
-use tritium_nn::Tokenizer;
-
 use crate::dto::{ChatChunk, ChunkChoice, Delta};
 use crate::generator::FinishReason;
 
@@ -17,44 +13,7 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
     i
 }
 
-/// Turns a stream of token IDs into incremental text by decoding the whole token
-/// buffer each step and emitting the new byte-suffix (snapped to a char boundary,
-/// so a multi-byte codepoint split across tokens is never emitted partial). This
-/// guarantees `concat(all suffixes) == decode(all tokens)` — the invariant the
-/// stream-equals-buffered contract test pins. Special tokens (EOS) are dropped.
-pub(crate) struct IncrementalDetok {
-    tok: Arc<dyn Tokenizer + Send + Sync>,
-    eos: u32,
-    tokens: Vec<u32>,
-    emitted_bytes: usize,
-}
-
-impl IncrementalDetok {
-    /// New detokenizer over `tok`, dropping `eos` from the surfaced content.
-    #[must_use]
-    pub(crate) fn new(tok: Arc<dyn Tokenizer + Send + Sync>) -> Self {
-        let eos = tok.eos();
-        Self {
-            tok,
-            eos,
-            tokens: Vec::new(),
-            emitted_bytes: 0,
-        }
-    }
-
-    /// Append `token`, returning the newly-decoded text (empty for special tokens).
-    pub(crate) fn push(&mut self, token: u32) -> String {
-        if token == self.eos {
-            return String::new();
-        }
-        self.tokens.push(token);
-        let full = self.tok.decode(&self.tokens).unwrap_or_default();
-        let start = floor_char_boundary(&full, self.emitted_bytes);
-        let new = full[start..].to_string();
-        self.emitted_bytes = full.len();
-        new
-    }
-}
+pub(crate) use crate::TextDecoder as IncrementalDetok;
 
 /// Detects OpenAI `stop` sequences in the decoded stream. Buffers a tail of up to
 /// `max_len - 1` chars so a stop sequence split across token boundaries is still
@@ -224,6 +183,8 @@ pub(crate) fn error_chunk(id: &str, created: u64, model: &str) -> ChatChunk {
 mod tests {
     use super::*;
     use crate::tokenizer_passthrough::IdPassthroughTokenizer;
+    use std::sync::Arc;
+    use tritium_nn::Tokenizer;
 
     #[test]
     fn incremental_detok_concat_equals_full() {
@@ -232,7 +193,7 @@ mod tests {
         let ids = [10u32, 11, 12, 13];
         let mut concat = String::new();
         for &t in &ids {
-            concat.push_str(&d.push(t));
+            concat.push_str(&d.push(t, false).unwrap());
         }
         assert_eq!(concat, tok.decode(&ids).unwrap());
     }
@@ -242,7 +203,7 @@ mod tests {
         let tok = Arc::new(IdPassthroughTokenizer::default());
         let eos = tok.eos();
         let mut d = IncrementalDetok::new(tok);
-        assert_eq!(d.push(eos), "");
+        assert_eq!(d.push(eos, true).unwrap(), "");
     }
 
     #[test]
