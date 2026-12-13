@@ -6,7 +6,10 @@ name: CI
 on:
   pull_request:
     branches: [green]
-  workflow_dispatch: # manual "Run workflow" — drives the self-hosted GPU lanes (gpu/rocm/wgpu/perf/serve-e2e) once a matching runner is registered
+  # Manual "Run workflow" drives the self-hosted GPU lanes (gpu/rocm/wgpu/perf/serve-e2e)
+  # once a matching runner is registered, plus the deferred-backend lanes metal and wasm
+  # (ADR 0178 F1: dispatch-only, not run on promotion PRs, not in ci-required).
+  workflow_dispatch:
   schedule:
     - cron: "0 4 * * 1" # weekly Monday 04:00 UTC — drives the fuzz lane
 
@@ -370,7 +373,7 @@ jobs:
   metal:
     name: metal conformance (apple silicon)
     runs-on: macos-14 # GitHub-hosted Apple-Silicon (free) — Metal device may be paravirtual; the conformance test self-skips if MTLCreateSystemDefaultDevice() is nil, so the lane stays green either way
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }} # free Metal CI on promotions into green + on-demand
+    if: ${{ github.event_name == 'workflow_dispatch' }} # dispatch-only (ADR 0178 F1): Metal is deferred for v1.1, so promotions into green no longer run it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
@@ -446,10 +449,12 @@ jobs:
   # wasm32-wasip1 target, installs the wasmtime CLI (Cranelift), and runs the
   # tritium-wasm conformance + fused-fallback gates INSIDE the wasm guest. The
   # .cargo/config.toml `runner = "wasmtime --dir=."` makes `cargo test --target`
-  # transparently execute the test harness under wasmtime. Green on every push.
+  # transparently execute the test harness under wasmtime. Dispatch-only since
+  # ADR 0178 F1 (deferred backend); not part of ci-required.
   wasm:
     name: wasm conformance (wasm32-wasip1)
     runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'workflow_dispatch' }} # dispatch-only (ADR 0178 F1): wasm is deferred for v1.1, so promotions into green no longer run it; not in ci-required
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -707,7 +712,6 @@ jobs:
       - workflow-lint
       - semver
       - cpu-bench-smoke
-      - wasm
       - serve-contract
       - candle-conformance
       - burn-conformance

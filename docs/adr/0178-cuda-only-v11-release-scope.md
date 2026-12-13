@@ -79,7 +79,7 @@ gates.
 | `scripts/verify-training-backend-receipt.py`, `verify-training-performance-receipt.py`, `qualify-training-backends.py`, `qualify-training-performance.py` | `FAMILIES` fixed at `cpu, cuda, rocm, metal, wgpu, wasi, mcu`, all mandatory | D5 |
 | `scripts/qualify-independent-review.py` | pre-review registry must hold every known kind, so `browser-conformance` too | D5 |
 | `scripts/verify-browser-training-receipt.py`, `qualify-browser-training.py` | `ENGINES` fixed at `chrome, firefox, safari` | unchanged: applies only when a browser receipt is registered (D5) |
-| `.github/workflows/ci.yml`, `.githooks/pre-push` | `metal`, `rocm`, `wgpu`, `wasm` lanes; thumbv7em `no_std` check; ROCm/Metal/wgpu clippy legs | unchanged; follow-up F1 |
+| `.github/workflows/ci.yml`, `.githooks/pre-push` | `metal`, `rocm`, `wgpu`, `wasm` lanes; thumbv7em `no_std` check; ROCm/Metal/wgpu clippy legs | follow-up F1 (decided 2026-12-13, below) |
 
 None of the CI items is release evidence. `ci-required` aggregates no hardware lane: the
 `metal` job runs only on `main` and on dispatch and self-skips without a Metal device, `rocm`
@@ -191,11 +191,7 @@ amendment restores it under D4; `docs/ROADMAP.md` lists this among the owner dec
 
 ## Follow-ups (not done in this change)
 
-- **F1. CI lanes.** Decide per lane whether to keep, move to dispatch-only, or retire: `metal`
-  (free on `macos-14`, runs on every `main` CI run), `rocm` and `wgpu` (dispatch-only, no runner
-  registered), `wasm` (in `ci-required`), the thumbv7em `no_std` check in `cpu-only-green`,
-  the ROCm/Metal/wgpu clippy legs in `gpu-feature-check` and `.githooks/pre-push`, and the
-  `tritium-cli`/`tritium-benches` `rocm`, `metal` and `wgpu` feature legs.
+- **F1. CI lanes.** Decided 2026-12-13; see the note below.
 - **F2. Backend code.** `tritium-metal`, `tritium-rocm`, `tritium-mcu`, `tritium-wgpu`,
   `tritium-wasm`, the HIP and MSL kernels, their workspace membership and `deny.toml`
   entries. Keeping or archiving them is a separate decision.
@@ -205,6 +201,25 @@ amendment restores it under D4; `docs/ROADMAP.md` lists this among the owner dec
 - **F4. User-facing docs.** README, the book (`backends.md`, `introduction.md`,
   `architecture.md`), `docs/STABILITY.md` tier 3 and `okf/` still describe all-backend
   parity. Update them to the CPU and CUDA scope before v1.1 ships.
+
+### Follow-up F1 decided 2026-12-13
+
+The owner decided that deferred-backend lanes stop running on promotion pull requests into
+green. They keep their jobs and code and run only on `workflow_dispatch`. Compile-only clippy
+legs keep running. Nothing was deleted. F2 to F4 stay open.
+
+| Lane | Old trigger | New status |
+|---|---|---|
+| `metal` (macos-14 conformance) | promotion PR into green and dispatch; not in `ci-required` | dispatch-only |
+| `wasm` (wasm32-wasip1 conformance) | promotion PR into green and dispatch; in `ci-required` | dispatch-only; removed from `ci-required` |
+| `rocm` (self-hosted) | dispatch-only | unchanged, dispatch-only |
+| `wgpu` (self-hosted) | dispatch-only | unchanged, dispatch-only |
+| `gpu-feature-check` ROCm, Metal and wgpu clippy legs | promotion PR and dispatch; required | kept (compile-only clippy) |
+| `tritium-cli`/`tritium-benches` `rocm`, `metal`, `wgpu` clippy leg | promotion PR and dispatch; required | kept (compile-only clippy) |
+| `.githooks/pre-push` clippy legs | pre-push | kept (compile-only clippy) |
+| thumbv7em `no_std` check in `cpu-only-green` | promotion PR and dispatch; required | kept: a step inside a required job, pinned by `test_foundation_toolchain.py`; ambiguous, left running for the owner to confirm |
+
+`ci-required` no longer lists `wasm`. No remaining job `needs:` a dispatch-only lane.
 
 ## Consequences
 
