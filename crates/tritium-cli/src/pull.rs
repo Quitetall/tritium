@@ -82,7 +82,7 @@ pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Res
 
 const BITNET_REVISION: &str = "a1f2f1c765812aa8af3f6eda4a313707064bba15";
 const BITNET_FILE: &str = "ggml-model-i2_s.gguf";
-fn check_bitnet(path: &Path) -> anyhow::Result<()> {
+fn matches_bitnet(path: &Path) -> anyhow::Result<bool> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut source = std::fs::File::open(path)?;
@@ -94,9 +94,12 @@ fn check_bitnet(path: &Path) -> anyhow::Result<()> {
         }
         hash.update(&buf[..n]);
     }
-    if crate::hex::hex_digest(&hash.finalize())
-        != "4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162"
-    {
+    Ok(crate::hex::hex_digest(&hash.finalize())
+        == "4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162")
+}
+
+fn check_bitnet(path: &Path) -> anyhow::Result<()> {
+    if !matches_bitnet(path)? {
         bail!(
             "{} does not match the pinned BitNet SHA-256",
             path.display()
@@ -198,12 +201,7 @@ fn download(
         && have > 0
     {
         // Complete but unpromoted (died between EOF and rename): promote.
-        if pinned {
-            check_bitnet(&part)?;
-        }
-        std::fs::rename(&part, &dest)
-            .with_context(|| format!("renaming into {}", dest.display()))?;
-        let _ = std::fs::remove_file(&meta_path);
+        promote_download(&part, &meta_path, &dest, pinned)?;
         eprintln!("pulled {} (recovered complete download)", dest.display());
         if !pinned {
             print_next_steps(&dest);
@@ -311,15 +309,29 @@ fn download(
             part.display()
         );
     }
-    if pinned {
-        check_bitnet(&part)?;
-    }
-    std::fs::rename(&part, &dest).with_context(|| format!("renaming into {}", dest.display()))?;
-    let _ = std::fs::remove_file(&meta_path);
+    promote_download(&part, &meta_path, &dest, pinned)?;
     eprintln!("pulled {}", dest.display());
     if !pinned {
         print_next_steps(&dest);
     }
+    Ok(())
+}
+
+// Only discard managed partials after a complete read proves corruption.
+fn promote_download(part: &Path, meta: &Path, dest: &Path, pinned: bool) -> anyhow::Result<()> {
+    if pinned && !matches_bitnet(part)? {
+        std::fs::remove_file(part).context("removing corrupt BitNet partial")?;
+        match std::fs::remove_file(meta) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("removing corrupt BitNet resume metadata"),
+        }
+        bail!(
+            "download does not match the pinned BitNet SHA-256; discarded partial, re-run to retry"
+        );
+    }
+    std::fs::rename(part, dest).with_context(|| format!("renaming into {}", dest.display()))?;
+    let _ = std::fs::remove_file(meta);
     Ok(())
 }
 

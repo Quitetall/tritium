@@ -41,6 +41,11 @@ class PrePushGateTests(unittest.TestCase):
             (self.source / "crates" / d / "src/lib.rs").write_text("\n")
         shutil.copyfile(ROOT / "tools/fast_gate.sh", self.source / "tools/fast_gate.sh")
         (self.source / "scripts/generate-api-diff.py").write_text(API)
+        # The synthetic crates have no Foundation surface. Record that the
+        # gate still invoked the second check from the pushed tree.
+        (self.source / "scripts/check-inference-freeze.py").write_text(
+            API.replace("API_CALL_LOG", "FREEZE_CALL_LOG")
+        )
         bins = root / "bin"
         bins.mkdir()
         (bins / "cargo").write_text(CARGO)
@@ -48,6 +53,7 @@ class PrePushGateTests(unittest.TestCase):
         self.cache = root / "cache"
         self.log = root / "cargo-calls"
         self.api_log = root / "api-calls"
+        self.freeze_log = root / "freeze-calls"
         env = dict(os.environ)
         for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "CARGO_TARGET_DIR",
                      "GATE_BASE"):
@@ -56,7 +62,7 @@ class PrePushGateTests(unittest.TestCase):
                    API_CALL_LOG=str(self.api_log), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@invalid", GIT_COMMITTER_NAME="t",
                    GIT_COMMITTER_EMAIL="t@invalid")
-        self.env = env
+        self.env = dict(env, FREEZE_CALL_LOG=str(self.freeze_log))
         self.git("init", "--quiet", "--initial-branch=work")
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "base")
@@ -95,6 +101,8 @@ class PrePushGateTests(unittest.TestCase):
         self.assertEqual({c[0] for c in calls}, {expected})
         self.assertEqual(self.api_log.read_text().strip(),
                          f"{self.cache / 'tritium-prepush' / 'worktree'}|--check")
+        self.assertEqual(self.freeze_log.read_text().strip(),
+                         f"{self.cache / 'tritium-prepush' / 'worktree'}|")
         self.assertFalse((self.cache / "tritium-prepush" / "lock").exists())
 
     def test_explicit_project_cache_is_used_without_skipping_checks(self):

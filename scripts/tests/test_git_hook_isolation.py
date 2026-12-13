@@ -50,6 +50,9 @@ class GitHookIsolationTests(unittest.TestCase):
                 (source / "scripts").mkdir()
                 for name in ("generate-api-diff.py", "_qualification_git.py", "check-semver.sh"):
                     shutil.copyfile(ROOT / "scripts" / name, source / "scripts" / name)
+                # The fixture has no inference modules. Keep the real API
+                # projection above; the freeze has its own drift tests.
+                (source / "scripts/check-inference-freeze.py").write_text("pass\n")
                 # The hook runs the checkout's own tools/fast_gate.sh (ADR 0191).
                 (source / "tools").mkdir()
                 shutil.copyfile(ROOT / "tools/fast_gate.sh", source / "tools/fast_gate.sh")

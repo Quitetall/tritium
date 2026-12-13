@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt},
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
@@ -92,7 +92,10 @@ fn receive<T: serde::de::DeserializeOwned>(s: &mut UnixStream) -> Result<T> {
 }
 
 fn handshake(path: &std::path::Path) -> Result<(UnixStream, Descriptor, bool)> {
-    let mut stream = UnixStream::connect(path)?;
+    read_descriptor(UnixStream::connect(path)?)
+}
+
+fn read_descriptor(mut stream: UnixStream) -> Result<(UnixStream, Descriptor, bool)> {
     authorize(&stream)?;
     let (desc, loaded): (Descriptor, bool) = receive(&mut stream)?;
     if desc.version != env!("CARGO_PKG_VERSION") {
@@ -123,6 +126,48 @@ struct Client {
     desc: Descriptor,
     path: PathBuf,
 }
+
+// Only recover a refused endpoint while holding the same lease as startup.
+// Recheck after locking: a server may have replaced the socket since connect.
+fn clear_stale_socket(path: &std::path::Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(Error::invalid("unexpected managed socket path"));
+    }
+    match UnixStream::connect(path) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => return Err(Error::invalid("managed socket is active")),
+    }
+    Ok(())
+}
+
+fn discover(path: &std::path::Path) -> Result<Option<Descriptor>> {
+    match UnixStream::connect(path) {
+        Ok(stream) => return Ok(Some(read_descriptor(stream)?.1)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let lock = match fs::File::open(path.with_extension("lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.try_exists()? => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    lock.try_lock()
+        .map_err(|_| Error::invalid("managed model starting, retry after loading"))?;
+    clear_stale_socket(path)?;
+    Ok(None)
+}
+
 pub(crate) fn connect(
     info: &ModelInfo,
     device: Device,
@@ -135,20 +180,8 @@ pub(crate) fn connect(
         Err(e) => return Err(e),
     };
     let path = dir.join(socket(info));
-    let (_, desc, _) = match handshake(&path) {
-        Ok(pair) => pair,
-        Err(e) if absent(&e) => {
-            if dir.join(socket(info)).with_extension("lock").exists() {
-                let lock = fs::File::open(path.with_extension("lock"))?;
-                if lock.try_lock().is_err() {
-                    return Err(Error::invalid(
-                        "managed model starting, retry after loading",
-                    ));
-                }
-            }
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
+    let Some(desc) = discover(&path)? else {
+        return Ok(None);
     };
     if desc.info != *info
         || desc.context != context
@@ -205,17 +238,16 @@ impl Generator for Client {
                 if start.elapsed() >= Duration::from_secs(600) {
                     return Err(Error::invalid("managed request timed out"));
                 }
-                if poll(
+                match poll(
                     &mut [PollFd::new(&s, PollFlags::IN)],
                     Some(&Timespec {
                         tv_sec: 0,
                         tv_nsec: 50_000_000,
                     }),
-                )
-                .map_err(io::Error::from)?
-                    == 0
-                {
-                    continue;
+                ) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => return Err(io::Error::from(e).into()),
+                    Ok(_) => {}
                 }
                 match receive(&mut s)? {
                     Event::Token(token, finish) => {
@@ -384,9 +416,7 @@ impl Lease {
             .open(path.with_extension("lock"))?;
         lock.try_lock()
             .map_err(|_| Error::invalid("managed instance already running or starting"))?;
-        if path.try_exists()? {
-            fs::remove_file(&path)?
-        }
+        clear_stale_socket(&path)?;
         Ok(Self {
             lock,
             path,

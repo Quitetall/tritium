@@ -81,11 +81,10 @@ gates.
 | `scripts/verify-browser-training-receipt.py`, `qualify-browser-training.py` | `ENGINES` fixed at `chrome, firefox, safari` | unchanged: applies only when a browser receipt is registered (D5) |
 | `.github/workflows/ci.yml`, `.githooks/pre-push` | `metal`, `rocm`, `wgpu`, `wasm` lanes; thumbv7em `no_std` check; ROCm/Metal/wgpu clippy legs | follow-up F1 (decided 2026-12-13, below) |
 
-None of the CI items is release evidence. `ci-required` aggregates no hardware lane: the
-`metal` job runs only on `main` and on dispatch and self-skips without a Metal device, `rocm`
-and `wgpu` run only on dispatch, and the required jobs that touch deferred backends
-(`gpu-feature-check`, the thumbv7em check in `cpu-only-green`, `wasm`) are compile or host
-checks.
+None of the CI items is release evidence. After F1, `metal`, `wasm`, `rocm` and
+`wgpu` run only on dispatch. The required jobs that touch deferred backends
+(`gpu-feature-check` and the thumbv7em check in `cpu-only-green`) are compile
+or host checks.
 
 ## Decision
 

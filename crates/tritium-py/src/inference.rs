@@ -1,6 +1,6 @@
 //! Python adapter for the same local model and chat implementation as the CLI.
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::OnceCell, path::PathBuf, sync::Arc};
 use tritium_ai::{Artifact, ChatMessage, Device, Model};
 fn error(e: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -94,7 +94,7 @@ impl _TextModel {
             .map(|(role, content)| ChatMessage { role, content })
             .collect::<Vec<_>>();
         py.detach(move || {
-            let mut failure = None;
+            let failure = OnceCell::new();
             let response = model.respond(
                 &messages,
                 limit,
@@ -103,16 +103,26 @@ impl _TextModel {
                     match Python::attach(|py| cb.call1(py, (chunk,))?.is_truthy(py)) {
                         Ok(keep) => keep,
                         Err(e) => {
-                            failure = Some(e);
+                            let _ = failure.set(e);
                             false
                         }
                     }
                 },
-                &|| false,
+                &|| {
+                    if failure.get().is_some() {
+                        return true;
+                    }
+                    if let Err(e) = Python::attach(|py| py.check_signals()) {
+                        let _ = failure.set(e);
+                        return true;
+                    }
+                    false
+                },
             );
-            if let Some(e) = failure {
+            if let Some(e) = failure.into_inner() {
                 return Err(e);
             }
+            Python::attach(|py| py.check_signals())?;
             serde_json::to_string(&response.map_err(error)?).map_err(error)
         })
     }
