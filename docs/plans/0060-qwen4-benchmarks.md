@@ -32,6 +32,37 @@ third-plane research variant outside the frozen product interface.
    even when checks fail. A local file identity or manifest hash is not a
    full payload verification. A process-first run is not a disk-cold run.
 
+## Second regime — file-backed table with an explicit pre-read
+
+The first mixed-profile development run exposed disk stalls on the HDD.
+Retain that run, including any incomplete samples. For a **separate** paired
+comparison, after loading each model sequentially read and hash the complete
+INT8 table before the first request. Report this cost separately and include
+it in time to first response. Use identical prompts, order, caps and scorers.
+This is reclaimable OS cache, not guaranteed residency; report its file bytes
+in addition to process RSS. Never pool these results with on-demand reads.
+
+## Reproduce the local pilot
+
+Run from a clean checkout, with CUDA, Python and pyarrow installed. Use an
+unused output directory on persistent storage. The local pilot uses the
+original source directory including Hub metadata and manifests pinned in
+`scripts/qwen4-foundation-bench.py`. Do not run both models concurrently.
+
+```sh
+cargo build --release --locked -p tritium-ai --features cuda --example qwen4_pilot \
+  --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16'
+CUDA_VISIBLE_DEVICES=0 RAYON_NUM_THREADS=8 python scripts/qwen4-foundation-bench.py \
+  --binary "${CARGO_TARGET_DIR:-target}/release/examples/qwen4_pilot" \
+  --checkpoint "$MODELS/qwen4-35b-a3b-ternary-ptq-q8mixers" \
+  --ple-int8 "$MODELS/qwen4-35b-a3b-ple-int8" --out "$RUN/mixed-preread" --pre-read
+```
+
+Set `MODELS` to the model parent and `RUN` to the experiment root. Repeat
+with the checkpoint suffix `-q8mixers` removed and `--out "$RUN/p2-preread"`.
+Omit `--pre-read` and change the output path for the on-demand regime. A
+timeout leaves partial JSONL without a summary. Keep it as counterevidence.
+
 ## Next gates
 
 - Cross-check exact prompt IDs and both stop IDs against the existing JSONL

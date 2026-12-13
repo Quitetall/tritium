@@ -136,7 +136,7 @@ def run(args):
     if not profile or any(inputs[str(p)] != ASSETS[p.name] for p in assets[1:]):
         raise ValueError("checkpoint manifest or source assets differ from pilot v1")
     out.mkdir(parents=True, exist_ok=False)
-    run_info = dict(schema=PILOT, qualification=False, started=datetime.datetime.now(
+    run_info = dict(schema=PILOT, qualification=False, pre_read=args.pre_read, started=datetime.datetime.now(
         datetime.timezone.utc).isoformat(), revision=command("git", "rev-parse", "HEAD"),
         source_metadata_revision=REVISION, binary_sha256=qb.sha256_file(binary),
         machine=platform.node(), kernel=platform.release(), gpu_csv=gpu(),
@@ -152,12 +152,16 @@ def run(args):
     with (out / "requests.jsonl").open() as stdin, (out / "raw.jsonl").open("x") as stdout, (
             out / "stderr.log").open("x") as stderr, (out / "memory.csv").open("x") as samples:
         samples.write("elapsed_s,process_gpu_mib\n")
-        child = subprocess.Popen(paths, stdin=stdin, stdout=stdout, stderr=stderr)
+        env = os.environ.copy()
+        env.pop("TRITIUM_PILOT_PRE_READ", None)
+        if args.pre_read:
+            env["TRITIUM_PILOT_PRE_READ"] = "1"
+        child = subprocess.Popen(paths, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
         try:
             while child.poll() is None:
                 elapsed = time.monotonic() - start
-                if elapsed >= 510:
-                    raise TimeoutError("pilot exceeded 510 seconds")
+                if elapsed >= 540:
+                    raise TimeoutError("pilot exceeded 540 seconds")
                 try:
                     for line in Path(f"/proc/{child.pid}/status").read_text().splitlines():
                         if line.startswith("VmHWM:"):
@@ -183,6 +187,8 @@ def run(args):
         raise ValueError("asset identity changed during run")
     ready, *responses = [json.loads(line) for line in (out / "raw.jsonl").read_text().splitlines()]
     info = ready["info"]
+    if bool(ready.get("pre_read")) != args.pre_read:
+        raise ValueError("unexpected table cache regime")
     if (ready["event"] != "ready" or ready["device"] != {"Cuda": 0} or ready["context"] != 2048
             or info["format"] != profile
             or info["location"] != dict(path=str(checkpoint), source=str(source), ple_int8=str(table))
@@ -203,4 +209,5 @@ if __name__ == "__main__":
     for option in ("binary", "checkpoint", "ple-int8", "out"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--data", type=Path, default=qb.DATA_DIR)
+    parser.add_argument("--pre-read", action="store_true", help="time an explicit table pass before inference")
     run(parser.parse_args())

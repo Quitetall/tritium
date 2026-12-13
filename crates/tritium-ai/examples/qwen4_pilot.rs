@@ -2,7 +2,7 @@
 //! Use the public direct generation path, including rendering and detokenization.
 use serde::Deserialize;
 use serde_json::json;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 use tritium_ai::{Artifact, ChatMessage, Device, Execution, Model};
@@ -35,12 +35,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .context_length(2048)
         .open(artifact)?;
     let load = start.elapsed().as_secs_f64();
+    // A separate benchmark regime, never an implicit change to Model::load.
+    // Read sequentially after checkpoint upload so loading cannot evict the
+    // table again. No mlock and no system-wide page cache manipulation.
+    let pre_read = if std::env::var_os("TRITIUM_PILOT_PRE_READ").is_some() {
+        let start = Instant::now();
+        let mut file = std::fs::File::open(
+            table
+                .ok_or("expected INT8 table")?
+                .join("ple-int8.safetensors"),
+        )?;
+        let mut buffer = vec![0u8; 4 << 20];
+        let mut hash = blake3::Hasher::new();
+        let mut bytes = 0u64;
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+            bytes += n as u64;
+        }
+        if bytes != file.metadata()?.len() {
+            return Err("incomplete INT8 table read".into());
+        }
+        Some(
+            json!({"seconds":start.elapsed().as_secs_f64(), "bytes":bytes,
+            "blake3":hash.finalize().to_hex().to_string()}),
+        )
+    } else {
+        None
+    };
     let mut out = io::stdout().lock();
     writeln!(
         out,
         "{}",
         json!({"event":"ready", "info":model.info(), "device":model.device(),
-        "context":model.context_length(), "inspect_seconds":inspect,"load_seconds":load})
+        "context":model.context_length(), "inspect_seconds":inspect,"load_seconds":load,"pre_read":pre_read})
     )?;
     out.flush()?;
     for line in io::stdin().lock().lines() {
