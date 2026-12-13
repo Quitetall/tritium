@@ -63,6 +63,25 @@ with the checkpoint suffix `-q8mixers` removed and `--out "$RUN/p2-preread"`.
 Omit `--pre-read` and change the output path for the on-demand regime. A
 timeout leaves partial JSONL without a summary. Keep it as counterevidence.
 
+Compare two **complete** runs using the same release binary and source:
+
+```sh
+python scripts/qwen4-foundation-bench.py compare "$RUN/mixed-preread" "$RUN/p2-preread"
+```
+
+This replays task scoring and verifies input and output hashes. The reported
+task rate includes all 28 request times and excludes setup. Warm repeated
+decode is a separate measure. Neither substitutes for matched baselines.
+
+To check every prompt independently with a local Transformers installation:
+
+```sh
+python scripts/qwen4-foundation-bench.py prompts --out "$RUN/hf-prompts.jsonl"
+TRITIUM_QWEN4_TOKENIZER="$MODELS/qwen4-35b-a3b/tokenizer-compat" \
+TRITIUM_QWEN4_PROMPTS="$RUN/hf-prompts.jsonl" \
+cargo test --locked -p tritium-ai --test qwen4_prompt_parity -- --ignored
+```
+
 ## Next gates
 
 - Cross-check exact prompt IDs and both stop IDs against the existing JSONL

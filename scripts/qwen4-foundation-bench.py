@@ -67,7 +67,9 @@ def summarize(requests, rows):
         elapsed, first = result["elapsed_seconds"], result["first_token_seconds"]
         visible = row["first_visible_seconds"]
         finish = result["finish_reason"]
-        if (not isinstance(n, int) or not 0 <= n <= req["max_new_tokens"]
+        if (type(n) is not int or type(result["prompt_tokens"]) is not int
+                or not isinstance(result["text"], str) or (n == 0 and result["text"])
+                or not 0 <= n <= req["max_new_tokens"]
                 or not 0 < result["prompt_tokens"] <= 2048 - req["max_new_tokens"]
                 or finish not in ("stop", "length")
                 or (finish == "length" and n != req["max_new_tokens"])
@@ -113,6 +115,90 @@ def write(path, obj):
 def gpu():
     return command("nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total,memory.free",
                    "--format=csv,noheader,nounits")
+
+
+def export_prompts(data, tokenizer_dir, path):
+    """Generate an offline HF oracle for the exact developer pilot inventory."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir), local_files_only=True)
+    rows = tasks(data)
+    requests = qb.to_generation_requests(tokenizer, rows, reasoning_effort="off")
+    with path.open("x") as f:
+        for task, request in zip(rows, requests, strict=True):
+            f.write(json.dumps(dict(request, messages=task["messages"])) + "\n")
+
+
+def comparison_key(run, ready):
+    """Require the same machine, GPU, execution settings and table, not free VRAM."""
+    if (run["schema"] != PILOT or run["qualification"] is not False
+            or run["dataset_sha256"] != DIGESTS or run["source_metadata_revision"] != REVISION
+            or run["pre_read"] is not True or ready["device"] != {"Cuda": 0}
+            or ready["context"] != 2048 or ready["event"] != "ready"):
+        raise ValueError("not a pre-read development pilot")
+    table = ready["pre_read"]
+    if (table["bytes"] != 20800466144 or len(table["blake3"]) != 64
+            or not 0 < table["seconds"] < math.inf):
+        raise ValueError("invalid table observation")
+    if len(run["gpu_csv"].splitlines()) != 1:
+        raise ValueError("pilot comparison requires one physical GPU")
+    return (run["revision"], run["binary_sha256"], run["machine"], run["kernel"],
+            run["cuda_visible"], run["rayon"], run["gpu_csv"].rsplit(",", 1)[0], table["blake3"])
+
+
+def replay(directory, requests):
+    """Recompute results from raw rows, checking the original summary bindings."""
+    report = json.loads((directory / "summary.json").read_text())
+    for name, suffix in (("run", "json"), ("requests", "jsonl"), ("raw", "jsonl")):
+        if report[name + "_sha256"] != qb.sha256_file(directory / f"{name}.{suffix}"):
+            raise ValueError(f"changed pilot input or output: {name}")
+    run = json.loads((directory / "run.json").read_text())
+    ready, *responses = [json.loads(line) for line in (directory / "raw.jsonl").read_text().splitlines()]
+    key = comparison_key(run, ready)
+    info = ready["info"]
+    assets = {Path(path).name: digest for path, digest in run["asset_sha256"].items()}
+    if MANIFESTS.get(assets.pop("tritium-ternary.json")) != info["format"] or assets != ASSETS:
+        raise ValueError("pilot asset or profile mismatch")
+    expected = [{k: row[k] for k in ("id", "messages", "max_new_tokens")} for row in requests]
+    if [json.loads(line) for line in (directory / "requests.jsonl").read_text().splitlines()] != expected:
+        raise ValueError("pilot prompts differ")
+    result = summarize(requests, responses)
+    if (report["ready"] != ready or report["qualification"] is not False
+            or report["schema"] != PILOT or any(report[k] != v for k, v in result.items())):
+        raise ValueError("summary disagrees with replay")
+    return key, report, responses
+
+
+def compare(directories, data):
+    requests = tasks(data)
+    records = [replay(path, requests) for path in directories]
+    if records[0][0] != records[1][0]:
+        raise ValueError("mismatched binary, source, machine, GPU, settings or table")
+    if [row["result"]["prompt_tokens"] for row in records[0][2]] != [
+            row["result"]["prompt_tokens"] for row in records[1][2]]:
+        raise ValueError("prompt token counts differ")
+    output = {}
+    for _, report, responses in records:
+        ready = report["ready"]
+        profile = ready["info"]["format"]
+        if profile in output:
+            raise ValueError("expected both P2 and P2 + Q8")
+        # Include end-of-sequence checks and all real requests, even truncated ones.
+        actual = [r["result"] for r in responses[6:]]
+        generation_time = sum(r["elapsed_seconds"] for r in actual)
+        output[profile] = {
+            "load_s": ready["load_seconds"], "table_pass_s": ready["pre_read"]["seconds"],
+            "start_to_visible_s": ready["inspect_seconds"] + ready["load_seconds"]
+                + ready["pre_read"]["seconds"] + report["first"]["visible_s"],
+            "warm_repeat": report["warm_median"],
+            "task_output_tokens_per_request_second": sum(r["completion_tokens"] for r in actual) / generation_time,
+            "task_request_seconds": generation_time,
+            "gpu_mib_sampled_peak": report["process_gpu_mib_sampled_peak"],
+            "rss_kib_sampled_hwm": report["process_rss_kib_sampled_hwm"],
+            "tasks": {k: {field: score[field] for field in ("correct", "n", "truncated")}
+                      for k, score in report["tasks"].items()},
+        }
+    return {"schema": PILOT, "qualification": False, "profiles": output}
 
 
 def run(args):
@@ -206,8 +292,23 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=qb.DATA_DIR)
+    if sys.argv[1:2] == ["compare"]:
+        parser.add_argument("directories", type=Path, nargs=2)
+        parser.add_argument("--out", type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        comparison = compare(args.directories, args.data)
+        if args.out:
+            write(args.out, comparison)
+        print(json.dumps(comparison, indent=2, allow_nan=False))
+        sys.exit(0)
+    if sys.argv[1:2] == ["prompts"]:
+        parser.add_argument("--tokenizer", type=Path, default=qb.TOKENIZER_DIR)
+        parser.add_argument("--out", required=True, type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        export_prompts(args.data, args.tokenizer, args.out)
+        sys.exit(0)
     for option in ("binary", "checkpoint", "ple-int8", "out"):
         parser.add_argument("--" + option, type=Path, required=True)
-    parser.add_argument("--data", type=Path, default=qb.DATA_DIR)
     parser.add_argument("--pre-read", action="store_true", help="time an explicit table pass before inference")
     run(parser.parse_args())
