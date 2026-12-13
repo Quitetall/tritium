@@ -11,6 +11,14 @@ see `docs/v1.0-api-freeze-audit.md` for the tier policy.
 
 ## [Unreleased] — 1.x dev
 
+### Added
+
+- Local text inference for BitNet I2_S and two-plane Qwen4-35B-A3B. The
+  `tritium-ai` Rust facade, CLI and Python `tritium.load` share model
+  registration and generation. `tritium serve` embeds the existing HTTP
+  router and supports optional managed residency on Linux. Existing exact-ID
+  and deployment commands remain available. See the [quickstart](docs/book/src/quickstart.md).
+
 ## [1.1.0-rc.2] — 2026-09-03
 
 ### Added

@@ -42,7 +42,7 @@ surface is incidental to that.
 
 ### Tier 2 — Evolving 1.x
 
-`tritium-nn`, `tritium-serve`, `tritium-salt`, `tritium-train`, `tritium-cli`
+`tritium-ai`, `tritium-nn`, `tritium-serve`, `tritium-salt`, `tritium-train`, `tritium-cli`
 
 These crates are the engine, and the engine changes when a measurement says it
 should. Public **error enums** and published **configuration types** are sealed,

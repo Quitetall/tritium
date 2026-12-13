@@ -6,6 +6,26 @@ Part of [Tritium](https://github.com/Quitetall/tritium) — Apache-2.0 infrastru
 quantizing, training, and serving additive-ternary ({-1, 0, +1}) neural networks with
 exact byte accounting and receipt-backed benchmarks.
 
+## Local text inference
+
+Torch is optional. Start with a local BitNet I2_S GGUF or an alias registered
+with `tritium add`. A CUDA build can also load a Qwen4 two-plane directory.
+
+```python
+import tritium as tt
+
+print(tt.doctor())
+with tt.load("bitnet:2b") as model:
+    for chunk in model.stream("Hello", max_tokens=32):
+        print(chunk.text, end="", flush=True)
+```
+
+Use `model.chat()` for independent conversations and `model.generate(prompt)`
+for a single response. Inspect the local assets with `tt.open(path).info()`.
+The training API remains under `tritium.torch`.
+
+## Conversion
+
 The expert `tritium.convert_model_plan(plan_json, source_shards, output_dir,
 run_id, *, asset_paths=None, input_grams=None, calibration_caches=None,
 calibrated=False, max_plan_bytes=16777216)` runs the same Rust model conversion

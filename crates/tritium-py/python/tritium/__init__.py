@@ -49,8 +49,14 @@ from ._tritium import (
     ternary_matmul,
 )
 from . import onnx, portable, qtea, salt
+from .inference import devices, doctor, list_models, load, open
 
 __all__ = [
+    "devices",
+    "doctor",
+    "list_models",
+    "load",
+    "open",
     "NativeModelConversion",
     "NativeModelRefinement",
     "NativePvPagedVerificationLimits",

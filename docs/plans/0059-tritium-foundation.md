@@ -80,5 +80,19 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
 
 ## Progress
 
-- P0–P1 scope and interface inventory recorded. Subsequent phases require
-  implementation and acceptance evidence before closure.
+- P0–P1: scope and compatibility inventory recorded. The user-facing guide is
+  [Quickstart](../book/src/quickstart.md), with lifecycle details in
+  [Serving](../book/src/serving.md). Keep examples there, decisions in the ADR,
+  phase status here and qualification evidence in the release ledger.
+- P2–P3, P6–P8: first shared implementation in `tritium-ai`, the existing CLI,
+  PyO3 wheel and server. The local registry only removes references. No weight
+  deletion or cache purge command is available.
+- P4: the CPU BitNet smoke exercised the CLI, Rust sessions, installed Python
+  without Torch, HTTP and detached idle/reload. The GPU and device parity
+  matrix remains independent work.
+- P5: Qwen4 metadata for P2 and P2 + Q8, source chat rendering and both PLE
+  layouts have local checks. The CUDA executor uses the existing resident path.
+  Compare both profiles and both stops across interfaces before closing P5.
+- P9: open. Exercise a clean pinned download and published-format candidate
+  installs, validate the book, and attach device-specific receipts. These
+  development checks do not clear any v1.1 release or model-quality gate.

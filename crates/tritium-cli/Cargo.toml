@@ -1,6 +1,6 @@
 [package]
 name = "tritium-cli"
-description = "The `tritium` command-line tool: inspect GGUF files and list registered backends."
+description = "Run, chat with, serve and convert local ternary models."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,10 @@ name = "tritium"
 path = "src/main.rs"
 
 [dependencies]
+tritium-ai.workspace = true
+tritium-serve = { workspace = true, features = ["serve"] }
+tokio.workspace = true
+axum.workspace = true
 tritium-format = { workspace = true }
 tritium-evidence = { workspace = true }
 tritium-schema = { workspace = true, features = ["serde"] }
@@ -62,6 +66,7 @@ memmap2 = { workspace = true }
 rayon = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
@@ -79,6 +84,8 @@ tokenizers = { workspace = true }
 default = []
 host-qtea = ["tritium-nn/host-qtea"]
 cuda = [
+    "tritium-ai/cuda",
+    "tritium-serve/cuda",
     "dep:tritium-cuda",
     "dep:tritium-testkit",
     "tritium-nn/cuda",

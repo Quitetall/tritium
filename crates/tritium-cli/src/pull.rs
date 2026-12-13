@@ -31,7 +31,7 @@ struct ModelInfo {
 }
 
 /// Default cache root (shared with the docs' quickstart examples).
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     // TRITIUM_MODEL_DIR is the name every report/bench harness reads; the
     // legacy TRITIUM_MODEL_CACHE stays honored so existing setups keep
     // working. Same directory either way — downloads must land where the
@@ -48,6 +48,70 @@ fn cache_root() -> PathBuf {
 
 /// Run `tritium pull`.
 pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Result<()> {
+    if repo == "bitnet:2b" {
+        if file.is_some() || revision != "main" {
+            bail!("bitnet:2b is pinned. Use the full Hub repository for another revision or file.")
+        }
+        let dir = cache_root()
+            .join("microsoft--bitnet-b1.58-2B-4T-gguf")
+            .join(BITNET_REVISION);
+        let dest = dir.join(BITNET_FILE);
+        if tritium_ai::list_models()?.iter().any(|name| name == repo) {
+            let existing = tritium_ai::Artifact::open(repo)?;
+            check_bitnet(&existing.info().location.path)?;
+            eprintln!("Verified existing registration {repo}");
+            return Ok(());
+        }
+        download(
+            "microsoft/bitnet-b1.58-2B-4T-gguf",
+            Some(BITNET_FILE),
+            BITNET_REVISION,
+            dir,
+            true,
+        )?;
+        tritium_ai::Artifact::local(&dest, None, None)?.register(repo)?;
+        eprintln!("Try tritium run {repo} \"Hello\"");
+        return Ok(());
+    }
+    let mut dir = cache_root().join(repo.replace('/', "--"));
+    if revision != "main" {
+        dir = dir.join(blake3::hash(revision.as_bytes()).to_hex().as_str());
+    }
+    download(repo, file, revision, dir, false)
+}
+
+const BITNET_REVISION: &str = "a1f2f1c765812aa8af3f6eda4a313707064bba15";
+const BITNET_FILE: &str = "ggml-model-i2_s.gguf";
+fn check_bitnet(path: &Path) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut source = std::fs::File::open(path)?;
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    if crate::hex::hex_digest(&hash.finalize())
+        != "4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162"
+    {
+        bail!(
+            "{} does not match the pinned BitNet SHA-256",
+            path.display()
+        )
+    }
+    Ok(())
+}
+
+fn download(
+    repo: &str,
+    file: Option<&str>,
+    revision: &str,
+    dir: PathBuf,
+    pinned: bool,
+) -> anyhow::Result<()> {
     if repo.split('/').count() != 2 || repo.contains("..") {
         bail!("repo must look like `owner/name`, got {repo:?}");
     }
@@ -56,7 +120,7 @@ pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Res
     let filename = match file {
         Some(f) => f.to_owned(),
         None => {
-            let url = format!("https://huggingface.co/api/models/{repo}");
+            let url = format!("https://huggingface.co/api/models/{repo}/revision/{revision}");
             let mut req = ureq::get(&url);
             // Gated repos need the token on the LISTING too, or pull dies on
             // an opaque 401 before ever reaching the download path's hint.
@@ -95,7 +159,6 @@ pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Res
         }
     };
 
-    let dir = cache_root().join(repo.replace('/', "--"));
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let dest = dir.join(
         Path::new(&filename)
@@ -103,8 +166,13 @@ pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Res
             .context("bad --file name")?,
     );
     if dest.exists() {
+        if pinned {
+            check_bitnet(&dest)?;
+        }
         eprintln!("already present: {}", dest.display());
-        print_next_steps(&dest);
+        if !pinned {
+            print_next_steps(&dest);
+        }
         return Ok(());
     }
 
@@ -130,11 +198,16 @@ pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Res
         && have > 0
     {
         // Complete but unpromoted (died between EOF and rename): promote.
+        if pinned {
+            check_bitnet(&part)?;
+        }
         std::fs::rename(&part, &dest)
             .with_context(|| format!("renaming into {}", dest.display()))?;
         let _ = std::fs::remove_file(&meta_path);
         eprintln!("pulled {} (recovered complete download)", dest.display());
-        print_next_steps(&dest);
+        if !pinned {
+            print_next_steps(&dest);
+        }
         return Ok(());
     }
 
@@ -238,10 +311,15 @@ pub(crate) fn run(repo: &str, file: Option<&str>, revision: &str) -> anyhow::Res
             part.display()
         );
     }
+    if pinned {
+        check_bitnet(&part)?;
+    }
     std::fs::rename(&part, &dest).with_context(|| format!("renaming into {}", dest.display()))?;
     let _ = std::fs::remove_file(&meta_path);
     eprintln!("pulled {}", dest.display());
-    print_next_steps(&dest);
+    if !pinned {
+        print_next_steps(&dest);
+    }
     Ok(())
 }
 

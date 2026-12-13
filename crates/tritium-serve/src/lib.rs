@@ -9,20 +9,22 @@
 //! ## Feature gating
 //!
 //! The [`Generator`] seam, the OpenAI DTOs, and the passthrough tokenizer are
-//! **always compiled** and runtime-free (no async deps), so the default workspace
-//! build (and the cpu-only CI matrix) pulls in no tokio/axum. The HTTP server —
+//! **always compiled** and runtime-free (no async deps), so embedding
+//! `tritium-ai` alone needs no HTTP runtime. The CLI enables the HTTP server —
 //! `build_router`, the worker, and the SSE machinery — lives behind the
 //! `serve` feature (mirroring tritium-cuda/wgpu's gate); the `tritium-serve`
 //! binary has `required-features = ["serve"]`.
 //!
 //! ## Tokenizer
 //!
-//! Tritium has no in-repo BPE yet, so v0.80 ships [`IdPassthroughTokenizer`]
-//! (whitespace-separated integer token IDs). Inject a `tokenizers`-crate-backed
-//! [`tritium_nn::Tokenizer`] for real text input — that is the separate
-//! tokenizer-seam task.
+//! Use a source-bound [`tritium_nn::Tokenizer`] for real text input.
+//! [`IdPassthroughTokenizer`] accepts whitespace-separated integer IDs for tests.
 #![deny(missing_docs)]
 
+mod chat_template;
+mod text_decoder;
+pub use chat_template::ChatTemplate;
+pub use text_decoder::TextDecoder;
 pub mod dto;
 pub mod generator;
 mod qwen_generator;
@@ -57,9 +59,8 @@ pub use tokenizer_passthrough::IdPassthroughTokenizer;
 pub use admission::{AdmissionPolicy, MAX_BEARER_TOKENS, PrincipalRateLimit};
 #[cfg(feature = "serve")]
 pub use router::{
-    ChatTemplate, RequestLimits, ServeConfig, build_admin_router, build_router,
-    build_router_governed, build_router_production, build_router_provisional,
-    build_router_with_limits,
+    RequestLimits, ServeConfig, build_admin_router, build_router, build_router_governed,
+    build_router_production, build_router_provisional, build_router_with_limits,
 };
 #[cfg(feature = "cuda")]
 pub use router::{

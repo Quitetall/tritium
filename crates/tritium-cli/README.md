@@ -1,7 +1,18 @@
 # tritium-cli
 
-Tritium command-line interface: quantize, report, repack, and seekable
+Tritium command-line interface: run, chat, serve, quantize, report, repack, and seekable
 transport (installs the `tritium` binary).
+
+```sh
+tritium doctor
+tritium pull bitnet:2b
+tritium run bitnet:2b "Hello"
+tritium chat bitnet:2b
+tritium serve bitnet:2b
+```
+
+Use `tritium add NAME PATH` to register an existing BitNet GGUF or Qwen4
+ternary directory. See `tritium serve --help` for local lifecycle options.
 
 Part of [Tritium](https://github.com/Quitetall/tritium) — Apache-2.0 infrastructure for
 quantizing, training, and serving additive-ternary ({-1, 0, +1}) neural networks with

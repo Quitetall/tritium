@@ -45,6 +45,7 @@ ORDER=(
   tritium-rocm
   tritium-salt
   tritium-serve
+  tritium-ai
   tritium-cli
   tritium-ffi
 )

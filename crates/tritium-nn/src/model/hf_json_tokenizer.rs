@@ -110,6 +110,68 @@ fn token(value: Option<&Value>, label: &str) -> Result<Option<String>, NnError> 
 }
 
 impl HfJsonTokenizer {
+    /// Read a local HF tokenizer with a separate chat_template.jinja file.
+    /// Reject conflicting templates, implicit padding and truncation.
+    pub fn from_chat_files(dir: &Path, vocab: usize) -> Result<Self, NnError> {
+        use std::io::Read;
+        let read = |name: &str, max: u64| -> Result<Vec<u8>, NnError> {
+            let mut data = Vec::new();
+            std::fs::File::open(dir.join(name))
+                .and_then(|file| file.take(max + 1).read_to_end(&mut data))
+                .map_err(|e| NnError::Tokenizer(format!("{}: {e}", dir.join(name).display())))?;
+            if data.len() as u64 > max {
+                return Err(NnError::Tokenizer(format!("{name} too large")));
+            }
+            Ok(data)
+        };
+        let mut cfg =
+            serde_json::from_slice::<UniqueJson>(&read("tokenizer_config.json", 1 << 20)?)
+                .map_err(|e| NnError::Tokenizer(e.to_string()))?
+                .0;
+        let template = String::from_utf8(read("chat_template.jinja", 32768)?)
+            .map_err(|e| NnError::Tokenizer(e.to_string()))?;
+        let obj = cfg
+            .as_object_mut()
+            .ok_or_else(|| NnError::Tokenizer("expected tokenizer configuration".into()))?;
+        if obj
+            .get("chat_template")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(&template))
+        {
+            return Err(NnError::Tokenizer("conflicting chat templates".into()));
+        }
+        // Transformers uses these blocks only for assistant loss masks.
+        // Preserve whitespace trimming on both sides for inference.
+        let mut inside = false;
+        let mut normalized = String::new();
+        for line in template.split_inclusive('\n') {
+            match line.trim() {
+                "{%- generation -%}" if !inside => {
+                    inside = true;
+                    normalized.push_str("{#- mask start -#}")
+                }
+                "{%- endgeneration -%}" if inside => {
+                    inside = false;
+                    normalized.push_str("{#- mask end -#}")
+                }
+                "{%- generation -%}" | "{%- endgeneration -%}" => {
+                    return Err(NnError::Tokenizer("invalid generation block".into()));
+                }
+                _ => normalized.push_str(line),
+            }
+        }
+        if inside {
+            return Err(NnError::Tokenizer("unclosed generation block".into()));
+        }
+        obj.insert("chat_template".into(), Value::String(normalized));
+        let tokenizer = Self::from_bytes(
+            &read("tokenizer.json", 32 << 20)?,
+            &serde_json::to_vec(&cfg).map_err(|e| NnError::Tokenizer(e.to_string()))?,
+        )?;
+        tokenizer.validate_model_vocab(vocab)?;
+        tokenizer.validate_capture_windows()?;
+        Ok(tokenizer)
+    }
+
     /// Whether an actual source template was parsed; not proof every request renders.
     /// Explicit candidate chat serving can require this instead of a legacy formatter.
     #[must_use]

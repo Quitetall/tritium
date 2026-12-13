@@ -4840,6 +4840,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tritium-ai"
+version = "1.1.0-rc.2"
+dependencies = [
+ "blake3",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tritium-cpu",
+ "tritium-cuda",
+ "tritium-format",
+ "tritium-nn",
+ "tritium-serve",
+ "tritium-spec",
+]
+
+[[package]]
 name = "tritium-benches"
 version = "1.1.0-rc.2"
 dependencies = [
@@ -4897,16 +4913,20 @@ name = "tritium-cli"
 version = "1.1.0-rc.2"
 dependencies = [
  "anyhow",
+ "axum",
  "blake3",
  "clap",
  "half",
  "libc",
  "memmap2",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tokenizers",
+ "tokio",
+ "tritium-ai",
  "tritium-core",
  "tritium-cpu",
  "tritium-cuda",
@@ -4919,6 +4939,7 @@ dependencies = [
  "tritium-runtime",
  "tritium-salt",
  "tritium-schema",
+ "tritium-serve",
  "tritium-spec",
  "tritium-testkit",
  "tritium-train",
@@ -5095,6 +5116,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tritium-ai",
  "tritium-build-info",
  "tritium-core",
  "tritium-cpu",
