@@ -33,6 +33,8 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
+    println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
     // Rebuild triggers regardless of feature state: cheap, and correct when the
     // feature is later toggled on.
@@ -146,12 +148,30 @@ fn main() {
     // compiler from fusing `a*b+c` into one rounded `fma`, so these reproduce the
     // host f32 ops bit-for-bit (the kernels also use `__fmul_rn`/`__fadd_rn`
     // explicitly; the flag is defence-in-depth for future kernels). compute_75 floor.
+    let pilot = std::env::var_os("TRITIUM_GEMV_PILOT_PTX");
+    if let Some(path) = &pilot {
+        let path = Path::new(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        // The graph launcher assumes the precise pointer ABI of this tested kernel.
+        let bytes = std::fs::read(path).expect("read benchmark PTX");
+        assert_eq!(
+            blake3::hash(&bytes).to_hex().as_str(),
+            "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e",
+            "unrecognized GEMV pilot PTX"
+        );
+        std::fs::write(out_dir.join("pilot.ptx"), bytes).expect("write benchmark PTX");
+        println!("cargo:rustc-cfg=gemv_pilot");
+    }
     compile_ptx(
         &nvcc,
         Path::new("kernels/decode.cu"),
         &out_dir.join("decode.ptx"),
         add_min_arch,
-        &["--fmad=false"],
+        if pilot.is_some() {
+            &["--fmad=false", "-DTRITIUM_GEMV_PILOT"]
+        } else {
+            &["--fmad=false"]
+        },
     );
 
     // The v0.50 training backward kernels (f32, ADR 0007). `--fmad=false` so the

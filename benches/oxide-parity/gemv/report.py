@@ -9,7 +9,7 @@ groups = defaultdict(list)
 with open(sys.argv[1], newline="") as f:
     for r in csv.DictReader(f):
         groups[int(r["n"]), int(r["k"])].append(r)
-if set(groups) != {(2560,2560),(4096,4096),(11008,4096),(4096,11008),(32768,16384)}:
+if set(groups) != {(3840,2560),(13824,2560),(2560,2560),(4096,4096),(11008,4096),(4096,11008),(32768,16384)}:
     raise SystemExit("incomplete shapes")
 print("N x K | NVCC us | Oxide us | paired delta % [95%] | read GB/s | Oxide GB/s | read %")
 for (n,k), rows in groups.items():

@@ -3706,6 +3706,18 @@ impl CudaDecodeModel {
             d_lm_head_scales: self.d_lm_head_scales.as_ref().map_or(0, |b| dptr(b, s)),
             d_output_norm: dptr(&self.d_output_norm, s),
         };
+        #[cfg(gemv_pilot)]
+        if let Some(l) = layers.first() {
+            eprintln!(
+                "pilot oxide={} fusion={} qkv={:?} gateup={:?} subnorm={} layers={}",
+                self.raw().oxide.is_some(),
+                self.raw().gate_norm.is_some(),
+                (l.qkv.n, l.qkv.k, l.qkv.rb, l.qkv.tq1),
+                (l.gateup.n, l.gateup.k, l.gateup.rb, l.gateup.tq1),
+                l.ffn_sub_norm.is_some(),
+                layers.len()
+            );
+        }
         // Drain the events the device_ptr extraction recorded, so the capture (which
         // uses only raw launches) carries no pre-capture dependency.
         s.synchronize()
@@ -3791,12 +3803,20 @@ impl CudaDecodeModel {
         self.g_matmul(&l.gateup, p.d_qact, p.d_act_scale, p.d_gateup)?;
         let gate_ptr = p.d_gateup;
         let up_ptr = p.d_gateup + (n_ff * 4) as sys::CUdeviceptr;
-        self.g_relu2(gate_ptr, up_ptr, n_ff)?; // gate = relu(gate)² ⊙ up, in place
-        if let Some(sn) = l.ffn_sub_norm {
-            // Fused sub-norm + quant.
-            self.g_rmsnorm_quant(gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale)?;
+        #[cfg(gemv_pilot)]
+        let gate_norm = self.raw().gate_norm.filter(|_| n_ff == 6912);
+        #[cfg(not(gemv_pilot))]
+        let gate_norm: Option<sys::CUfunction> = None;
+        if let (Some(func), Some(sn)) = (gate_norm, l.ffn_sub_norm) {
+            // gate and up are consecutive n_ff vectors in the same allocation.
+            self.g_norm_quant_kernel(func, gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale)?;
         } else {
-            self.g_quant(gate_ptr, n_ff, p.d_qact, p.d_act_scale)?;
+            self.g_relu2(gate_ptr, up_ptr, n_ff)?;
+            if let Some(sn) = l.ffn_sub_norm {
+                self.g_rmsnorm_quant(gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale)?;
+            } else {
+                self.g_quant(gate_ptr, n_ff, p.d_qact, p.d_act_scale)?;
+            }
         }
         // Fused down proj GEMM + residual add (v0.7.0 Phase 2).
         // Pass d_x as both residual and output → in-place: d_x += GEMM.
@@ -3862,6 +3882,18 @@ impl CudaDecodeModel {
         d_qact: sys::CUdeviceptr,
         d_act_scale: sys::CUdeviceptr,
     ) -> Result<(), BackendError> {
+        self.g_norm_quant_kernel(self.raw().rmsnorm_quant, x, w, n, d_qact, d_act_scale)
+    }
+
+    fn g_norm_quant_kernel(
+        &self,
+        func: sys::CUfunction,
+        x: sys::CUdeviceptr,
+        w: sys::CUdeviceptr,
+        n: usize,
+        d_qact: sys::CUdeviceptr,
+        d_act_scale: sys::CUdeviceptr,
+    ) -> Result<(), BackendError> {
         let eps = self.rms_eps;
         let n_i = n as i32;
         let smem = (n * 4) as u32;
@@ -3874,7 +3906,7 @@ impl CudaDecodeModel {
             pp(&d_act_scale),
         ];
         raw_launch(
-            self.raw().rmsnorm_quant,
+            func,
             (1, 1, 1),
             (RMSNORM_QUANT_THREADS, 1, 1),
             smem,
@@ -3894,6 +3926,33 @@ impl CudaDecodeModel {
     ) -> Result<(), BackendError> {
         let cs = self.cap_stream.cu_stream();
         let (n_i, k_i, m_i, rb_i) = (lin.n as i32, lin.k as i32, 1i32, lin.rb as i32);
+        #[cfg(gemv_pilot)]
+        if let Some(func) = self.raw().oxide {
+            // Exact dense TQ2 rows. A skip bitmap only skips encoded all-zero
+            // blocks, so evaluating every block preserves the integer sum.
+            if !lin.tq1 && lin.k == 2560 && lin.rb == 660 && matches!(lin.n, 3840 | 13824) {
+                let warps = if lin.n == 3840 { 8 } else { 4 };
+                let mut params = [
+                    pp(&d_qact),
+                    pp(&lin.w),
+                    pp(&lin.sc),
+                    pp(&d_act_scale),
+                    pp(&d_out),
+                    pp(&m_i),
+                    pp(&n_i),
+                    pp(&k_i),
+                    pp(&rb_i),
+                ];
+                return raw_launch(
+                    func,
+                    ((lin.n as u32).div_ceil(warps), 1, 1),
+                    (warps * 32, 1, 1),
+                    0,
+                    cs,
+                    &mut params,
+                );
+            }
+        }
         // Fused tiled GEMM + act_scale fold (v0.6.0 opt #15).
         // Single launch replaces the former tiled + scale_mul pair.
         // DP4A i8 kernel: reads the packed-int8 row directly — no dynamic shared.

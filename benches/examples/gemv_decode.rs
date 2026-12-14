@@ -1,0 +1,64 @@
+//! Time single-sequence BitNet inference with a fixed prompt and a reference trace.
+use std::time::Instant;
+use tritium_cuda as _;
+use tritium_nn::ModelRunner;
+
+fn main() {
+    let bytes = std::fs::read(std::env::args().nth(1).expect("GGUF")).unwrap();
+    let init = tritium_runtime::BACKENDS
+        .iter()
+        .find(|e| e.name == "cuda")
+        .unwrap()
+        .init;
+    let file = tritium_format::read_gguf(&bytes).unwrap();
+    let mut runner = ModelRunner::load(&file, &bytes, init().unwrap()).unwrap();
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("../../tools/reference/bitnet_accept.json")).unwrap();
+    let ids = |key: &str| -> Vec<u32> { serde_json::from_value(reference[key].clone()).unwrap() };
+    let prompt = ids("token_ids");
+    let expected = ids("greedy_ids");
+    let positions: Vec<_> = (0..prompt.len()).collect();
+    // Untimed teacher forcing gives the same input even after an argmax divergence.
+    if let Some(dest) = std::env::args().nth(2) {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create_new(dest).unwrap());
+        runner.reset();
+        let mut logits = runner.forward(&prompt, &positions).unwrap();
+        for (i, &id) in expected.iter().enumerate() {
+            for value in &logits {
+                out.write_all(&value.to_le_bytes()).unwrap();
+            }
+            if i + 1 < expected.len() {
+                logits = runner.forward(&[id], &[prompt.len() + i]).unwrap();
+            }
+        }
+        out.flush().unwrap();
+    }
+    for rep in 0..=6 {
+        runner.reset();
+        let start = Instant::now();
+        let logits = runner.forward(&prompt, &positions).unwrap();
+        let mut token = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        let prefill = start.elapsed();
+        let mut generated = Vec::with_capacity(expected.len());
+        generated.push(token);
+        let begin = Instant::now();
+        for i in 0..expected.len() - 1 {
+            token = runner
+                .decode_greedy_step(token, prompt.len() + i)
+                .unwrap()
+                .expect("CUDA graph");
+            generated.push(token);
+        }
+        let elapsed = begin.elapsed();
+        println!(
+            "{}",
+            serde_json::json!({"rep":rep,"prompt":prompt.len(),"tokens":generated,"first_divergence":generated.iter().zip(&expected).position(|(a,b)|a!=b),"prefill_us":prefill.as_micros(),"decode_us":elapsed.as_micros(),"decode_tps":(expected.len()-1) as f64/elapsed.as_secs_f64()})
+        );
+    }
+}

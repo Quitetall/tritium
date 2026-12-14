@@ -117,6 +117,10 @@ pub(super) struct GraphPtrs {
 /// the modules are unloaded on drop.
 #[allow(dead_code)] // CUDA-Graphs decode scaffolding; handles wired in as that path lands
 pub(super) struct RawGraphKernels {
+    #[cfg(gemv_pilot)]
+    pub(super) oxide: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
+    pub(super) gate_norm: Option<sys::CUfunction>,
     pub(super) modules: Vec<sys::CUmodule>,
     pub(super) embed_g: sys::CUfunction,
     pub(super) rope_g: sys::CUfunction,
@@ -173,9 +177,37 @@ impl RawGraphKernels {
             unsafe { result::module::get_function(m, c) }
                 .map_err(|e| driver_err("raw get_function", &e))
         };
+        #[cfg(gemv_pilot)]
+        let mode = std::env::var("TRITIUM_GEMV_PILOT").unwrap_or_else(|_| "base".into());
+        #[cfg(gemv_pilot)]
+        if !matches!(mode.as_str(), "base" | "dispatch" | "fusion" | "both") {
+            return Err(BackendError::InvalidInput("unknown GEMV pilot mode".into()));
+        }
+        #[cfg(gemv_pilot)]
+        if mode != "base" && !matches!(ctx.compute_capability(), Ok((8, 9))) {
+            return Err(BackendError::InvalidInput("GEMV pilot requires Ada".into()));
+        }
         let dm = load_mod(DECODE_PTX)?;
         let am = load_mod(TQ2_0_ADD_PTX)?;
+        #[cfg(gemv_pilot)]
+        let mut modules = vec![dm, am];
+        #[cfg(gemv_pilot)]
+        let oxide = if matches!(mode.as_str(), "dispatch" | "both") {
+            let module = load_mod(include_str!(concat!(env!("OUT_DIR"), "/pilot.ptx")))?;
+            modules.push(module);
+            Some(get(module, "gemv")?)
+        } else {
+            None
+        };
         Ok(Self {
+            #[cfg(gemv_pilot)]
+            oxide,
+            #[cfg(gemv_pilot)]
+            gate_norm: if matches!(mode.as_str(), "fusion" | "both") {
+                Some(get(dm, "gate_norm_quant_i8")?)
+            } else {
+                None
+            },
             embed_g: get(dm, KERNEL_NAME_EMBED_G)?,
             rope_g: get(dm, KERNEL_NAME_ROPE_G)?,
             kv_append: get(
@@ -247,6 +279,9 @@ impl RawGraphKernels {
             tq1_tiled_scaled_residual: get(am, KERNEL_NAME_TQ1_TILED_I8_SCALED_RESIDUAL)?,
             // Fused-scaled + residual: GEMM epilogue adds to residual (v0.7.0 Phase 2).
             tiled_scaled_residual: get(am, KERNEL_NAME_TILED_I8_SCALED_RESIDUAL)?,
+            #[cfg(gemv_pilot)]
+            modules,
+            #[cfg(not(gemv_pilot))]
             modules: vec![dm, am],
         })
     }
