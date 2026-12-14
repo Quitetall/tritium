@@ -120,6 +120,8 @@ pub(super) struct RawGraphKernels {
     #[cfg(gemv_pilot)]
     pub(super) oxide: Option<sys::CUfunction>,
     #[cfg(gemv_pilot)]
+    pub(super) rust_decode: bool,
+    #[cfg(gemv_pilot)]
     pub(super) gate_norm: Option<sys::CUfunction>,
     pub(super) modules: Vec<sys::CUmodule>,
     pub(super) embed_g: sys::CUfunction,
@@ -180,26 +182,39 @@ impl RawGraphKernels {
         #[cfg(gemv_pilot)]
         let mode = std::env::var("TRITIUM_GEMV_PILOT").unwrap_or_else(|_| "base".into());
         #[cfg(gemv_pilot)]
-        if !matches!(mode.as_str(), "base" | "dispatch" | "fusion" | "both") {
+        if !matches!(
+            mode.as_str(),
+            "base" | "dispatch" | "fusion" | "both" | "rust"
+        ) {
             return Err(BackendError::InvalidInput("unknown GEMV pilot mode".into()));
         }
         #[cfg(gemv_pilot)]
         if mode != "base" && !matches!(ctx.compute_capability(), Ok((8, 9))) {
             return Err(BackendError::InvalidInput("GEMV pilot requires Ada".into()));
         }
+        #[cfg(gemv_pilot)]
+        let rust_decode = mode == "rust";
+        #[cfg(gemv_pilot)]
+        if rust_decode && (env!("TRITIUM_DECODE_BUNDLE") != "1" || kv_dtype != KvDtype::F32) {
+            return Err(BackendError::InvalidInput(
+                "Rust decode requires the decode bundle and F32 KV".into(),
+            ));
+        }
         let dm = load_mod(DECODE_PTX)?;
         let am = load_mod(TQ2_0_ADD_PTX)?;
         #[cfg(gemv_pilot)]
         let mut modules = vec![dm, am];
         #[cfg(gemv_pilot)]
-        let oxide = if matches!(mode.as_str(), "dispatch" | "both") {
+        let oxide = if matches!(mode.as_str(), "dispatch" | "both" | "rust") {
             let module = load_mod(include_str!(concat!(env!("OUT_DIR"), "/pilot.ptx")))?;
             modules.push(module);
             Some(get(module, "gemv")?)
         } else {
             None
         };
-        Ok(Self {
+        let kernels = Self {
+            #[cfg(gemv_pilot)]
+            rust_decode,
             #[cfg(gemv_pilot)]
             oxide,
             #[cfg(gemv_pilot)]
@@ -283,7 +298,23 @@ impl RawGraphKernels {
             modules,
             #[cfg(not(gemv_pilot))]
             modules: vec![dm, am],
-        })
+        };
+        #[cfg(gemv_pilot)]
+        if rust_decode {
+            let mut kernels = kernels;
+            let module = *kernels.modules.last().expect("loaded Oxide module");
+            kernels.embed_g = get(module, KERNEL_NAME_EMBED_G)?;
+            kernels.rope_kv = get(module, KERNEL_NAME_ROPE_KV_FUSED)?;
+            kernels.attn_scores_g = get(module, KERNEL_NAME_ATTN_SCORES)?;
+            kernels.attn_reduce_g = get(module, KERNEL_NAME_ATTN_REDUCE)?;
+            kernels.rmsnorm = get(module, KERNEL_NAME_RMSNORM_SHARED)?;
+            kernels.rmsnorm_quant = get(module, KERNEL_NAME_RMSNORM_QUANT_I8)?;
+            kernels.gate_norm = Some(get(module, "gate_norm_quant_i8")?);
+            kernels.tiled_scaled_residual = get(module, "gemv_add")?;
+            kernels.lm_head = get(module, KERNEL_NAME_LM_HEAD_WARP_F16)?;
+            return Ok(kernels);
+        }
+        Ok(kernels)
     }
 }
 

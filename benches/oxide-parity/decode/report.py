@@ -1,0 +1,37 @@
+"""Check graph selection, token traces and logits before reporting warm timings."""
+import json
+import statistics
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+expected = json.loads((Path(__file__).resolve().parents[3] /
+                       "tools/reference/bitnet_accept.json").read_text())["greedy_ids"]
+tokens = digest = None
+medians = {}
+for mode in ("base", "both", "rust"):
+    samples = []
+    for repeat in ("", "-repeat"):
+        name = mode + repeat
+        log = (root / f"{name}.log").read_text()
+        marker = "Oxide BitNet decode graph and greedy argmax active"
+        flag = str(mode != "base").lower()
+        if (marker in log) != (mode == "rust") or f"pilot oxide={flag} fusion={flag}" not in log:
+            raise SystemExit(f"{name}: wrong graph")
+        sha = (root / f"{name}.sha256").read_text().split()[0]
+        digest = digest or sha
+        if sha != digest:
+            raise SystemExit(f"{name}: changed logits")
+        rows = [json.loads(r) for r in (root / f"{name}.jsonl").read_text().splitlines()]
+        if [r["rep"] for r in rows] != list(range(7)):
+            raise SystemExit(f"{name}: incomplete run")
+        tokens = tokens or rows[0]["tokens"]
+        if len(tokens) != 256 or any(r["tokens"] != tokens or r["prompt"] != 6 for r in rows):
+            raise SystemExit(f"{name}: changed tokens")
+        samples += [r["decode_tps"] for r in rows[1:]]
+    medians[mode] = statistics.median(samples)
+    print(mode, medians[mode], "tok/s", "range", min(samples), max(samples))
+prefix = next((i for i,(a,b) in enumerate(zip(tokens,expected,strict=True)) if a!=b), len(tokens))
+print("logits",digest,"reference prefix",prefix)
+for mode in ("base","both"):
+    print(f"Rust vs {mode}: {100*(medians['rust']/medians[mode]-1):+.2f}%")

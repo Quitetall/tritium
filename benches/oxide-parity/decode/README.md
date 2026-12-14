@@ -1,0 +1,53 @@
+# BitNet single-token CUDA Oxide graph
+
+This opt-in benchmark covers all kernels executed by the captured M=1
+BitNet 2B4T forward graph and its two greedy argmax launches. The rest of
+the runtime still requires NVCC. In particular, prompt prefill, other KV
+formats, batch and tree verification, training and other model families
+remain separate. No change to the default backend.
+
+## Reproduce
+
+Use the [pinned NVIDIA toolchain](../README.md) through backend installation.
+Set CUDA_RUST to the checkout and OUT to an empty external scratch directory.
+Build the kernel crate separately from the host. The Rust device build uses
+the same projection code as the standalone GEMV harness, with a second ABI
+for the in-place residual epilogue. Reusing an old output directory risks
+stale PTX. The host build refuses a bundle whose BLAKE3 digest differs from
+the pinned image. Verify any compiler or kernel change before updating it.
+
+```sh
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/decode/build.sh "$CUDA_RUST" "$OUT"
+export CARGO_TARGET_DIR="$OUT/host"
+export TRITIUM_GEMV_PILOT_PTX="$OUT/ptx/decode.ptx"
+unset RUSTUP_TOOLCHAIN RUSTC_BOOTSTRAP
+cargo build --release --locked -p tritium-benches --example gemv_decode --features cuda
+mkdir "$OUT/results"
+bash benches/oxide-parity/decode/run.sh "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" "$OUT/results"
+python3 benches/oxide-parity/decode/report.py "$OUT/results"
+```
+
+Use the same model and acceptance tests as the [graph pilot](../gemv/README.md).
+Run in a build slot. For the model-backed CUDA tests set TRITIUM_MODEL_DIR
+to the parent of bitnet-2b4t-gguf and check that neither test skips.
+
+```sh
+TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct
+```
+
+## Launch contracts
+
+The rust mode refuses incompatible geometry before capture. It uses 30
+layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
+context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
+vocabulary rows. The graph passes packed TQ2 rows to signed dp4a operations,
+including a residual epilogue whose input and output alias. Normalization
+uses the canonical 256-slot reduction. ReLU squared, gating, normalization
+and quantization share a kernel for the FFN. The host supplies dynamic shared
+memory for the full row or attention context. The head reads f16 weights.
+Greedy selection prefers the highest index on ties.
+
+Each run compares baseline, mixed and Rust modes in forward and reverse
+order. Each mode gets two warmups and twelve measured generations. The
+script requires byte-identical teacher-forced logits and the report checks
+greedy traces. The stored Transformers reference is a separate comparison.

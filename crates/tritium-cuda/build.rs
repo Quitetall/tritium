@@ -154,11 +154,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         // The graph launcher assumes the precise pointer ABI of this tested kernel.
         let bytes = std::fs::read(path).expect("read benchmark PTX");
-        assert_eq!(
-            blake3::hash(&bytes).to_hex().as_str(),
-            "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e",
-            "unrecognized GEMV pilot PTX"
-        );
+        match blake3::hash(&bytes).to_hex().as_str() {
+            "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
+                println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
+            }
+            "924a033af4dc83df5d04112440bb754c04423eadd4f7995220f3939bbd9501e6" => {
+                println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
+            }
+            _ => panic!("unrecognized GEMV pilot PTX"),
+        }
         std::fs::write(out_dir.join("pilot.ptx"), bytes).expect("write benchmark PTX");
         println!("cargo:rustc-cfg=gemv_pilot");
     }

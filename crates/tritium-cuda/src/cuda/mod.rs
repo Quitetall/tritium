@@ -3607,6 +3607,47 @@ impl CudaDecodeModel {
         if self.raw.is_none() {
             let ctx = self.cap_stream.context().clone();
             let raw = RawGraphKernels::load(&ctx, self.kv_dtype)?;
+            #[cfg(gemv_pilot)]
+            if raw.rust_decode {
+                if self.head_dtype != LmHeadDtype::F16
+                    || self.n_embd != 2560
+                    || self.n_ff != 6912
+                    || self.head_dim != 128
+                    || self.n_head != 20
+                    || self.n_head_kv != 5
+                    || self.vocab != 128256
+                    || self.layers.len() != 30
+                    || self.max_ctx > 4096
+                    || !self.layers.iter().all(|l| {
+                        let valid = |v: &ResidentLinear, n, k| {
+                            !v.tq1 && v.n == n && v.k == k && v.row_bytes == k / 256 * 66
+                        };
+                        valid(&l.qkv, 3840, 2560)
+                            && valid(&l.gateup, 13824, 2560)
+                            && valid(&l.o, 2560, 2560)
+                            && valid(&l.down, 2560, 6912)
+                            && l.ffn_sub_norm.is_some()
+                            && l.attn_sub_norm.is_some()
+                    })
+                {
+                    return Err(BackendError::InvalidInput(
+                        "Rust decode requires BitNet 2B4T TQ2 geometry and F16 head".into(),
+                    ));
+                }
+                let module = ctx
+                    .load_module(cudarc::nvrtc::Ptx::from_src(include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/pilot.ptx"
+                    ))))
+                    .map_err(|e| driver_err("Rust argmax module", &e))?;
+                self.f_argmax_partial = module
+                    .load_function(KERNEL_NAME_ARGMAX_PARTIAL)
+                    .map_err(|e| driver_err("Rust partial", &e))?;
+                self.f_argmax_combine = module
+                    .load_function(KERNEL_NAME_ARGMAX_COMBINE)
+                    .map_err(|e| driver_err("Rust combine", &e))?;
+                eprintln!("Oxide BitNet decode graph and greedy argmax active");
+            }
             // The warp attention kernel's dynamic shared (`max_ctx` f32 scores) needs
             // the same over-48-KiB opt-in on this second JIT's function handle as the
             // eager path's `f_attn` (see `build_decode_model`).
@@ -4210,10 +4251,15 @@ impl CudaDecodeModel {
                 if self.kv_dtype.has_scales() {
                     params.push(pp(&k_sc));
                 }
+                // Rust maps the same 128-key chunk to four warps.
+                #[cfg(gemv_pilot)]
+                let threads = if self.raw().rust_decode { 128 } else { 32 };
+                #[cfg(not(gemv_pilot))]
+                let threads = 32;
                 raw_launch(
                     self.raw().attn_scores_g,
                     grid,
-                    (32, 1, 1),
+                    (threads, 1, 1),
                     0,
                     cs,
                     &mut params,
