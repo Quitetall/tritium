@@ -49,17 +49,34 @@ struct Clean {
 fn clean(m: &Model, x: &Example) -> Clean {
     let hidden_raw: Vec<i64> = m.trits[..m.inputs * m.hidden]
         .chunks_exact(m.inputs)
-        .map(|row| row.iter().zip(&x.pixels).map(|(&w, &v)| i64::from(w) * i64::from(v)).sum())
+        .map(|row| {
+            row.iter()
+                .zip(&x.pixels)
+                .map(|(&w, &v)| i64::from(w) * i64::from(v))
+                .sum()
+        })
         .collect();
-    let hidden: Vec<i64> = hidden_raw.iter().map(|v| (v / (1 << m.input_shift)).max(0)).collect();
+    let hidden: Vec<i64> = hidden_raw
+        .iter()
+        .map(|v| (v / (1 << m.input_shift)).max(0))
+        .collect();
     let output_raw = output_raw(m, &hidden);
-    Clean { hidden_raw, hidden, output_raw }
+    Clean {
+        hidden_raw,
+        hidden,
+        output_raw,
+    }
 }
 
 fn output_raw(m: &Model, hidden: &[i64]) -> Vec<i64> {
     m.trits[m.inputs * m.hidden..]
         .chunks_exact(m.hidden)
-        .map(|row| row.iter().zip(hidden).map(|(&w, &v)| i64::from(w) * v).sum())
+        .map(|row| {
+            row.iter()
+                .zip(hidden)
+                .map(|(&w, &v)| i64::from(w) * v)
+                .sum()
+        })
         .collect()
 }
 
@@ -86,7 +103,12 @@ fn noisy_loss(m: &Model, c: &Clean, layer: usize, a: &[i64], sign: i64, label: u
             .collect();
         loss(m, &output_raw(m, &h), label)
     } else {
-        let o: Vec<i64> = c.output_raw.iter().zip(a).map(|(&r, &n)| r + sign * n).collect();
+        let o: Vec<i64> = c
+            .output_raw
+            .iter()
+            .zip(a)
+            .map(|(&r, &n)| r + sign * n)
+            .collect();
         loss(m, &o, label)
     }
 }
@@ -101,10 +123,19 @@ fn gauss(rng: &mut Rng) -> f64 {
 /// Exact STE gradient over the batch for one layer, in that layer's weight layout.
 fn exact(m: &Model, batch: &[(&Example, Clean)], layer: usize) -> Vec<f64> {
     let split = m.inputs * m.hidden;
-    let mut g = vec![0f64; if layer == 0 { split } else { m.trits.len() - split }];
+    let mut g = vec![
+        0f64;
+        if layer == 0 {
+            split
+        } else {
+            m.trits.len() - split
+        }
+    ];
     for (x, c) in batch {
         let err: Vec<i64> = (0..m.outputs)
-            .map(|k| c.output_raw[k] / (1 << m.output_shift) - if k == x.label { TARGET } else { 0 })
+            .map(|k| {
+                c.output_raw[k] / (1 << m.output_shift) - if k == x.label { TARGET } else { 0 }
+            })
             .collect();
         if layer == 1 {
             for k in 0..m.outputs {
@@ -166,7 +197,8 @@ fn estimate(
                     Noise::Gauss => (noisy_loss(m, c, layer, &a, 1, x.label) - base) as f64,
                     Noise::Anti | Noise::Ternary => {
                         (noisy_loss(m, c, layer, &a, 1, x.label)
-                            - noisy_loss(m, c, layer, &a, -1, x.label)) as f64
+                            - noisy_loss(m, c, layer, &a, -1, x.label))
+                            as f64
                             / 2.0
                     }
                     Noise::Sign => (noisy_loss(m, c, layer, &a, 1, x.label)
@@ -210,7 +242,11 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
     let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
 }
 
 /// Fraction of |exact| mass whose estimated sign matches (a zero estimate counts as a miss).
@@ -226,7 +262,10 @@ fn sign_agreement(est: &[f64], ex: &[f64]) -> f64 {
 }
 
 fn arg<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).map(String::as_str)
+    args.iter()
+        .position(|a| a == key)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
 }
 
 fn list<T: std::str::FromStr>(args: &[String], key: &str, default: &str) -> Result<Vec<T>, String> {
@@ -242,7 +281,10 @@ fn main() -> Result<(), String> {
     let data = arg(&args, "--data").ok_or("--data MNIST_IDX_DIR required")?;
     let ckpt = arg(&args, "--trits").ok_or("--trits CHECKPOINT.json required")?;
     let p = Path::new(data);
-    let all = model::mnist(&p.join("train-images-idx3-ubyte"), &p.join("train-labels-idx1-ubyte"))?;
+    let all = model::mnist(
+        &p.join("train-images-idx3-ubyte"),
+        &p.join("train-labels-idx1-ubyte"),
+    )?;
     let train = &all[..55_000];
     let mut m = Model::new(784, 128, 10, &mut Rng(1));
     m.trits = serde_json::from_str(&std::fs::read_to_string(ckpt).map_err(|e| e.to_string())?)
@@ -252,7 +294,10 @@ fn main() -> Result<(), String> {
     let batches: Vec<usize> = list(&args, "--batch", "16,256")?;
     let draws: Vec<usize> = list(&args, "--draws", "1,4,16,64")?;
     let sigmas: Vec<f64> = list(&args, "--sigma", "0.5,1,2,4")?;
-    let seed: u64 = arg(&args, "--seed").unwrap_or("7").parse().map_err(|_| "invalid --seed")?;
+    let seed: u64 = arg(&args, "--seed")
+        .unwrap_or("7")
+        .parse()
+        .map_err(|_| "invalid --seed")?;
     let max_b = *batches.iter().max().ok_or("empty --batch")?;
     let mut pick = Rng(seed);
     let batch_all: Vec<(&Example, Clean)> = (0..max_b)
@@ -301,7 +346,9 @@ mod tests {
         m.version += 1;
         let xs = (0..40u8)
             .map(|k| Example {
-                pixels: (0..6).map(|i| k.wrapping_mul(29).wrapping_add(i * 41)).collect(),
+                pixels: (0..6)
+                    .map(|i| k.wrapping_mul(29).wrapping_add(i * 41))
+                    .collect(),
                 label: usize::from(k % 3),
             })
             .collect();
@@ -327,7 +374,10 @@ mod tests {
         let (m, xs) = setup();
         let batch: Vec<(&Example, Clean)> = xs.iter().map(|x| (x, clean(&m, x))).collect();
         let c = &batch[0].1;
-        assert_eq!(noisy_loss(&m, c, 1, &[0, 0, 0], 1, 0), loss(&m, &c.output_raw, 0));
+        assert_eq!(
+            noisy_loss(&m, c, 1, &[0, 0, 0], 1, 0),
+            loss(&m, &c.output_raw, 0)
+        );
         let ex = exact(&m, &batch, 1);
         let est = estimate(&m, &batch, 1, Noise::Anti, 2.0, 400, 11);
         assert!(cosine(&est, &ex) > 0.9, "{}", cosine(&est, &ex));

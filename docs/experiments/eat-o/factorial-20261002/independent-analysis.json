@@ -1,0 +1,45 @@
+{
+  "independent_checks": "PASS",
+  "verified_runs": 20,
+  "prior_control_models_identical": true,
+  "source_digest": "6d93b35fb328f39ae9ddfccc25fa4adf5dc6d6e90c2403e8402d4b5a3e2ab113",
+  "loss_contrasts": {
+    "fractional_at_sparse": {
+      "mean": -286.8648499999996,
+      "paired_t_95_ci": [
+        -3334.704717146545,
+        2760.975017146546
+      ]
+    },
+    "fractional_at_dense": {
+      "mean": 2368.1392000000023,
+      "paired_t_95_ci": [
+        -78.24210896918112,
+        4814.520508969186
+      ]
+    },
+    "dense_at_integer": {
+      "mean": -1237.8124500000006,
+      "paired_t_95_ci": [
+        -5256.500933703466,
+        2780.8760337034646
+      ]
+    },
+    "dense_at_fractional": {
+      "mean": 1417.1916000000012,
+      "paired_t_95_ci": [
+        -1261.398442256753,
+        4095.7816422567557
+      ]
+    },
+    "interaction": {
+      "mean": 2655.004050000002,
+      "paired_t_95_ci": [
+        -480.8341851166588,
+        5790.842285116662
+      ]
+    }
+  },
+  "analyzer_sha256": "23a8d41cadbd8830094f419437ed852a93d06852465b800b51f97f31e8b36ec4",
+  "qualification": "equal data; reused validation; exploratory unadjusted intervals; no SOTA claim"
+}

@@ -33,6 +33,9 @@ pub(crate) struct Config {
     pub(crate) hysteresis: bool,
     pub(crate) simple: bool,
     pub(crate) threshold: i128,
+    /// Binary fractional bits shared by every evidence and threshold quantity.
+    #[serde(default)]
+    pub(crate) credit_bits: u32,
     pub(crate) budget: usize,
     pub(crate) replay_limit: usize,
     pub(crate) coordinates: usize,
@@ -87,7 +90,12 @@ pub(crate) struct EatOptimizer {
 impl EatOptimizer {
     pub(crate) fn new(model: Model, config: Config, seed: u64) -> Result<Self, String> {
         model.validate()?;
-        if seed == 0 || config.threshold < 0 || config.coordinates == 0 || config.replay_limit > 256
+        if seed == 0
+            || config.threshold < 0
+            || config.credit_bits > 11
+            || config.threshold > (i128::MAX >> 12)
+            || config.coordinates == 0
+            || config.replay_limit > 256
         {
             return Err("invalid experiment configuration".into());
         }
@@ -301,7 +309,7 @@ impl EatOptimizer {
         if self.observations[i] < 4 {
             return false;
         }
-        let mut threshold = self.config.threshold;
+        let mut threshold = self.config.threshold * (1_i128 << self.config.credit_bits);
         if self.config.hysteresis {
             if self.age[i] < 2 {
                 return false;
@@ -348,11 +356,15 @@ impl EatOptimizer {
                             } else {
                                 1
                             };
-                        -self.model.sensitivity(x, &activation, i) * i128::from(dir)
+                        -self
+                            .model
+                            .sensitivity(x, &activation, i, self.config.credit_bits)
+                            * i128::from(dir)
                     }
                     Route::Probe => {
                         self.metrics.probe_coordinates += 1;
                         self.local_improvement(x, &activation, raw.as_ref(), i, dir)
+                            * (1_i128 << self.config.credit_bits)
                     }
                 };
                 self.prepare_bank(b, signal);
@@ -383,7 +395,8 @@ impl EatOptimizer {
             if let Some((dir, prediction)) = selected {
                 self.metrics.proposals += 1;
                 // Audit predicted local benefit even in statistics-only mode; never use it to accept there.
-                let actual = self.local_improvement(x, &activation, raw.as_ref(), i, dir);
+                let actual = self.local_improvement(x, &activation, raw.as_ref(), i, dir)
+                    * (1_i128 << self.config.credit_bits);
                 self.metrics.prediction_absolute_error += (prediction - actual).abs();
                 self.metrics.audited_predictions += 1;
                 if self.config.history != History::Statistics {
@@ -470,6 +483,8 @@ impl EatOptimizer {
             || self.direction.iter().any(|d| !(-1..=1).contains(d))
             || self.replay.len() > self.config.replay_limit
             || self.config.replay_limit > 256
+            || self.config.credit_bits > 11
+            || self.config.threshold > (i128::MAX >> 12)
             || self.config.threshold < 0
             || self.config.coordinates == 0
             || self.metrics.transitions != self.model.version
@@ -514,6 +529,7 @@ mod tests {
                 hysteresis: true,
                 simple: false,
                 threshold: 0,
+                credit_bits: 0,
                 budget: 65536,
                 replay_limit: 4,
                 coordinates: 8,
@@ -523,6 +539,50 @@ mod tests {
             7,
         )
         .unwrap()
+    }
+    #[test]
+    fn fractional_credit_and_threshold_units() {
+        let mut e = fixture();
+        e.model.trits.fill(1);
+        let x = Example {
+            pixels: vec![255, 1],
+            label: 0,
+        };
+        let a = e.model.forward(&x);
+        assert_eq!(e.model.sensitivity(&x, &a, 1, 0), 0);
+        assert_eq!(e.model.sensitivity(&x, &a, 1, 11), -512);
+        assert_eq!(e.model.sensitivity(&x, &a, 4, 11), -64 * 2048);
+        e.config.hysteresis = false;
+        e.config.threshold = 2;
+        e.observations[0] = 4;
+        assert!(e.eligible(0, 1, 3, 3, 0));
+        e.config.credit_bits = 11;
+        assert!(!e.eligible(0, 1, 4096, 4096, 0));
+        assert!(e.eligible(0, 1, 4097, 4097, 0));
+        e.config.credit_bits = 12;
+        assert!(e.validate().is_err());
+        assert!(EatOptimizer::new(e.model, e.config, 1).is_err());
+    }
+    #[test]
+    fn fractional_credit_resume_is_exact() {
+        let mut e = fixture();
+        e.config.credit_bits = 11;
+        e.config.route = Route::Backprop;
+        let x = Example {
+            pixels: vec![255, 1],
+            label: 0,
+        };
+        for _ in 0..20 {
+            e.step(&x);
+        }
+        let mut resumed: EatOptimizer =
+            serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+        resumed.compact();
+        for _ in 0..20 {
+            e.step(&x);
+            resumed.step(&x);
+        }
+        assert_eq!(e, resumed);
     }
     #[test]
     fn incremental_scoring_preserves_training_trajectory() {

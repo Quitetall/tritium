@@ -1,0 +1,11 @@
+{
+  "type": "read-only final-checkpoint audit",
+  "training_runs": 0,
+  "scope": "all 20 frozen factorial checkpoints",
+  "predictions": [
+    "shared noise may veto positive mature evidence",
+    "dense coverage shortens EMA memory in example units",
+    "transitions reset accumulated evidence"
+  ],
+  "limitations": "No counterfactual training or observed decision-time rejection rates; no causal accuracy claim"
+}

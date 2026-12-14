@@ -236,14 +236,22 @@ impl Model {
     }
     // Sensitivity of the unrounded linear extension; no derivative of a weight quantizer.
     // The integer activation rounding itself is approximated, not differentiated exactly.
-    pub(crate) fn sensitivity(&self, x: &Example, a: &Activation, index: usize) -> i128 {
+    pub(crate) fn sensitivity(
+        &self,
+        x: &Example,
+        a: &Activation,
+        index: usize,
+        credit_bits: u32,
+    ) -> i128 {
+        assert!(credit_bits <= 11);
+        let scale = 1_i128 << credit_bits;
         assert_eq!(a.version, self.version, "stale activation");
         let split = self.inputs * self.hidden;
         if index >= split {
             let row = (index - split) / self.hidden;
             let col = (index - split) % self.hidden;
             let e = i128::from(a.output[row]) - if row == x.label { 256 } else { 0 };
-            2 * e * i128::from(a.hidden[col]) / (1_i128 << self.output_shift)
+            scale * 2 * e * i128::from(a.hidden[col]) / (1_i128 << self.output_shift)
         } else {
             let row = index / self.inputs;
             if a.hidden[row] == 0 {
@@ -255,7 +263,7 @@ impl Model {
                     2 * e * i128::from(self.trits[split + k * self.hidden + row])
                 })
                 .sum();
-            delta * i128::from(x.pixels[index % self.inputs])
+            scale * delta * i128::from(x.pixels[index % self.inputs])
                 / (1_i128 << (self.input_shift + self.output_shift))
         }
     }

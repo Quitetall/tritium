@@ -1,0 +1,7 @@
+{
+  "snapshot_gate_recheck": "PASS",
+  "checkpoints": 20,
+  "method": "separate byte-slice bank decoder and direct eligible conjunction",
+  "audit_sha256": "b9eb6b8e507fb26223bd7c933d414fb596bd50d42e20afd18ea21733e0b711f1",
+  "scope": "arithmetic/classification, not causal quality"
+}

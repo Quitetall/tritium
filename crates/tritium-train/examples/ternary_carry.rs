@@ -27,11 +27,11 @@
 #[allow(dead_code)]
 #[path = "ternary_lab/model.rs"]
 mod model;
+#[path = "ternary_carry/noise.rs"]
+mod noise;
 #[allow(dead_code)]
 #[path = "ternary_lab/numeric.rs"]
 mod numeric;
-#[path = "ternary_carry/noise.rs"]
-mod noise;
 
 use model::{Example, Model};
 use numeric::Rng;
@@ -642,7 +642,9 @@ fn main() -> Result<(), String> {
     let mut opt = Carry::new(&model, kind, lr).with_rich(rich);
     if !rule.is_original() {
         if kind != Kind::Sgd {
-            return Err("--keep-pct/--leak/--round/--units-log2/--width need --optimizer carry-sgd".into());
+            return Err(
+                "--keep-pct/--leak/--round/--units-log2/--width need --optimizer carry-sgd".into(),
+            );
         }
         opt = opt.with_rule(&model, rule);
     }
@@ -711,8 +713,11 @@ fn main() -> Result<(), String> {
         // The deployed trits (averaged when averaging is on): a frozen checkpoint for the
         // offline estimator diagnostic (`ternary_estimator`).
         let trits = opt.averaged_trits().unwrap_or_else(|| model.trits.clone());
-        std::fs::write(path, serde_json::to_string(&trits).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("{path}: {e}"))?;
+        std::fs::write(
+            path,
+            serde_json::to_string(&trits).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("{path}: {e}"))?;
     }
     let n = model.trits.len();
     let report = serde_json::json!({
@@ -944,7 +949,11 @@ mod tests {
         for i in 0..g.len() {
             let centre = i64::from(a.trits[i]) * S;
             let rem = i64::from(plain.latent[i]) - centre;
-            assert_eq!(i64::from(leaky.latent[i]) - centre, rem - (rem >> 1), "coordinate {i}");
+            assert_eq!(
+                i64::from(leaky.latent[i]) - centre,
+                rem - (rem >> 1),
+                "coordinate {i}"
+            );
         }
     }
 
@@ -1029,7 +1038,10 @@ mod tests {
                     / ex[lo..hi].iter().map(|v| v.abs()).sum::<i64>() as f64;
                 // Scale is only loosely tied to the STE surrogate: large noise on this coarse model
                 // crosses ReLU kinks and truncation, so the finite difference's slope is smaller.
-                assert!((0.3..3.0).contains(&ratio), "{kind:?} layer {lo}: scale {ratio}");
+                assert!(
+                    (0.3..3.0).contains(&ratio),
+                    "{kind:?} layer {lo}: scale {ratio}"
+                );
             }
         }
     }

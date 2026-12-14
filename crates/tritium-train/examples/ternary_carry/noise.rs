@@ -48,7 +48,12 @@ fn loss(m: &Model, out_raw: &[i64], label: usize) -> i64 {
 fn output_raw(m: &Model, hidden: &[i64]) -> Vec<i64> {
     m.trits[m.inputs * m.hidden..]
         .chunks_exact(m.hidden)
-        .map(|row| row.iter().zip(hidden).map(|(&w, &v)| i64::from(w) * v).sum())
+        .map(|row| {
+            row.iter()
+                .zip(hidden)
+                .map(|(&w, &v)| i64::from(w) * v)
+                .sum()
+        })
         .collect()
 }
 
@@ -101,7 +106,11 @@ fn unit_estimate(
                     .collect();
                 loss(m, &output_raw(m, &h), x.label)
             } else {
-                let o: Vec<i64> = out_raw.iter().zip(&a).map(|(&r, &n)| r + sign * n).collect();
+                let o: Vec<i64> = out_raw
+                    .iter()
+                    .zip(&a)
+                    .map(|(&r, &n)| r + sign * n)
+                    .collect();
                 loss(m, &o, x.label)
             }
         };
@@ -130,9 +139,17 @@ pub(crate) fn gradient(m: &Model, x: &Example, c: &Config, rng: &mut Rng) -> Vec
     let split = m.inputs * m.hidden;
     let hidden_raw: Vec<i64> = m.trits[..split]
         .chunks_exact(m.inputs)
-        .map(|row| row.iter().zip(&x.pixels).map(|(&w, &v)| i64::from(w) * i64::from(v)).sum())
+        .map(|row| {
+            row.iter()
+                .zip(&x.pixels)
+                .map(|(&w, &v)| i64::from(w) * i64::from(v))
+                .sum()
+        })
         .collect();
-    let hidden: Vec<i64> = hidden_raw.iter().map(|v| (v / (1 << m.input_shift)).max(0)).collect();
+    let hidden: Vec<i64> = hidden_raw
+        .iter()
+        .map(|v| (v / (1 << m.input_shift)).max(0))
+        .collect();
     let out_raw = output_raw(m, &hidden);
     let e_hidden = unit_estimate(m, x, &hidden_raw, &out_raw, 0, c, rng);
     let e_out = unit_estimate(m, x, &hidden_raw, &out_raw, 1, c, rng);

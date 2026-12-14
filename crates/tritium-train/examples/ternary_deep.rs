@@ -57,7 +57,11 @@ impl Net {
             .windows(2)
             .map(|p| (0..p[0] * p[1]).map(|_| rng.below(3) as i8 - 1).collect())
             .collect();
-        Self { sizes: sizes.to_vec(), shifts: shifts.to_vec(), w }
+        Self {
+            sizes: sizes.to_vec(),
+            shifts: shifts.to_vec(),
+            w,
+        }
     }
 
     fn layers(&self) -> usize {
@@ -91,13 +95,19 @@ impl Net {
     }
 
     fn loss(out: &[i64], target: &[i64]) -> i64 {
-        out.iter().zip(target).map(|(&v, &t)| (v - t) * (v - t)).sum()
+        out.iter()
+            .zip(target)
+            .map(|(&v, &t)| (v - t) * (v - t))
+            .sum()
     }
 
     /// Losses of a batch of perturbed raw vectors at layer `l`, pushed through layers l..L with
     /// every weight row read once per batch.
     fn batch_losses(&self, l: usize, raws: &[Vec<i64>], target: &[i64]) -> Vec<i64> {
-        let mut cur: Vec<Vec<i64>> = raws.iter().map(|r| r.iter().map(|&v| self.act(l, v)).collect()).collect();
+        let mut cur: Vec<Vec<i64>> = raws
+            .iter()
+            .map(|r| r.iter().map(|&v| self.act(l, v)).collect())
+            .collect();
         for m in l + 1..self.layers() {
             let (n_in, n_out) = (self.sizes[m], self.sizes[m + 1]);
             let mut next = vec![vec![0i64; n_out]; cur.len()];
@@ -134,7 +144,11 @@ impl FpNet {
         Self {
             sizes: net.sizes.clone(),
             shifts: net.shifts.clone(),
-            w: net.w.iter().map(|w| w.iter().map(|&t| f64::from(t)).collect()).collect(),
+            w: net
+                .w
+                .iter()
+                .map(|w| w.iter().map(|&t| f64::from(t)).collect())
+                .collect(),
         }
     }
 
@@ -146,7 +160,11 @@ impl FpNet {
             let scale = f64::from(1u32 << self.shifts[l]);
             let a: Vec<f64> = (0..n_out)
                 .map(|j| {
-                    let r: f64 = self.w[l][j * n_in..(j + 1) * n_in].iter().zip(&acts[l]).map(|(w, v)| w * v).sum();
+                    let r: f64 = self.w[l][j * n_in..(j + 1) * n_in]
+                        .iter()
+                        .zip(&acts[l])
+                        .map(|(w, v)| w * v)
+                        .sum();
                     let v = r / scale;
                     if l + 1 == layers { v } else { v.max(0.0) }
                 })
@@ -196,7 +214,9 @@ impl FpNet {
                     .min_by(|&a, &b| {
                         let err = |k: u32| -> f64 {
                             let s = f64::from(1u32 << k);
-                            w.iter().map(|&v| (v - s * (v / s).round().clamp(-1.0, 1.0)).powi(2)).sum()
+                            w.iter()
+                                .map(|&v| (v - s * (v / s).round().clamp(-1.0, 1.0)).powi(2))
+                                .sum()
                         };
                         err(a).total_cmp(&err(b))
                     })
@@ -215,7 +235,11 @@ impl FpNet {
                 .w
                 .iter()
                 .zip(&ks)
-                .map(|(w, &k)| w.iter().map(|&v| (v / f64::from(1u32 << k)).round().clamp(-1.0, 1.0) as i8).collect())
+                .map(|(w, &k)| {
+                    w.iter()
+                        .map(|&v| (v / f64::from(1u32 << k)).round().clamp(-1.0, 1.0) as i8)
+                        .collect()
+                })
                 .collect(),
         }
     }
@@ -223,14 +247,22 @@ impl FpNet {
     /// W in each layer's fitted trit units (W / 2^k).
     fn in_trit_units(&self) -> Vec<Vec<f64>> {
         let ks = self.scale_exponents();
-        self.w.iter().zip(&ks).map(|(w, &k)| w.iter().map(|&v| v / f64::from(1u32 << k)).collect()).collect()
+        self.w
+            .iter()
+            .zip(&ks)
+            .map(|(w, &k)| w.iter().map(|&v| v / f64::from(1u32 << k)).collect())
+            .collect()
     }
 
     /// Distance of each weight (in fitted trit units) to the nearest rounding boundary (±0.5).
     fn boundary_distance(&self) -> Vec<Vec<f64>> {
         self.in_trit_units()
             .iter()
-            .map(|w| w.iter().map(|&v| (v - 0.5).abs().min((v + 0.5).abs())).collect())
+            .map(|w| {
+                w.iter()
+                    .map(|&v| (v - 0.5).abs().min((v + 0.5).abs()))
+                    .collect()
+            })
             .collect()
     }
 }
@@ -238,9 +270,18 @@ impl FpNet {
 fn evaluate_fp(fp: &FpNet, data: &[Example]) -> (f64, f64) {
     let (mut loss, mut correct) = (0f64, 0usize);
     for x in data {
-        let out = fp.forward(&pixels(x).iter().map(|&v| v as f64).collect::<Vec<_>>()).pop().expect("output");
-        loss += out.iter().zip(one_hot(x.label)).map(|(o, t)| (o - t as f64).powi(2)).sum::<f64>();
-        let best = (0..out.len()).max_by(|&a, &b| out[a].total_cmp(&out[b])).expect("outputs");
+        let out = fp
+            .forward(&pixels(x).iter().map(|&v| v as f64).collect::<Vec<_>>())
+            .pop()
+            .expect("output");
+        loss += out
+            .iter()
+            .zip(one_hot(x.label))
+            .map(|(o, t)| (o - t as f64).powi(2))
+            .sum::<f64>();
+        let best = (0..out.len())
+            .max_by(|&a, &b| out[a].total_cmp(&out[b]))
+            .expect("outputs");
         correct += usize::from(best == x.label);
     }
     (correct as f64 / data.len() as f64, loss / data.len() as f64)
@@ -270,7 +311,10 @@ fn exact_units(net: &Net, p: &Pass, target: &[i64]) -> UnitErrors {
             if d == 0 {
                 continue;
             }
-            for (a, &t) in acc.iter_mut().zip(&net.w[l + 1][k * n_mid..(k + 1) * n_mid]) {
+            for (a, &t) in acc
+                .iter_mut()
+                .zip(&net.w[l + 1][k * n_mid..(k + 1) * n_mid])
+            {
                 *a += i128::from(t) * d;
             }
         }
@@ -283,12 +327,23 @@ fn exact_units(net: &Net, p: &Pass, target: &[i64]) -> UnitErrors {
     }
     num.into_iter()
         .enumerate()
-        .map(|(l, v)| v.into_iter().map(|n| n << (big - net.denom(l) + FRAC)).collect())
+        .map(|(l, v)| {
+            v.into_iter()
+                .map(|n| n << (big - net.denom(l) + FRAC))
+                .collect()
+        })
         .collect()
 }
 
 /// Forward-only unit errors: per layer, K ternary antithetic draws pushed through as one batch.
-fn noise_units(net: &Net, p: &Pass, target: &[i64], draws: usize, sigma_steps: i64, rng: &mut Rng) -> UnitErrors {
+fn noise_units(
+    net: &Net,
+    p: &Pass,
+    target: &[i64],
+    draws: usize,
+    sigma_steps: i64,
+    rng: &mut Rng,
+) -> UnitErrors {
     let big = net.denom(0);
     (0..net.layers())
         .map(|l| {
@@ -339,9 +394,14 @@ struct Carry {
 impl Carry {
     fn new(net: &Net, lr: u32) -> Self {
         Self {
-            latent: net.w.iter().map(|w| w.iter().map(|&t| i32::from(t) * S as i32).collect()).collect(),
+            latent: net
+                .w
+                .iter()
+                .map(|w| w.iter().map(|&t| i32::from(t) * S as i32).collect())
+                .collect(),
             // Signed: a fitted ternary scale can fold into a smaller shift than the lab's units.
-            shift: (i64::from(lr) + i64::from(net.denom(0)) - i64::from(REF_UNITS)).clamp(0, 62) as u32,
+            shift: (i64::from(lr) + i64::from(net.denom(0)) - i64::from(REF_UNITS)).clamp(0, 62)
+                as u32,
             transitions: 0,
             pending: Vec::new(),
             mask: None,
@@ -363,13 +423,18 @@ impl Carry {
                         continue;
                     }
                     // Gradient in 2^-(D_0) units: unit error (2^(D_0+FRAC)) × input, >> FRAC.
-                    let g: i128 = self.pending.iter().map(|(e, x)| e[l][j] * i128::from(x[l][i])).sum();
+                    let g: i128 = self
+                        .pending
+                        .iter()
+                        .map(|(e, x)| e[l][j] * i128::from(x[l][i]))
+                        .sum();
                     let g = (g >> FRAC) as i64;
                     let step = g >> self.shift;
                     if step == 0 {
                         continue;
                     }
-                    let latent = (i64::from(row[i]) - step).clamp(-i64::from(i32::MAX), i64::from(i32::MAX));
+                    let latent =
+                        (i64::from(row[i]) - step).clamp(-i64::from(i32::MAX), i64::from(i32::MAX));
                     row[i] = latent as i32;
                     let t = ((latent + latent.signum() * (S / 2)) / S).clamp(-1, 1) as i8;
                     if t != wrow[i] {
@@ -385,7 +450,9 @@ impl Carry {
 
 /// The lab's squared-loss target: 256 at the label, 0 elsewhere.
 fn one_hot(label: usize) -> Vec<i64> {
-    (0..10).map(|k| if k == label { TARGET } else { 0 }).collect()
+    (0..10)
+        .map(|k| if k == label { TARGET } else { 0 })
+        .collect()
 }
 
 fn pixels(x: &Example) -> Vec<i64> {
@@ -397,14 +464,22 @@ fn evaluate(net: &Net, data: &[Example]) -> (f64, f64) {
     for x in data {
         let out = net.forward(&pixels(x)).acts.pop().expect("output");
         loss += i128::from(Net::loss(&out, &one_hot(x.label)));
-        let best = (0..out.len()).max_by_key(|&k| (out[k], std::cmp::Reverse(k))).expect("outputs");
+        let best = (0..out.len())
+            .max_by_key(|&k| (out[k], std::cmp::Reverse(k)))
+            .expect("outputs");
         correct += usize::from(best == x.label);
     }
-    (correct as f64 / data.len() as f64, loss as f64 / data.len() as f64)
+    (
+        correct as f64 / data.len() as f64,
+        loss as f64 / data.len() as f64,
+    )
 }
 
 fn arg<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).map(String::as_str)
+    args.iter()
+        .position(|a| a == key)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
 }
 
 fn main() -> Result<(), String> {
@@ -422,7 +497,10 @@ fn main() -> Result<(), String> {
         return Err("--sizes must start at 784 and end at 10".into());
     }
     let shifts: Vec<u32> = match arg(&args, "--shifts") {
-        Some(s) => s.split(',').map(|v| v.parse().map_err(|_| "invalid --shifts")).collect::<Result<_, _>>()?,
+        Some(s) => s
+            .split(',')
+            .map(|v| v.parse().map_err(|_| "invalid --shifts"))
+            .collect::<Result<_, _>>()?,
         None => (0..sizes.len() - 1)
             .map(|l| if l == 0 { 8 } else { sizes[l].ilog2() / 2 })
             .collect(),
@@ -441,7 +519,10 @@ fn main() -> Result<(), String> {
     let eval_offset = num("--eval-offset", 1000)? as usize;
     let eval_limit = num("--eval-limit", 4000)? as usize;
     let p = Path::new(data);
-    let all = model::mnist(&p.join("train-images-idx3-ubyte"), &p.join("train-labels-idx1-ubyte"))?;
+    let all = model::mnist(
+        &p.join("train-images-idx3-ubyte"),
+        &p.join("train-labels-idx1-ubyte"),
+    )?;
     let (train, eval) = all.split_at(55_000);
     let eval = &eval[eval_offset..eval_offset + eval_limit];
     let mut net = Net::new(&sizes, &shifts, &mut Rng(seed));
@@ -449,23 +530,43 @@ fn main() -> Result<(), String> {
     // recover the ternary model from there.
     let fp_steps = num("--fp-steps", 0)? as u64;
     let fp = if fp_steps > 0 {
-        let fp_lr: f64 = arg(&args, "--fp-lr").unwrap_or("1e-6").parse().map_err(|_| "invalid --fp-lr")?;
+        let fp_lr: f64 = arg(&args, "--fp-lr")
+            .unwrap_or("1e-6")
+            .parse()
+            .map_err(|_| "invalid --fp-lr")?;
         let cache = arg(&args, "--fp-cache").map(|dir| {
-            Path::new(dir).join(format!("fp-{}-s{seed}-{fp_steps}-{fp_lr:e}.json", sizes.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("x")))
+            Path::new(dir).join(format!(
+                "fp-{}-s{seed}-{fp_steps}-{fp_lr:e}.json",
+                sizes
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("x")
+            ))
         });
-        let cached = cache.as_ref().and_then(|c| std::fs::read_to_string(c).ok()).and_then(|t| serde_json::from_str::<FpNet>(&t).ok());
+        let cached = cache
+            .as_ref()
+            .and_then(|c| std::fs::read_to_string(c).ok())
+            .and_then(|t| serde_json::from_str::<FpNet>(&t).ok());
         let f = match cached {
             Some(f) => f,
             None => {
                 let mut f = FpNet::from_net(&net);
                 for step in 0..fp_steps {
-                    let mut sampler = Rng((seed ^ 0xF0F0_F0F0).wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1));
+                    let mut sampler = Rng((seed ^ 0xF0F0_F0F0)
+                        .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                        .max(1));
                     let x = &train[sampler.below(train.len() as u64) as usize];
                     let target: Vec<f64> = one_hot(x.label).iter().map(|&v| v as f64).collect();
-                    f.sgd_step(&pixels(x).iter().map(|&v| v as f64).collect::<Vec<_>>(), &target, fp_lr);
+                    f.sgd_step(
+                        &pixels(x).iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                        &target,
+                        fp_lr,
+                    );
                 }
                 if let Some(c) = &cache {
-                    std::fs::write(c, serde_json::to_string(&f).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    std::fs::write(c, serde_json::to_string(&f).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
                 }
                 f
             }
@@ -479,7 +580,20 @@ fn main() -> Result<(), String> {
     if let Some(f) = &fp {
         if arg(&args, "--carry-init") == Some("fp") {
             // The fp residual seeds the carry (what shipping the master would buy).
-            carry.latent = f.in_trit_units().iter().map(|w| w.iter().map(|&v| (v * S as f64).round().clamp(-f64::from(i32::MAX), f64::from(i32::MAX)) as i32).collect()).collect();
+            carry.latent = f
+                .in_trit_units()
+                .iter()
+                .map(|w| {
+                    w.iter()
+                        .map(|&v| {
+                            (v * S as f64)
+                                .round()
+                                .clamp(-f64::from(i32::MAX), f64::from(i32::MAX))
+                                as i32
+                        })
+                        .collect()
+                })
+                .collect();
         }
         if let Some(pct) = arg(&args, "--sparse-carry") {
             let pct: f64 = pct.parse().map_err(|_| "invalid --sparse-carry")?;
@@ -487,7 +601,11 @@ fn main() -> Result<(), String> {
             let mut all: Vec<f64> = d.iter().flatten().copied().collect();
             all.sort_by(f64::total_cmp);
             let cut = all[((all.len() as f64 * pct / 100.0) as usize).min(all.len() - 1)];
-            carry.mask = Some(d.iter().map(|v| v.iter().map(|&x| x < cut).collect()).collect());
+            carry.mask = Some(
+                d.iter()
+                    .map(|v| v.iter().map(|&x| x < cut).collect())
+                    .collect(),
+            );
         }
     } else if arg(&args, "--carry-init").is_some() || arg(&args, "--sparse-carry").is_some() {
         return Err("--carry-init/--sparse-carry need --fp-steps".into());
@@ -496,8 +614,15 @@ fn main() -> Result<(), String> {
     if teacher && fp.is_none() {
         return Err("--target teacher needs --fp-steps".into());
     }
-    let start_eval = if fp.is_some() && time_n == 0 { Some(evaluate(&net, eval)) } else { None };
-    let fp_eval = fp.as_ref().filter(|_| time_n == 0).map(|f| evaluate_fp(f, eval));
+    let start_eval = if fp.is_some() && time_n == 0 {
+        Some(evaluate(&net, eval))
+    } else {
+        None
+    };
+    let fp_eval = fp
+        .as_ref()
+        .filter(|_| time_n == 0)
+        .map(|f| evaluate_fp(f, eval));
     let mut noise_rng = Rng(0x0015_EC0D ^ seed);
     let total = if time_n > 0 { time_n } else { steps };
     // Timing mode: warm up (clocks, caches) on examples outside the timed range, then reset.
@@ -510,7 +635,9 @@ fn main() -> Result<(), String> {
             (t_fwd, t_credit, t_update) = (0, 0, 0);
             start = Instant::now();
         }
-        let mut sampler = Rng(seed.wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1));
+        let mut sampler = Rng(seed
+            .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .max(1));
         let x = &train[sampler.below(train.len() as u64) as usize];
         // Labels, or the fp model's outputs (distillation; on device these would ship precomputed).
         let target = match (&fp, teacher) {
@@ -548,7 +675,11 @@ fn main() -> Result<(), String> {
     t_update += tf.elapsed().as_nanos();
     let elapsed = start.elapsed().as_millis();
     let per = |t: u128| t as f64 / total as f64 / 1000.0;
-    let (accuracy, mean_loss) = if time_n > 0 { (f64::NAN, f64::NAN) } else { evaluate(&net, eval) };
+    let (accuracy, mean_loss) = if time_n > 0 {
+        (f64::NAN, f64::NAN)
+    } else {
+        evaluate(&net, eval)
+    };
     let params: usize = net.w.iter().map(Vec::len).sum();
     let report = serde_json::json!({
         "sizes": sizes, "shifts": shifts, "params": params,
@@ -567,7 +698,10 @@ fn main() -> Result<(), String> {
                             "total": per(t_fwd + t_credit + t_update)},
         "elapsed_ms": elapsed, "qualification": "UNKNOWN",
     });
-    println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string(&report).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -579,7 +713,9 @@ mod tests {
     fn xs(n: usize, width: usize) -> Vec<Example> {
         (0..n)
             .map(|k| Example {
-                pixels: (0..width).map(|i| ((k * 37 + i * 101) % 256) as u8).collect(),
+                pixels: (0..width)
+                    .map(|i| ((k * 37 + i * 101) % 256) as u8)
+                    .collect(),
                 label: k % 10,
             })
             .collect()
@@ -628,7 +764,10 @@ mod tests {
         let mut est = ex.clone();
         for x in &xs(40, 784) {
             let p = net.forward(&pixels(x));
-            let (e, n) = (exact_units(&net, &p, &one_hot(x.label)), noise_units(&net, &p, &one_hot(x.label), 3000, 2, &mut rng));
+            let (e, n) = (
+                exact_units(&net, &p, &one_hot(x.label)),
+                noise_units(&net, &p, &one_hot(x.label), 3000, 2, &mut rng),
+            );
             for l in 0..3 {
                 // Sum the per-unit errors over examples; the outer product with the (exact) layer
                 // input is common to both, so agreement here is agreement of the weight gradients.
@@ -669,7 +808,13 @@ mod tests {
         let x: Vec<f64> = xs(1, 784)[0].pixels.iter().map(|&p| f64::from(p)).collect();
         let target: Vec<f64> = one_hot(3).iter().map(|&v| v as f64).collect();
         let loss = |f: &FpNet| -> f64 {
-            f.forward(&x).pop().unwrap().iter().zip(&target).map(|(o, t)| (o - t).powi(2)).sum()
+            f.forward(&x)
+                .pop()
+                .unwrap()
+                .iter()
+                .zip(&target)
+                .map(|(o, t)| (o - t).powi(2))
+                .sum()
         };
         let lr = 1e-12;
         let mut stepped = fp.clone();
@@ -683,7 +828,10 @@ mod tests {
                 up.w[l][idx] += h;
                 dn.w[l][idx] -= h;
                 let fd = (loss(&up) - loss(&dn)) / (2.0 * h);
-                assert!((g - fd).abs() <= 1e-3 * (1.0 + fd.abs()), "layer {l} idx {idx}: {g} vs {fd}");
+                assert!(
+                    (g - fd).abs() <= 1e-3 * (1.0 + fd.abs()),
+                    "layer {l} idx {idx}: {g} vs {fd}"
+                );
                 checked += usize::from(fd != 0.0);
             }
         }
@@ -695,16 +843,35 @@ mod tests {
     fn exact_training_moves_trits_and_lowers_loss() {
         let mut net = Net::new(&[784, 32, 10], &[8, 2], &mut Rng(6));
         let data = xs(200, 784);
-        let before: i64 = data.iter().map(|x| Net::loss(net.forward(&pixels(x)).acts.last().unwrap(), &one_hot(x.label))).sum();
+        let before: i64 = data
+            .iter()
+            .map(|x| {
+                Net::loss(
+                    net.forward(&pixels(x)).acts.last().unwrap(),
+                    &one_hot(x.label),
+                )
+            })
+            .sum();
         let mut carry = Carry::new(&net, 4);
         for _ in 0..3 {
             for x in &data {
                 let p = net.forward(&pixels(x));
-                carry.pending.push((exact_units(&net, &p, &one_hot(x.label)), p.acts[..2].to_vec()));
+                carry.pending.push((
+                    exact_units(&net, &p, &one_hot(x.label)),
+                    p.acts[..2].to_vec(),
+                ));
                 carry.flush(&mut net);
             }
         }
-        let after: i64 = data.iter().map(|x| Net::loss(net.forward(&pixels(x)).acts.last().unwrap(), &one_hot(x.label))).sum();
+        let after: i64 = data
+            .iter()
+            .map(|x| {
+                Net::loss(
+                    net.forward(&pixels(x)).acts.last().unwrap(),
+                    &one_hot(x.label),
+                )
+            })
+            .sum();
         assert!(carry.transitions > 0);
         assert!(after < before, "{after} >= {before}");
     }
