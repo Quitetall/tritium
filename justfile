@@ -77,3 +77,15 @@ bisect good bad:
     trap 'git bisect reset >/dev/null 2>&1 || true' EXIT
     git bisect start --first-parent "$2" "$1"
     git bisect run bash tools/green_gate.sh
+
+# Scaffold a reference topic without overwriting an existing page.
+man-new category name:
+    python3 scripts/reference.py --new "$1" "$2"
+
+# Validate headings and links without invoking a renderer.
+man-check:
+    python3 scripts/reference.py
+
+# Render the manual into a destination outside the checkout.
+man-build out:
+    python3 scripts/reference.py --out "$1"

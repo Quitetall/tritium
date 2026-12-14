@@ -44,8 +44,8 @@ pub use grow::{GrowError, Net2WiderPlan, QualityBytesPoint, QualityBytesReport};
 pub use lora::Lora;
 pub use lr::LrSchedule;
 pub use optim::{
-    AdamState, AdamW, CautiousAdamW, INT8_ADAM_BLOCK, Int8AdamState, Int8AdamW, Muon, MuonState,
-    Optimizer, Sgd, SgdState, newton_schulz,
+    AdamState, AdamW, CautiousAdamW, Eat, INT8_ADAM_BLOCK, Int8AdamState, Int8AdamW, Muon,
+    MuonState, Optimizer, Sgd, SgdState, newton_schulz,
 };
 pub use portable::{CpuTrainBackendV1, CpuTrainBackendV2};
 pub use pv_tuning::{

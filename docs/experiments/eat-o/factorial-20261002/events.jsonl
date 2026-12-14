@@ -1,0 +1,41 @@
+{"utc": "2026-10-02T20:50:56.927527+00:00", "campaign": "factorial-20261002", "run": "sparse_int-1", "state": "STARTED"}
+{"utc": "2026-10-02T20:50:56.927647+00:00", "campaign": "factorial-20261002", "run": "sparse_int-2", "state": "STARTED"}
+{"utc": "2026-10-02T20:51:44.820338+00:00", "campaign": "factorial-20261002", "run": "sparse_int-2", "state": "VERIFIED", "accuracy_percent": 74.975, "mean_loss": 38972.27225, "work": 3204926422, "state_bytes": 1030192, "growth": 780, "clips": 0}
+{"utc": "2026-10-02T20:51:44.824993+00:00", "campaign": "factorial-20261002", "run": "sparse_int-3", "state": "STARTED"}
+{"utc": "2026-10-02T20:51:46.811443+00:00", "campaign": "factorial-20261002", "run": "sparse_int-1", "state": "VERIFIED", "accuracy_percent": 68.8, "mean_loss": 41047.50675, "work": 3203190434, "state_bytes": 1031856, "growth": 815, "clips": 0}
+{"utc": "2026-10-02T20:51:46.833389+00:00", "campaign": "factorial-20261002", "run": "sparse_int-4", "state": "STARTED"}
+{"utc": "2026-10-02T20:52:37.204868+00:00", "campaign": "factorial-20261002", "run": "sparse_int-3", "state": "VERIFIED", "accuracy_percent": 67.575, "mean_loss": 43378.43925, "work": 3205656365, "state_bytes": 1031024, "growth": 783, "clips": 0}
+{"utc": "2026-10-02T20:52:37.210290+00:00", "campaign": "factorial-20261002", "run": "sparse_int-5", "state": "STARTED"}
+{"utc": "2026-10-02T20:52:38.361984+00:00", "campaign": "factorial-20261002", "run": "sparse_int-4", "state": "VERIFIED", "accuracy_percent": 78.9, "mean_loss": 38616.31075, "work": 3205539815, "state_bytes": 1031024, "growth": 793, "clips": 0}
+{"utc": "2026-10-02T20:52:38.366053+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-1", "state": "STARTED"}
+{"utc": "2026-10-02T20:53:21.381883+00:00", "campaign": "factorial-20261002", "run": "sparse_int-5", "state": "VERIFIED", "accuracy_percent": 76.25, "mean_loss": 43022.3025, "work": 3204368301, "state_bytes": 1031024, "growth": 793, "clips": 0}
+{"utc": "2026-10-02T20:53:21.388967+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-2", "state": "STARTED"}
+{"utc": "2026-10-02T20:53:31.236016+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-1", "state": "VERIFIED", "accuracy_percent": 74.475, "mean_loss": 41611.3945, "work": 3201666147, "state_bytes": 1219056, "growth": 610, "clips": 0}
+{"utc": "2026-10-02T20:53:31.241163+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-3", "state": "STARTED"}
+{"utc": "2026-10-02T20:54:14.202100+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-2", "state": "VERIFIED", "accuracy_percent": 72.6, "mean_loss": 41887.311, "work": 3204730021, "state_bytes": 1219056, "growth": 668, "clips": 0}
+{"utc": "2026-10-02T20:54:14.207226+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-4", "state": "STARTED"}
+{"utc": "2026-10-02T20:54:20.952726+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-3", "state": "VERIFIED", "accuracy_percent": 72.375, "mean_loss": 40023.9655, "work": 3200701036, "state_bytes": 1219056, "growth": 637, "clips": 0}
+{"utc": "2026-10-02T20:54:20.958355+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-5", "state": "STARTED"}
+{"utc": "2026-10-02T20:55:02.187507+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-4", "state": "VERIFIED", "accuracy_percent": 72.1, "mean_loss": 39107.69125, "work": 3201011897, "state_bytes": 1219056, "growth": 677, "clips": 0}
+{"utc": "2026-10-02T20:55:02.189857+00:00", "campaign": "factorial-20261002", "run": "dense_int-1", "state": "STARTED"}
+{"utc": "2026-10-02T20:55:13.172584+00:00", "campaign": "factorial-20261002", "run": "sparse_frac-5", "state": "VERIFIED", "accuracy_percent": 75.0, "mean_loss": 40972.145, "work": 3203879236, "state_bytes": 1219056, "growth": 675, "clips": 0}
+{"utc": "2026-10-02T20:55:13.179935+00:00", "campaign": "factorial-20261002", "run": "dense_int-2", "state": "STARTED"}
+{"utc": "2026-10-02T21:05:50.407499+00:00", "campaign": "factorial-20261002", "run": "dense_int-1", "state": "VERIFIED", "accuracy_percent": 73.1, "mean_loss": 37600.05075, "work": 30771544011, "state_bytes": 1037680, "growth": 3113, "clips": 0}
+{"utc": "2026-10-02T21:05:50.413166+00:00", "campaign": "factorial-20261002", "run": "dense_int-3", "state": "STARTED"}
+{"utc": "2026-10-02T21:06:02.191462+00:00", "campaign": "factorial-20261002", "run": "dense_int-2", "state": "VERIFIED", "accuracy_percent": 73.75, "mean_loss": 40401.022, "work": 30822623656, "state_bytes": 1037680, "growth": 3111, "clips": 0}
+{"utc": "2026-10-02T21:06:02.196947+00:00", "campaign": "factorial-20261002", "run": "dense_int-4", "state": "STARTED"}
+{"utc": "2026-10-02T21:14:18.713577+00:00", "campaign": "factorial-20261002", "run": "dense_int-3", "state": "VERIFIED", "accuracy_percent": 63.725, "mean_loss": 42539.21025, "work": 30735239436, "state_bytes": 1037680, "growth": 3109, "clips": 0}
+{"utc": "2026-10-02T21:14:18.732808+00:00", "campaign": "factorial-20261002", "run": "dense_int-5", "state": "STARTED"}
+{"utc": "2026-10-02T21:14:37.194881+00:00", "campaign": "factorial-20261002", "run": "dense_int-4", "state": "VERIFIED", "accuracy_percent": 73.875, "mean_loss": 40783.67925, "work": 30780309036, "state_bytes": 1037680, "growth": 3105, "clips": 0}
+{"utc": "2026-10-02T21:14:37.197730+00:00", "campaign": "factorial-20261002", "run": "dense_frac-1", "state": "STARTED"}
+{"utc": "2026-10-02T21:28:27.996228+00:00", "campaign": "factorial-20261002", "run": "dense_int-5", "state": "VERIFIED", "accuracy_percent": 76.85, "mean_loss": 37523.807, "work": 30756080859, "state_bytes": 1037680, "growth": 3102, "clips": 0}
+{"utc": "2026-10-02T21:28:28.005103+00:00", "campaign": "factorial-20261002", "run": "dense_frac-2", "state": "STARTED"}
+{"utc": "2026-10-02T21:30:57.588357+00:00", "campaign": "factorial-20261002", "run": "dense_frac-1", "state": "VERIFIED", "accuracy_percent": 72.875, "mean_loss": 42308.11675, "work": 30792846953, "state_bytes": 1219056, "growth": 2123, "clips": 0}
+{"utc": "2026-10-02T21:30:57.609024+00:00", "campaign": "factorial-20261002", "run": "dense_frac-3", "state": "STARTED"}
+{"utc": "2026-10-02T21:42:22.903723+00:00", "campaign": "factorial-20261002", "run": "dense_frac-2", "state": "VERIFIED", "accuracy_percent": 74.9, "mean_loss": 41791.349, "work": 30695035839, "state_bytes": 1219056, "growth": 2238, "clips": 0}
+{"utc": "2026-10-02T21:42:22.908528+00:00", "campaign": "factorial-20261002", "run": "dense_frac-4", "state": "STARTED"}
+{"utc": "2026-10-02T21:44:32.892396+00:00", "campaign": "factorial-20261002", "run": "dense_frac-3", "state": "VERIFIED", "accuracy_percent": 68.325, "mean_loss": 42078.52825, "work": 30692602085, "state_bytes": 1219056, "growth": 2773, "clips": 0}
+{"utc": "2026-10-02T21:44:32.903068+00:00", "campaign": "factorial-20261002", "run": "dense_frac-5", "state": "STARTED"}
+{"utc": "2026-10-02T21:55:17.386439+00:00", "campaign": "factorial-20261002", "run": "dense_frac-4", "state": "VERIFIED", "accuracy_percent": 64.825, "mean_loss": 43980.648, "work": 30729970889, "state_bytes": 1219056, "growth": 2029, "clips": 0}
+{"utc": "2026-10-02T21:57:21.062927+00:00", "campaign": "factorial-20261002", "run": "dense_frac-5", "state": "VERIFIED", "accuracy_percent": 73.025, "mean_loss": 40529.82325, "work": 30643337649, "state_bytes": 1219056, "growth": 2552, "clips": 0}
+{"utc": "2026-10-02T21:57:21.068516+00:00", "campaign": "factorial-20261002", "run": "campaign", "state": "COMPLETE", "verified_runs": 20}

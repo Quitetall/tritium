@@ -77,7 +77,7 @@ fn run() -> Result<(), String> {
                 "EAT-O — Evidence-Accumulating Ternary Optimizer\n\nternary_lab [--data UNCOMPRESSED_MNIST_IDX_DIR] [--steps 1000] [--seed 1]\n\
                 [--route backprop|probe] [--history statistics|replay|both]\n\
                 [--precision adaptive|fixed8|fixed24|integer32] [--hysteresis yes|no] [--simple yes|no]\n\
-                [--threshold 4] [--coordinates 128] [--incremental yes|no] [--raw-cache yes|no] [--budget BYTES] [--replay 256]\n\
+                [--credit-bits 0|11] [--threshold 4] [--coordinates 128] [--incremental yes|no] [--raw-cache yes|no] [--budget BYTES] [--replay 256]\n\
                 [--eval-limit N] [--split validation|test] [--resume FILE] [--checkpoint NEW_FILE]\n\
                 [--report NEW_FILE] [--verify CHECKPOINT]\n\
                 Default is the tiny synthetic diagnostic; --data selects 784x128x10 MNIST.\n\
@@ -106,6 +106,7 @@ fn run() -> Result<(), String> {
         "--coordinates",
         "--incremental",
         "--raw-cache",
+        "--credit-bits",
         "--budget",
         "--replay",
         "--eval-limit",
@@ -178,6 +179,7 @@ fn run() -> Result<(), String> {
             "--coordinates",
             "--incremental",
             "--raw-cache",
+            "--credit-bits",
             "--budget",
             "--replay",
         ] {
@@ -234,6 +236,8 @@ fn run() -> Result<(), String> {
                 _ => return Err("invalid simple".into()),
             },
             threshold: number("--threshold", 4)? as i128,
+            credit_bits: u32::try_from(number("--credit-bits", 0)?)
+                .map_err(|_| "invalid credit bits")?,
             budget: number(
                 "--budget",
                 if dataset_name == "mnist" {

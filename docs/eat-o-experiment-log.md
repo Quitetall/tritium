@@ -251,3 +251,98 @@ compiled source digest before creating a campaign. The corrected campaign itself
 used the earlier option check; a separate source-binding receipt verifies its
 frozen executable reports against its frozen sources. Existing receipts are not
 rewritten to imply a stronger preflight than actually ran.
+
+## Coverage × fractional credit: factorial-20261002
+
+Frozen before launch: four arms (4096 or 101632 coordinates × 0 or 11
+fractional bits), five paired seeds 1–5, 20000 training examples each.
+All use approximate backprop, sequential updates, adaptive precision, a
+1219584-byte state budget, statistics-only history, hysteresis, threshold zero,
+and exact raw-cache scoring. No tuning or selection; report every arm.
+Same reused validation slice (offset 1000, count 4000); official test untouched.
+This is equal-data research, not matched-work or SOTA qualification.
+
+Q11 scales the sensitivity numerator before division by the fixed forward
+scales, preserving its fractional part exactly for this MNIST architecture.
+Thresholds, block noise, evidence, and exact-benefit audit quantities share the
+same units. Adaptive bank rounding remains, and its growth/coarsening under
+this unchanged memory cap is part of the intervention. Coverage also changes
+EMA time constants measured in examples and repeated sequential interactions.
+
+Protocol, source/binary/data hashes, commands, reports, and independent evaluation
+receipts: `docs/experiments/eat-o/factorial-20261002/`. Checkpoints stay in the
+matching local target campaign directory. Every sparse/integer model must equal
+its prior credit-20261002 backprop control. Before launch: 21 Rust tests and scoped
+Clippy passed, including fractional arithmetic, threshold scaling, invalid-bit
+rejection, and exact checkpoint resume. No new floating-point training path.
+- 2026-10-02T20:50:56.927527+00:00 — `factorial-20261002/sparse_int-1` **STARTED**.
+- 2026-10-02T20:50:56.927647+00:00 — `factorial-20261002/sparse_int-2` **STARTED**.
+- 2026-10-02T20:51:44.820338+00:00 — `factorial-20261002/sparse_int-2` **VERIFIED**; accuracy 74.975%; mean loss 38972.272; work 3,204,926,422; state 1,030,192 bytes; growth 780; clips 0.
+- 2026-10-02T20:51:44.824993+00:00 — `factorial-20261002/sparse_int-3` **STARTED**.
+- 2026-10-02T20:51:46.811443+00:00 — `factorial-20261002/sparse_int-1` **VERIFIED**; accuracy 68.800%; mean loss 41047.507; work 3,203,190,434; state 1,031,856 bytes; growth 815; clips 0.
+- 2026-10-02T20:51:46.833389+00:00 — `factorial-20261002/sparse_int-4` **STARTED**.
+- 2026-10-02T20:52:37.204868+00:00 — `factorial-20261002/sparse_int-3` **VERIFIED**; accuracy 67.575%; mean loss 43378.439; work 3,205,656,365; state 1,031,024 bytes; growth 783; clips 0.
+- 2026-10-02T20:52:37.210290+00:00 — `factorial-20261002/sparse_int-5` **STARTED**.
+- 2026-10-02T20:52:38.361984+00:00 — `factorial-20261002/sparse_int-4` **VERIFIED**; accuracy 78.900%; mean loss 38616.311; work 3,205,539,815; state 1,031,024 bytes; growth 793; clips 0.
+- 2026-10-02T20:52:38.366053+00:00 — `factorial-20261002/sparse_frac-1` **STARTED**.
+- 2026-10-02T20:53:21.381883+00:00 — `factorial-20261002/sparse_int-5` **VERIFIED**; accuracy 76.250%; mean loss 43022.302; work 3,204,368,301; state 1,031,024 bytes; growth 793; clips 0.
+- 2026-10-02T20:53:21.388967+00:00 — `factorial-20261002/sparse_frac-2` **STARTED**.
+- 2026-10-02T20:53:31.236016+00:00 — `factorial-20261002/sparse_frac-1` **VERIFIED**; accuracy 74.475%; mean loss 41611.395; work 3,201,666,147; state 1,219,056 bytes; growth 610; clips 0.
+- 2026-10-02T20:53:31.241163+00:00 — `factorial-20261002/sparse_frac-3` **STARTED**.
+- 2026-10-02T20:54:14.202100+00:00 — `factorial-20261002/sparse_frac-2` **VERIFIED**; accuracy 72.600%; mean loss 41887.311; work 3,204,730,021; state 1,219,056 bytes; growth 668; clips 0.
+- 2026-10-02T20:54:14.207226+00:00 — `factorial-20261002/sparse_frac-4` **STARTED**.
+- 2026-10-02T20:54:20.952726+00:00 — `factorial-20261002/sparse_frac-3` **VERIFIED**; accuracy 72.375%; mean loss 40023.965; work 3,200,701,036; state 1,219,056 bytes; growth 637; clips 0.
+- 2026-10-02T20:54:20.958355+00:00 — `factorial-20261002/sparse_frac-5` **STARTED**.
+- 2026-10-02T20:55:02.187507+00:00 — `factorial-20261002/sparse_frac-4` **VERIFIED**; accuracy 72.100%; mean loss 39107.691; work 3,201,011,897; state 1,219,056 bytes; growth 677; clips 0.
+- 2026-10-02T20:55:02.189857+00:00 — `factorial-20261002/dense_int-1` **STARTED**.
+- 2026-10-02T20:55:13.172584+00:00 — `factorial-20261002/sparse_frac-5` **VERIFIED**; accuracy 75.000%; mean loss 40972.145; work 3,203,879,236; state 1,219,056 bytes; growth 675; clips 0.
+- 2026-10-02T20:55:13.179935+00:00 — `factorial-20261002/dense_int-2` **STARTED**.
+- 2026-10-02T21:05:50.407499+00:00 — `factorial-20261002/dense_int-1` **VERIFIED**; accuracy 73.100%; mean loss 37600.051; work 30,771,544,011; state 1,037,680 bytes; growth 3113; clips 0.
+- 2026-10-02T21:05:50.413166+00:00 — `factorial-20261002/dense_int-3` **STARTED**.
+- 2026-10-02T21:06:02.191462+00:00 — `factorial-20261002/dense_int-2` **VERIFIED**; accuracy 73.750%; mean loss 40401.022; work 30,822,623,656; state 1,037,680 bytes; growth 3111; clips 0.
+- 2026-10-02T21:06:02.196947+00:00 — `factorial-20261002/dense_int-4` **STARTED**.
+- 2026-10-02T21:14:18.713577+00:00 — `factorial-20261002/dense_int-3` **VERIFIED**; accuracy 63.725%; mean loss 42539.210; work 30,735,239,436; state 1,037,680 bytes; growth 3109; clips 0.
+- 2026-10-02T21:14:18.732808+00:00 — `factorial-20261002/dense_int-5` **STARTED**.
+- 2026-10-02T21:14:37.194881+00:00 — `factorial-20261002/dense_int-4` **VERIFIED**; accuracy 73.875%; mean loss 40783.679; work 30,780,309,036; state 1,037,680 bytes; growth 3105; clips 0.
+- 2026-10-02T21:14:37.197730+00:00 — `factorial-20261002/dense_frac-1` **STARTED**.
+- 2026-10-02T21:28:27.996228+00:00 — `factorial-20261002/dense_int-5` **VERIFIED**; accuracy 76.850%; mean loss 37523.807; work 30,756,080,859; state 1,037,680 bytes; growth 3102; clips 0.
+- 2026-10-02T21:28:28.005103+00:00 — `factorial-20261002/dense_frac-2` **STARTED**.
+- 2026-10-02T21:30:57.588357+00:00 — `factorial-20261002/dense_frac-1` **VERIFIED**; accuracy 72.875%; mean loss 42308.117; work 30,792,846,953; state 1,219,056 bytes; growth 2123; clips 0.
+- 2026-10-02T21:30:57.609024+00:00 — `factorial-20261002/dense_frac-3` **STARTED**.
+- 2026-10-02T21:42:22.903723+00:00 — `factorial-20261002/dense_frac-2` **VERIFIED**; accuracy 74.900%; mean loss 41791.349; work 30,695,035,839; state 1,219,056 bytes; growth 2238; clips 0.
+- 2026-10-02T21:42:22.908528+00:00 — `factorial-20261002/dense_frac-4` **STARTED**.
+- 2026-10-02T21:44:32.892396+00:00 — `factorial-20261002/dense_frac-3` **VERIFIED**; accuracy 68.325%; mean loss 42078.528; work 30,692,602,085; state 1,219,056 bytes; growth 2773; clips 0.
+- 2026-10-02T21:44:32.903068+00:00 — `factorial-20261002/dense_frac-5` **STARTED**.
+- 2026-10-02T21:55:17.386439+00:00 — `factorial-20261002/dense_frac-4` **VERIFIED**; accuracy 64.825%; mean loss 43980.648; work 30,729,970,889; state 1,219,056 bytes; growth 2029; clips 0.
+- 2026-10-02T21:57:21.062927+00:00 — `factorial-20261002/dense_frac-5` **VERIFIED**; accuracy 73.025%; mean loss 40529.823; work 30,643,337,649; state 1,219,056 bytes; growth 2552; clips 0.
+- 2026-10-02T21:57:21.068516+00:00 — `factorial-20261002/campaign` **COMPLETE**.
+
+## Coverage × fractional credit: completed conclusion
+
+All 20 runs completed, with five paired seeds per arm and 20,000 training examples per run. Every checkpoint passed separate integer evaluation; the independent analyzer checked source/binary binding, report/checkpoint identities, the historical controls, means, standard deviations, and paired contrasts. No runs failed and no accumulator clipping occurred.
+
+| Coverage | Credit | Accuracy, mean ± SD | Mean loss | Mean counted work |
+|---|---|---:|---:|---:|
+| 4096 | whole units | 73.300% ± 4.896 pp | 41007.366 | 3,204,736,267 |
+| 4096 | Q11 | 73.310% ± 1.328 pp | 40720.501 | 3,202,397,667 |
+| 101632 | whole units | 72.260% ± 4.986 pp | 39769.554 | 30,773,159,400 |
+| 101632 | Q11 | 70.790% ± 4.120 pp | 42137.693 | 30,710,758,683 |
+
+Neither increased coverage nor fractional credit demonstrated an improvement in this recipe. All five exploratory paired loss intervals include zero. Sparse fractional credit nearly tied the original mean accuracy; its smaller observed seed spread is not a confirmed variance improvement from five seeds. Dense fractional credit had the lowest mean accuracy. Dense/integer used 9.60 times the sparse/integer counted work. These results do not close the gap to the earlier 91.19% STE+Adam reference, which was not rerun in this campaign.
+
+Interpretation limits: Q11 changes both pre-accumulation sensitivity resolution and the rounding/coarsening behavior of the evidence banks under the same byte cap. Fractional arms ended near that cap. Dense sweeps change visit-based EMA timescales and always start at coordinate zero, whereas sparse tiles rotate. Thus this is a test of these implemented policies, not proof that coverage or fractional information is intrinsically useless. Reused validation and unadjusted intervals remain exploratory; the official test set was untouched.
+
+Decision: retain sparse whole-unit credit as the reference. Keep the new fractional mode opt-in. The next proposed direction is controller normalization and time-scale calibration, including a simpler Bop-inspired ternary controller; that experiment has not been run. No model promotion, LM advancement, or SOTA claim.
+
+Validation: 21 Rust example tests, scoped Clippy with warnings denied, five Python tests, Python syntax checks, and all 20 separate checkpoint evaluations passed. Default-path controls also matched all prior evidence banks, visit/cooldown/direction metadata, cursor, and RNG state. The added configuration field increases reported allocation by 16 bytes without changing those control trajectories.
+
+[Complete results](experiments/eat-o/factorial-20261002/results.md) · [Paired contrasts](experiments/eat-o/factorial-20261002/independent-analysis.json) · [Control-state comparison](experiments/eat-o/factorial-20261002/control-state.json)
+
+## Controller audit: controller-audit-20261002
+
+Read-only audit of all 20 frozen factorial checkpoints, plus source-derived timing. No new training. Tests snapshot shared-noise veto prevalence, effective EMA timescales, and reset counts. Snapshot predicates are not historical rejection rates or evidence of a quality fix.
+
+- 2026-10-02T22:10:33.328407+00:00 — `controller-audit-20261002` **STARTED**.
+- 2026-10-02T22:12:41.526266+00:00 — `controller-audit-20261002` **VERIFIED**: 20 checkpoint hashes and gate counts checked. Shared noise vetoed 95.82% of positive dual-evidence mature input candidates and 98.37% of output candidates in reference snapshots. This is not a historical rejection rate or a causal quality finding. Nominal fast/slow memory shortens by 24.81× at dense coverage.
+
+[Audit and next test](experiments/eat-o/controller-audit-20261002/results.md). No training-policy change; next proposed step is decision-time instrumentation, followed by a normalization-only ablation.

@@ -55,6 +55,20 @@ Two credit routes share the optimizer:
   training example, then restore the trit. No backpropagation. Additional forward
   evaluations are counted, including rejected proposals and prediction audits.
 
+`--credit-bits N` (0 through 11, default 0) selects a common fixed-point evidence
+scale of `2^N`. Scaling occurs before sensitivity division. For the MNIST shifts
+8 and 3, N=11 preserves the sensitivity's fractional part before bank rounding.
+Thresholds, block residual estimates, and exact-benefit prediction audits use
+the same units. Model outputs and reported evaluation loss retain their original
+units. This adds no floating-point arithmetic; adaptive bank coarsening can still
+lose resolution under the state cap. The setting is checkpointed and cannot be
+overridden on resume; older checkpoints default to zero fractional bits.
+
+The [coverage/credit protocol](experiments/eat-o/factorial-20261002/protocol.json)
+crosses 4,096/full coordinate coverage with 0/11 fractional bits, preserving the
+sequential controller. The [credit-gap analysis](eat-o-credit-gap-analysis.md)
+explains its hypotheses and interpretation limits.
+
 Each direction has fast (1/8) and slow (1/64) integer EMAs of estimated loss
 improvement. A block-shared EMA of absolute signal disagreement measures noise.
 After four observations, both timescales must exceed threshold plus noise.

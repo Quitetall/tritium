@@ -1,0 +1,16 @@
+{
+  "arithmetic_and_report": "PASS",
+  "quality": "UNKNOWN",
+  "examples": 4000,
+  "loss_sum": 173513757,
+  "correct": 2703,
+  "report_sha256": "a12328690b96b647af34eab70966513604f14e771123e0434671325302a4bd6f",
+  "checkpoint_sha256": "eae0d050d1ebaf46e3ccbb0813e1a30d89276619bca0f1fb9cdd714f29104c02",
+  "binary_sha256": "af28f7b93114ad7361958fa3dd17b88109ebb2083d155409c6238b79b4df20ab",
+  "final_banks": {
+    "0": 0,
+    "8": 792,
+    "16": 2,
+    "24": 0
+  }
+}
