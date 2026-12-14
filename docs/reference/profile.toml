@@ -1,0 +1,13 @@
+profile = "reference/1"
+project = "Tritium"
+prefix = "tritium"
+
+# The order here is the reading order. Add optional headings as needed.
+sections = ["Synopsis", "Description", "Parameters", "Returns", "Examples",
+            "Theory", "Complexity", "Compatibility", "Errors", "Limitations", "References"]
+required = ["Synopsis", "Description", "Examples"]
+
+# Category names are local to the project. Values are manual sections.
+[categories]
+optimizer = 3
+algorithm = 7
