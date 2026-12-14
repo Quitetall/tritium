@@ -127,7 +127,7 @@ fn unit_estimate(
     let divisor = 2 * i128::from(c.draws) * i128::from(num) * i128::from(sigma) * i128::from(sigma);
     sum.iter()
         .map(|&s| {
-            let n = s * i128::from(den) << (11 + FRAC);
+            let n = (s * i128::from(den)) << (11 + FRAC);
             // Round half away from zero.
             ((n + n.signum() * divisor / 2) / divisor) as i64
         })
