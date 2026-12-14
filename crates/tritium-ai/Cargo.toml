@@ -29,3 +29,7 @@ rustix = { version = "1", features = ["process","net","event"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "qwen4_profile"
+required-features = ["cuda"]
