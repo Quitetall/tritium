@@ -230,6 +230,138 @@ impl Cache {
     }
 }
 
+// The producer owns only the verified file reader. A rendezvous lets it
+// stage one tensor while the consumer uploads the preceding one on the
+// CUDA owner thread. Never queue the whole image, even with partial loads.
+#[cfg(any(feature = "cuda", test))]
+mod staging {
+    use super::*;
+    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::thread::{self, JoinHandle};
+
+    type Tensor = (Vec<u8>, Vec<u16>);
+
+    pub(in super::super) enum Reader {
+        #[cfg(feature = "cuda")]
+        Serial(Box<Cache>),
+        Overlap(Worker),
+    }
+
+    pub(in super::super) struct Worker {
+        rx: Option<Receiver<(usize, Result<Tensor>)>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            // Unblock a producer waiting on a failed or cancelled upload.
+            self.rx.take();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Reader {
+        #[cfg(feature = "cuda")]
+        pub(in super::super) fn selected(
+            c: &Qwen4TernaryCheckpoint,
+            layers: usize,
+        ) -> Result<Option<Self>> {
+            let Some(cache) = Cache::selected(c)? else {
+                return Ok(None);
+            };
+            if std::env::var_os("TRITIUM_QWEN4_PREPACK_OVERLAP").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+            {
+                return Ok(Some(Self::Serial(Box::new(cache))));
+            }
+            if layers > cache.index.records.len() / 2 {
+                return Err(bad("layer count outside prepack"));
+            }
+            Self::spawn(layers * 2, move |i| cache.tensor(i / 2, i % 2)).map(Some)
+        }
+
+        fn spawn(
+            count: usize,
+            read: impl Fn(usize) -> Result<Tensor> + Send + 'static,
+        ) -> Result<Self> {
+            let (tx, rx) = sync_channel(0);
+            let handle = thread::Builder::new()
+                .name("qwen4-prepack".into())
+                .spawn(move || {
+                    for i in 0..count {
+                        let result = read(i);
+                        let failed = result.is_err();
+                        if tx.send((i, result)).is_err() || failed {
+                            break;
+                        }
+                    }
+                })
+                .map_err(bad)?;
+            Ok(Self::Overlap(Worker {
+                rx: Some(rx),
+                handle: Some(handle),
+            }))
+        }
+
+        pub(in super::super) fn tensor(&self, layer: usize, slot: usize) -> Result<Tensor> {
+            match self {
+                #[cfg(feature = "cuda")]
+                Self::Serial(cache) => cache.tensor(layer, slot),
+                Self::Overlap(worker) => {
+                    let (i, result) = worker
+                        .rx
+                        .as_ref()
+                        .ok_or_else(|| bad("closed prefetch"))?
+                        .recv()
+                        .map_err(|_| bad("prefetch worker exited early"))?;
+                    if (i / 2, i % 2) != (layer, slot) {
+                        return Err(bad("out-of-order expert upload"));
+                    }
+                    result
+                }
+            }
+        }
+    }
+    #[test]
+    fn preserves_order_and_forwards_the_first_failure() {
+        let reader = Reader::spawn(4, |i| {
+            if i == 2 {
+                return Err(bad("checksum failed"));
+            }
+            Ok((vec![i as u8], vec![]))
+        })
+        .unwrap();
+        assert_eq!(reader.tensor(0, 0).unwrap().0, vec![0]);
+        assert_eq!(reader.tensor(0, 1).unwrap().0, vec![1]);
+        assert!(
+            reader
+                .tensor(1, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("checksum failed")
+        );
+        assert!(reader.tensor(1, 1).is_err());
+    }
+
+    #[test]
+    fn early_drop_joins_a_blocked_producer_without_reading_ahead() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = count.clone();
+        let reader = Reader::spawn(80, move |_| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((vec![], vec![]))
+        })
+        .unwrap();
+        assert!(reader.tensor(0, 1).is_err());
+        drop(reader);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
+#[cfg(feature = "cuda")]
+pub(super) use staging::Reader;
+
 fn read_verified(data: &File, record: &Record, payload: &mut [u8], bytes: &mut [u8]) -> Result<()> {
     // Hash the previous chunk while the next positioned read is in flight.
     // Reuse the final output buffer; no whole-image mapping or extra copy.
