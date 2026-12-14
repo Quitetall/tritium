@@ -37,9 +37,16 @@ untrusted cache directories or change source files while a model is open.
 
 ## Alternatives, scope and rollback
 
-Use bounded positioned reads one tensor at a time, not a whole-file resident
-copy, an unsafe mapping of a mutable file, or a second authoritative model.
-Revisit mapping and asynchronous staging as separate benchmarks. Do not
+Use bounded positioned reads, not a whole-file resident copy, an unsafe
+mapping of a mutable file, or a second authoritative model. The serial reader
+remains the control. For the separate CUDA staging experiment set
+`TRITIUM_QWEN4_PREPACK_OVERLAP=1` alongside the pin. One CPU producer reads
+and checks the next tensor while the CUDA owner uploads the current one.
+A synchronous handoff bounds lookahead to one; dropping the reader disconnects
+and joins the producer. No uploads before checksum and ordering checks. Charge
+the extra host buffer (up to one 224 MiB stack plus scale scratch), and
+compare fresh processes on the same device without changing cache policy.
+Unset the variable to roll back. Mapping and pinned memory remain separate. Do not
 cache ragged, rotated, corrected or ternary shared stacks as uniform weights.
 Ordinary execution without a pin follows the canonical path. A requested
 invalid image fails closed; unset the process-local selection to roll back.

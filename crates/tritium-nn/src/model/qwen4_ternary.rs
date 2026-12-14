@@ -2033,7 +2033,7 @@ mod resident {
                 })
             };
 
-            let prepacked = prepack::Cache::selected(checkpoint)?;
+            let prepacked = prepack::Reader::selected(checkpoint, layer_count)?;
             let mut layers = Vec::with_capacity(layer_count);
             let mut layer_rotations = Vec::with_capacity(layer_count);
             for index in 0..layer_count {
