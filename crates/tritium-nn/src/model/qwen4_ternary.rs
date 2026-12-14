@@ -9,9 +9,9 @@
 //! `.weight`: `mlp.experts.gate_up_proj.trits_d2 [P, E, 2I, H]`); see
 //! [`tritium_format::multiplane_d2`] for the code and the dequantization
 //! (`w = sum_p scale_p * trit_p`, f32 in plane order). Every other tensor is bf16
-//! under its Hugging Face name. The PLE n-gram table is not in the checkpoint: it
-//! is read from the bf16 source checkpoint the manifest names
-//! (`ngram_embedding.shard_*.weight`), together with `config.json`.
+//! under its Hugging Face name. By default the PLE table comes from the bf16
+//! source shards. With `ple-t2-v1` (ADR 0195), the checkpoint supplies packed
+//! rows instead. Both use the source config and hashing constants.
 //!
 //! **Q8_0 extension** (`"extensions": ["q8_0-linears"]`, written by
 //! `scripts/qwen4-q8-mixers.py`). The linears the manifest lists in
@@ -107,7 +107,9 @@ pub const QWEN4_DISTILLED_DENSE_EXTENSION: &str = "distilled-dense";
 const Q8_BLOCK: usize = 32;
 
 mod lowrank;
+mod ple_t2;
 pub use lowrank::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
+pub use ple_t2::QWEN4_PLE_T2_EXTENSION;
 
 /// Fills `buf` from `file` at `offset` without moving a shared cursor.
 #[cfg(unix)]
@@ -156,6 +158,7 @@ struct Entry {
 struct SafetensorsFile {
     path: PathBuf,
     file: File,
+    data_start: u64,
     entries: HashMap<String, Entry>,
 }
 
@@ -187,7 +190,11 @@ impl SafetensorsFile {
                 .as_array()
                 .ok_or_else(bad)?
                 .iter()
-                .map(|dim| dim.as_u64().map(|dim| dim as usize).ok_or_else(bad))
+                .map(|dim| {
+                    dim.as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(bad)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let offsets = value["data_offsets"].as_array().ok_or_else(bad)?;
             let (begin, end) = match offsets.as_slice() {
@@ -205,7 +212,7 @@ impl SafetensorsFile {
                 Entry {
                     dtype,
                     shape,
-                    start: data_start + begin,
+                    start: data_start.checked_add(begin).ok_or_else(bad)?,
                     len: end - begin,
                 },
             );
@@ -213,6 +220,7 @@ impl SafetensorsFile {
         Ok(Self {
             path: path.to_owned(),
             file,
+            data_start,
             entries,
         })
     }
@@ -522,6 +530,7 @@ pub struct Qwen4TernaryCheckpoint {
     rotations: Vec<HashMap<String, Qwen4InputRotation>>,
     /// The manifest declares [`QWEN4_LOWRANK_EXTENSION`].
     lowrank: bool,
+    ple_t2: bool,
 }
 
 impl Qwen4TernaryCheckpoint {
@@ -545,15 +554,18 @@ impl Qwen4TernaryCheckpoint {
             )));
         }
         let mut lowrank = false;
+        let mut ple_t2 = false;
         if let Some(extensions) = manifest.get("extensions") {
             let known = extensions.as_array().is_some_and(|list| {
                 list.iter().all(|extension| {
                     let name = extension.as_str();
                     lowrank |= name == Some(QWEN4_LOWRANK_EXTENSION);
+                    ple_t2 |= name == Some(QWEN4_PLE_T2_EXTENSION);
                     matches!(
                         name,
                         Some(
                             QWEN4_Q8_EXTENSION
+                                | QWEN4_PLE_T2_EXTENSION
                                 | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION
                                 | QWEN4_LOWRANK_EXTENSION
                                 | QWEN4_ROTATION_EXTENSION
@@ -600,6 +612,23 @@ impl Qwen4TernaryCheckpoint {
                 .map_err(|error| io_error(&config_path, error))?,
         )?;
         let layer_count = config.text.layer_types.len();
+        let t2_file = dir.join(ple_t2::FILE);
+        if ple_t2 != t2_file.try_exists().map_err(|e| io_error(&t2_file, e))? {
+            return Err(NnError::MissingConfig(
+                "ple-t2-v1 declaration and ple-t2.safetensors must occur together".into(),
+            ));
+        }
+        if ple_t2
+            && !config
+                .text
+                .ple
+                .as_ref()
+                .is_some_and(|p| p.layer_ids == [2] && p.head_dim() == 128)
+        {
+            return Err(NnError::MissingConfig(
+                "ple-t2-v1 requires a single G128 PLE at layer 1".into(),
+            ));
+        }
         let planes_by_layer = match (uniform, manifest["planes_by_layer"].as_array()) {
             (_, Some(by_layer)) => by_layer
                 .iter()
@@ -643,6 +672,7 @@ impl Qwen4TernaryCheckpoint {
             preserved,
             rotations,
             lowrank,
+            ple_t2,
         })
     }
 
@@ -1072,7 +1102,7 @@ impl Qwen4TernaryCheckpoint {
     }
 
     /// The PLE n-gram table of PLE module `ple_index` (decoder layer `layer`),
-    /// read exactly from the bf16 source shards.
+    /// from the declared packed rows or, by default, the bf16 source shards.
     ///
     /// # Errors
     /// Missing shards or a table that disagrees with the hasher's row count.
@@ -1084,6 +1114,14 @@ impl Qwen4TernaryCheckpoint {
             .as_ref()
             .ok_or_else(|| NnError::MissingConfig("config has no PLE".into()))?;
         let hasher = Qwen4PleNgramHasher::new(ple, self.config.text.vocab_size, ple_index)?;
+        if self.ple_t2 {
+            if layer != 1 || ple_index != 0 {
+                return Err(NnError::MissingConfig(
+                    "incorrect PLE index for ple-t2-v1".into(),
+                ));
+            }
+            return Qwen4PleShardTable::open_t2(&self.dir, hasher.padded_rows());
+        }
         Qwen4PleShardTable::open(
             &self.source,
             &format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding"),
@@ -1093,14 +1131,21 @@ impl Qwen4TernaryCheckpoint {
     }
 }
 
-/// The PLE table read row by row from bf16 safetensors shards
-/// (`<prefix>.shard_<i>.weight`, equal row counts, concatenated by index).
+/// File-backed PLE rows, from the source BF16 shards or a packed T2 checkpoint.
 #[derive(Debug)]
 pub struct Qwen4PleShardTable {
-    shards: Vec<(Arc<SafetensorsFile>, Entry)>,
-    rows_per_shard: u64,
+    storage: PleStorage,
     rows: u64,
     row_dim: usize,
+}
+
+#[derive(Debug)]
+enum PleStorage {
+    Bf16 {
+        shards: Vec<(Arc<SafetensorsFile>, Entry)>,
+        rows_per_shard: u64,
+    },
+    T2(ple_t2::PackedRows),
 }
 
 impl Qwen4PleShardTable {
@@ -1158,8 +1203,10 @@ impl Qwen4PleShardTable {
             });
         }
         Ok(Self {
-            shards,
-            rows_per_shard,
+            storage: PleStorage::Bf16 {
+                shards,
+                rows_per_shard,
+            },
             rows,
             row_dim,
         })
@@ -1178,12 +1225,19 @@ impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
     fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), NnError> {
         use rayon::prelude::*;
         let dim = self.row_dim;
-        if out.len() != rows.len() * dim {
+        if out.len() != rows.len().saturating_mul(dim) {
             return Err(NnError::Shape {
-                expected: rows.len() * dim,
+                expected: rows.len().saturating_mul(dim),
                 got: out.len(),
             });
         }
+        let (shards, rows_per_shard) = match &self.storage {
+            PleStorage::Bf16 {
+                shards,
+                rows_per_shard,
+            } => (shards, *rows_per_shard),
+            PleStorage::T2(table) => return table.gather(rows, out, self.rows),
+        };
         // Rows sit far apart on disk; read them concurrently.
         out.par_chunks_mut(dim)
             .zip(rows.par_iter())
@@ -1194,8 +1248,8 @@ impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
                         got: row as usize,
                     });
                 }
-                let (file, entry) = &self.shards[(row / self.rows_per_shard) as usize];
-                let local = row % self.rows_per_shard;
+                let (file, entry) = &shards[(row / rows_per_shard) as usize];
+                let local = row % rows_per_shard;
                 let bytes = file.read_range(entry, local * dim as u64 * 2, dim * 2)?;
                 for (value, pair) in slot.iter_mut().zip(bytes.as_chunks::<2>().0) {
                     *value = bf16::from_bits(u16::from_le_bytes(*pair)).to_f32();
@@ -2739,6 +2793,68 @@ mod q8_checkpoint_tests {
         )
         .unwrap();
         (codes, scales)
+    }
+
+    #[test]
+    fn ple_t2_file_gathers_in_requested_order_and_refuses_corrupt_records() {
+        let dir = std::env::temp_dir().join(format!("qwen4-ple-t2-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(ple_t2::FILE);
+        let mut record = vec![0x55; 68]; // zero trits on both planes
+        record[64..].copy_from_slice(&[0, 0x40, 0, 0x38]); // 2, 0.5
+        let mut data = record.clone();
+        record[0] = 0b01_10_01_00;
+        record[32] = 0b10_00_01_10;
+        record[63] = 0b00_01_01_01;
+        data.extend(&record);
+        let write_data = |bytes: &[u8]| {
+            safetensors(&path, &[("ple_t2_rows", "U8", vec![2, 68], bytes.to_vec())]);
+        };
+        write_data(&data);
+        let table = Qwen4PleShardTable::open_t2(&dir, 2).unwrap();
+        let mut out = [f32::NAN; 384];
+        table.gather_rows(&[1, 0, 1], &mut out).unwrap();
+        assert_eq!(&out[..4], &[-1.5, 0., 1.5, 0.5]);
+        assert_eq!(out[127], -0.5);
+        assert_eq!(&out[..128], &out[256..]);
+        assert_eq!(&out[128..256], &[0.; 128]);
+        assert!(table.gather_rows(&[2], &mut out[..128]).is_err());
+        assert!(table.gather_rows(&[1], &mut out[..127]).is_err());
+        assert!(Qwen4PleShardTable::open_t2(&dir, 1).is_err());
+        drop(table);
+        for (index, bad) in [(0, 0xff), (63, 0x57), (65, 0x7c), (67, 0x7e)] {
+            let mut broken = data.clone();
+            broken[index] = bad;
+            write_data(&broken);
+            let table = Qwen4PleShardTable::open_t2(&dir, 2).unwrap();
+            assert!(table.gather_rows(&[0], &mut out[..128]).is_err());
+        }
+        write_data(&data[..135]);
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2).is_err());
+        write_data(&data);
+        let len = path.metadata().unwrap().len();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ple_t2_requires_an_explicit_matching_extension() {
+        let dir = std::env::temp_dir().join(format!("qwen4-t2-ext-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        write(&dir, json!([QWEN4_Q8_EXTENSION, QWEN4_PLE_T2_EXTENSION]));
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        safetensors(&dir.join(ple_t2::FILE), &[]);
+        // This fixture has no PLE layer, even with a table present.
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        write(&dir, json!([QWEN4_Q8_EXTENSION]));
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
