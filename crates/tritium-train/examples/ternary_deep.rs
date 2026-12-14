@@ -743,7 +743,7 @@ mod tests {
                     let (k, j) = ((idx - split) / 128, (idx - split) % 128);
                     u[1][k] * i128::from(p.acts[1][j])
                 } >> FRAC;
-                assert_eq!(g / (1 << 11), m.sensitivity(x, &a, idx), "index {idx}");
+                assert_eq!(g / (1 << 11), m.sensitivity(x, &a, idx, 0), "index {idx}");
             }
         }
     }

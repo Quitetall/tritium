@@ -787,7 +787,7 @@ mod tests {
         let a = m.forward(&x);
         let g = Carry::gradient(&m, &x);
         for (i, gi) in g.iter().enumerate() {
-            let s = m.sensitivity(&x, &a, i);
+            let s = m.sensitivity(&x, &a, i, 0);
             assert_eq!(i128::from(*gi) / (1 << GRAD_SHIFT), s, "coordinate {i}");
         }
     }

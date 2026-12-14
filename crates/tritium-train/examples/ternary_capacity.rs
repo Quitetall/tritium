@@ -404,7 +404,7 @@ mod tests {
             assert_eq!(gi % (1 << 9), 0, "coordinate {i} not a multiple of 2⁹");
             assert_eq!(
                 i128::from(gi >> 9) / (1 << 11),
-                model.sensitivity(&x, &a, i)
+                model.sensitivity(&x, &a, i, 0)
             );
         }
     }
