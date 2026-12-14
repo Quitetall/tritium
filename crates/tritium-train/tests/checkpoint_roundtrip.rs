@@ -218,8 +218,8 @@ fn crafted_huge_leaf_count_is_error_not_panic() {
 
 #[test]
 fn eat_resume_preserves_subtrit_updates_from_tape() {
-    use tritium_train::{EatOptimizer, Optimizer, Tape};
-    let opt = EatOptimizer::new(0.125);
+    use tritium_train::{Eat, Optimizer, Tape};
+    let opt = Eat::new(0.125);
     let mut ckpt = Checkpoint {
         step: 0,
         leaves: vec![LeafCheckpoint {

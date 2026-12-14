@@ -868,10 +868,10 @@ mod tests {
 
     #[test]
     fn optimizer_api_matches_integer_carry_on_the_same_gradient_stream() {
-        use tritium_train::{EatOptimizer, Optimizer};
+        use tritium_train::{Eat, Optimizer};
         let (mut m, _) = tiny();
         let mut reference = Carry::new(&m, Kind::Sgd, 4);
-        let opt = EatOptimizer::new(1.0 / 512.0);
+        let opt = Eat::new(1.0 / 512.0);
         let mut weights: Vec<_> = m.trits.iter().copied().map(f32::from).collect();
         let mut state = opt.init_state(weights.len());
         for (i, x) in stream().iter().enumerate() {

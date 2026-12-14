@@ -39,9 +39,9 @@ For weights already in `{-1, 0, 1}`, use the existing optimizer loop.
 Initialize state once per leaf and keep it across steps.
 
 ```rust
-use tritium_train::{EatOptimizer, Optimizer, Tape};
+use tritium_train::{Eat, Optimizer, Tape};
 
-let optimizer = EatOptimizer::new(0.125);
+let optimizer = Eat::new(0.125);
 let mut weights = vec![0.0];
 let mut state = optimizer.init_state(weights.len());
 for step in 1..=2 {

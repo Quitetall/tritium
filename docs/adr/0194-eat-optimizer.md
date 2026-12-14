@@ -6,7 +6,7 @@ Extends [training](0007-v050-training-core.md) and preserves the
 
 ## Decision
 
-Expose one experimental training choice, `tritium_train::EatOptimizer::new(lr)`.
+Expose one experimental training choice, `tritium_train::Eat::new(lr)`.
 Reuse the existing Optimizer trait, Tape gradients and TOPT leaf checkpoints.
 The caller owns the ternary parameter buffer. The optimizer stores a signed
 32-bit residual per weight, initialized to zero. Never quantize arbitrary

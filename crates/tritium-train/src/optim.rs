@@ -1,7 +1,7 @@
 //! First-order optimizers over flat `f32` parameter buffers.
 //!
 //! Each optimizer owns its leaf state and any shape information it needs.
-//! [`EatOptimizer`] operates on leaves whose values are already ternary.
+//! [`Eat`] operates on leaves whose values are already ternary.
 //!
 //! Optimizers are tape-agnostic: they consume the grad [`Tape::backward`](crate::Tape::backward)
 //! produced for a leaf and update that leaf's parameter buffer in place. Parameters
@@ -55,8 +55,8 @@ pub trait Optimizer {
 /// learning rate and the matching parameter buffer and state.
 ///
 /// ```
-/// use tritium_train::{EatOptimizer, Optimizer};
-/// let opt = EatOptimizer::new(0.25);
+/// use tritium_train::{Eat, Optimizer};
+/// let opt = Eat::new(0.25);
 /// let mut weights = [0.0];
 /// let mut state = opt.init_state(weights.len());
 /// opt.step(1, &mut weights, &[-1.0], &mut state);
@@ -65,11 +65,11 @@ pub trait Optimizer {
 /// assert_eq!(weights, [1.0]);
 /// ```
 #[derive(Clone, Copy, Debug)]
-pub struct EatOptimizer {
+pub struct Eat {
     units_per_gradient: f64,
 }
 
-impl EatOptimizer {
+impl Eat {
     const SCALE: i64 = 1 << 16;
 
     /// Construct residual-carry SGD with a learning rate in trits per gradient unit.
@@ -85,7 +85,7 @@ impl EatOptimizer {
     }
 }
 
-impl Optimizer for EatOptimizer {
+impl Optimizer for Eat {
     type State = Vec<i32>;
 
     fn init_state(&self, len: usize) -> Self::State {
