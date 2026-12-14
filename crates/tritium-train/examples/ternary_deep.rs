@@ -111,8 +111,7 @@ impl Net {
         for m in l + 1..self.layers() {
             let (n_in, n_out) = (self.sizes[m], self.sizes[m + 1]);
             let mut next = vec![vec![0i64; n_out]; cur.len()];
-            for j in 0..n_out {
-                let row = &self.w[m][j * n_in..(j + 1) * n_in];
+            for (j, row) in self.w[m].chunks_exact(n_in).enumerate() {
                 for (b, v) in cur.iter().enumerate() {
                     let raw: i64 = row.iter().zip(v).map(|(&t, &a)| i64::from(t) * a).sum();
                     next[b][j] = self.act(m, raw);
@@ -185,11 +184,11 @@ impl FpNet {
         for l in (0..layers).rev() {
             let (n_in, n_out) = (self.sizes[l], self.sizes[l + 1]);
             let mut back = vec![0f64; n_in];
-            for j in 0..n_out {
+            for (j, &error) in delta.iter().take(n_out).enumerate() {
                 let row = &mut self.w[l][j * n_in..(j + 1) * n_in];
                 for i in 0..n_in {
-                    back[i] += row[i] * delta[j];
-                    row[i] -= lr * delta[j] * acts[l][i];
+                    back[i] += row[i] * error;
+                    row[i] -= lr * error * acts[l][i];
                 }
             }
             if l > 0 {
@@ -372,7 +371,7 @@ fn noise_units(
             let divisor = 4 * draws as i128 * i128::from(sigma) * i128::from(sigma);
             sum.into_iter()
                 .map(|s| {
-                    let v = 3 * s << (big + FRAC);
+                    let v = (3 * s) << (big + FRAC);
                     (v + v.signum() * divisor / 2) / divisor
                 })
                 .collect()
