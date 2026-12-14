@@ -215,3 +215,42 @@ fn crafted_huge_leaf_count_is_error_not_panic() {
         "expected Truncated, got {r:?}"
     );
 }
+
+#[test]
+fn eat_resume_preserves_subtrit_updates_from_tape() {
+    use tritium_train::{EatOptimizer, Optimizer, Tape};
+    let opt = EatOptimizer::new(0.125);
+    let mut ckpt = Checkpoint {
+        step: 0,
+        leaves: vec![LeafCheckpoint {
+            param: vec![0.0],
+            state: opt.init_state(1),
+        }],
+    };
+    let advance = |c: &mut Checkpoint<Vec<i32>>| {
+        let leaf = &mut c.leaves[0];
+        let mut tape = Tape::new();
+        let w = tape.leaf(leaf.param.clone());
+        let y = tape.leaf(vec![-1.0]);
+        let loss = tape.mse(w, y);
+        c.step += 1;
+        opt.step(
+            c.step,
+            &mut leaf.param,
+            &tape.backward(loss)[w],
+            &mut leaf.state,
+        );
+    };
+    advance(&mut ckpt);
+    assert_eq!(ckpt.leaves[0].param, [0.0]);
+    let bytes = write_checkpoint(&opt, &ckpt);
+    assert!(read_checkpoint(&opt, &bytes[..bytes.len() - 1]).is_err());
+    let mut resumed = read_checkpoint(&opt, &bytes).unwrap();
+    advance(&mut ckpt);
+    advance(&mut resumed);
+    assert_eq!(resumed.leaves[0].param, [-1.0]);
+    assert_eq!(
+        write_checkpoint(&opt, &ckpt),
+        write_checkpoint(&opt, &resumed)
+    );
+}

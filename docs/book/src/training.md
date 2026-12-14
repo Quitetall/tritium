@@ -33,6 +33,34 @@ uninterrupted run, and the checkpoint round-trip is a golden test. The
 no-NaN/Inf-over-≥1k-steps and same-seed⇒same-loss-curve properties are the
 mixed-precision conformance gate.
 
+### Experimental EAT-O residual carry
+
+For weights already in `{-1, 0, 1}`, use the existing optimizer loop.
+Initialize state once per leaf and keep it across steps.
+
+```rust
+use tritium_train::{EatOptimizer, Optimizer, Tape};
+
+let optimizer = EatOptimizer::new(0.125);
+let mut weights = vec![0.0];
+let mut state = optimizer.init_state(weights.len());
+for step in 1..=2 {
+    let mut tape = Tape::new();
+    let w = tape.leaf(weights.clone());
+    let target = tape.leaf(vec![1.0]);
+    let loss = tape.mse(w, target);
+    optimizer.step(step, &mut weights, &tape.backward(loss)[w], &mut state);
+}
+assert_eq!(weights, [1.0]);
+```
+
+The first update accumulates a quarter trit. The second reaches the rounding
+boundary and changes the weight. Pass the same optimizer and learning rate
+to the standard checkpoint helpers. Keep continuous scales and biases on a
+separate optimizer. This Rust adapter uses float buffers and one i32 residual
+per weight. See [ADR 0194](../../adr/0194-eat-optimizer.md) for rounding and
+storage details.
+
 ## Owner-paged native CPU P/V training
 
 `tritium.torch.native_pv_paged_training` is a distinct first-order eager controller

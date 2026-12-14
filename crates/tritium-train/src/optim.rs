@@ -1,11 +1,7 @@
 //! First-order optimizers over flat `f32` parameter buffers.
 //!
-//! The [`Optimizer`] trait is deliberately minimal: it expresses exactly what the
-//! optimizer that exists today ([`AdamW`]) needs. Shape is *not* in the signature — a
-//! future 2D-aware optimizer (e.g. Muon) holds its own `rows`/`cols` as struct fields,
-//! configured per parameter group, rather than threading a `Shape` through every step
-//! that the scalar optimizers would ignore. The codebase is young; widening the trait
-//! when a second optimizer actually arrives is a cheap, clean edit (plan 0008).
+//! Each optimizer owns its leaf state and any shape information it needs.
+//! [`EatOptimizer`] operates on leaves whose values are already ternary.
 //!
 //! Optimizers are tape-agnostic: they consume the grad [`Tape::backward`](crate::Tape::backward)
 //! produced for a leaf and update that leaf's parameter buffer in place. Parameters
@@ -45,6 +41,96 @@ pub trait Optimizer {
     /// # Errors
     /// [`CheckpointError`] if the cursor is truncated.
     fn read_state(&self, len: usize, cursor: &mut Cursor) -> Result<Self::State, CheckpointError>;
+}
+
+/// Experimental EAT-O residual-carry SGD for ternary leaves.
+///
+/// The parameter buffer contains only -1, 0 and 1. A signed integer residual
+/// preserves sub-trit updates and overshoot at the endpoints. Together they
+/// encode a fixed-point latent weight with 65,536 units per trit. As in the
+/// carry experiment, gradient steps round toward negative infinity before
+/// subtraction. This biases sub-unit gradients toward increasing the weight.
+///
+/// Use a separate optimizer for continuous parameters. Resume with the same
+/// learning rate and the matching parameter buffer and state.
+///
+/// ```
+/// use tritium_train::{EatOptimizer, Optimizer};
+/// let opt = EatOptimizer::new(0.25);
+/// let mut weights = [0.0];
+/// let mut state = opt.init_state(weights.len());
+/// opt.step(1, &mut weights, &[-1.0], &mut state);
+/// assert_eq!(weights, [0.0]);
+/// opt.step(2, &mut weights, &[-1.0], &mut state);
+/// assert_eq!(weights, [1.0]);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct EatOptimizer {
+    units_per_gradient: f64,
+}
+
+impl EatOptimizer {
+    const SCALE: i64 = 1 << 16;
+
+    /// Construct residual-carry SGD with a learning rate in trits per gradient unit.
+    ///
+    /// # Panics
+    /// Panics if the rate is negative or non-finite.
+    #[must_use]
+    pub fn new(lr: f32) -> Self {
+        assert!(lr.is_finite() && lr >= 0.0, "invalid EAT-O learning rate");
+        Self {
+            units_per_gradient: f64::from(lr) * Self::SCALE as f64,
+        }
+    }
+}
+
+impl Optimizer for EatOptimizer {
+    type State = Vec<i32>;
+
+    fn init_state(&self, len: usize) -> Self::State {
+        vec![0; len]
+    }
+
+    /// # Panics
+    /// Panics before updating any weight on invalid lengths, non-ternary
+    /// parameters, non-finite gradients or a zero step index.
+    fn step(&self, t: u64, param: &mut [f32], grad: &[f32], state: &mut Self::State) {
+        assert!(t > 0);
+        assert_eq!(param.len(), grad.len());
+        assert_eq!(param.len(), state.len());
+        assert!(
+            param.iter().all(|&w| matches!(w, -1.0 | 0.0 | 1.0)),
+            "expected ternary weights"
+        );
+        assert!(grad.iter().all(|g| g.is_finite()), "non-finite gradient");
+        let bound = i64::from(i32::MAX);
+        for ((w, &g), residual) in param.iter_mut().zip(grad).zip(state) {
+            let previous = *w as i64 * Self::SCALE + i64::from(*residual);
+            let step = (f64::from(g) * self.units_per_gradient).floor() as i64;
+            let latent = previous.saturating_sub(step).clamp(-bound, bound);
+            let trit = ((latent + latent.signum() * (Self::SCALE / 2)) / Self::SCALE).clamp(-1, 1);
+            *residual = (latent - trit * Self::SCALE) as i32;
+            *w = trit as f32;
+        }
+    }
+
+    fn write_state(&self, state: &Self::State, out: &mut Vec<u8>) {
+        for value in state {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn read_state(&self, len: usize, cursor: &mut Cursor) -> Result<Self::State, CheckpointError> {
+        let needed = len.saturating_mul(4);
+        if needed > cursor.remaining() {
+            return Err(CheckpointError::Truncated {
+                needed,
+                had: cursor.remaining(),
+            });
+        }
+        (0..len).map(|_| cursor.u32().map(|v| v as i32)).collect()
+    }
 }
 
 /// Stateless plain stochastic gradient descent.

@@ -866,6 +866,30 @@ mod tests {
         (m.trits, opt)
     }
 
+    #[test]
+    fn optimizer_api_matches_integer_carry_on_the_same_gradient_stream() {
+        use tritium_train::{EatOptimizer, Optimizer};
+        let (mut m, _) = tiny();
+        let mut reference = Carry::new(&m, Kind::Sgd, 4);
+        let opt = EatOptimizer::new(1.0 / 512.0);
+        let mut weights: Vec<_> = m.trits.iter().copied().map(f32::from).collect();
+        let mut state = opt.init_state(weights.len());
+        for (i, x) in stream().iter().enumerate() {
+            let g = Carry::gradient(&m, x);
+            let grad: Vec<_> = g.iter().map(|&v| v as f32 / 2048.0).collect();
+            reference.update(&mut m, &g);
+            opt.step(i as u64 + 1, &mut weights, &grad, &mut state);
+            for (j, &w) in weights.iter().enumerate() {
+                assert_eq!(w, f32::from(m.trits[j]));
+                assert_eq!(
+                    w as i64 * S + i64::from(state[j]),
+                    i64::from(reference.latent[j])
+                );
+            }
+        }
+        assert!(reference.transitions > 0);
+    }
+
     /// The generic rule path with every knob at its identity value is `carry-sgd` bit for bit
     /// (forcing the generic path, which the dispatcher would otherwise skip).
     #[test]
