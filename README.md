@@ -143,7 +143,7 @@ print(ternary(torch.randn(2, 128)).shape)
 ```
 
 For QAT, Hugging Face, refinement, ONNX, and browser workflows, use the
-[book](docs/book/src/SUMMARY.md). The pinned SmolLM2 tutorial is generated and
+[book](docs/book/src/SUMMARY.md). See the [optimizer and SALT manual](docs/reference-profile.md) for examples and local manpages. The pinned SmolLM2 tutorial is generated and
 headless-testable, but its clean candidate-wheel/Colab receipt is still a release
 gate rather than a published quick-start claim.
 

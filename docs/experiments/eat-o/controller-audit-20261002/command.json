@@ -1,0 +1,6 @@
+[
+  "python3",
+  "scripts/audit-eat-o-controller.py",
+  "docs/experiments/eat-o/factorial-20261002",
+  "docs/experiments/eat-o/controller-audit-20261002/audit.json"
+]

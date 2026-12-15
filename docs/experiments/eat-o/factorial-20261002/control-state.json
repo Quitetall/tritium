@@ -1,0 +1,23 @@
+{
+  "control": "credit-20261002 backprop vs factorial-20261002 sparse_int",
+  "seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "equal_fields": [
+    "model",
+    "blocks",
+    "observations",
+    "age",
+    "direction",
+    "replay",
+    "seen",
+    "cursor",
+    "rng"
+  ],
+  "result": "PASS",
+  "excluded": "config adds credit_bits; allocation metrics include larger config struct"
+}
