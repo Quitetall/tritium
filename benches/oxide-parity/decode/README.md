@@ -12,9 +12,9 @@ model families remain separate. No change to the default backend.
 
 Use the [pinned NVIDIA toolchain](../README.md) through backend installation.
 Set CUDA_RUST to the checkout and OUT to an empty external scratch directory.
-Build the kernel crate separately from the host. The Rust device build uses
-the same projection code as the standalone GEMV harness, with a second ABI
-for the in-place residual epilogue. Reusing an old output directory risks
+Build the kernel crate separately from the host. The batch and hybrid kernels share
+the standalone GEMV source. The target decode kernels in compact.rs use
+a five-trit layout with a separate residual epilogue. Reusing an old output directory risks
 stale PTX. The host build refuses a bundle whose BLAKE3 digest differs from
 the pinned image. Verify any compiler or kernel change before updating it.
 
@@ -45,16 +45,29 @@ layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
 context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
-Each score warp processes 32 consecutive keys with aligned float4 key loads.
-The graph passes packed TQ2 rows to signed dp4a operations,
-including a residual epilogue whose input and output alias. Normalization
+One 256-thread block per query head computes attention scores, the
+softmax and the weighted sum. The first 32 values per output lane can
+load before the denominator is ready. All dot products, the denominator
+and the value accumulation retain their original order.
+
+Before capture, Rust mode packs the target's QKV, gate/up, output and
+down projections on the CPU. Each byte holds five trits 128 columns
+apart. Four 128-byte groups cover width 2560. Eleven groups cover 6912,
+with the final 128 padded columns excluded from activation reads.
+Each warp decodes bytes with integer multiplies and uses signed dp4a.
+The residual epilogue supports aliased input and output. The original
+TQ2 buffers stay available for prefill and other paths. The extra target
+buffers require 30 × (20224 × 512 + 2560 × 1408) bytes, or 399.375 MiB,
+plus transient host packing space. Startup and packing are outside the
+warm decode measurement. The drafter keeps TQ2 projections.
+
+Normalization
 uses the canonical 256-slot reduction. For the 2560-wide target decode
 each thread owns ten elements and retains them through quantization.
 The 6912-wide fused FFN gate uses 27 elements per thread in the same
 256-thread layout.
 The final warp finishes the sum in the original tree order. Warp maxima
-use disjoint scratch so the sum remains readable. The attention reduction
-unrolls value loads in groups of eight and retains sequential accumulation. ReLU squared, gating, normalization
+use disjoint scratch so the sum remains readable. ReLU squared, gating, normalization
 and quantization share a kernel for the FFN. The host supplies dynamic shared
 memory for the full row or attention context. The head reads f16 weights
 in groups of eight warp-strided loads per lane. Both validated widths are
@@ -188,4 +201,16 @@ Measure generation separately with run.sh.
 ```sh
 g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/head_check.cpp -lcuda -o "$OUT/head_check"
 "$OUT/head_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX" > "$OUT/head.csv"
+```
+
+## Fused attention parity
+
+Build the split reference from bebfd92d with the same Oxide compiler and
+set PRIOR_PTX to its decode.ptx. Compare the two head widths at sequence
+lengths through 4096, including tails and block boundaries.
+
+```sh
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/attention_check.cpp -lcuda -o "$OUT/attention_check"
+"$OUT/attention_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX"
+cargo test --locked -p tritium-cuda --features cuda --lib -- pack_five_ --test-threads=1
 ```

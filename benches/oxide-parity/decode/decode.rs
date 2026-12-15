@@ -51,88 +51,82 @@ pub unsafe fn rope_kv_fused_g(
     }
 }
 
-// Preserve the sequential dot product used by the exact CUDA tier.
+// Compute scores and consume them within one block per head.
 #[kernel]
-pub unsafe fn gqa_attention_scores_g(
+pub unsafe fn attention_exact(
     q: *const f32,
     k: *const f32,
-    scores: *mut f32,
+    v: *const f32,
+    out: *mut f32,
     ctrl: *const i32,
-    max_ctx: i32,
-    _nh: i32,
     nkv: i32,
     dim: i32,
     scale: f32,
 ) {
     let h = thread::blockIdx_x() as usize;
-    // One thread per key. One warp covers 32 keys. The host
-    // checks the 4:1 head ratio and width before graph capture.
     let kv = h / 4;
-    let j = thread::blockIdx_y() as usize * 32 + thread::threadIdx_x() as usize;
-    unsafe {
-        if j > *ctrl.add(2) as usize {
-            return;
-        }
-        let mut dot = 0.0f32;
-        if dim == 128 {
-            let key = k.add((j * nkv as usize + kv) * 128);
-            let query = q.add(h * 128);
-
-            let mut i = 0usize;
-            #[unroll]
-            while i < 32 {
-                let (a, b, c, d): (f32, f32, f32, f32);
-                let ptr = key.add(i * 4);
-                ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",
-              out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
-                dot += *query.add(i * 4) * a;
-                dot += *query.add(i * 4 + 1) * b;
-                dot += *query.add(i * 4 + 2) * c;
-                dot += *query.add(i * 4 + 3) * d;
-                i += 1;
-            }
-        } else {
-            let key = k.add((j * 3 + kv) * 64);
-            let query = q.add(h * 64);
-            let mut i = 0;
-            #[unroll]
-            while i < 64 {
-                dot += *query.add(i) * *key.add(i);
-                i += 1;
-            }
-        }
-        *scores.add(h * max_ctx as usize + j) = dot * scale;
-    }
-}
-
-#[kernel]
-pub unsafe fn gqa_attention_reduce_g(
-    v: *const f32,
-    scores: *const f32,
-    out: *mut f32,
-    ctrl: *const i32,
-    max_ctx: i32,
-    nh: i32,
-    nkv: i32,
-    dim: i32,
-) {
-    let h = thread::blockIdx_x() as usize;
-    let kv = h / (nh / nkv) as usize;
     let t = thread::threadIdx_x() as usize;
     let sc = DynamicSharedArray::<f32>::get();
-    static mut MAX: SharedArray<f32, 128> = SharedArray::UNINIT;
+    static mut MAX: SharedArray<f32, 256> = SharedArray::UNINIT;
     unsafe {
         let red = SharedArray::as_raw_mut_ptr(&raw mut MAX);
         let count = *ctrl.add(2) as usize + 1;
         let mut local = f32::NEG_INFINITY;
         let mut j = t;
         while j < count {
-            let x = *scores.add(h * max_ctx as usize + j);
+            let mut dot = 0.0f32;
+            if dim == 128 {
+                let key = k.add((j * nkv as usize + kv) * 128);
+                let query = q.add(h * 128);
+
+                let mut i = 0usize;
+                #[unroll]
+                while i < 32 {
+                    let (a, b, c, d): (f32, f32, f32, f32);
+                    let ptr = key.add(i * 4);
+                    ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",
+              out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
+                    dot += *query.add(i * 4) * a;
+                    dot += *query.add(i * 4 + 1) * b;
+                    dot += *query.add(i * 4 + 2) * c;
+                    dot += *query.add(i * 4 + 3) * d;
+                    i += 1;
+                }
+            } else {
+                let key = k.add((j * 3 + kv) * 64);
+                let query = q.add(h * 64);
+                let mut i = 0;
+                #[unroll]
+                while i < 64 {
+                    dot += *query.add(i) * *key.add(i);
+                    i += 1;
+                }
+            }
+            let x = dot * scale;
             *sc.add(j) = x;
             local = local.max(x);
-            j += 128;
+            j += 256;
+        }
+        // Issue loads before the ordered softmax denominator.
+        let stride = nkv as usize * dim as usize;
+        let mut first = [0.0f32; 32];
+        if t < dim as usize && count >= 32 {
+            let column = v.add(kv * dim as usize + t);
+            let mut i = 0;
+            #[unroll]
+            while i < 32 {
+                let val: f32;
+                let ptr = column.add(i * stride);
+                ptx_asm!("ld.global.f32 %0, [%1];",out("=f") val,in("l") ptr);
+                first[i] = val;
+                i += 1;
+            }
         }
         *red.add(t) = local;
+        thread::sync_threads();
+        if t < 128 {
+            *red.add(t) = (*red.add(t)).max(*red.add(t + 128));
+        }
         thread::sync_threads();
         if t < 64 {
             *red.add(t) = (*red.add(t)).max(*red.add(t + 64));
@@ -158,21 +152,21 @@ pub unsafe fn gqa_attention_reduce_g(
         j = t;
         while j < count {
             *sc.add(j) = ((*sc.add(j) - mx) as f64).exp() as f32;
-            j += 128;
+            j += 256;
         }
         thread::sync_threads();
         if t == 0 {
             let mut sum = 0.0f32;
             j = 0;
             // Unroll shared loads without changing the ordered denominator.
-            while j + 8 <= count {
+            while j + 32 <= count {
                 let mut i = 0;
                 #[unroll]
-                while i < 8 {
+                while i < 32 {
                     sum += *sc.add(j + i);
                     i += 1;
                 }
-                j += 8;
+                j += 32;
             }
             while j < count {
                 sum += *sc.add(j);
@@ -182,26 +176,42 @@ pub unsafe fn gqa_attention_reduce_g(
         }
         thread::sync_threads();
         let inv = *red;
-        j = t;
-        while j < count {
-            *sc.add(j) *= inv;
-            j += 128;
-        }
-        thread::sync_threads();
         if t >= dim as usize {
             return;
         }
-        // Issue independent value loads together, but accumulate each
-        // column in token order. Keep the zero-weight guard for masked NaNs.
-        let mut acc = 0.0f32;
+        let mut acc = 0.0;
         let column = v.add(kv * dim as usize + t);
-        let stride = nkv as usize * dim as usize;
         j = 0;
+        if count >= 32 {
+            let mut i = 0;
+            #[unroll]
+            while i < 32 {
+                let weight = *sc.add(i) * inv;
+                acc += if weight != 0.0 {
+                    weight * first[i]
+                } else {
+                    0.0
+                };
+                i += 1;
+            }
+            j = 32;
+        }
+        while j + 32 <= count {
+            let mut i = 0;
+            #[unroll]
+            while i < 32 {
+                let weight = *sc.add(j + i) * inv;
+                let value = *column.add((j + i) * stride);
+                acc += if weight != 0.0 { weight * value } else { 0.0 };
+                i += 1;
+            }
+            j += 32;
+        }
         while j + 8 <= count {
             let mut i = 0;
             #[unroll]
             while i < 8 {
-                let weight = *sc.add(j + i);
+                let weight = *sc.add(j + i) * inv;
                 let value = *column.add((j + i) * stride);
                 acc += if weight != 0.0 { weight * value } else { 0.0 };
                 i += 1;
@@ -209,7 +219,7 @@ pub unsafe fn gqa_attention_reduce_g(
             j += 8;
         }
         while j < count {
-            let weight = *sc.add(j);
+            let weight = *sc.add(j) * inv;
             if weight != 0.0 {
                 acc += weight * *column.add(j * stride);
             }

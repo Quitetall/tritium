@@ -164,6 +164,10 @@ pub(super) struct RawGraphKernels {
     #[cfg(gemv_pilot)]
     pub(super) rust_decode: bool,
     #[cfg(gemv_pilot)]
+    pub(super) packed5: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
+    pub(super) packed5_add: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
     pub(super) gate_norm: Option<sys::CUfunction>,
     _modules: GraphModules,
     pub(super) embed_g: sys::CUfunction,
@@ -247,6 +251,10 @@ impl RawGraphKernels {
         let kernels = Self {
             #[cfg(gemv_pilot)]
             rust_decode,
+            #[cfg(gemv_pilot)]
+            packed5: None,
+            #[cfg(gemv_pilot)]
+            packed5_add: None,
             #[cfg(gemv_pilot)]
             oxide,
             #[cfg(gemv_pilot)]
@@ -336,10 +344,11 @@ impl RawGraphKernels {
                 .handles
                 .last()
                 .expect("loaded Oxide module");
+            kernels.packed5_add = Some(get(module, "packed5_add")?);
+            kernels.packed5 = Some(get(module, "packed5_gemv")?);
             kernels.embed_g = get(module, KERNEL_NAME_EMBED_G)?;
             kernels.rope_kv = get(module, KERNEL_NAME_ROPE_KV_FUSED)?;
-            kernels.attn_scores_g = get(module, KERNEL_NAME_ATTN_SCORES)?;
-            kernels.attn_reduce_g = get(module, KERNEL_NAME_ATTN_REDUCE)?;
+            kernels.attn_reduce_g = get(module, "attention_exact")?;
             kernels.rmsnorm = get(module, KERNEL_NAME_RMSNORM_SHARED)?;
             kernels.rmsnorm_quant = get(module, KERNEL_NAME_RMSNORM_QUANT_I8)?;
             kernels.gate_norm = Some(get(module, "gate_norm_quant_i8")?);

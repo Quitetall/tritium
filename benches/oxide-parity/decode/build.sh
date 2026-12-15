@@ -21,7 +21,7 @@ batch=batch.replace('let tid =', """let batch = thread::blockIdx_y() as usize;
     let act = unsafe { act.add(batch) };
     let tid =""")
 residual=(src.parent/'residual.rs').read_text()
-(out/'decode.rs').write_text(s+extra+batch+(src/'decode.rs').read_text()+
+(out/'decode.rs').write_text(s+extra+batch+(src/'compact.rs').read_text()+(src/'decode.rs').read_text()+
                              (src/'prefill.rs').read_text()+residual[residual.index('#[kernel]'):])
 PY
 bash "$src/../device.sh" "$1" "$out" decode "$out/decode.rs"

@@ -7374,6 +7374,99 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
         .collect()
 }
 
+#[cfg(gemv_pilot)]
+#[test]
+fn pack_five_gpu_matches_integer_dots() {
+    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    use cudarc::nvrtc::Ptx;
+    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
+        return;
+    }
+    let ctx = CudaContext::new(0).expect("CUDA device");
+    let stream = ctx.default_stream();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    for (k, add) in [(2560usize, false), (2560, true), (6912, true)] {
+        let func = module
+            .load_function(if add { "packed5_add" } else { "packed5_gemv" })
+            .unwrap();
+        let n = 37usize;
+        let residual = stream.clone_htod(&vec![0.5f32; n]).unwrap();
+        let trits = mixed_trits(n, k, 500);
+        let src = pack_tq2_0(&trits, GemmShape::new(1, n, k));
+        let packed = pack_five(&src, n, k).unwrap();
+        let weights = stream.clone_htod(&packed).unwrap();
+        let sc = stream.clone_htod(&vec![1.0f32; n]).unwrap();
+        let act = stream.clone_htod(&[1.0f32]).unwrap();
+        let input: Vec<i8> = (0..k).map(|i| ((i * 17 + i / 128) % 256) as i8).collect();
+        let a = stream.clone_htod(&input).unwrap();
+        let mut out = stream.alloc_zeros::<f32>(n).unwrap();
+        let (m_i, n_i, k_i, stride) = (1i32, n as i32, k as i32, (packed.len() / n) as i32);
+        for warps in [4u32, 8] {
+            stream.memset_zeros(&mut out).unwrap();
+            let cfg = LaunchConfig {
+                grid_dim: ((n as u32).div_ceil(warps), 1, 1),
+                block_dim: (warps * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = stream.launch_builder(&func);
+            launch.arg(&a).arg(&weights).arg(&sc).arg(&act);
+            if add {
+                launch.arg(&residual);
+            }
+            launch
+                .arg(&mut out)
+                .arg(&m_i)
+                .arg(&n_i)
+                .arg(&k_i)
+                .arg(&stride);
+            // SAFETY: one full warp per packed row with the validated width and matching residual ABI.
+            #[allow(unsafe_code)]
+            unsafe {
+                launch.launch(cfg).unwrap();
+            }
+            let got = stream.clone_dtoh(&out).unwrap();
+            for (r, row) in trits.chunks_exact(k).enumerate() {
+                let expected = row
+                    .iter()
+                    .zip(&input)
+                    .map(|(w, x)| i32::from(w.get()) * i32::from(*x))
+                    .sum::<i32>();
+                assert_eq!(got[r], expected as f32 + if add { 0.5 } else { 0.0 });
+            }
+        }
+    }
+}
+#[test]
+fn pack_five_preserves_all_codes_and_column_order() {
+    let mut trits = vec![tritium_core::Trit::ZERO; 2 * 2560];
+    for (i, t) in trits.iter_mut().enumerate() {
+        let c = i % 2560;
+        let digit = c / 128 % 5;
+        let word = (i / 2560 * 512 + c / 640 * 128 + c % 128) % 243;
+        let divisor = [81, 27, 9, 3, 1][digit];
+        *t = tritium_core::Trit::from_i8(((word / divisor) % 3) as i8 - 1).unwrap();
+    }
+    let mut src = pack_tq2_0(&trits, GemmShape::new(1, 2, 2560));
+    let packed = pack_five(&src, 2, 2560).unwrap();
+    assert_eq!(packed.len(), 1024);
+    for (i, byte) in packed.into_iter().enumerate() {
+        let mut q = u32::from(byte);
+        for divisor in [81, 27, 9, 3, 1] {
+            q *= 3;
+            assert_eq!(q >> 8, ((i % 243) / divisor % 3) as u32);
+            q &= 255;
+        }
+    }
+    assert!(pack_five(&src[..1319], 2, 2560).is_err());
+    src[0] = 0xff;
+    assert!(pack_five(&src, 2, 2560).is_err());
+}
+
 /// A4 harness: upload TB1 rows (concatenated variable-length + offsets) and
 /// launch the prototype kernel.
 #[cfg(test)]

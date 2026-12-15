@@ -16,6 +16,11 @@ with report.open(newline="") as stream:
         raise SystemExit("missing Nsight kernel summary")
     names = {row[header.index("Name")] for row in rows
              if row and int(row[header.index("Instances")]) > 0}
-if not entries or names != entries:
+# This check is for the target. The hybrid and drafter use the original
+# TQ2 projections, which must never appear in a five-trit target trace.
+if not {"packed5_gemv", "packed5_add", "attention_exact"} <= entries:
+    raise SystemExit("expected a five-trit BitNet target bundle")
+entries -= {"gemv", "gemv_add"}
+if names != entries:
     raise SystemExit(f"missing {sorted(entries - names)}, unexpected {sorted(names - entries)}")
-print(f"All {len(entries)} PTX entry names observed, no extra kernel names")
+print(f"All {len(entries)} target entry names observed, no extra kernel names")

@@ -22,6 +22,8 @@ for mode in ("base", "both", "rust"):
             raise SystemExit(f"{name}: wrong graph")
         if ("Oxide BitNet prefill active" in log) != (mode == "rust"):
             raise SystemExit(f"{name}: incorrect prefill")
+        if ("Oxide five-trit projections active" in log) != (mode == "rust"):
+            raise SystemExit(f"{name}: incorrect projection layout")
         sha = (root / f"{name}.sha256").read_text().split()[0]
         digest = digest or sha
         if sha != digest:

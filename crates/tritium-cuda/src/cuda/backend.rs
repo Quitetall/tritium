@@ -7906,6 +7906,8 @@ impl CudaBackend {
                 .map_err(|e| driver_err("decode capture stream", &e))?,
             graph: None,
             raw: None,
+            #[cfg(gemv_pilot)]
+            five_rows: Vec::new(),
             batch_raw: None,
             imma_funcs,
             imma_min_m,
