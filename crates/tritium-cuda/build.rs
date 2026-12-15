@@ -160,7 +160,7 @@ fn main() {
             "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
-            "01e150f0c28cf4a1a3a560090402b66acda8d14325211815cd5197f0b5fbefb1" => {
+            "69b19ea59f3f70e53bdcd971da8367456a58459c6ef8769fa1fb99cfba0e69ad" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
             }
             _ => panic!("unrecognized GEMV pilot PTX"),
@@ -184,7 +184,7 @@ fn main() {
         &out_dir,
         "oxide_train",
         "TRITIUM_TRAIN_OXIDE_PTX",
-        "26a1a7c6e073062ddf784236c3973b670a526aae6cde76f2bd5e1a99ef79ea6c",
+        "01e5bba67b0b8e4fc4174bd0050bdc4d81e1a7b345b8ee0a6c7279c48b408bba",
     ) {
         assert_eq!(
             std::env::var("CARGO_CFG_TARGET_OS").as_deref(),

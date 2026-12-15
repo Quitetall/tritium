@@ -945,3 +945,237 @@ pub unsafe fn lsq_backward_alpha(
         *ds.add(r) = sum;
     }
 }
+
+// A bounded launch reuses one scratch row. The parallel launch gives each
+// row private scratch and may blend the untouched master back in.
+#[inline(always)]
+unsafe fn salt_row(
+    master: *const f32,
+    residual: *mut f32,
+    q: *mut f32,
+    n: usize,
+    planes: i32,
+    alpha: f32,
+) {
+    unsafe {
+        for j in 0..n {
+            *residual.add(j) = *master.add(j);
+            *q.add(j) = 0.0;
+        }
+        for _ in 0..planes {
+            let mut sum = 0.0;
+            for j in 0..n {
+                sum += (*residual.add(j)).abs();
+            }
+            let scale = sum / n as f32;
+            if scale == 0.0 {
+                continue;
+            }
+            for j in 0..n {
+                let trit = (*residual.add(j) / scale).round().max(-1.0).min(1.0);
+                let delta = scale * trit;
+                *q.add(j) += delta;
+                *residual.add(j) -= delta;
+            }
+        }
+        if alpha != 0.0 {
+            for j in 0..n {
+                *q.add(j) += alpha * (*master.add(j) - *q.add(j));
+            }
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_quantize_forward(
+    master: *const f32,
+    residual: *mut f32,
+    q: *mut f32,
+    rows: i32,
+    cols: i32,
+    planes: i32,
+    alpha: f32,
+) {
+    let r = thread::index_1d().get();
+    if r < rows as usize {
+        let start = r * cols as usize;
+        unsafe {
+            salt_row(
+                master.add(start),
+                residual.add(start),
+                q.add(start),
+                cols as usize,
+                planes,
+                alpha,
+            );
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_quantize_forward_bounded(
+    master: *const f32,
+    residual: *mut f32,
+    q: *mut f32,
+    rows: i32,
+    cols: i32,
+    planes: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    for r in 0..rows as usize {
+        let start = r * cols as usize;
+        unsafe {
+            salt_row(
+                master.add(start),
+                residual,
+                q.add(start),
+                cols as usize,
+                planes,
+                0.0,
+            );
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn linear_grad_projected_weight(
+    gy: *const f32,
+    a: *const f32,
+    gp: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if i >= n * k {
+        return;
+    }
+    let mut acc = 0.0;
+    unsafe {
+        for r in 0..m as usize {
+            acc += *gy.add(r * n + i / k) * *a.add(r * k + i % k);
+        }
+        *gp.add(i) = acc;
+    }
+}
+
+#[kernel]
+pub unsafe fn rope_apply(
+    x: *const f32,
+    y: *mut f32,
+    positions: *const u32,
+    heads: i32,
+    dim: i32,
+    theta: f32,
+    tokens: i32,
+    sign: f32,
+) {
+    let i = thread::index_1d().get();
+    let half = dim as usize / 2;
+    if i >= tokens as usize * heads as usize * half {
+        return;
+    }
+    let token = i / (heads as usize * half);
+    let j = i % half;
+    let base = (i / half) * dim as usize + j;
+    unsafe {
+        let inv = (theta as f64).powf(-2.0 * j as f64 / dim as f64);
+        let angle = *positions.add(token) as f64 * inv;
+        let c = angle.cos() as f32;
+        let s = sign * angle.sin() as f32;
+        let a = *x.add(base);
+        let b = *x.add(base + half);
+        *y.add(base) = a * c - b * s;
+        *y.add(base + half) = b * c + a * s;
+    }
+}
+
+// Match the per-element xorshift stream in the training reference.
+#[inline(always)]
+fn fsq_uniform(seed: u64, index: usize) -> f32 {
+    let mut state = (seed ^ (index as u64).wrapping_mul(0x9E3779B97F4A7C15)) | 1;
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    (state % 1_000_000) as f32 / 1_000_000.0
+}
+
+#[inline(always)]
+fn fsq_bound(v: f32, bound: i32) -> f32 {
+    if bound == 0 {
+        v.max(-1.0).min(1.0)
+    } else {
+        v.tanh()
+    }
+}
+
+#[kernel]
+pub unsafe fn fsq_forward(
+    x: *const f32,
+    levels: *const u32,
+    out: *mut f32,
+    channels: i32,
+    len: i32,
+    bound: i32,
+    estimator: i32,
+    seed: u64,
+) {
+    let i = thread::index_1d().get();
+    if i >= channels as usize * len as usize {
+        return;
+    }
+    unsafe {
+        let max = (*levels.add(i / len as usize) - 1) as f32;
+        let pos = (fsq_bound(*x.add(i), bound) + 1.0) * 0.5 * max;
+        let code = if estimator == 2 {
+            let pos = pos.max(0.0).min(max);
+            let base = pos.floor();
+            base + if fsq_uniform(seed, i) < pos - base {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (pos + 0.5).floor()
+        };
+        *out.add(i) = code.max(0.0).min(max) / max * 2.0 - 1.0;
+    }
+}
+
+#[kernel]
+pub unsafe fn fsq_backward(
+    x: *const f32,
+    levels: *const u32,
+    g: *const f32,
+    dx: *mut f32,
+    channels: i32,
+    len: i32,
+    bound: i32,
+    estimator: i32,
+    alpha: f32,
+) {
+    let i = thread::index_1d().get();
+    if i >= channels as usize * len as usize {
+        return;
+    }
+    unsafe {
+        let v = *x.add(i);
+        let bounded = fsq_bound(v, bound);
+        let mut grad = if bound != 0 {
+            1.0 - bounded * bounded
+        } else if v.abs() < 1.0 {
+            1.0
+        } else {
+            0.0
+        };
+        if estimator == 1 {
+            let max = (*levels.add(i / len as usize) - 1) as f32;
+            let pos = (bounded + 1.0) * 0.5 * max;
+            grad *= 1.0 - alpha * (core::f32::consts::TAU * pos).cos();
+        }
+        *dx.add(i) = *g.add(i) * grad;
+    }
+}

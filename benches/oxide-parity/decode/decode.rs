@@ -134,14 +134,26 @@ pub unsafe fn gqa_attention_reduce_g(
         }
         *red.add(t) = local;
         thread::sync_threads();
-        let mut step = 64;
-        while step > 0 {
-            if t < step {
-                *red.add(t) = (*red.add(t)).max(*red.add(t + step));
-            }
-            thread::sync_threads();
-            step /= 2;
+        if t < 64 {
+            *red.add(t) = (*red.add(t)).max(*red.add(t + 64));
         }
+        thread::sync_threads();
+        if t < 32 {
+            let mut peak = (*red.add(t)).max(*red.add(t + 32));
+            let mut level = 0;
+            #[unroll]
+            while level < 5 {
+                let off = 16u32 >> level;
+                let other: f32;
+                ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") peak,in("r") off);
+                peak = peak.max(other);
+                level += 1;
+            }
+            if t == 0 {
+                *red = peak;
+            }
+        }
+        thread::sync_threads();
         let mx = *red;
         j = t;
         while j < count {
@@ -152,6 +164,16 @@ pub unsafe fn gqa_attention_reduce_g(
         if t == 0 {
             let mut sum = 0.0f32;
             j = 0;
+            // Unroll shared loads without changing the ordered denominator.
+            while j + 8 <= count {
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    sum += *sc.add(j + i);
+                    i += 1;
+                }
+                j += 8;
+            }
             while j < count {
                 sum += *sc.add(j);
                 j += 1;
@@ -169,12 +191,27 @@ pub unsafe fn gqa_attention_reduce_g(
         if t >= dim as usize {
             return;
         }
+        // Issue independent value loads together, but accumulate each
+        // column in token order. Keep the zero-weight guard for masked NaNs.
         let mut acc = 0.0f32;
+        let column = v.add(kv * dim as usize + t);
+        let stride = nkv as usize * dim as usize;
         j = 0;
+        while j + 8 <= count {
+            let mut i = 0;
+            #[unroll]
+            while i < 8 {
+                let weight = *sc.add(j + i);
+                let value = *column.add((j + i) * stride);
+                acc += if weight != 0.0 { weight * value } else { 0.0 };
+                i += 1;
+            }
+            j += 8;
+        }
         while j < count {
             let weight = *sc.add(j);
             if weight != 0.0 {
-                acc += weight * *v.add((j * nkv as usize + kv) * dim as usize + t);
+                acc += weight * *column.add(j * stride);
             }
             j += 1;
         }
@@ -207,16 +244,52 @@ pub unsafe fn lm_head_warp_f16(
             sum += *h.add(i) * value;
             i += 32;
         }
-        let mut off = 16u32;
-        while off > 0 {
+        let mut level = 0u32;
+        #[unroll]
+        while level < 5 {
+            let off = 16u32 >> level;
             let other: f32;
             ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") sum,in("r") off);
             sum += other;
-            off /= 2;
+            level += 1;
         }
         if lane == 0 {
             *out.add(row as usize) = sum;
         }
+    }
+}
+
+#[device]
+unsafe fn rms_inverse(t: usize, scratch: *mut f32, n: usize, eps: f32) -> f32 {
+    unsafe {
+        thread::sync_threads();
+        // Preserve the exact 128,64,32,...,1 tree. The final warp can
+        // finish in registers without five more block-wide barriers.
+        if t < 128 {
+            *scratch.add(t) += *scratch.add(t + 128);
+        }
+        thread::sync_threads();
+        if t < 64 {
+            *scratch.add(t) += *scratch.add(t + 64);
+        }
+        thread::sync_threads();
+        if t < 32 {
+            let mut sum = *scratch.add(t) + *scratch.add(t + 32);
+            let mut level = 0u32;
+            #[unroll]
+            while level < 5 {
+                let off = 16u32 >> level;
+                let other: f32;
+                ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") sum,in("r") off);
+                sum += other;
+                level += 1;
+            }
+            if t == 0 {
+                *scratch = sum;
+            }
+        }
+        thread::sync_threads();
+        1.0 / (*scratch / n as f32 + eps).sqrt()
     }
 }
 
@@ -256,16 +329,7 @@ unsafe fn normalize(
             }
             *scratch.add(t) = sum;
         }
-        thread::sync_threads();
-        let mut step = 128;
-        while step != 0 {
-            if t < step {
-                *scratch.add(t) += *scratch.add(t + step);
-            }
-            thread::sync_threads();
-            step /= 2;
-        }
-        let inv = 1.0 / (*scratch / n as f32 + eps).sqrt();
+        let inv = rms_inverse(t, scratch, n, eps);
         j = t;
         while j < n {
             *row.add(j) = *row.add(j) * inv * *w.add(j);
@@ -298,6 +362,105 @@ pub unsafe fn rmsnorm_shared_f32(x: *const f32, w: *const f32, eps: f32, n: i32,
 }
 
 #[device]
+unsafe fn quant_factor(
+    t: usize,
+    stride: usize,
+    scratch: *mut f32,
+    scale: *mut f32,
+    mut mx: f32,
+) -> f32 {
+    unsafe {
+        // Each warp contributes one maximum. All warps are full.
+        let mut level = 0u32;
+        #[unroll]
+        while level < 5 {
+            let off = 16u32 >> level;
+            let other: f32;
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") mx,in("r") off);
+            mx = mx.max(other);
+            level += 1;
+        }
+        if t % 32 == 0 {
+            *scratch.add(t / 32) = mx;
+        }
+        thread::sync_threads();
+        if t < 32 {
+            let mut peak = if t < stride / 32 {
+                *scratch.add(t)
+            } else {
+                0.0
+            };
+            let mut level = 0u32;
+            #[unroll]
+            while level < 4 {
+                let delta = 8u32 >> level;
+                let other: f32;
+                ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") peak,in("r") delta);
+                peak = peak.max(other);
+                level += 1;
+            }
+            if t == 0 {
+                *scratch = peak;
+            }
+        }
+        thread::sync_threads();
+        let gamma = *scratch;
+        if t == 0 {
+            *scale = gamma / 127.0;
+        }
+        if gamma == 0.0 { 0.0 } else { 127.0 / gamma }
+    }
+}
+
+// A 256-thread block owns one canonical reduction slot per thread.
+// Hold the target's ten values per slot across both reductions. Use
+// separate scratch for the maxima so late readers still see the RMS sum.
+#[device]
+unsafe fn norm_2560(
+    x: *const f32,
+    w: *const f32,
+    eps: f32,
+    out: *mut i8,
+    scale: *mut f32,
+    tmp: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    unsafe {
+        let mut values = [0.0f32; 10];
+        let mut sum = 0.0;
+        let mut i = 0;
+        #[unroll]
+        while i < 10 {
+            let a = *x.add(t + i * 256);
+            values[i] = a;
+            sum += a * a;
+            i += 1;
+        }
+        *tmp.add(t) = sum;
+        let inv = rms_inverse(t, tmp, 2560, eps);
+        let mut peak = 0.0f32;
+        let mut j = 0;
+        #[unroll]
+        while j < 10 {
+            let v = values[j] * inv * *w.add(t + j * 256);
+            values[j] = v;
+            peak = peak.max(v.abs());
+            j += 1;
+        }
+        let factor = quant_factor(t, 256, tmp.add(256), scale, peak);
+        let mut k = 0;
+        #[unroll]
+        while k < 10 {
+            let v = values[k] * factor;
+            let rounded: i32;
+            ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") rounded,in("f") v,options(register_only));
+            *out.add(t + k * 256) = rounded.clamp(-128, 127) as i8;
+            k += 1;
+        }
+    }
+}
+
+#[device]
 unsafe fn quant(row: *const f32, n: usize, scratch: *mut f32, out: *mut i8, scale: *mut f32) {
     let t = thread::threadIdx_x() as usize;
     unsafe {
@@ -308,21 +471,7 @@ unsafe fn quant(row: *const f32, n: usize, scratch: *mut f32, out: *mut i8, scal
             mx = mx.max((*row.add(i)).abs());
             i += stride;
         }
-        *scratch.add(t) = mx;
-        thread::sync_threads();
-        let mut off = stride / 2;
-        while off > 0 {
-            if t < off {
-                *scratch.add(t) = (*scratch.add(t)).max(*scratch.add(t + off));
-            }
-            thread::sync_threads();
-            off /= 2;
-        }
-        let gamma = *scratch;
-        if t == 0 {
-            *scale = gamma / 127.0;
-        }
-        let factor = if gamma == 0.0 { 0.0 } else { 127.0 / gamma };
+        let factor = quant_factor(t, stride, scratch, scale, mx);
         i = t;
         while i < n {
             let v = *row.add(i) * factor;
@@ -347,6 +496,10 @@ pub unsafe fn rmsnorm_quant_i8(
     let row = DynamicSharedArray::<f32>::get();
     unsafe {
         let tmp = SharedArray::as_raw_mut_ptr(&raw mut S);
+        if n == 2560 && thread::blockDim_x() == 256 {
+            norm_2560(x, w, eps, out, scale, tmp);
+            return;
+        }
         normalize(x, w, eps, n as usize, false, row, tmp);
         quant(row, n as usize, tmp, out, scale);
     }

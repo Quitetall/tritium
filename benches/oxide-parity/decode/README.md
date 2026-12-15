@@ -48,7 +48,11 @@ heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
 Each score warp processes 32 consecutive keys with aligned float4 key loads.
 The graph passes packed TQ2 rows to signed dp4a operations,
 including a residual epilogue whose input and output alias. Normalization
-uses the canonical 256-slot reduction. ReLU squared, gating, normalization
+uses the canonical 256-slot reduction. For the 2560-wide target decode
+each thread owns ten elements and retains them through quantization.
+The final warp finishes the sum in the original tree order. Warp maxima
+use disjoint scratch so the sum remains readable. The attention reduction
+unrolls value loads in groups of eight and retains sequential accumulation. ReLU squared, gating, normalization
 and quantization share a kernel for the FFN. The host supplies dynamic shared
 memory for the full row or attention context. The head reads f16 weights.
 Greedy selection prefers the highest index on ties.
@@ -134,7 +138,9 @@ The training image replaces a subset of train_grad.cu. It covers the
 ternary forward and three gradients, SGD, standard and cautious AdamW,
 Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
 mask, column copies, transpose, embedding gradients, bias, MSE, dense
-cross-entropy, sparse top-k distillation, STE and LSQ. Keep the
+cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
+projected weight gradients and row-wise SALT (including bounded scratch
+and the optional Sherry blend). Grouped SALT stays on NVCC. Keep the
 host launch ABI and the existing numerical order. Remaining symbols still
 resolve from NVCC. Do not use these results to qualify training performance.
 

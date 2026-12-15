@@ -3978,10 +3978,17 @@ impl CudaDecodeModel {
             pp(&d_qact),
             pp(&d_act_scale),
         ];
+        let threads = RMSNORM_QUANT_THREADS;
+        #[cfg(gemv_pilot)]
+        let threads = if self.raw().rust_decode && n == 2560 {
+            256
+        } else {
+            threads
+        };
         raw_launch(
             func,
             (1, 1, 1),
-            (RMSNORM_QUANT_THREADS, 1, 1),
+            (threads, 1, 1),
             smem,
             self.cap_stream.cu_stream(),
             &mut params,

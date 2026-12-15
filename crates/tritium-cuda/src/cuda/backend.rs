@@ -1309,10 +1309,10 @@ impl CudaBackend {
         let func_projected_grad_a = grad_module
             .load_function(KERNEL_NAME_PROJECTED_GRAD_A)
             .map_err(|e| driver_err("resolve tq2_projected_grad_a kernel", &e))?;
-        let func_projected_grad_weight = grad_module
+        let func_projected_grad_weight = portable_module
             .load_function(KERNEL_NAME_PROJECTED_GRAD_WEIGHT)
             .map_err(|e| driver_err("resolve linear_grad_projected_weight kernel", &e))?;
-        let func_salt_quantize_fwd = grad_module
+        let func_salt_quantize_fwd = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_FWD)
             .map_err(|e| driver_err("resolve salt_quantize_forward kernel", &e))?;
         let func_adamw_step = portable_module
@@ -1407,7 +1407,7 @@ impl CudaBackend {
         let func_causal_mask_bwd = portable_module
             .load_function(KERNEL_NAME_CAUSAL_MASK_BWD)
             .map_err(|e| driver_err("resolve causal_mask_backward kernel", &e))?;
-        let func_rope_apply = grad_module
+        let func_rope_apply = portable_module
             .load_function(KERNEL_NAME_ROPE_APPLY)
             .map_err(|e| driver_err("resolve rope_apply kernel", &e))?;
         let func_slice_cols_fwd = portable_module
@@ -1491,13 +1491,13 @@ impl CudaBackend {
         let func_hestia_bwd_tau_finalize = grad_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU_FINALIZE)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau_finalize kernel", &e))?;
-        let func_fsq_fwd = grad_module
+        let func_fsq_fwd = portable_module
             .load_function(KERNEL_NAME_FSQ_FWD)
             .map_err(|e| driver_err("resolve fsq_forward kernel", &e))?;
-        let func_fsq_bwd = grad_module
+        let func_fsq_bwd = portable_module
             .load_function(KERNEL_NAME_FSQ_BWD)
             .map_err(|e| driver_err("resolve fsq_backward kernel", &e))?;
-        let func_salt_bounded_fwd = grad_module
+        let func_salt_bounded_fwd = portable_module
             .load_function(KERNEL_NAME_SALT_BOUNDED_FWD)
             .map_err(|e| driver_err("resolve salt_quantize_forward_bounded kernel", &e))?;
         let func_sgd_step = portable_module
