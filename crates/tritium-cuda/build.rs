@@ -184,7 +184,7 @@ fn main() {
         &out_dir,
         "oxide_train",
         "TRITIUM_TRAIN_OXIDE_PTX",
-        "aa89ba700f265d4bef69a7cf6ff786d3d8781797c9e644ed2a23a3541324aad9",
+        "26a1a7c6e073062ddf784236c3973b670a526aae6cde76f2bd5e1a99ef79ea6c",
     ) {
         assert_eq!(
             std::env::var("CARGO_CFG_TARGET_OS").as_deref(),

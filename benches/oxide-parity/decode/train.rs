@@ -700,3 +700,248 @@ pub unsafe fn embed_gather_backward_segmented(
         }
     }
 }
+
+// Keep the forward loss reduction in the reference row/column order.
+// Dense targets use their column number. Sparse targets can repeat indices.
+#[inline(always)]
+unsafe fn distribution(x: *const f32, n: usize) -> (f32, f32) {
+    unsafe {
+        let mut mx = f32::NEG_INFINITY;
+        for i in 0..n {
+            mx = mx.max(*x.add(i));
+        }
+        let mut sum = 0.0;
+        for i in 0..n {
+            sum += (*x.add(i) - mx).exp();
+        }
+        (mx, sum)
+    }
+}
+
+#[inline(always)]
+unsafe fn cross_entropy(
+    x: *const f32,
+    idx: *const u32,
+    t: *const f32,
+    out: *mut f32,
+    rows: usize,
+    n: usize,
+    k: usize,
+) {
+    unsafe {
+        let mut total = 0.0;
+        for r in 0..rows {
+            let row = x.add(r * n);
+            let (mx, sum) = distribution(row, n);
+            for j in 0..k {
+                let c = if idx.is_null() {
+                    j
+                } else {
+                    *idx.add(r * k + j) as usize
+                };
+                let p = (*row.add(c) - mx).exp() / sum;
+                total -= *t.add(r * k + j) * p.max(f32::MIN_POSITIVE).ln();
+            }
+        }
+        *out = total / rows as f32;
+    }
+}
+
+#[kernel]
+pub unsafe fn softmax_xent_forward(x: *const f32, t: *const f32, out: *mut f32, rows: i32, n: i32) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        cross_entropy(
+            x,
+            core::ptr::null(),
+            t,
+            out,
+            rows as usize,
+            n as usize,
+            n as usize,
+        );
+    }
+}
+#[kernel]
+pub unsafe fn topk_kd_forward(
+    x: *const f32,
+    idx: *const u32,
+    t: *const f32,
+    out: *mut f32,
+    rows: i32,
+    n: i32,
+    k: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        cross_entropy(x, idx, t, out, rows as usize, n as usize, k as usize);
+    }
+}
+
+#[kernel]
+pub unsafe fn softmax_xent_backward(
+    x: *const f32,
+    t: *const f32,
+    g: *mut f32,
+    rows: i32,
+    n: i32,
+    scale: f32,
+) {
+    let r = thread::index_1d().get();
+    if r >= rows as usize {
+        return;
+    }
+    let n = n as usize;
+    unsafe {
+        let (mx, sum) = distribution(x.add(r * n), n);
+        let mut mass = 0.0;
+        for j in 0..n {
+            mass += *t.add(r * n + j);
+        }
+        for j in 0..n {
+            let i = r * n + j;
+            let p = (*x.add(i) - mx).exp() / sum;
+            *g.add(i) = scale * (p * mass - *t.add(i));
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn topk_kd_backward(
+    x: *const f32,
+    idx: *const u32,
+    t: *const f32,
+    g: *mut f32,
+    rows: i32,
+    n: i32,
+    k: i32,
+    scale: f32,
+) {
+    let r = thread::index_1d().get();
+    if r >= rows as usize {
+        return;
+    }
+    let (n, k) = (n as usize, k as usize);
+    unsafe {
+        let (mx, sum) = distribution(x.add(r * n), n);
+        let mut mass = 0.0;
+        for j in 0..k {
+            mass += *t.add(r * k + j);
+        }
+        for j in 0..n {
+            let i = r * n + j;
+            let p = (*x.add(i) - mx).exp() / sum;
+            *g.add(i) = scale * p * mass;
+        }
+        for j in 0..k {
+            *g.add(r * n + *idx.add(r * k + j) as usize) -= scale * *t.add(r * k + j);
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn ste_surrogate_forward(w: *const f32, s: *const f32, y: *mut f32, rows: i32, n: i32) {
+    let i = thread::index_1d().get();
+    if i < rows as usize * n as usize {
+        unsafe {
+            let a = *s.add(i / n as usize);
+            *y.add(i) = if a == 0.0 {
+                0.0
+            } else {
+                (*w.add(i) / a).max(-1.0).min(1.0)
+            };
+        }
+    }
+}
+#[kernel]
+pub unsafe fn ste_surrogate_backward(
+    w: *const f32,
+    s: *const f32,
+    g: *const f32,
+    dw: *mut f32,
+    rows: i32,
+    n: i32,
+) {
+    let i = thread::index_1d().get();
+    if i < rows as usize * n as usize {
+        unsafe {
+            let a = *s.add(i / n as usize);
+            *dw.add(i) = if a != 0.0 && (*w.add(i) / a).abs() < 1.0 {
+                *g.add(i) / a
+            } else {
+                0.0
+            };
+        }
+    }
+}
+#[kernel]
+pub unsafe fn lsq_forward(w: *const f32, s: *const f32, y: *mut f32, rows: i32, n: i32) {
+    let i = thread::index_1d().get();
+    if i < rows as usize * n as usize {
+        unsafe {
+            let a = *s.add(i / n as usize);
+            *y.add(i) = if a > 0.0 {
+                (*w.add(i) / a).round().max(-1.0).min(1.0) * a
+            } else {
+                0.0
+            };
+        }
+    }
+}
+#[kernel]
+pub unsafe fn lsq_backward_weight(
+    w: *const f32,
+    s: *const f32,
+    g: *const f32,
+    dw: *mut f32,
+    rows: i32,
+    n: i32,
+) {
+    let i = thread::index_1d().get();
+    if i < rows as usize * n as usize {
+        unsafe {
+            let a = *s.add(i / n as usize);
+            *dw.add(i) = if a > 0.0 && (*w.add(i) / a).abs() < 1.0 {
+                *g.add(i)
+            } else {
+                0.0
+            };
+        }
+    }
+}
+#[kernel]
+pub unsafe fn lsq_backward_alpha(
+    w: *const f32,
+    s: *const f32,
+    g: *const f32,
+    ds: *mut f32,
+    rows: i32,
+    n: i32,
+) {
+    let r = thread::index_1d().get();
+    if r >= rows as usize {
+        return;
+    }
+    unsafe {
+        let a = *s.add(r);
+        let mut sum = 0.0;
+        if a > 0.0 {
+            for j in 0..n as usize {
+                let i = r * n as usize + j;
+                let x = *w.add(i) / a;
+                let local = if x.abs() < 1.0 {
+                    x.round() - x
+                } else {
+                    1.0f32.copysign(x)
+                };
+                sum += *g.add(i) * local;
+            }
+            sum *= 1.0 / (n as f32).sqrt();
+        }
+        *ds.add(r) = sum;
+    }
+}

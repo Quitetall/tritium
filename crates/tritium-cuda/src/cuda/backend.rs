@@ -1428,10 +1428,10 @@ impl CudaBackend {
         let func_embed_gather_bwd_segmented = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_BWD_SEGMENTED)
             .map_err(|e| driver_err("resolve embed_gather_backward_segmented kernel", &e))?;
-        let func_softmax_xent_bwd = grad_module
+        let func_softmax_xent_bwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_XENT_BWD)
             .map_err(|e| driver_err("resolve softmax_xent_backward kernel", &e))?;
-        let func_topk_kd_bwd = grad_module
+        let func_topk_kd_bwd = portable_module
             .load_function(KERNEL_NAME_TOPK_KD_BWD)
             .map_err(|e| driver_err("resolve topk_kd_backward kernel", &e))?;
         let func_scale_const = portable_module
@@ -1455,25 +1455,25 @@ impl CudaBackend {
         let func_mse_bwd = portable_module
             .load_function(KERNEL_NAME_MSE_BWD)
             .map_err(|e| driver_err("resolve mse_backward kernel", &e))?;
-        let func_softmax_xent_fwd = grad_module
+        let func_softmax_xent_fwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_XENT_FWD)
             .map_err(|e| driver_err("resolve softmax_xent_forward kernel", &e))?;
-        let func_topk_kd_fwd = grad_module
+        let func_topk_kd_fwd = portable_module
             .load_function(KERNEL_NAME_TOPK_KD_FWD)
             .map_err(|e| driver_err("resolve topk_kd_forward kernel", &e))?;
-        let func_ste_fwd = grad_module
+        let func_ste_fwd = portable_module
             .load_function(KERNEL_NAME_STE_FWD)
             .map_err(|e| driver_err("resolve ste_surrogate_forward kernel", &e))?;
-        let func_ste_bwd = grad_module
+        let func_ste_bwd = portable_module
             .load_function(KERNEL_NAME_STE_BWD)
             .map_err(|e| driver_err("resolve ste_surrogate_backward kernel", &e))?;
-        let func_lsq_fwd = grad_module
+        let func_lsq_fwd = portable_module
             .load_function(KERNEL_NAME_LSQ_FWD)
             .map_err(|e| driver_err("resolve lsq_forward kernel", &e))?;
-        let func_lsq_bwd_weight = grad_module
+        let func_lsq_bwd_weight = portable_module
             .load_function(KERNEL_NAME_LSQ_BWD_WEIGHT)
             .map_err(|e| driver_err("resolve lsq_backward_weight kernel", &e))?;
-        let func_lsq_bwd_alpha = grad_module
+        let func_lsq_bwd_alpha = portable_module
             .load_function(KERNEL_NAME_LSQ_BWD_ALPHA)
             .map_err(|e| driver_err("resolve lsq_backward_alpha kernel", &e))?;
         let func_hestia_fwd = grad_module
