@@ -34,7 +34,11 @@ fn main() {
         }
         out.flush().unwrap();
     }
-    for rep in 0..=6 {
+    // A short path through graph capture, replay and teardown for memcheck.
+    let smoke = std::env::var_os("TRITIUM_DECODE_SMOKE").is_some();
+    let repeats = if smoke { 0 } else { 6 };
+    let steps = if smoke { 2 } else { expected.len() - 1 };
+    for rep in 0..=repeats {
         runner.reset();
         let start = Instant::now();
         let logits = runner.forward(&prompt, &positions).unwrap();
@@ -48,7 +52,7 @@ fn main() {
         let mut generated = Vec::with_capacity(expected.len());
         generated.push(token);
         let begin = Instant::now();
-        for i in 0..expected.len() - 1 {
+        for i in 0..steps {
             token = runner
                 .decode_greedy_step(token, prompt.len() + i)
                 .unwrap()
@@ -58,7 +62,7 @@ fn main() {
         let elapsed = begin.elapsed();
         println!(
             "{}",
-            serde_json::json!({"rep":rep,"prompt":prompt.len(),"tokens":generated,"first_divergence":generated.iter().zip(&expected).position(|(a,b)|a!=b),"prefill_us":prefill.as_micros(),"decode_us":elapsed.as_micros(),"decode_tps":(expected.len()-1) as f64/elapsed.as_secs_f64()})
+            serde_json::json!({"rep":rep,"prompt":prompt.len(),"tokens":generated,"first_divergence":generated.iter().zip(&expected).position(|(a,b)|a!=b),"prefill_us":prefill.as_micros(),"decode_us":elapsed.as_micros(),"decode_tps":steps as f64/elapsed.as_secs_f64()})
         );
     }
 }

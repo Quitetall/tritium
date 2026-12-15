@@ -88,3 +88,16 @@ cargo test --locked -p tritium-cuda --features cuda --test qwen4_moe -- --nocapt
 
 Check for device skips in the log. These are functional tests. No Qwen4
 model-level performance claim follows from them.
+
+## Teardown regression check
+
+Use the pilot build above with the following command. The smoke path runs
+a real prefill and two greedy graph replays, then drops the runner and raw
+modules. Keep CUDA API error reporting enabled. A lost context at unload
+can otherwise pass a numerical comparison.
+
+```sh
+TRITIUM_DECODE_SMOKE=1 TRITIUM_IMMA_TUNE=off TRITIUM_GEMV_PILOT=rust \
+  compute-sanitizer --tool memcheck --error-exitcode 42 \
+  "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
+```
