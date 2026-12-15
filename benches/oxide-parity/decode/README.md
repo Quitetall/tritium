@@ -71,3 +71,20 @@ cargo test --locked -p tritium-cuda --features cuda --test qtea -- --ignored --t
 CASES must hold the eight admitted case-000.qtea through case-007.qtea
 files. Only builds with the pinned Oxide QTEA image bypass NVCC for this
 module. Other modules remain independently selectable.
+
+## Qwen4 mixture of experts
+
+For the fast-tier router, expert SwiGLU and combine kernels use the
+same device-only compiler. Keep the existing MoE geometry checks and SALT
+projection implementations. This covers the three symbols in qwen4_moe.cu.
+It leaves the separate qwen4_resident.cu module in place.
+
+```sh
+mkdir "$OUT/moe"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/moe" qwen4_moe "$PWD/benches/oxide-parity/decode/qwen4_moe.rs"
+export TRITIUM_QWEN4_MOE_OXIDE_PTX="$OUT/moe/ptx/qwen4_moe.ptx"
+cargo test --locked -p tritium-cuda --features cuda --test qwen4_moe -- --nocapture --test-threads=1
+```
+
+Check for device skips in the log. These are functional tests. No Qwen4
+model-level performance claim follows from them.

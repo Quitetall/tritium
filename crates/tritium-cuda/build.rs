@@ -64,7 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/dflash.cu");
     println!("cargo:rerun-if-changed=kernels/semantic_additive.cu");
     println!("cargo:rerun-if-changed=kernels/qtea.cu");
-    println!("cargo:rerun-if-env-changed=TRITIUM_QTEA_OXIDE_PTX");
+
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
@@ -257,17 +257,12 @@ fn main() {
         add_min_arch,
         &["--fmad=false"],
     );
-    if let Some(path) = std::env::var_os("TRITIUM_QTEA_OXIDE_PTX") {
-        let path = Path::new(&path);
-        println!("cargo:rerun-if-changed={}", path.display());
-        let bytes = std::fs::read(path).expect("read Oxide QTEA image");
-        assert_eq!(
-            blake3::hash(&bytes).to_hex().as_str(),
-            "05974708eb0c56d6174902ff864f5405153944ee21f1e24e7312550eac41e33e",
-            "unrecognized QTEA ABI"
-        );
-        std::fs::write(out_dir.join("qtea.ptx"), bytes).expect("embed QTEA image");
-    } else {
+    if !oxide_image(
+        &out_dir,
+        "qtea",
+        "TRITIUM_QTEA_OXIDE_PTX",
+        "05974708eb0c56d6174902ff864f5405153944ee21f1e24e7312550eac41e33e",
+    ) {
         compile_ptx(
             &nvcc,
             Path::new("kernels/qtea.cu"),
@@ -278,13 +273,20 @@ fn main() {
     }
     // Qwen4 MoE kernels: fast tier (CUDA `expf`, tree sums), but `--fmad=false`
     // so the combine's multiply-adds round as the host's do.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qwen4_moe.cu"),
-        &out_dir.join("qwen4_moe.ptx"),
-        add_min_arch,
-        &["--fmad=false"],
-    );
+    if !oxide_image(
+        &out_dir,
+        "qwen4_moe",
+        "TRITIUM_QWEN4_MOE_OXIDE_PTX",
+        "d8c5f498e282a0193b1f0388ef9434d887046071981d2632f76e856c0cd32825",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qwen4_moe.cu"),
+            &out_dir.join("qwen4_moe.ptx"),
+            add_min_arch,
+            &["--fmad=false"],
+        );
+    }
     // Qwen4 resident decode kernels (hyper-connections, bf16 GEMVs, PLE): fast
     // tier, gated on relative error and greedy agreement, so FMA contraction is
     // allowed.
@@ -366,4 +368,22 @@ fn find_nvcc() -> Option<PathBuf> {
     }
 
     None
+}
+
+// Opt-in whole-module replacement. Validate the exact bytes before embedding.
+fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
+    println!("cargo:rerun-if-env-changed={key}");
+    let Some(path) = std::env::var_os(key) else {
+        return false;
+    };
+    let path = Path::new(&path);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = std::fs::read(path).expect("read Oxide image");
+    assert_eq!(
+        blake3::hash(&bytes).to_hex().as_str(),
+        digest,
+        "unrecognized {name} ABI"
+    );
+    std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
+    true
 }
