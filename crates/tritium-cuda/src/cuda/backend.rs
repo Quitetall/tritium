@@ -1475,19 +1475,19 @@ impl CudaBackend {
         let func_lsq_bwd_alpha = portable_module
             .load_function(KERNEL_NAME_LSQ_BWD_ALPHA)
             .map_err(|e| driver_err("resolve lsq_backward_alpha kernel", &e))?;
-        let func_hestia_fwd = grad_module
+        let func_hestia_fwd = portable_module
             .load_function(KERNEL_NAME_HESTIA_FWD)
             .map_err(|e| driver_err("resolve hestia_relax_forward kernel", &e))?;
-        let func_hestia_bwd_weight = grad_module
+        let func_hestia_bwd_weight = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_WEIGHT)
             .map_err(|e| driver_err("resolve hestia_relax_backward_w kernel", &e))?;
-        let func_hestia_bwd_tau = grad_module
+        let func_hestia_bwd_tau = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau kernel", &e))?;
-        let func_hestia_bwd_tau_partial = grad_module
+        let func_hestia_bwd_tau_partial = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU_PARTIAL)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau_partial kernel", &e))?;
-        let func_hestia_bwd_tau_finalize = grad_module
+        let func_hestia_bwd_tau_finalize = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU_FINALIZE)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau_finalize kernel", &e))?;
         let func_fsq_fwd = portable_module

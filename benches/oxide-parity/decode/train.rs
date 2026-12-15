@@ -2025,3 +2025,186 @@ pub unsafe fn salt_quantize_forward_grouped_geometric(
         grouped(master, out, mask, rows, cols, planes, group, grid, true, sh);
     }
 }
+
+// HESTIA uses a three-way softmax over squared distances to the trits.
+// 2^-63 is the smallest accepted temperature, so tau^2 stays normal.
+const TAU_FLOOR: f32 = f32::from_bits(64 << 23);
+
+#[inline(always)]
+fn trit_probabilities(z: f32, tau: f32) -> (f32, f32, f32) {
+    let a = -((z + 1.0) * (z + 1.0)) / tau;
+    let b = -(z * z) / tau;
+    let c = -((z - 1.0) * (z - 1.0)) / tau;
+    let peak = a.max(b).max(c);
+    let (m, zero, p) = ((a - peak).exp(), (b - peak).exp(), (c - peak).exp());
+    let sum = (m + p) + zero;
+    (m / sum, zero / sum, p / sum)
+}
+
+#[kernel]
+pub unsafe fn hestia_relax_forward(
+    w: *const f32,
+    scale: *const f32,
+    tau: *const f32,
+    out: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
+    let i = thread::index_1d().get();
+    if i >= rows as usize * cols as usize {
+        return;
+    }
+    unsafe {
+        let s = *scale.add(i / cols as usize);
+        *out.add(i) = if *tau >= TAU_FLOOR && s != 0.0 {
+            let (m, _, p) = trit_probabilities(*w.add(i) / s, *tau);
+            s * (p - m)
+        } else {
+            0.0
+        };
+    }
+}
+
+#[kernel]
+pub unsafe fn hestia_relax_backward_w(
+    w: *const f32,
+    scale: *const f32,
+    tau: *const f32,
+    g: *const f32,
+    dw: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
+    let i = thread::index_1d().get();
+    if i >= rows as usize * cols as usize {
+        return;
+    }
+    unsafe {
+        let s = *scale.add(i / cols as usize);
+        *dw.add(i) = if *tau >= TAU_FLOOR && s != 0.0 {
+            let (m, zero, p) = trit_probabilities(*w.add(i) / s, *tau);
+            let deriv = (2.0 / *tau) * ((m * zero + zero * p) + 4.0 * (m * p));
+            *g.add(i) * deriv
+        } else {
+            0.0
+        };
+    }
+}
+
+#[inline(always)]
+unsafe fn tau_term(
+    w: *const f32,
+    scale: *const f32,
+    tau: f32,
+    g: *const f32,
+    i: usize,
+    cols: usize,
+) -> f32 {
+    unsafe {
+        let s = *scale.add(i / cols);
+        if !(tau >= TAU_FLOOR) || s == 0.0 {
+            return 0.0;
+        }
+        let z = *w.add(i) / s;
+        let (m, zero, p) = trit_probabilities(z, tau);
+        let (mz, zp, mp) = (m * zero, zero * p, m * p);
+        let a = if mz == 0.0 {
+            0.0
+        } else {
+            -mz * (2.0 * z + 1.0)
+        };
+        let b = if zp == 0.0 {
+            0.0
+        } else {
+            -zp * (2.0 * z - 1.0)
+        };
+        let c = if mp == 0.0 { 0.0 } else { -8.0 * mp * z };
+        *g.add(i) * s * (((a + b) + c) / (tau * tau))
+    }
+}
+
+#[kernel]
+pub unsafe fn hestia_relax_backward_tau(
+    w: *const f32,
+    scale: *const f32,
+    tau: *const f32,
+    g: *const f32,
+    out: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        let mut sum = 0.0;
+        for i in 0..rows as usize * cols as usize {
+            sum += tau_term(w, scale, *tau, g, i, cols as usize);
+        }
+        *out = sum;
+    }
+}
+
+// Mirror the reference tree, including zero lanes in the last block.
+#[device]
+unsafe fn tau_reduce(scratch: *mut f32, local: f32, out: *mut f32) {
+    let t = thread::threadIdx_x() as usize;
+    unsafe {
+        *scratch.add(t) = local;
+        thread::sync_threads();
+        let mut stride = 128;
+        while stride > 0 {
+            if t < stride {
+                *scratch.add(t) += *scratch.add(t + stride);
+            }
+            thread::sync_threads();
+            stride /= 2;
+        }
+        if t == 0 {
+            *out = *scratch;
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn hestia_relax_backward_tau_partial(
+    w: *const f32,
+    scale: *const f32,
+    tau: *const f32,
+    g: *const f32,
+    out: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
+    static mut SUM: SharedArray<f32, 256> = SharedArray::UNINIT;
+    let block = thread::blockIdx_x() as usize;
+    let start = block * 2048 + thread::threadIdx_x() as usize;
+    unsafe {
+        let mut sum = 0.0;
+        for item in 0..8 {
+            let i = start + item * 256;
+            if i < rows as usize * cols as usize {
+                sum += tau_term(w, scale, *tau, g, i, cols as usize);
+            }
+        }
+        tau_reduce(
+            SharedArray::as_raw_mut_ptr(&raw mut SUM),
+            sum,
+            out.add(block),
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn hestia_relax_backward_tau_finalize(parts: *const f32, out: *mut f32, count: i32) {
+    static mut SUM: SharedArray<f32, 256> = SharedArray::UNINIT;
+    unsafe {
+        let mut sum = 0.0;
+        let mut i = thread::threadIdx_x() as usize;
+        while i < count as usize {
+            sum += *parts.add(i);
+            i += 256;
+        }
+        tau_reduce(SharedArray::as_raw_mut_ptr(&raw mut SUM), sum, out);
+    }
+}
