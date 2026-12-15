@@ -109,7 +109,7 @@ const Q8_BLOCK: usize = 32;
 mod lowrank;
 mod ple_t2;
 pub use lowrank::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
-pub use ple_t2::QWEN4_PLE_T2_EXTENSION;
+pub use ple_t2::{QWEN4_PLE_T2_B3_EXTENSION, QWEN4_PLE_T2_EXTENSION};
 
 /// Fills `buf` from `file` at `offset` without moving a shared cursor.
 #[cfg(unix)]
@@ -530,7 +530,7 @@ pub struct Qwen4TernaryCheckpoint {
     rotations: Vec<HashMap<String, Qwen4InputRotation>>,
     /// The manifest declares [`QWEN4_LOWRANK_EXTENSION`].
     lowrank: bool,
-    ple_t2: bool,
+    ple_t2: Option<ple_t2::Codec>,
 }
 
 impl Qwen4TernaryCheckpoint {
@@ -554,18 +554,23 @@ impl Qwen4TernaryCheckpoint {
             )));
         }
         let mut lowrank = false;
-        let mut ple_t2 = false;
+        let mut ple_t2 = None;
         if let Some(extensions) = manifest.get("extensions") {
             let known = extensions.as_array().is_some_and(|list| {
                 list.iter().all(|extension| {
                     let name = extension.as_str();
                     lowrank |= name == Some(QWEN4_LOWRANK_EXTENSION);
-                    ple_t2 |= name == Some(QWEN4_PLE_T2_EXTENSION);
+                    if let Some(codec) = match name {
+                        Some(QWEN4_PLE_T2_EXTENSION) => Some(ple_t2::Codec::D2),
+                        Some(QWEN4_PLE_T2_B3_EXTENSION) => Some(ple_t2::Codec::B3),
+                        _ => None,
+                    } {
+                        return ple_t2.replace(codec).is_none();
+                    }
                     matches!(
                         name,
                         Some(
                             QWEN4_Q8_EXTENSION
-                                | QWEN4_PLE_T2_EXTENSION
                                 | QWEN4_EXPERT_EXTRA_PLANES_EXTENSION
                                 | QWEN4_LOWRANK_EXTENSION
                                 | QWEN4_ROTATION_EXTENSION
@@ -613,12 +618,12 @@ impl Qwen4TernaryCheckpoint {
         )?;
         let layer_count = config.text.layer_types.len();
         let t2_file = dir.join(ple_t2::FILE);
-        if ple_t2 != t2_file.try_exists().map_err(|e| io_error(&t2_file, e))? {
+        if ple_t2.is_some() != t2_file.try_exists().map_err(|e| io_error(&t2_file, e))? {
             return Err(NnError::MissingConfig(
-                "ple-t2-v1 declaration and ple-t2.safetensors must occur together".into(),
+                "one T2 codec declaration and ple-t2.safetensors must occur together".into(),
             ));
         }
-        if ple_t2
+        if ple_t2.is_some()
             && !config
                 .text
                 .ple
@@ -626,7 +631,7 @@ impl Qwen4TernaryCheckpoint {
                 .is_some_and(|p| p.layer_ids == [2] && p.head_dim() == 128)
         {
             return Err(NnError::MissingConfig(
-                "ple-t2-v1 requires a single G128 PLE at layer 1".into(),
+                "T2 requires a single G128 PLE at layer 1".into(),
             ));
         }
         let planes_by_layer = match (uniform, manifest["planes_by_layer"].as_array()) {
@@ -1114,13 +1119,11 @@ impl Qwen4TernaryCheckpoint {
             .as_ref()
             .ok_or_else(|| NnError::MissingConfig("config has no PLE".into()))?;
         let hasher = Qwen4PleNgramHasher::new(ple, self.config.text.vocab_size, ple_index)?;
-        if self.ple_t2 {
+        if let Some(codec) = self.ple_t2 {
             if layer != 1 || ple_index != 0 {
-                return Err(NnError::MissingConfig(
-                    "incorrect PLE index for ple-t2-v1".into(),
-                ));
+                return Err(NnError::MissingConfig("incorrect PLE index for T2".into()));
             }
-            return Qwen4PleShardTable::open_t2(&self.dir, hasher.padded_rows());
+            return Qwen4PleShardTable::open_t2(&self.dir, hasher.padded_rows(), codec);
         }
         Qwen4PleShardTable::open(
             &self.source,
@@ -2811,7 +2814,7 @@ mod q8_checkpoint_tests {
             safetensors(&path, &[("ple_t2_rows", "U8", vec![2, 68], bytes.to_vec())]);
         };
         write_data(&data);
-        let table = Qwen4PleShardTable::open_t2(&dir, 2).unwrap();
+        let table = Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).unwrap();
         let mut out = [f32::NAN; 384];
         table.gather_rows(&[1, 0, 1], &mut out).unwrap();
         assert_eq!(&out[..4], &[-1.5, 0., 1.5, 0.5]);
@@ -2820,17 +2823,17 @@ mod q8_checkpoint_tests {
         assert_eq!(&out[128..256], &[0.; 128]);
         assert!(table.gather_rows(&[2], &mut out[..128]).is_err());
         assert!(table.gather_rows(&[1], &mut out[..127]).is_err());
-        assert!(Qwen4PleShardTable::open_t2(&dir, 1).is_err());
+        assert!(Qwen4PleShardTable::open_t2(&dir, 1, ple_t2::Codec::D2).is_err());
         drop(table);
         for (index, bad) in [(0, 0xff), (63, 0x57), (65, 0x7c), (67, 0x7e)] {
             let mut broken = data.clone();
             broken[index] = bad;
             write_data(&broken);
-            let table = Qwen4PleShardTable::open_t2(&dir, 2).unwrap();
+            let table = Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).unwrap();
             assert!(table.gather_rows(&[0], &mut out[..128]).is_err());
         }
         write_data(&data[..135]);
-        assert!(Qwen4PleShardTable::open_t2(&dir, 2).is_err());
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
         write_data(&data);
         let len = path.metadata().unwrap().len();
         File::options()
@@ -2839,7 +2842,52 @@ mod q8_checkpoint_tests {
             .unwrap()
             .set_len(len - 1)
             .unwrap();
-        assert!(Qwen4PleShardTable::open_t2(&dir, 2).is_err());
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ple_t2_b3_gathers_canonical_salt_and_refuses_aliases() {
+        use tritium_format::salt_v2::{pack_b3, unpack_d2};
+        let dir = std::env::temp_dir().join(format!("qwen4-b3-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(ple_t2::FILE);
+        let mut bytes = vec![];
+        for v in [0x24, 0x55, 0xaa, 0x00] {
+            bytes.extend(pack_b3(&unpack_d2(&[v; 32], 128).unwrap()).unwrap());
+            if bytes.len() == 52 || bytes.len() == 108 {
+                bytes.extend([0, 60, 0, 56]);
+            }
+        }
+        let write = |data: &[u8]| {
+            safetensors(
+                &path,
+                &[("ple_t2_b3_rows", "U8", vec![2, 56], data.to_vec())],
+            )
+        };
+        write(&bytes);
+        let open = || Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::B3);
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
+        let mut out = [0f32; 384];
+        open().unwrap().gather_rows(&[1, 0, 1], &mut out).unwrap();
+        assert_eq!(&out[..128], &[0.5; 128]);
+        assert_eq!(&out[128..132], &[-1., 0., 1., -1.]);
+        assert_eq!(&out[..128], &out[256..]);
+        for (i, v) in [
+            (0, 243),
+            (26, 255),
+            (25, 0),
+            (51, 242),
+            (53, 0x7c),
+            (55, 0xfc),
+        ] {
+            let mut bad = bytes.clone();
+            bad[i] = v;
+            write(&bad);
+            assert!(open().unwrap().gather_rows(&[0], &mut out[..128]).is_err());
+        }
+        write(&bytes[..111]);
+        assert!(open().is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

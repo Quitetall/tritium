@@ -372,7 +372,9 @@ impl Artifact {
             || data["layers_written"].as_u64() != Some(40)
             || data["extensions"].as_array().is_some_and(|ext| {
                 ext.iter().any(|v| {
-                    v != tritium_nn::QWEN4_Q8_EXTENSION && v != tritium_nn::QWEN4_PLE_T2_EXTENSION
+                    v != tritium_nn::QWEN4_Q8_EXTENSION
+                        && v != tritium_nn::QWEN4_PLE_T2_EXTENSION
+                        && v != tritium_nn::QWEN4_PLE_T2_B3_EXTENSION
                 })
             })
             || (0..40).any(|i| checkpoint.layer_planes(i) != 2)
@@ -415,9 +417,14 @@ impl Artifact {
         if ple.layer_ids.len() != 1 || ple.layer_ids[0] == 0 {
             return Err(Error::invalid("expected one Qwen4 PLE layer"));
         }
-        let t2 = data["extensions"]
-            .as_array()
-            .is_some_and(|ext| ext.iter().any(|v| v == tritium_nn::QWEN4_PLE_T2_EXTENSION));
+        let b3 = data["extensions"].as_array().is_some_and(|ext| {
+            ext.iter()
+                .any(|v| v == tritium_nn::QWEN4_PLE_T2_B3_EXTENSION)
+        });
+        let t2 = b3
+            || data["extensions"]
+                .as_array()
+                .is_some_and(|ext| ext.iter().any(|v| v == tritium_nn::QWEN4_PLE_T2_EXTENSION));
         let table: Box<dyn Qwen4PleEmbeddingTable> = if let Some(dir) = &loc.ple_int8 {
             if t2 {
                 return Err(Error::invalid(
@@ -440,7 +447,9 @@ impl Artifact {
             return Err(Error::invalid("PLE table geometry mismatch"));
         }
         let embedding_bytes = table.rows()
-            * if t2 {
+            * if b3 {
+                56
+            } else if t2 {
                 68
             } else if loc.ple_int8.is_some() {
                 table.row_dim() as u64 + 2
@@ -464,6 +473,8 @@ impl Artifact {
             location: loc,
             architecture: "Qwen4-35B-A3B".into(),
             format: match (mixed, t2) {
+                (true, true) if b3 => "P2 + Q8 + T2/B3",
+                (false, true) if b3 => "P2 + T2/B3",
                 (true, true) => "P2 + Q8 + T2",
                 (false, true) => "P2 + T2",
                 (true, false) => "P2 + Q8",

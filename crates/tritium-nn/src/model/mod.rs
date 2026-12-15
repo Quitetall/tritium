@@ -98,7 +98,6 @@ pub use qwen4_rotation::{
     Qwen4InputRotation, qwen4_rotation_signs,
 };
 pub use qwen4_ternary::QWEN4_DISTILLED_DENSE_EXTENSION;
-pub use qwen4_ternary::QWEN4_PLE_T2_EXTENSION;
 pub use qwen4_ternary::{QWEN4_EXPERT_EXTRA_PLANES_EXTENSION, Qwen4ExpertExtraPlanes};
 pub use qwen4_ternary::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 pub use qwen4_ternary::{
@@ -106,6 +105,7 @@ pub use qwen4_ternary::{
     Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4PleShardTable, Qwen4Q8Tensor,
     Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
 };
+pub use qwen4_ternary::{QWEN4_PLE_T2_B3_EXTENSION, QWEN4_PLE_T2_EXTENSION};
 #[cfg(feature = "cuda")]
 pub use qwen4_ternary::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
 pub use qwen35::{
