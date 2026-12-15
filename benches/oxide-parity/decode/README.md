@@ -124,3 +124,8 @@ Tests compare every state and output bit across both compilers, including
 partial warps, grouped heads, padded inputs and speculative reads. This
 module covers the recurrence only. Qwen projection and convolution code
 live in separate modules.
+
+The separate eight-layer BitNet drafter uses width 768, FFN 2048,
+12 query and three KV heads and 64 dimensions per head. The same checked
+Rust paths support this second geometry. Run cuda_truncate_kv_matches_fresh_prefill
+with the local drafter to check cache rollback.

@@ -60,34 +60,46 @@ pub unsafe fn gqa_attention_scores_g(
     ctrl: *const i32,
     max_ctx: i32,
     _nh: i32,
-    _nkv: i32,
-    _dim: i32,
+    nkv: i32,
+    dim: i32,
     scale: f32,
 ) {
     let h = thread::blockIdx_x() as usize;
     // One thread per key. One warp covers 32 keys. The host
-    // checks the 20:5 head ratio and width before graph capture.
+    // checks the 4:1 head ratio and width before graph capture.
     let kv = h / 4;
     let j = thread::blockIdx_y() as usize * 32 + thread::threadIdx_x() as usize;
     unsafe {
         if j > *ctrl.add(2) as usize {
             return;
         }
-        let key = k.add((j * 5 + kv) * 128);
-        let query = q.add(h * 128);
         let mut dot = 0.0f32;
-        let mut i = 0usize;
-        #[unroll]
-        while i < 32 {
-            let (a, b, c, d): (f32, f32, f32, f32);
-            let ptr = key.add(i * 4);
-            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",
+        if dim == 128 {
+            let key = k.add((j * nkv as usize + kv) * 128);
+            let query = q.add(h * 128);
+
+            let mut i = 0usize;
+            #[unroll]
+            while i < 32 {
+                let (a, b, c, d): (f32, f32, f32, f32);
+                let ptr = key.add(i * 4);
+                ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",
               out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
-            dot += *query.add(i * 4) * a;
-            dot += *query.add(i * 4 + 1) * b;
-            dot += *query.add(i * 4 + 2) * c;
-            dot += *query.add(i * 4 + 3) * d;
-            i += 1;
+                dot += *query.add(i * 4) * a;
+                dot += *query.add(i * 4 + 1) * b;
+                dot += *query.add(i * 4 + 2) * c;
+                dot += *query.add(i * 4 + 3) * d;
+                i += 1;
+            }
+        } else {
+            let key = k.add((j * 3 + kv) * 64);
+            let query = q.add(h * 64);
+            let mut i = 0;
+            #[unroll]
+            while i < 64 {
+                dot += *query.add(i) * *key.add(i);
+                i += 1;
+            }
         }
         *scores.add(h * max_ctx as usize + j) = dot * scale;
     }
@@ -154,6 +166,9 @@ pub unsafe fn gqa_attention_reduce_g(
             j += 128;
         }
         thread::sync_threads();
+        if t >= dim as usize {
+            return;
+        }
         let mut acc = 0.0f32;
         j = 0;
         while j < count {

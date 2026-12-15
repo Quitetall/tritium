@@ -3615,29 +3615,33 @@ impl CudaDecodeModel {
             let raw = RawGraphKernels::load(&ctx, self.kv_dtype)?;
             #[cfg(gemv_pilot)]
             if raw.rust_decode {
+                let geometry = (
+                    self.n_embd,
+                    self.n_ff,
+                    self.n_head,
+                    self.n_head_kv,
+                    self.layers.len(),
+                );
                 if self.head_dtype != LmHeadDtype::F16
-                    || self.n_embd != 2560
-                    || self.n_ff != 6912
-                    || self.head_dim != 128
-                    || self.n_head != 20
-                    || self.n_head_kv != 5
+                    || !matches!(geometry, (2560, 6912, 20, 5, 30) | (768, 2048, 12, 3, 8))
+                    || self.head_dim != self.n_embd / self.n_head
                     || self.vocab != 128256
-                    || self.layers.len() != 30
                     || self.max_ctx > 4096
                     || !self.layers.iter().all(|l| {
                         let valid = |v: &ResidentLinear, n, k| {
                             !v.tq1 && v.n == n && v.k == k && v.row_bytes == k / 256 * 66
                         };
-                        valid(&l.qkv, 3840, 2560)
-                            && valid(&l.gateup, 13824, 2560)
-                            && valid(&l.o, 2560, 2560)
-                            && valid(&l.down, 2560, 6912)
+                        valid(&l.qkv, self.q_width + 2 * self.kv_width, self.n_embd)
+                            && valid(&l.gateup, 2 * self.n_ff, self.n_embd)
+                            && valid(&l.o, self.n_embd, self.q_width)
+                            && valid(&l.down, self.n_embd, self.n_ff)
                             && l.ffn_sub_norm.is_some()
                             && l.attn_sub_norm.is_some()
                     })
                 {
                     return Err(BackendError::InvalidInput(
-                        "Rust decode requires BitNet 2B4T TQ2 geometry and F16 head".into(),
+                        "Rust decode requires BitNet target or drafter TQ2 geometry and F16 head"
+                            .into(),
                     ));
                 }
                 let module = ctx
@@ -3870,7 +3874,10 @@ impl CudaDecodeModel {
         let gate_ptr = p.d_gateup;
         let up_ptr = p.d_gateup + (n_ff * 4) as sys::CUdeviceptr;
         #[cfg(gemv_pilot)]
-        let gate_norm = self.raw().gate_norm.filter(|_| n_ff == 6912);
+        let gate_norm = self
+            .raw()
+            .gate_norm
+            .filter(|_| self.raw().rust_decode || n_ff == 6912);
         #[cfg(not(gemv_pilot))]
         let gate_norm: Option<sys::CUfunction> = None;
         if let (Some(func), Some(sn)) = (gate_norm, l.ffn_sub_norm) {
@@ -3996,7 +4003,9 @@ impl CudaDecodeModel {
         if let Some(func) = self.raw().oxide {
             // Exact dense TQ2 rows. A skip bitmap only skips encoded all-zero
             // blocks, so evaluating every block preserves the integer sum.
-            if !lin.tq1 && lin.k == 2560 && lin.rb == 660 && matches!(lin.n, 3840 | 13824) {
+            if self.raw().rust_decode
+                || (!lin.tq1 && lin.k == 2560 && lin.rb == 660 && matches!(lin.n, 3840 | 13824))
+            {
                 let warps = if lin.n == 3840 { 8 } else { 4 };
                 let mut params = [
                     pp(&d_qact),
