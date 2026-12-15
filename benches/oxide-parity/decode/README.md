@@ -4,7 +4,7 @@ This opt-in benchmark covers all kernels executed by the captured M=1
 BitNet 2B4T forward graph, the two greedy argmax launches and prompt prefill.
 Rust prefill uses the batched dp4a kernel for every prompt length and the
 ordered, warp-per-head attention route. The host still builds and initializes
-NVCC modules. Disable IMMA tuning to exclude startup sweeps. Concurrent
+NVCC modules. Rust mode skips IMMA shadows and tuning automatically. Concurrent
 sequences, speculative verification, other KV formats, training and other
 model families remain separate. No change to the default backend.
 
@@ -31,18 +31,21 @@ python3 benches/oxide-parity/decode/report.py "$OUT/results"
 
 Use the same model and acceptance tests as the [graph pilot](../gemv/README.md).
 Run in a build slot. For the model-backed CUDA tests set TRITIUM_MODEL_DIR
-to the parent of bitnet-2b4t-gguf and check that neither test skips.
+to the parent of bitnet-2b4t-gguf. The cache test also needs
+blut/data/drafter-8L768-s3.gguf. Check the log for skips.
 
 ```sh
-TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct
+TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct cuda_truncate_kv_matches_fresh_prefill
 ```
 
 ## Launch contracts
 
-The rust mode refuses incompatible geometry before capture. It uses 30
+Rust mode refuses incompatible geometry before capture. The target uses 30
 layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
 context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
-vocabulary rows. Each score warp processes 32 consecutive keys with aligned float4 key loads.
+vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
+heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
+Each score warp processes 32 consecutive keys with aligned float4 key loads.
 The graph passes packed TQ2 rows to signed dp4a operations,
 including a residual epilogue whose input and output alias. Normalization
 uses the canonical 256-slot reduction. ReLU squared, gating, normalization
@@ -145,3 +148,18 @@ CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" 
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
 ```
+
+## Check the GPU launch inventory
+
+Profile separately from the timing run. Include graph nodes and omit the
+logits dump so the trace covers the greedy workload alone.
+
+```sh
+TRITIUM_GEMV_PILOT=rust nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none --output="$OUT/graph" "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
+nsys stats --report cuda_gpu_kern_sum --format csv "$OUT/graph.nsys-rep" > "$OUT/graph.csv"
+python3 benches/oxide-parity/decode/check_trace.py "$TRITIUM_GEMV_PILOT_PTX" "$OUT/graph.csv"
+```
+
+The inventory catches missing launches and unexpected symbols. Shared kernel
+names alone cannot identify the compiler. Also check the pinned PTX digest,
+the pilot selection messages and the parity report.

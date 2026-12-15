@@ -7249,6 +7249,11 @@ impl CudaBackend {
                 )));
             }
         } && imma_tune_policy != ImmaTunePolicy::Off;
+        // Rust prefill only dispatches dp4a. Avoid allocating unused weight
+        // shadows or running NVRTC tuning kernels during model construction.
+        #[cfg(gemv_pilot)]
+        let enable_imma =
+            enable_imma && std::env::var("TRITIUM_GEMV_PILOT").as_deref() != Ok("rust");
         if kv_dtype != KvDtype::F32 && !head_dim.is_multiple_of(4) {
             return Err(BackendError::InvalidInput(format!(
                 "TRITIUM_KV={kv_dtype:?} requires head_dim % 4 == 0 (got {head_dim})"
