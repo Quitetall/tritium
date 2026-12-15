@@ -11,6 +11,8 @@ tokens = digest = None
 medians = {}
 for mode in ("base", "both", "rust"):
     samples = []
+    prefill = []
+    total = []
     for repeat in ("", "-repeat"):
         name = mode + repeat
         log = (root / f"{name}.log").read_text()
@@ -18,6 +20,8 @@ for mode in ("base", "both", "rust"):
         flag = str(mode != "base").lower()
         if (marker in log) != (mode == "rust") or f"pilot oxide={flag} fusion={flag}" not in log:
             raise SystemExit(f"{name}: wrong graph")
+        if ("Oxide BitNet prefill active" in log) != (mode == "rust"):
+            raise SystemExit(f"{name}: incorrect prefill")
         sha = (root / f"{name}.sha256").read_text().split()[0]
         digest = digest or sha
         if sha != digest:
@@ -28,9 +32,12 @@ for mode in ("base", "both", "rust"):
         tokens = tokens or rows[0]["tokens"]
         if len(tokens) != 256 or any(r["tokens"] != tokens or r["prompt"] != 6 for r in rows):
             raise SystemExit(f"{name}: changed tokens")
+        prefill += [r["prefill_us"] for r in rows[1:]]
+        total += [r["prefill_us"]+r["decode_us"] for r in rows[1:]]
         samples += [r["decode_tps"] for r in rows[1:]]
     medians[mode] = statistics.median(samples)
-    print(mode, medians[mode], "tok/s", "range", min(samples), max(samples))
+    print(mode, medians[mode], "tok/s", "range", min(samples), max(samples),
+          "prefill us", statistics.median(prefill), "total us", statistics.median(total))
 prefix = next((i for i,(a,b) in enumerate(zip(tokens,expected,strict=True)) if a!=b), len(tokens))
 print("logits",digest,"reference prefix",prefix)
 for mode in ("base","both"):

@@ -1,10 +1,12 @@
 # BitNet single-token CUDA Oxide graph
 
 This opt-in benchmark covers all kernels executed by the captured M=1
-BitNet 2B4T forward graph and its two greedy argmax launches. The rest of
-the runtime still requires NVCC. In particular, prompt prefill, other KV
-formats, batch and tree verification, training and other model families
-remain separate. No change to the default backend.
+BitNet 2B4T forward graph, the two greedy argmax launches and prompt prefill.
+Rust prefill uses the batched dp4a kernel for every prompt length and the
+ordered, warp-per-head attention route. The host still builds and initializes
+NVCC modules. Disable IMMA tuning to exclude startup sweeps. Concurrent
+sequences, speculative verification, other KV formats, training and other
+model families remain separate. No change to the default backend.
 
 ## Reproduce
 
@@ -40,7 +42,8 @@ TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features c
 The rust mode refuses incompatible geometry before capture. It uses 30
 layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
 context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
-vocabulary rows. The graph passes packed TQ2 rows to signed dp4a operations,
+vocabulary rows. Each score warp processes 32 consecutive keys with aligned float4 key loads.
+The graph passes packed TQ2 rows to signed dp4a operations,
 including a residual epilogue whose input and output alias. Normalization
 uses the canonical 256-slot reduction. ReLU squared, gating, normalization
 and quantization share a kernel for the FFN. The host supplies dynamic shared

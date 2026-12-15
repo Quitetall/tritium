@@ -65,10 +65,10 @@ pub unsafe fn gqa_attention_scores_g(
     scale: f32,
 ) {
     let h = thread::blockIdx_x() as usize;
-    // One thread per key. Four warps cover a 128-key chunk. The host
+    // One thread per key. One warp covers 32 keys. The host
     // checks the 20:5 head ratio and width before graph capture.
     let kv = h / 4;
-    let j = thread::blockIdx_y() as usize * 128 + thread::threadIdx_x() as usize;
+    let j = thread::blockIdx_y() as usize * 32 + thread::threadIdx_x() as usize;
     unsafe {
         if j > *ctrl.add(2) as usize {
             return;
@@ -78,8 +78,15 @@ pub unsafe fn gqa_attention_scores_g(
         let mut dot = 0.0f32;
         let mut i = 0usize;
         #[unroll]
-        while i < 128 {
-            dot += *query.add(i) * *key.add(i);
+        while i < 32 {
+            let (a, b, c, d): (f32, f32, f32, f32);
+            let ptr = key.add(i * 4);
+            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",
+              out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
+            dot += *query.add(i * 4) * a;
+            dot += *query.add(i * 4 + 1) * b;
+            dot += *query.add(i * 4 + 2) * c;
+            dot += *query.add(i * 4 + 3) * d;
             i += 1;
         }
         *scores.add(h * max_ctx as usize + j) = dot * scale;
@@ -279,15 +286,16 @@ pub unsafe fn rmsnorm_shared_f32(x: *const f32, w: *const f32, eps: f32, n: i32,
 unsafe fn quant(row: *const f32, n: usize, scratch: *mut f32, out: *mut i8, scale: *mut f32) {
     let t = thread::threadIdx_x() as usize;
     unsafe {
+        let stride = thread::blockDim_x() as usize;
         let mut mx = 0.0f32;
         let mut i = t;
         while i < n {
             mx = mx.max((*row.add(i)).abs());
-            i += 512;
+            i += stride;
         }
         *scratch.add(t) = mx;
         thread::sync_threads();
-        let mut off = 256;
+        let mut off = stride / 2;
         while off > 0 {
             if t < off {
                 *scratch.add(t) = (*scratch.add(t)).max(*scratch.add(t + off));
@@ -306,7 +314,7 @@ unsafe fn quant(row: *const f32, n: usize, scratch: *mut f32, out: *mut i8, scal
             let rounded: i32;
             ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") rounded,in("f") v,options(register_only));
             *out.add(i) = rounded.clamp(-128, 127) as i8;
-            i += 512;
+            i += stride;
         }
     }
 }

@@ -2226,6 +2226,12 @@ impl CudaDecodeModel {
             }
         }
 
+        // Resolve the pilot before the first prefill so the prompt and
+        // subsequent graph launches use the same checked model geometry.
+        #[cfg(gemv_pilot)]
+        if self.graph.is_none() && std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust") {
+            self.capture_graph()?;
+        }
         let s = &self.stream;
         let cancelled = || -> Result<bool, BackendError> {
             if !is_cancelled() {
@@ -3640,6 +3646,25 @@ impl CudaDecodeModel {
                         "/pilot.ptx"
                     ))))
                     .map_err(|e| driver_err("Rust argmax module", &e))?;
+                let load = |name: &str| {
+                    module
+                        .load_function(name)
+                        .map_err(|e| driver_err("Rust prefill kernel", &e))
+                };
+                self.f_embed_batch = load(KERNEL_NAME_EMBED_BATCH)?;
+                self.f_rmsnorm_batch = load(KERNEL_NAME_RMSNORM_BATCH)?;
+                self.f_rmsnorm_quant_batch = load(KERNEL_NAME_RMSNORM_QUANT_BATCH_I8)?;
+                self.f_rope_batch = load(KERNEL_NAME_ROPE_BATCH)?;
+                self.f_kv_append_batch = load(KERNEL_NAME_KV_APPEND_BATCH)?;
+                self.f_attn_batch = load(KERNEL_NAME_ATTN_BATCH)?;
+                self.f_attn_batch_v2 = None;
+                self.f_attn_batch_v3 = None;
+                self.f_tiled_scaled = load("gemv_batch")?;
+                self.imma_funcs.clear();
+                self.f_residual = load(KERNEL_NAME_RESIDUAL)?;
+                self.f_relu2 = load(KERNEL_NAME_RELU2_GATE)?;
+                self.f_lm_head_f16 = load(KERNEL_NAME_LM_HEAD_WARP_F16)?;
+                eprintln!("Oxide BitNet prefill active");
                 self.f_argmax_partial = module
                     .load_function(KERNEL_NAME_ARGMAX_PARTIAL)
                     .map_err(|e| driver_err("Rust partial", &e))?;
@@ -4251,15 +4276,18 @@ impl CudaDecodeModel {
                 if self.kv_dtype.has_scales() {
                     params.push(pp(&k_sc));
                 }
-                // Rust maps the same 128-key chunk to four warps.
+                // Rust maps one warp to 32 consecutive keys.
                 #[cfg(gemv_pilot)]
-                let threads = if self.raw().rust_decode { 128 } else { 32 };
-                #[cfg(not(gemv_pilot))]
-                let threads = 32;
+                let grid = if self.raw().rust_decode {
+                    (grid.0, self.max_ctx.div_ceil(32) as u32, 1)
+                } else {
+                    grid
+                };
+
                 raw_launch(
                     self.raw().attn_scores_g,
                     grid,
-                    (threads, 1, 1),
+                    (32, 1, 1),
                     0,
                     cs,
                     &mut params,
