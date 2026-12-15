@@ -209,13 +209,20 @@ fn main() {
     // The Gated DeltaNet recurrent step, for the same reason: every scalar that
     // needs a transcendental is computed host-side and passed in, so what runs
     // here is multiply/add only and must round exactly as the host does.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qwen35_deltanet.cu"),
-        &out_dir.join("qwen35_deltanet.ptx"),
-        add_min_arch,
-        &["--fmad=false"],
-    );
+    if !oxide_image(
+        &out_dir,
+        "qwen35_deltanet",
+        "TRITIUM_DELTANET_OXIDE_PTX",
+        "7fb9d6e6dba1d5a06d01279143e013b3be9258334e03bf72887369e9726009cb",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qwen35_deltanet.cu"),
+            &out_dir.join("qwen35_deltanet.ptx"),
+            add_min_arch,
+            &["--fmad=false"],
+        );
+    }
 
     // The Qwen resident decode kernels are fast-tier by design: gated on relative
     // error and greedy-token identity against the host path, so FMA contraction

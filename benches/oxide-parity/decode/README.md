@@ -104,3 +104,23 @@ TRITIUM_DECODE_SMOKE=1 TRITIUM_IMMA_TUNE=off TRITIUM_GEMV_PILOT=rust \
   compute-sanitizer --tool memcheck --error-exitcode 42 \
   "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
 ```
+
+## DeltaNet recurrence
+
+The two Qwen3.5/3.6 recurrence entry points accept host-normalized keys
+and queries. The multi-token path holds a 128-element column per lane
+and only commits the final state when requested. Use the same Ada setup.
+
+```sh
+mkdir "$OUT/delta"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/delta" deltanet "$PWD/benches/oxide-parity/decode/deltanet.rs"
+export TRITIUM_DELTANET_OXIDE_PTX="$OUT/delta/ptx/deltanet.ptx"
+nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/qwen35_deltanet.cu -o "$OUT/delta/ref.ptx"
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/delta_check.cpp -lcuda -o "$OUT/delta/check"
+compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/delta/check" "$OUT/delta/ref.ptx" "$TRITIUM_DELTANET_OXIDE_PTX"
+```
+
+Tests compare every state and output bit across both compilers, including
+partial warps, grouped heads, padded inputs and speculative reads. This
+module covers the recurrence only. Qwen projection and convolution code
+live in separate modules.
