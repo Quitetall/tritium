@@ -1737,3 +1737,291 @@ pub unsafe fn salt_training_forward_tiled(
         }
     }
 }
+
+// One 128-thread block per group, two strided values per lane at most.
+// Read the block result before any thread can reuse the reduction scratch.
+#[device]
+unsafe fn group_reduce(red: *mut f32, x: f32, peak: bool) -> f32 {
+    let t = thread::threadIdx_x() as usize;
+    unsafe {
+        *red.add(t) = x;
+        thread::sync_threads();
+        let mut half = 64;
+        while half > 0 {
+            if t < half {
+                let a = *red.add(t);
+                let b = *red.add(t + half);
+                *red.add(t) = if peak { a.max(b) } else { a + b };
+            }
+            thread::sync_threads();
+            half /= 2;
+        }
+        let value = *red;
+        thread::sync_threads();
+        value
+    }
+}
+
+#[device]
+unsafe fn hadamard(sh: *mut f32, n: usize, geometric: bool) {
+    let t = thread::threadIdx_x() as usize;
+    unsafe {
+        let mut len = 1;
+        while len < n {
+            if t < n / 2 {
+                let i = t / len * 2 * len + t % len;
+                let a = *sh.add(i);
+                let b = *sh.add(i + len);
+                *sh.add(i) = a + b;
+                *sh.add(i + len) = a - b;
+            }
+            thread::sync_threads();
+            len *= 2;
+        }
+        let scale = if geometric {
+            1.0 / (n as f32).sqrt()
+        } else {
+            let factor: f32;
+            ptx_asm!("rsqrt.approx.f32 %0, %1;",out("=f") factor,in("f") n as f32,options(register_only));
+            factor
+        };
+        let mut i = t;
+        while i < n {
+            *sh.add(i) *= scale;
+            i += 128;
+        }
+        thread::sync_threads();
+    }
+}
+
+#[inline(always)]
+fn nearest(v: f32, scale: f32, bound: f32) -> f32 {
+    (v / scale).round().max(-bound).min(bound)
+}
+
+// Iterative ternary fitting. Missing lanes contribute zero to every
+// reduction. All convergence decisions use the same block-wide sums.
+#[device]
+unsafe fn fit_group(sh: *mut f32, n: usize, planes: i32, iters: i32) {
+    let t = thread::threadIdx_x() as usize;
+    unsafe {
+        let red = sh.add(256);
+        let mut a = if t < n { *sh.add(t) } else { 0.0 };
+        let mut b = if t + 128 < n { *sh.add(t + 128) } else { 0.0 };
+        let (mut qa, mut qb) = (0.0, 0.0);
+        for _ in 0..planes {
+            let mut scale = group_reduce(red, a.abs() + b.abs(), false) / n as f32;
+            if scale > 0.0 && scale.is_finite() {
+                let mut ta = nearest(a, scale, 1.0);
+                let mut tb = nearest(b, scale, 1.0);
+                let da = a - scale * ta;
+                let db = b - scale * tb;
+                let mut best = group_reduce(red, da * da + db * db, false);
+                for _ in 0..iters {
+                    let num = group_reduce(red, a * ta + b * tb, false);
+                    let den = group_reduce(red, ta * ta + tb * tb, false);
+                    if den <= 0.0 {
+                        break;
+                    }
+                    let candidate = num / den;
+                    if candidate <= 0.0 || !candidate.is_finite() {
+                        break;
+                    }
+                    let ca = nearest(a, candidate, 1.0);
+                    let cb = nearest(b, candidate, 1.0);
+                    let da = a - candidate * ca;
+                    let db = b - candidate * cb;
+                    let error = group_reduce(red, da * da + db * db, false);
+                    if error >= best {
+                        break;
+                    }
+                    best = error;
+                    scale = candidate;
+                    ta = ca;
+                    tb = cb;
+                }
+                qa += scale * ta;
+                qb += scale * tb;
+                a -= scale * ta;
+                b -= scale * tb;
+            }
+        }
+        if t < n {
+            *sh.add(t) = qa;
+        }
+        if t + 128 < n {
+            *sh.add(t + 128) = qb;
+        }
+    }
+}
+
+// Balanced ternary. Keep the host's rounded quarter-octave constants,
+// strict tie handling and ascending plane reconstruction.
+#[device]
+unsafe fn fit_ladder(sh: *mut f32, n: usize, planes: i32, grid: i32) {
+    let t = thread::threadIdx_x() as usize;
+    unsafe {
+        let red = sh.add(256);
+        let mut power = 1;
+        for _ in 0..planes {
+            power *= 3;
+        }
+        let limit = ((power - 1) / 2) as f32;
+        let mut peak = 0.0f32;
+        let mut i = t;
+        while i < n {
+            peak = peak.max((*sh.add(i)).abs());
+            i += 128;
+        }
+        peak = group_reduce(red, peak, true);
+        if peak <= 0.0 || !peak.is_finite() {
+            let mut i = t;
+            while i < n {
+                *sh.add(i) = 0.0;
+                i += 128;
+            }
+            return;
+        }
+        let initial = peak / limit;
+        let mut delta = initial;
+        let mut best = 0.0;
+        for j in 0..grid.max(1) {
+            let mut factor = match j & 3 {
+                0 => 1.0f32,
+                1 => 0.8408964,
+                2 => 0.70710678,
+                _ => 0.59460356,
+            };
+            for _ in 0..(j >> 2) {
+                factor *= 0.5;
+            }
+            let step = initial * factor;
+            let mut err = 0.0;
+            let mut i = t;
+            while i < n {
+                let w = *sh.add(i);
+                let code = if step > 0.0 && step.is_finite() {
+                    nearest(w, step, limit)
+                } else {
+                    0.0
+                };
+                let diff = w - code * step;
+                err += diff * diff;
+                i += 128;
+            }
+            let sse = group_reduce(red, err, false);
+            if j == 0 || sse < best {
+                best = sse;
+                delta = step;
+            }
+        }
+        let s0 = delta * (power / 3) as f32;
+        let mut i = t;
+        while i < n {
+            let mut code = nearest(*sh.add(i), delta, limit) as i32;
+            let mut digits = [0i32; 9];
+            let mut p = planes;
+            while p > 0 {
+                p -= 1;
+                let digit = ((code + 1) % 3 + 3) % 3 - 1;
+                digits[p as usize] = digit;
+                code = (code - digit) / 3;
+            }
+            let mut acc = 0.0;
+            let mut pow = 1.0;
+            for p in 0..planes as usize {
+                acc += (s0 / pow) * digits[p] as f32;
+                pow *= 3.0;
+            }
+            *sh.add(i) = acc;
+            i += 128;
+        }
+    }
+}
+
+#[device]
+unsafe fn grouped(
+    master: *const f32,
+    out: *mut f32,
+    mask: *const u8,
+    rows: i32,
+    cols: i32,
+    planes: i32,
+    group: i32,
+    steps: i32,
+    geometric: bool,
+    sh: *mut f32,
+) {
+    let gid = thread::blockIdx_x() as usize;
+    let t = thread::threadIdx_x() as usize;
+    let (cols, group) = (cols as usize, group as usize);
+    let per_row = (cols + group - 1) / group;
+    if gid >= rows as usize * per_row {
+        return;
+    }
+    let start = gid % per_row * group;
+    let n = group.min(cols - start);
+    let base = gid / per_row * cols + start;
+    unsafe {
+        let rotate = n > 1 && n & (n - 1) == 0 && !mask.is_null() && *mask.add(gid) != 0;
+        let mut i = t;
+        while i < n {
+            *sh.add(i) = *master.add(base + i);
+            i += 128;
+        }
+        thread::sync_threads();
+        if rotate {
+            hadamard(sh, n, geometric);
+        }
+        if geometric {
+            fit_ladder(sh, n, planes, steps);
+        } else {
+            fit_group(sh, n, planes, steps);
+        }
+        thread::sync_threads();
+        if rotate {
+            hadamard(sh, n, geometric);
+        }
+        let mut i = t;
+        while i < n {
+            *out.add(base + i) = *sh.add(i);
+            i += 128;
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_quantize_forward_grouped(
+    master: *const f32,
+    out: *mut f32,
+    mask: *const u8,
+    rows: i32,
+    cols: i32,
+    planes: i32,
+    group: i32,
+    iters: i32,
+) {
+    let sh = cuda_device::DynamicSharedArray::<f32>::get();
+    unsafe {
+        grouped(
+            master, out, mask, rows, cols, planes, group, iters, false, sh,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_quantize_forward_grouped_geometric(
+    master: *const f32,
+    out: *mut f32,
+    mask: *const u8,
+    rows: i32,
+    cols: i32,
+    planes: i32,
+    group: i32,
+    grid: i32,
+) {
+    let sh = cuda_device::DynamicSharedArray::<f32>::get();
+    unsafe {
+        grouped(master, out, mask, rows, cols, planes, group, grid, true, sh);
+    }
+}

@@ -148,15 +148,18 @@ and the optional Sherry blend). The compact SALT
 packer, embedding gather, scalar and tiled contractions also use Oxide.
 Exact forward and input gradients reuse a 64-deep reconstructed tile
 across 16 rows. Fast kernels use four rows and preserve the group and
-plane order of the corresponding NVCC kernels. Grouped quantizer fitting
-and other unmigrated kernels still resolve from NVCC. Do not use these results to qualify training performance.
+plane order of the corresponding NVCC kernels. Grouped SALT uses
+128 threads per group and 384 shared floats. Both iterative fitting and
+the geometric ladder support rotated groups and ragged tails. The ladder
+uses the host's quarter-octave constants and tie order. Other unmigrated
+kernels still resolve from NVCC. Do not use these results to qualify training performance.
 
 ```sh
 mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
-cargo test --locked -p tritium-cuda --features cuda --lib -- packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
 
 ## Check the GPU launch inventory

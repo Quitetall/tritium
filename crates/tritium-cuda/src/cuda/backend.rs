@@ -1318,10 +1318,10 @@ impl CudaBackend {
         let func_adamw_step = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP)
             .map_err(|e| driver_err("resolve adamw_step kernel", &e))?;
-        let func_salt_quantize_grouped_geometric = grad_module
+        let func_salt_quantize_grouped_geometric = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_GROUPED_GEOMETRIC)
             .map_err(|e| driver_err("load salt_quantize_forward_grouped_geometric", &e))?;
-        let func_salt_quantize_grouped = grad_module
+        let func_salt_quantize_grouped = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_GROUPED)
             .map_err(|e| driver_err("resolve salt_quantize_forward_grouped kernel", &e))?;
         let func_adamw_step_8bit = grad_module
