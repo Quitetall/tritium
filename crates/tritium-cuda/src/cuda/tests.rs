@@ -938,6 +938,82 @@ fn packed_training_salt_grouped_embedding_layout() {
     assert_eq!(got, expected);
 }
 
+/// The middle scale group spans two code blocks. Every dimension has
+/// a partial tile. Dyadic inputs keep both contraction orders exact.
+#[test]
+fn packed_training_salt_grouped_tile_tails() {
+    let cuda = match CudaBackend::new(0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipping grouped SALT tiles: no device ({e})");
+            return;
+        }
+    };
+    let (m, n, k) = (5usize, 65usize, 301usize);
+    let mut codes = vec![0x55u8; 3 * n * 128];
+    let mut scales = Vec::new();
+    let mut weights = vec![0.0f32; n * k];
+    for plane in 0..3 {
+        for row in 0..n {
+            let r = plane * n + row;
+            for g in 0..3 {
+                scales.push(((r + g) % 7 + 1) as f32 / 8.0);
+            }
+            for c in 0..k {
+                let code = ((row + c / 7 + plane) % 3) as u8;
+                let shift = (c % 128 / 32) * 2;
+                let off = r * 128 + c / 128 * 32 + c % 32;
+                codes[off] = (codes[off] & !(3 << shift)) | (code << shift);
+                weights[row * k + c] += (f32::from(code) - 1.0) * scales[r * 3 + c / 150];
+            }
+        }
+    }
+    let w = cuda
+        .upload_training_salt_snapshot(&codes, &scales, n, k, 3, 150)
+        .unwrap();
+    let input: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.0).collect();
+    let grad: Vec<_> = (0..m * n).map(|i| (i % 13) as f32 - 6.0).collect();
+    let a = cuda.dev_upload(&input).unwrap();
+    let gy = cuda.dev_upload(&grad).unwrap();
+    for fast in [false, true] {
+        let mut y = cuda.dev_alloc_zeros(m * n).unwrap();
+        let mut ga = cuda.dev_alloc_zeros(m * k).unwrap();
+        if fast {
+            cuda.training_salt_forward_fast(&a, &w, m, &mut y).unwrap();
+            cuda.training_salt_grad_a_fast(&gy, &w, m, &mut ga).unwrap();
+        } else {
+            cuda.training_salt_forward(&a, &w, m, &mut y).unwrap();
+            cuda.training_salt_grad_a(&gy, &w, m, &mut ga).unwrap();
+        }
+        let mut actual = vec![0.0; m * n];
+        let mut backward = vec![0.0; m * k];
+        cuda.dev_download(&y, &mut actual).unwrap();
+        cuda.dev_download(&ga, &mut backward).unwrap();
+        for b in 0..m {
+            for row in 0..n {
+                let expected = (0..k)
+                    .map(|c| input[b * k + c] * weights[row * k + c])
+                    .sum::<f32>();
+                assert_eq!(
+                    actual[b * n + row],
+                    expected,
+                    "forward fast={fast} b={b} row={row}"
+                );
+            }
+            for c in 0..k {
+                let expected = (0..n)
+                    .map(|row| grad[b * n + row] * weights[row * k + c])
+                    .sum::<f32>();
+                assert_eq!(
+                    backward[b * k + c],
+                    expected,
+                    "grad fast={fast} b={b} c={c}"
+                );
+            }
+        }
+    }
+}
+
 /// ADR 0027 Track D: the compact training-specific SALT planes must preserve
 /// Track A's per-row greedy quantizer while eliminating the dense quantized
 /// weight. Exercise every supported plane count, TQ2 tails, and the K>8192

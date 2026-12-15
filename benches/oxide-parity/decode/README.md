@@ -145,17 +145,18 @@ mask, column copies, transpose, embedding gradients, bias, MSE, dense
 cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
 projected weight gradients and row-wise SALT (including bounded scratch
 and the optional Sherry blend). The compact SALT
-packer, embedding gather and scalar forward and input gradient kernels
-also use Oxide, in both exact and fast modes. Tiled contractions and
-grouped quantizer fitting still use NVCC. Keep the
-host launch ABI and the existing numerical order. Remaining symbols still
-resolve from NVCC. Do not use these results to qualify training performance.
+packer, embedding gather, scalar and tiled contractions also use Oxide.
+Exact forward and input gradients reuse a 64-deep reconstructed tile
+across 16 rows. Fast kernels use four rows and preserve the group and
+plane order of the corresponding NVCC kernels. Grouped quantizer fitting
+and other unmigrated kernels still resolve from NVCC. Do not use these results to qualify training performance.
 
 ```sh
 mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
 
 ## Check the GPU launch inventory

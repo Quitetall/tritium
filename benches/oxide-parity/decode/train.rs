@@ -1,6 +1,6 @@
 // CUDA training ABI. The existing host validates lengths and owns the buffers.
-// Indexing is 1D. The Linux long arguments in train_grad.cu have width 64.
-use cuda_device::{kernel, ptx_asm, thread};
+// Scalar launches use 1D indexing. Tiled SALT uses 2D blocks. The Linux long arguments in train_grad.cu have width 64.
+use cuda_device::{SharedArray, device, kernel, ptx_asm, thread};
 
 #[kernel]
 pub unsafe fn sgd_step(x: *const f32, g: *const f32, y: *mut f32, lr: f32, n: i64) {
@@ -1444,5 +1444,296 @@ pub unsafe fn salt_training_grad_a(
             }
         }
         *ga.add(i) = acc;
+    }
+}
+
+// A 32 x 16 CTA owns a tile of outputs. Each reconstructed weight
+// is reused by sixteen rows. Pad the shared transpose by one column.
+// All threads participate in both barriers, including partial edge tiles.
+#[device]
+unsafe fn exact_tile(
+    a: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+    grad: bool,
+    tile: *mut f32,
+) {
+    let x = thread::threadIdx_x() as usize;
+    let y = thread::threadIdx_y() as usize;
+    let lane = y * 32 + x;
+    let start = thread::blockIdx_x() as usize * 32;
+    let batch = thread::blockIdx_y() as usize * 16;
+    let (width, depth) = if grad { (k, n) } else { (n, k) };
+    let mut acc = 0.0;
+    unsafe {
+        let weights = tile.add(16 * 64);
+        let mut base = 0;
+        while base < depth {
+            let count = (depth - base).min(64);
+            let mut i = lane;
+            while i < 16 * 64 {
+                let row = batch + i / 64;
+                let d = i % 64;
+                *tile.add(i) = if row < m && d < count {
+                    *a.add(row * depth + base + d)
+                } else {
+                    0.0
+                };
+                i += 512;
+            }
+            i = lane;
+            while i < 32 * 64 {
+                let (col, d) = if grad {
+                    (i % 32, i / 32)
+                } else {
+                    (i / 64, i % 64)
+                };
+                let (r, c) = if grad {
+                    (base + d, start + col)
+                } else {
+                    (start + col, base + d)
+                };
+                *weights.add(d * 33 + col) = if r < n && c < k {
+                    salt_weight(codes, scales, r, c, n, planes, bytes, group, groups)
+                } else {
+                    0.0
+                };
+                i += 512;
+            }
+            thread::sync_threads();
+            if batch + y < m && start + x < width {
+                for d in 0..count {
+                    acc += *tile.add(y * 64 + d) * *weights.add(d * 33 + x);
+                }
+            }
+            thread::sync_threads();
+            base += 64;
+        }
+        if batch + y < m && start + x < width {
+            *out.add((batch + y) * width + start + x) = acc;
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_training_forward_exact_tiled(
+    a: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    static mut TILE: SharedArray<f32, 3136> = SharedArray::UNINIT;
+    unsafe {
+        exact_tile(
+            a,
+            codes,
+            scales,
+            out,
+            m as usize,
+            n as usize,
+            k as usize,
+            planes,
+            bytes,
+            group,
+            groups,
+            false,
+            SharedArray::as_raw_mut_ptr(&raw mut TILE),
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_training_grad_a_exact_tiled(
+    gy: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    static mut TILE: SharedArray<f32, 3136> = SharedArray::UNINIT;
+    unsafe {
+        exact_tile(
+            gy,
+            codes,
+            scales,
+            out,
+            m as usize,
+            n as usize,
+            k as usize,
+            planes,
+            bytes,
+            group,
+            groups,
+            true,
+            SharedArray::as_raw_mut_ptr(&raw mut TILE),
+        );
+    }
+}
+
+// Fast 32 x 4 tiles. Stage gy once for all planes, and scale in the
+// original row-then-plane order to preserve the fast-tier rounding.
+#[kernel]
+pub unsafe fn salt_training_grad_a_tiled(
+    gy: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    static mut GY: SharedArray<f32, 256> = SharedArray::UNINIT;
+    let x = thread::threadIdx_x() as usize;
+    let y = thread::threadIdx_y() as usize;
+    let batch = thread::blockIdx_y() as usize * 4;
+    let col = thread::blockIdx_x() as usize * 32 + x;
+    let (m, n, k) = (m as usize, n as usize, k as usize);
+    let mut acc = 0.0;
+    unsafe {
+        let tile = SharedArray::as_raw_mut_ptr(&raw mut GY);
+        let mut base = 0;
+        while base < n {
+            let count = (n - base).min(64);
+            let mut i = y * 32 + x;
+            while i < 256 {
+                let row = batch + i / 64;
+                let d = i % 64;
+                *tile.add(i) = if row < m && d < count {
+                    *gy.add(row * n + base + d)
+                } else {
+                    0.0
+                };
+                i += 128;
+            }
+            thread::sync_threads();
+            if batch + y < m && col < k {
+                for d in 0..count {
+                    let g = *tile.add(y * 64 + d);
+                    for p in 0..planes as usize {
+                        let pr = p * n + base + d;
+                        let scale = *scales.add(pr * groups as usize + col / group as usize);
+                        acc = salt_accumulate(acc, codes.add(pr * bytes as usize), col, g * scale);
+                    }
+                }
+            }
+            thread::sync_threads();
+            base += 64;
+        }
+        if batch + y < m && col < k {
+            *out.add((batch + y) * k + col) = acc;
+        }
+    }
+}
+
+// Keep each plane's partial sum alive across 256-column tile boundaries.
+// The fast tiled reference folds groups first, then planes within a group.
+#[kernel]
+pub unsafe fn salt_training_forward_tiled(
+    a: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    static mut ACT: SharedArray<f32, 1024> = SharedArray::UNINIT;
+    static mut PACK: SharedArray<u8, 6336> = SharedArray::UNINIT;
+    let x = thread::threadIdx_x() as usize;
+    let y = thread::threadIdx_y() as usize;
+    let lane = y * 32 + x;
+    let batch = thread::blockIdx_y() as usize * 4;
+    let start = thread::blockIdx_x() as usize * 32;
+    let (m, n, k) = (m as usize, n as usize, k as usize);
+    let mut partial = [0.0f32; 3];
+    let mut sum = 0.0;
+    unsafe {
+        let tile = SharedArray::as_raw_mut_ptr(&raw mut ACT);
+        let packed = SharedArray::as_raw_mut_ptr(&raw mut PACK);
+        let mut base = 0;
+        while base < k {
+            let count = (k - base).min(256);
+            let mut i = lane;
+            while i < 1024 {
+                let row = batch + i / 256;
+                let d = i % 256;
+                *tile.add(i) = if row < m && d < count {
+                    *a.add(row * k + base + d)
+                } else {
+                    0.0
+                };
+                i += 128;
+            }
+            i = lane;
+            while i < planes as usize * 2048 {
+                let p = i / 2048;
+                let col = i / 64 % 32;
+                let byte = i % 64;
+                *packed.add((p * 64 + byte) * 33 + col) = if start + col < n {
+                    *codes.add((p * n + start + col) * bytes as usize + base / 4 + byte)
+                } else {
+                    0x55
+                };
+                i += 128;
+            }
+            thread::sync_threads();
+            if batch + y < m && start + x < n {
+                for d in 0..count {
+                    let value = *tile.add(y * 256 + d);
+                    let end = base + d + 1;
+                    let finish = end == k || end % group as usize == 0;
+                    for p in 0..planes as usize {
+                        let bits = *packed.add((p * 64 + salt_offset(d)) * 33 + x);
+                        let code = (bits >> (d / 32 % 4 * 2)) & 3;
+                        if code == 2 {
+                            partial[p] += value;
+                        } else if code == 0 {
+                            partial[p] -= value;
+                        }
+                        if finish {
+                            let scale = *scales.add(
+                                (p * n + start + x) * groups as usize + (end - 1) / group as usize,
+                            );
+                            sum += partial[p] * scale;
+                            partial[p] = 0.0;
+                        }
+                    }
+                }
+            }
+            thread::sync_threads();
+            base += 256;
+        }
+        if batch + y < m && start + x < n {
+            *out.add((batch + y) * n + start + x) = sum;
+        }
     }
 }

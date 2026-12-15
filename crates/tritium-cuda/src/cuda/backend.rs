@@ -1348,16 +1348,16 @@ impl CudaBackend {
         let func_salt_training_grad_a_exact = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_EXACT)
             .map_err(|e| driver_err("resolve salt_training_grad_a_exact kernel", &e))?;
-        let func_salt_training_forward_exact_tiled = grad_module
+        let func_salt_training_forward_exact_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD_EXACT_TILED)
             .map_err(|e| driver_err("resolve salt_training_forward_exact_tiled kernel", &e))?;
-        let func_salt_training_grad_a_exact_tiled = grad_module
+        let func_salt_training_grad_a_exact_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_EXACT_TILED)
             .map_err(|e| driver_err("resolve salt_training_grad_a_exact_tiled kernel", &e))?;
-        let func_salt_training_forward_tiled = grad_module
+        let func_salt_training_forward_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD_TILED)
             .map_err(|e| driver_err("resolve salt_training_forward_tiled kernel", &e))?;
-        let func_salt_training_grad_a_tiled = grad_module
+        let func_salt_training_grad_a_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_TILED)
             .map_err(|e| driver_err("resolve salt_training_grad_a_tiled kernel", &e))?;
         let func_salt_training_embed = portable_module
