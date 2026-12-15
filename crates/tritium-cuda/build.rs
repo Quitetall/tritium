@@ -64,6 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/dflash.cu");
     println!("cargo:rerun-if-changed=kernels/semantic_additive.cu");
     println!("cargo:rerun-if-changed=kernels/qtea.cu");
+    println!("cargo:rerun-if-env-changed=TRITIUM_QTEA_OXIDE_PTX");
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
@@ -256,13 +257,25 @@ fn main() {
         add_min_arch,
         &["--fmad=false"],
     );
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qtea.cu"),
-        &out_dir.join("qtea.ptx"),
-        add_min_arch,
-        &["--fmad=false", "--ftz=false", "--prec-div=true"],
-    );
+    if let Some(path) = std::env::var_os("TRITIUM_QTEA_OXIDE_PTX") {
+        let path = Path::new(&path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = std::fs::read(path).expect("read Oxide QTEA image");
+        assert_eq!(
+            blake3::hash(&bytes).to_hex().as_str(),
+            "05974708eb0c56d6174902ff864f5405153944ee21f1e24e7312550eac41e33e",
+            "unrecognized QTEA ABI"
+        );
+        std::fs::write(out_dir.join("qtea.ptx"), bytes).expect("embed QTEA image");
+    } else {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qtea.cu"),
+            &out_dir.join("qtea.ptx"),
+            add_min_arch,
+            &["--fmad=false", "--ftz=false", "--prec-div=true"],
+        );
+    }
     // Qwen4 MoE kernels: fast tier (CUDA `expf`, tree sums), but `--fmad=false`
     // so the combine's multiply-adds round as the host's do.
     compile_ptx(

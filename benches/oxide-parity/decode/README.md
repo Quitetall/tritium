@@ -51,3 +51,23 @@ Each run compares baseline, mixed and Rust modes in forward and reverse
 order. Each mode gets two warmups and twelve measured generations. The
 script requires byte-identical teacher-forced logits and the report checks
 greedy traces. The stored Transformers reference is a separate comparison.
+
+## QTEA V1
+
+A separate, optional Ada module supplies the three QTEA V1 kernels. It uses
+the checked layout and the existing Rust launchers. The ordered product
+uses four warps per block with 32 shared products per warp. The row gather
+and SwiGLU kernels use 1D launches. The latter reports non-finite values
+to device status and retains its tolerance-based contract.
+
+```sh
+mkdir "$OUT/qtea"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/qtea" qtea "$PWD/benches/oxide-parity/decode/qtea.rs"
+export TRITIUM_QTEA_OXIDE_PTX="$OUT/qtea/ptx/qtea.ptx"
+export TRITIUM_QTEA_CUDA_CASES_DIR="$CASES"
+cargo test --locked -p tritium-cuda --features cuda --test qtea -- --ignored --test-threads=1
+```
+
+CASES must hold the eight admitted case-000.qtea through case-007.qtea
+files. Only builds with the pinned Oxide QTEA image bypass NVCC for this
+module. Other modules remain independently selectable.
