@@ -1179,3 +1179,270 @@ pub unsafe fn fsq_backward(
         *dx.add(i) = *g.add(i) * grad;
     }
 }
+
+// ADR 0027 compact SALT. Within a 256-trit block four groups of
+// 32 columns share the same bytes. The scale lives outside the block.
+#[inline(always)]
+fn salt_offset(col: usize) -> usize {
+    col / 128 * 32 + col % 32
+}
+
+#[inline(always)]
+unsafe fn salt_accumulate(acc: f32, codes: *const u8, col: usize, v: f32) -> f32 {
+    let code = (unsafe { *codes.add(salt_offset(col)) } >> ((col / 32 % 4) * 2)) & 3;
+    if code == 2 {
+        acc + v
+    } else if code == 0 {
+        acc - v
+    } else {
+        acc
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_pack_training(
+    master: *const f32,
+    residual: *mut f32,
+    codes: *mut u8,
+    scales: *mut f32,
+    rows: i32,
+    cols: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    let row = thread::index_1d().get();
+    if row >= rows as usize {
+        return;
+    }
+    let (cols, group) = (cols as usize, group as usize);
+    unsafe {
+        let scratch = residual.add(row * cols);
+        for c in 0..cols {
+            *scratch.add(c) = *master.add(row * cols + c);
+        }
+        for p in 0..planes as usize {
+            let pr = p * rows as usize + row;
+            let dst = codes.add(pr * bytes as usize);
+            // Zero trits in unused columns, including a partial final group.
+            for b in 0..bytes as usize {
+                *dst.add(b) = 0x55;
+            }
+            for g in 0..groups as usize {
+                let start = g * group;
+                let end = (start + group).min(cols);
+                let mut sum = 0.0;
+                for c in start..end {
+                    sum += (*scratch.add(c)).abs();
+                }
+                let scale = sum / (end - start) as f32;
+                *scales.add(pr * groups as usize + g) = scale;
+                if scale == 0.0 {
+                    continue;
+                }
+                for c in start..end {
+                    let trit = (*scratch.add(c) / scale).round().max(-1.0).min(1.0);
+                    *scratch.add(c) -= scale * trit;
+                    let shift = (c / 32 % 4) * 2;
+                    let byte = dst.add(salt_offset(c));
+                    *byte = (*byte & !(3u8 << shift)) | (((trit as i32 + 1) as u8) << shift);
+                }
+            }
+        }
+    }
+}
+
+// Reconstruct before multiplying in the exact tier. The fast tier below
+// instead folds scaling into the group or gradient accumulation.
+#[inline(always)]
+unsafe fn salt_weight(
+    codes: *const u8,
+    scales: *const f32,
+    row: usize,
+    col: usize,
+    rows: usize,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) -> f32 {
+    let mut w = 0.0;
+    unsafe {
+        for p in 0..planes as usize {
+            let pr = p * rows + row;
+            let scale = *scales.add(pr * groups as usize + col / group as usize);
+            w = salt_accumulate(w, codes.add(pr * bytes as usize), col, scale);
+        }
+    }
+    w
+}
+
+#[kernel]
+pub unsafe fn salt_training_embed_gather(
+    codes: *const u8,
+    scales: *const f32,
+    tokens: *const i32,
+    out: *mut f32,
+    seq: i32,
+    vocab: i32,
+    dim: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    let i = thread::index_1d().get();
+    if i >= seq as usize * dim as usize {
+        return;
+    }
+    unsafe {
+        let row = *tokens.add(i / dim as usize);
+        *out.add(i) = if row < 0 || row >= vocab {
+            0.0
+        } else {
+            salt_weight(
+                codes,
+                scales,
+                row as usize,
+                i % dim as usize,
+                vocab as usize,
+                planes,
+                bytes,
+                group,
+                groups,
+            )
+        };
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_training_forward_exact(
+    a: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    y: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if i >= m as usize * n {
+        return;
+    }
+    unsafe {
+        let mut acc = 0.0;
+        for col in 0..k {
+            let w = salt_weight(codes, scales, i % n, col, n, planes, bytes, group, groups);
+            acc += *a.add(i / n * k + col) * w;
+        }
+        *y.add(i) = acc;
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_training_grad_a_exact(
+    gy: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    ga: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if i >= m as usize * k {
+        return;
+    }
+    unsafe {
+        let mut acc = 0.0;
+        for row in 0..n {
+            let w = salt_weight(codes, scales, row, i % k, n, planes, bytes, group, groups);
+            acc += *gy.add(i / k * n + row) * w;
+        }
+        *ga.add(i) = acc;
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_training_forward(
+    a: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    y: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k, group) = (n as usize, k as usize, group as usize);
+    if i >= m as usize * n {
+        return;
+    }
+    unsafe {
+        let mut out = 0.0;
+        for p in 0..planes as usize {
+            let pr = p * n + i % n;
+            for g in 0..groups as usize {
+                let mut acc = 0.0;
+                for c in g * group..((g + 1) * group).min(k) {
+                    acc = salt_accumulate(
+                        acc,
+                        codes.add(pr * bytes as usize),
+                        c,
+                        *a.add(i / n * k + c),
+                    );
+                }
+                out += acc * *scales.add(pr * groups as usize + g);
+            }
+        }
+        *y.add(i) = out;
+    }
+}
+
+#[kernel]
+pub unsafe fn salt_training_grad_a(
+    gy: *const f32,
+    codes: *const u8,
+    scales: *const f32,
+    ga: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    planes: i32,
+    bytes: i32,
+    group: i32,
+    groups: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if i >= m as usize * k {
+        return;
+    }
+    unsafe {
+        let mut acc = 0.0;
+        for row in 0..n {
+            let grad = *gy.add(i / k * n + row);
+            for p in 0..planes as usize {
+                let pr = p * n + row;
+                let scale = *scales.add(pr * groups as usize + (i % k) / group as usize);
+                acc = salt_accumulate(acc, codes.add(pr * bytes as usize), i % k, grad * scale);
+            }
+        }
+        *ga.add(i) = acc;
+    }
+}

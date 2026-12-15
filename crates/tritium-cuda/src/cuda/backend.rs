@@ -1333,19 +1333,19 @@ impl CudaBackend {
         let func_sr_round_to_bf16grid = grad_module
             .load_function(KERNEL_NAME_SR_ROUND_TO_BF16GRID)
             .map_err(|e| driver_err("resolve sr_round_to_bf16grid kernel", &e))?;
-        let func_salt_pack_training = grad_module
+        let func_salt_pack_training = portable_module
             .load_function(KERNEL_NAME_SALT_PACK_TRAINING)
             .map_err(|e| driver_err("resolve salt_pack_training kernel", &e))?;
-        let func_salt_training_forward = grad_module
+        let func_salt_training_forward = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD)
             .map_err(|e| driver_err("resolve salt_training_forward kernel", &e))?;
-        let func_salt_training_grad_a = grad_module
+        let func_salt_training_grad_a = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A)
             .map_err(|e| driver_err("resolve salt_training_grad_a kernel", &e))?;
-        let func_salt_training_forward_exact = grad_module
+        let func_salt_training_forward_exact = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD_EXACT)
             .map_err(|e| driver_err("resolve salt_training_forward_exact kernel", &e))?;
-        let func_salt_training_grad_a_exact = grad_module
+        let func_salt_training_grad_a_exact = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_EXACT)
             .map_err(|e| driver_err("resolve salt_training_grad_a_exact kernel", &e))?;
         let func_salt_training_forward_exact_tiled = grad_module
@@ -1360,10 +1360,9 @@ impl CudaBackend {
         let func_salt_training_grad_a_tiled = grad_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_TILED)
             .map_err(|e| driver_err("resolve salt_training_grad_a_tiled kernel", &e))?;
-        let func_salt_training_embed =
-            grad_module
-                .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
-                .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
+        let func_salt_training_embed = portable_module
+            .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
+            .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
         // P2.2 device-resident glue ops (same `--fmad=false` train_grad.ptx module).
         let func_silu_fwd = portable_module
             .load_function(KERNEL_NAME_SILU_FWD)

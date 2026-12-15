@@ -140,7 +140,10 @@ Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
 mask, column copies, transpose, embedding gradients, bias, MSE, dense
 cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
 projected weight gradients and row-wise SALT (including bounded scratch
-and the optional Sherry blend). Grouped SALT stays on NVCC. Keep the
+and the optional Sherry blend). The compact SALT
+packer, embedding gather and scalar forward and input gradient kernels
+also use Oxide, in both exact and fast modes. Tiled contractions and
+grouped quantizer fitting still use NVCC. Keep the
 host launch ABI and the existing numerical order. Remaining symbols still
 resolve from NVCC. Do not use these results to qualify training performance.
 

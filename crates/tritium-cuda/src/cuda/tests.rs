@@ -901,6 +901,43 @@ fn packed_projected_vjp_matches_cpu_backend() {
     }
 }
 
+/// Known bytes exercise both 128-column halves, a new 256-column block,
+/// a partial scale group, and the resident-token bounds guard.
+#[test]
+fn packed_training_salt_grouped_embedding_layout() {
+    let cuda = match CudaBackend::new(0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipping packed SALT embedding: no device ({e})");
+            return;
+        }
+    };
+    let (width, group) = (257usize, 100usize);
+    let mut codes = vec![0x55u8; 4 * 128];
+    // Plane zero, row one. Byte zero holds +1, -1, 0, +1.
+    codes[128] = 0b10_01_00_10;
+    codes[128 + 32] = 0x54;
+    codes[128 + 64] = 0x56;
+    // Plane one, row one. Subtract one at column 256.
+    codes[3 * 128 + 64] = 0x54;
+    let scales = [1., 1., 1., 2., 3., 4., 1., 1., 1., 5., 6., 7.];
+    let packed = cuda
+        .upload_training_salt_snapshot(&codes, &scales, 2, width, 2, group)
+        .unwrap();
+    let ids = [1i32, 0, -1, 2];
+    let tokens = cuda.stream.clone_htod(&ids).unwrap();
+    let mut out = cuda.dev_upload(&vec![42.0; ids.len() * width]).unwrap();
+    cuda.training_salt_embed_forward(&packed, &tokens, ids.len(), &mut out)
+        .unwrap();
+    let mut got = vec![0.0; ids.len() * width];
+    cuda.dev_download(&out, &mut got).unwrap();
+    let mut expected = vec![0.0; ids.len() * width];
+    for (col, value) in [(0, 2.), (32, -2.), (96, 2.), (128, -3.), (256, -3.)] {
+        expected[col] = value;
+    }
+    assert_eq!(got, expected);
+}
+
 /// ADR 0027 Track D: the compact training-specific SALT planes must preserve
 /// Track A's per-row greedy quantizer while eliminating the dense quantized
 /// weight. Exercise every supported plane count, TQ2 tails, and the K>8192
