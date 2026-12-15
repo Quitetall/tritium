@@ -18,7 +18,7 @@ with report.open(newline="") as stream:
              if row and int(row[header.index("Instances")]) > 0}
 # This check is for the target. The hybrid and drafter use the original
 # TQ2 projections, which must never appear in a five-trit target trace.
-if not {"packed5_gemv", "packed5_add", "attention_exact"} <= entries:
+if not {"packed5_gemv", "packed5_add", "attention_exact", "head_bounds", "head_threshold", "head_refine"} <= entries:
     raise SystemExit("expected a five-trit BitNet target bundle")
 entries -= {"gemv", "gemv_add"}
 if names != entries:

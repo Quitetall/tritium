@@ -229,20 +229,8 @@ pub unsafe fn attention_exact(
     }
 }
 
-#[kernel]
-pub unsafe fn lm_head_warp_f16(
-    h: *const f32,
-    table: *const u16,
-    width: i32,
-    vocab: i32,
-    out: *mut f32,
-) {
-    let tid = thread::threadIdx_x();
-    let row = thread::blockIdx_x() * 8 + tid / 32;
-    if row >= vocab as u32 {
-        return;
-    }
-    let lane = tid & 31;
+#[device]
+unsafe fn head_dot(h: *const f32, table: *const u16, width: i32, row: u32, lane: u32) -> f32 {
     unsafe {
         let start = table.add(row as usize * width as usize);
         let mut sum = 0.0f32;
@@ -272,6 +260,26 @@ pub unsafe fn lm_head_warp_f16(
             sum += other;
             level += 1;
         }
+        sum
+    }
+}
+
+#[kernel]
+pub unsafe fn lm_head_warp_f16(
+    h: *const f32,
+    table: *const u16,
+    width: i32,
+    vocab: i32,
+    out: *mut f32,
+) {
+    let tid = thread::threadIdx_x();
+    let row = thread::blockIdx_x() * 8 + tid / 32;
+    if row >= vocab as u32 {
+        return;
+    }
+    let lane = tid & 31;
+    unsafe {
+        let sum = head_dot(h, table, width, row, lane);
         if lane == 0 {
             *out.add(row as usize) = sum;
         }
@@ -634,5 +642,125 @@ pub unsafe fn argmax_rows_combine_f32(
             i += 1;
         }
         *out.add(row) = id;
+    }
+}
+
+// Greedy only. A warp computes an interval for one logit. Quantized
+// weights are interleaved so all 32 lanes read one contiguous 128-byte tile.
+#[kernel]
+pub unsafe fn head_bounds(
+    h: *const f32,
+    bytes: *const i8,
+    meta: *const f32,
+    lower: *mut f32,
+    upper: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    let row = thread::blockIdx_x() as usize * 8 + t / 32;
+    let lane = t % 32;
+    unsafe {
+        let mut sum = 0.0f32;
+        let mut norm = 0.0f32;
+        let mut i = 0;
+        #[unroll]
+        while i < 20 {
+            let word = *bytes.cast::<i32>().add(row * 640 + i * 32 + lane);
+            let mut j = 0;
+            #[unroll]
+            while j < 4 {
+                let x = *h.add(i * 128 + j * 32 + lane);
+                let q = (word >> (8 * j)) as i8;
+                sum += x * q as f32;
+                norm += x.abs();
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut level = 0;
+        #[unroll]
+        while level < 5 {
+            let off = 16u32 >> level;
+            let (dot, other): (f32, f32);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") dot,in("f") sum,in("r") off);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") norm,in("r") off);
+            sum += dot;
+            norm += other;
+            level += 1;
+        }
+        if lane == 0 {
+            let scale = *meta.add(row);
+            let center = sum * scale;
+            // Nearest i8 rounding costs <= 0.50002 scale per weight.
+            // Each ordered dot has at most 87 roundings on a path, so
+            // both f32 errors and norm/endpoint rounding cost < 0.002
+            // scale per unit L1. Include an absolute underflow margin.
+            let radius = norm * (0.505 * scale) + 1.0e-25;
+            let valid = norm < 1.0e28 && scale.is_finite();
+            *lower.add(row) = if valid {
+                center - radius
+            } else {
+                f32::NEG_INFINITY
+            };
+            *upper.add(row) = if valid {
+                center + radius
+            } else {
+                f32::INFINITY
+            };
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn head_threshold(lower: *mut f32) {
+    let t = thread::threadIdx_x() as usize;
+    static mut VALUES: SharedArray<f32, 512> = SharedArray::UNINIT;
+    unsafe {
+        let v = SharedArray::as_raw_mut_ptr(&raw mut VALUES);
+        let mut peak = f32::NEG_INFINITY;
+        let mut j = t;
+        while j < 128256 {
+            peak = peak.max(*lower.add(j));
+            j += 512;
+        }
+        *v.add(t) = peak;
+        thread::sync_threads();
+        let mut half = 256;
+        while half > 0 {
+            if t < half {
+                *v.add(t) = (*v.add(t)).max(*v.add(t + half));
+            }
+            thread::sync_threads();
+            half /= 2;
+        }
+        if t == 0 {
+            *lower = *v;
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn head_refine(h: *const f32, table: *const u16, lower: *const f32, upper: *mut f32) {
+    let tid = thread::threadIdx_x();
+    let row = thread::blockIdx_x() * 8 + tid / 32;
+    let lane = tid % 32;
+    unsafe {
+        let ptr = upper.add(row as usize);
+        // Only the writer reads this slot. Broadcast the decision so
+        // independent thread scheduling cannot race a skipped-row store.
+        let take = if lane == 0 && *ptr >= *lower {
+            1u32
+        } else {
+            0u32
+        };
+        let keep: u32;
+        ptx_asm!("shfl.sync.idx.b32 %0, %1, 0, 31, 0xffffffff;",out("=r") keep,in("r") take);
+        let score = if keep != 0 {
+            head_dot(h, table, 2560, row, lane)
+        } else {
+            f32::NEG_INFINITY
+        };
+        if lane == 0 {
+            *ptr = score;
+        }
     }
 }

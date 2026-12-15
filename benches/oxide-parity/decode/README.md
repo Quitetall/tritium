@@ -74,10 +74,44 @@ in groups of eight warp-strided loads per lane. Both validated widths are
 multiples of 256. Each lane keeps the original f32 accumulation order.
 Greedy selection prefers the highest index on ties.
 
-Each run compares baseline, mixed and Rust modes in forward and reverse
+Each run compares baseline, mixed, exhaustive Rust and screened Rust in forward and reverse
 order. Each mode gets two warmups and twelve measured generations. The
 script requires byte-identical teacher-forced logits and the report checks
 greedy traces. The stored Transformers reference is a separate comparison.
+
+## Bounded greedy FP16 head
+
+Only single-step greedy selection on the 2560-wide Rust target uses the
+screen. Prefill, full logits, the drafter and draft chains retain the
+exhaustive FP16 head. Set TRITIUM_FULL_HEAD=1 to disable screening. The
+extra graph and one-byte copy are built before warm timing. The copy,
+scale and lower-bound buffers cost 128256 × (2560 + 8) bytes. The existing
+logits buffer holds upper bounds and then the retained exact scores.
+
+For a row with scale s = max(abs(w)) / 127, the host rounds w/s to
+the nearest signed byte q. A warp estimates the score as s times the
+ordered dot of q and the hidden vector h. The interval radius is
+0.505 × s × sum(abs(h)) + 1e-25. Only rows strictly below the largest
+lower bound can be dropped. Survivors use the same FP16 dot and tie
+rule as the exhaustive implementation. No fixed candidate cap applies.
+
+For the admitted width, each path through the f32 dot has at most 80
+additions, five shuffle additions, one product and one final rescaling.
+With u = 2^-24, 87u/(1-87u) is below 5.2e-6. The two dot errors cost
+at most 2 × 128 × 5.2e-6 in units of s times the true L1 norm. The
+division and byte rounding error is below 0.50002 in those units.
+The remaining margin covers the rounded norm, radius and endpoints.
+The absolute term covers subnormal rounding. A nonfinite weight forces
+its row to be read in full. A nonfinite or excessively large hidden L1
+norm (at least 1e28) forces the entire table to be read in full.
+
+Check decisions outside timing. The audit recomputes the exhaustive
+head on each hidden vector, checks every retained logit bit and the
+winning index, and reports the number of retained rows for finite inputs.
+
+```sh
+TRITIUM_GEMV_PILOT=rust TRITIUM_AUDIT_HEAD=1 "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" > "$OUT/audit.jsonl" 2> "$OUT/audit.log"
+```
 
 ## QTEA V1
 

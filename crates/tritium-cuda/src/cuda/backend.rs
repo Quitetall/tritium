@@ -7347,6 +7347,24 @@ impl CudaBackend {
         let d_token_embd_f16 = s
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
+        #[cfg(gemv_pilot)]
+        let head_filter = if std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust")
+            && n_embd == 2560
+            && vocab == 128256
+            && std::env::var_os("TRITIUM_FULL_HEAD").is_none()
+        {
+            let (bytes, scale) = pack_head(&embd_f16);
+            Some(HeadFilter {
+                audit: std::env::var_os("TRITIUM_AUDIT_HEAD").is_some(),
+                bytes: s
+                    .clone_htod(&bytes)
+                    .map_err(|e| driver_err("head bytes", &e))?,
+                scale: upload(&scale, "head scales")?,
+                lower: alloc(vocab, "head bounds")?,
+            })
+        } else {
+            None
+        };
         // ADR 0036 L2 opt-in: int8 head table + per-64-group absmax/127 f32 scales,
         // built ONLY under TRITIUM_LM_HEAD=i8 (the f16 table above stays resident
         // regardless — embedding gather and the prefill head keep reading it).
@@ -7905,6 +7923,10 @@ impl CudaBackend {
                 .new_stream()
                 .map_err(|e| driver_err("decode capture stream", &e))?,
             graph: None,
+            #[cfg(gemv_pilot)]
+            greedy_graph: None,
+            #[cfg(gemv_pilot)]
+            head_filter,
             raw: None,
             #[cfg(gemv_pilot)]
             five_rows: Vec::new(),

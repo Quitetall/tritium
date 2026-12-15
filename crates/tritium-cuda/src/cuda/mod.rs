@@ -792,6 +792,45 @@ struct TreeGraphs {
     raw_keepalive: Option<Arc<BatchRawKernels>>,
 }
 
+#[cfg(gemv_pilot)]
+struct HeadFilter {
+    bytes: CudaSlice<i8>,
+    scale: CudaSlice<f32>,
+    lower: CudaSlice<f32>,
+    audit: bool,
+}
+
+#[cfg(gemv_pilot)]
+fn pack_head(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
+    let mut bytes = vec![0i8; table.len()];
+    let mut scales = Vec::with_capacity(table.len() / 2560);
+    for (row, dst) in table
+        .as_chunks::<2560>()
+        .0
+        .iter()
+        .zip(bytes.as_chunks_mut::<2560>().0)
+    {
+        let mut peak = 0.0f32;
+        for &bits in row {
+            let x = half::f16::from_bits(bits).to_f32();
+            if !x.is_finite() {
+                peak = f32::INFINITY;
+                break;
+            }
+            peak = peak.max(x.abs());
+        }
+        let scale = peak / 127.0;
+        scales.push(scale);
+        if scale > 0.0 && scale.is_finite() {
+            for (i, &bits) in row.iter().enumerate() {
+                let x = half::f16::from_bits(bits).to_f32();
+                dst[i / 128 * 128 + i % 32 * 4 + i % 128 / 32] = (x / scale).round() as i8;
+            }
+        }
+    }
+    (bytes, scales)
+}
+
 /// A fully device-resident BitNet decoder. One [`step`](CudaDecodeModel::step) is a
 /// single-token (M=1) forward run entirely on the GPU. See the section banner above.
 pub struct CudaDecodeModel {
@@ -986,6 +1025,10 @@ pub struct CudaDecodeModel {
     /// The captured decode graph, built lazily on first graph step. Declared **before**
     /// `raw` so it drops (graph-exec destroyed) before the modules it references unload.
     graph: Option<SendGraph>,
+    #[cfg(gemv_pilot)]
+    greedy_graph: Option<SendGraph>,
+    #[cfg(gemv_pilot)]
+    head_filter: Option<HeadFilter>,
     /// Raw-loaded PTX modules + `CUfunction` handles for the captured raw launches
     /// (the safe `CudaFunction` hides `cu_function`). `None` until the graph path is used.
     raw: Option<RawGraphKernels>,
@@ -1878,7 +1921,7 @@ impl CudaDecodeModel {
     /// # Errors
     /// [`BackendError`] on capacity overflow, a `pos`/token guard, or a device failure.
     pub fn step_graph(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, BackendError> {
-        self.step_graph_replay(token, pos)?;
+        self.step_graph_replay(token, pos, false)?;
         self.cap_stream
             .synchronize()
             .map_err(|e| driver_err("decode graph sync", &e))?;
@@ -1889,6 +1932,53 @@ impl CudaDecodeModel {
             .map_err(|e| driver_err("decode graph logits dtoh", &e))?;
         self.cache_len += 1;
         Ok(logits)
+    }
+
+    /// Untimed diagnostic. Compare the selected token and every retained
+    /// score with an exhaustive read of the same hidden vector.
+    #[cfg(gemv_pilot)]
+    fn audit_greedy_head(&mut self, id: i32) -> Result<(), BackendError> {
+        let screened = self
+            .cap_stream
+            .clone_dtoh(&self.d_logits)
+            .map_err(|e| driver_err("read screened logits", &e))?;
+        Self::bl_lm_head_f16(
+            &self.cap_stream,
+            &self.f_lm_head_f16,
+            &self.d_normed,
+            &self.d_token_embd_f16,
+            self.n_embd,
+            self.vocab,
+            &mut self.d_logits,
+        )?;
+        let full = self
+            .cap_stream
+            .clone_dtoh(&self.d_logits)
+            .map_err(|e| driver_err("read exact logits", &e))?;
+        let mut winner = -1;
+        let mut best = f32::NEG_INFINITY;
+        let mut rows = 0;
+        for (i, (&got, &expected)) in screened.iter().zip(&full).enumerate() {
+            if got != f32::NEG_INFINITY {
+                rows += 1;
+                if got.to_bits() != expected.to_bits() {
+                    return Err(BackendError::Backend(format!(
+                        "head audit mismatch at row {i}"
+                    )));
+                }
+            }
+            if expected >= best {
+                best = expected;
+                winner = i as i32;
+            }
+        }
+        if winner != id {
+            return Err(BackendError::Backend(format!(
+                "head audit selected {id}, expected {winner}"
+            )));
+        }
+        eprintln!("head audit pos={} rows={rows} token={id}", self.cache_len);
+        Ok(())
     }
 
     /// One graph decode step returning the **argmax token id** instead of the
@@ -1921,7 +2011,7 @@ impl CudaDecodeModel {
         if is_cancelled() {
             return Ok(None);
         }
-        self.step_graph_replay(token, pos)?;
+        self.step_graph_replay(token, pos, true)?;
         if is_cancelled() {
             self.settle_cancelled_draft()?;
             return Ok(None);
@@ -1950,6 +2040,10 @@ impl CudaDecodeModel {
         if is_cancelled() {
             return Ok(None); // dtoh already settled the producing stream
         }
+        #[cfg(gemv_pilot)]
+        if self.greedy_graph.is_some() && self.head_filter.as_ref().is_some_and(|f| f.audit) {
+            self.audit_greedy_head(id[0])?;
+        }
         self.cache_len += 1;
         // All-NaN row: the device argmax yields -1, the host `sample_greedy` 0.
         Ok(Some(id[0].max(0) as u32))
@@ -1958,7 +2052,12 @@ impl CudaDecodeModel {
     /// The shared [`step_graph`]/[`step_graph_argmax`] core: guards, lazy
     /// capture, ctrl rewrite, and the graph launch — WITHOUT the trailing
     /// sync/readback or the `cache_len` advance (callers own both).
-    fn step_graph_replay(&mut self, token: u32, pos: usize) -> Result<(), BackendError> {
+    fn step_graph_replay(
+        &mut self,
+        token: u32,
+        pos: usize,
+        _greedy: bool,
+    ) -> Result<(), BackendError> {
         // A cache-advancing op invalidates any uncommitted tree.
         self.pending_tree = None;
         if self.cache_len >= self.max_ctx {
@@ -1998,8 +2097,14 @@ impl CudaDecodeModel {
         self.cap_stream
             .memcpy_htod(&ctrl, &mut self.d_ctrl)
             .map_err(|e| driver_err("decode ctrl htod", &e))?;
-        self.graph
-            .as_ref()
+        let graph = self.graph.as_ref();
+        #[cfg(gemv_pilot)]
+        let graph = if _greedy {
+            self.greedy_graph.as_ref().or(graph)
+        } else {
+            graph
+        };
+        graph
             .expect("graph captured above")
             .launch()
             .map_err(|e| driver_err("decode graph launch", &e))?;
@@ -2064,7 +2169,7 @@ impl CudaDecodeModel {
         }
         // Guards + capture + pre-graph drain + ctrl H2D + replay 0 (consumes
         // `token` at `pos`). Includes the pos == cache_len invariant.
-        self.step_graph_replay(token, pos)?;
+        self.step_graph_replay(token, pos, false)?;
         macro_rules! checkpoint {
             () => {
                 if is_cancelled() {
@@ -3787,7 +3892,12 @@ impl CudaDecodeModel {
             }
             self.raw = Some(raw);
         }
-        let graph = self.record_graph()?;
+        let graph = self.record_graph(false)?;
+        #[cfg(gemv_pilot)]
+        if self.raw().rust_decode && self.head_filter.is_some() {
+            self.greedy_graph = Some(SendGraph(self.record_graph(true)?));
+            eprintln!("Oxide bounded FP16 greedy head active");
+        }
         self.graph = Some(SendGraph(graph));
         Ok(())
     }
@@ -3798,7 +3908,7 @@ impl CudaDecodeModel {
 
     /// Extract every buffer's stable device pointer (guards dropped here, outside
     /// capture), then capture the full forward via raw launches on `cap_stream`.
-    fn record_graph(&self) -> Result<CudaGraph, BackendError> {
+    fn record_graph(&self, _greedy: bool) -> Result<CudaGraph, BackendError> {
         let s = &self.cap_stream;
         let lin = |l: &ResidentLinear| LinPtrs {
             w: dptr(l.device.as_ref(), s),
@@ -3890,6 +4000,12 @@ impl CudaDecodeModel {
                 layers.len()
             );
         }
+        #[cfg(gemv_pilot)]
+        let filter = self
+            .head_filter
+            .as_ref()
+            .filter(|_| _greedy)
+            .map(|f| (dptr(&f.bytes, s), dptr(&f.scale, s), dptr(&f.lower, s)));
         // Drain the events the device_ptr extraction recorded, so the capture (which
         // uses only raw launches) carries no pre-capture dependency.
         s.synchronize()
@@ -3908,6 +4024,48 @@ impl CudaDecodeModel {
                 self.g_layer(&p, lp)?;
             }
             self.g_rmsnorm(p.d_x, p.d_output_norm, self.n_embd, p.d_normed)?;
+            #[cfg(gemv_pilot)]
+            if let Some((bytes, scales, lower)) = filter {
+                let [bound, threshold, refine] =
+                    self.raw().head_filter.expect("checked Rust module");
+                let grid = (self.vocab as u32 / 8, 1, 1);
+                let stream = s.cu_stream();
+                raw_launch(
+                    bound,
+                    grid,
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        pp(&p.d_normed),
+                        pp(&bytes),
+                        pp(&scales),
+                        pp(&lower),
+                        pp(&p.d_logits),
+                    ],
+                )?;
+                raw_launch(
+                    threshold,
+                    (1, 1, 1),
+                    (512, 1, 1),
+                    0,
+                    stream,
+                    &mut [pp(&lower)],
+                )?;
+                return raw_launch(
+                    refine,
+                    grid,
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        pp(&p.d_normed),
+                        pp(&p.d_token_embd_f16),
+                        pp(&lower),
+                        pp(&p.d_logits),
+                    ],
+                );
+            }
             // Head dispatch (ADR 0036 L2): f16 warp head by default; the opt-in
             // i8 rung captures `lm_head_warp_i8` with the i8 table + scales.
             match self.head_dtype {

@@ -164,6 +164,8 @@ pub(super) struct RawGraphKernels {
     #[cfg(gemv_pilot)]
     pub(super) rust_decode: bool,
     #[cfg(gemv_pilot)]
+    pub(super) head_filter: Option<[sys::CUfunction; 3]>,
+    #[cfg(gemv_pilot)]
     pub(super) packed5: Option<sys::CUfunction>,
     #[cfg(gemv_pilot)]
     pub(super) packed5_add: Option<sys::CUfunction>,
@@ -251,6 +253,8 @@ impl RawGraphKernels {
         let kernels = Self {
             #[cfg(gemv_pilot)]
             rust_decode,
+            #[cfg(gemv_pilot)]
+            head_filter: None,
             #[cfg(gemv_pilot)]
             packed5: None,
             #[cfg(gemv_pilot)]
@@ -346,6 +350,11 @@ impl RawGraphKernels {
                 .expect("loaded Oxide module");
             kernels.packed5_add = Some(get(module, "packed5_add")?);
             kernels.packed5 = Some(get(module, "packed5_gemv")?);
+            kernels.head_filter = Some([
+                get(module, "head_bounds")?,
+                get(module, "head_threshold")?,
+                get(module, "head_refine")?,
+            ]);
             kernels.embed_g = get(module, KERNEL_NAME_EMBED_G)?;
             kernels.rope_kv = get(module, KERNEL_NAME_ROPE_KV_FUSED)?;
             kernels.attn_reduce_g = get(module, "attention_exact")?;
