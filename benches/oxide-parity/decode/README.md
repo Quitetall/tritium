@@ -50,11 +50,15 @@ The graph passes packed TQ2 rows to signed dp4a operations,
 including a residual epilogue whose input and output alias. Normalization
 uses the canonical 256-slot reduction. For the 2560-wide target decode
 each thread owns ten elements and retains them through quantization.
+The 6912-wide fused FFN gate uses 27 elements per thread in the same
+256-thread layout.
 The final warp finishes the sum in the original tree order. Warp maxima
 use disjoint scratch so the sum remains readable. The attention reduction
 unrolls value loads in groups of eight and retains sequential accumulation. ReLU squared, gating, normalization
 and quantization share a kernel for the FFN. The host supplies dynamic shared
-memory for the full row or attention context. The head reads f16 weights.
+memory for the full row or attention context. The head reads f16 weights
+in groups of eight warp-strided loads per lane. Both validated widths are
+multiples of 256. Each lane keeps the original f32 accumulation order.
 Greedy selection prefers the highest index on ties.
 
 Each run compares baseline, mixed and Rust modes in forward and reverse
@@ -168,3 +172,16 @@ python3 benches/oxide-parity/decode/check_trace.py "$TRITIUM_GEMV_PILOT_PTX" "$O
 The inventory catches missing launches and unexpected symbols. Shared kernel
 names alone cannot identify the compiler. Also check the pinned PTX digest,
 the pilot selection messages and the parity report.
+
+## FP16 head comparison
+
+Use a prior decode bundle and a candidate with the same five-argument ABI.
+The driver checks every output bit on finite, seeded inputs at both supported
+widths. After four warmup pairs it alternates launch order for 40 pairs of
+16 launches per image. Times are microseconds per launch from CUDA events.
+Measure generation separately with run.sh.
+
+```sh
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/head_check.cpp -lcuda -o "$OUT/head_check"
+"$OUT/head_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX" > "$OUT/head.csv"
+```

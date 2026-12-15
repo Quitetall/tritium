@@ -3980,7 +3980,7 @@ impl CudaDecodeModel {
         ];
         let threads = RMSNORM_QUANT_THREADS;
         #[cfg(gemv_pilot)]
-        let threads = if self.raw().rust_decode && n == 2560 {
+        let threads = if self.raw().rust_decode && matches!(n, 2560 | 6912) {
             256
         } else {
             threads

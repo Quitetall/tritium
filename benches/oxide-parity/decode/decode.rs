@@ -236,13 +236,22 @@ pub unsafe fn lm_head_warp_f16(
     unsafe {
         let start = table.add(row as usize * width as usize);
         let mut sum = 0.0f32;
-        let mut i = lane as usize;
-        while i < width as usize {
-            let half = *start.add(i);
-            let value: f32;
-            ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") value,in("h") half,options(register_only));
-            sum += *h.add(i) * value;
-            i += 32;
+        // Both admitted widths are multiples of 256. Issue eight
+        // coalesced half loads per lane while retaining the exact
+        // lane-strided f32 summation and the original warp reduction.
+        let mut base = 0usize;
+        while base < width as usize {
+            let mut j = 0usize;
+            #[unroll]
+            while j < 8 {
+                let i = base + lane as usize + 32 * j;
+                let half = *start.add(i);
+                let value: f32;
+                ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") value,in("h") half,options(register_only));
+                sum += *h.add(i) * value;
+                j += 1;
+            }
+            base += 256;
         }
         let mut level = 0u32;
         #[unroll]
@@ -413,10 +422,11 @@ unsafe fn quant_factor(
 }
 
 // A 256-thread block owns one canonical reduction slot per thread.
-// Hold the target's ten values per slot across both reductions. Use
+// Hold the target's values per slot across both reductions. Use
 // separate scratch for the maxima so late readers still see the RMS sum.
 #[device]
-unsafe fn norm_2560(
+unsafe fn norm_registers<const SLOTS: usize>(
+    gate: bool,
     x: *const f32,
     w: *const f32,
     eps: f32,
@@ -426,22 +436,27 @@ unsafe fn norm_2560(
 ) {
     let t = thread::threadIdx_x() as usize;
     unsafe {
-        let mut values = [0.0f32; 10];
+        let mut values = [0.0f32; SLOTS];
         let mut sum = 0.0;
         let mut i = 0;
         #[unroll]
-        while i < 10 {
-            let a = *x.add(t + i * 256);
+        while i < SLOTS {
+            let idx = t + i * 256;
+            let mut a = *x.add(idx);
+            if gate {
+                a = a.max(0.0);
+                a = a * a * *x.add(SLOTS * 256 + idx);
+            }
             values[i] = a;
             sum += a * a;
             i += 1;
         }
         *tmp.add(t) = sum;
-        let inv = rms_inverse(t, tmp, 2560, eps);
+        let inv = rms_inverse(t, tmp, SLOTS * 256, eps);
         let mut peak = 0.0f32;
         let mut j = 0;
         #[unroll]
-        while j < 10 {
+        while j < SLOTS {
             let v = values[j] * inv * *w.add(t + j * 256);
             values[j] = v;
             peak = peak.max(v.abs());
@@ -450,7 +465,7 @@ unsafe fn norm_2560(
         let factor = quant_factor(t, 256, tmp.add(256), scale, peak);
         let mut k = 0;
         #[unroll]
-        while k < 10 {
+        while k < SLOTS {
             let v = values[k] * factor;
             let rounded: i32;
             ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") rounded,in("f") v,options(register_only));
@@ -497,7 +512,7 @@ pub unsafe fn rmsnorm_quant_i8(
     unsafe {
         let tmp = SharedArray::as_raw_mut_ptr(&raw mut S);
         if n == 2560 && thread::blockDim_x() == 256 {
-            norm_2560(x, w, eps, out, scale, tmp);
+            norm_registers::<10>(false, x, w, eps, out, scale, tmp);
             return;
         }
         normalize(x, w, eps, n as usize, false, row, tmp);
@@ -518,6 +533,10 @@ pub unsafe fn gate_norm_quant_i8(
     let row = DynamicSharedArray::<f32>::get();
     unsafe {
         let tmp = SharedArray::as_raw_mut_ptr(&raw mut S);
+        if n == 6912 && thread::blockDim_x() == 256 {
+            norm_registers::<27>(true, x, w, eps, out, scale, tmp);
+            return;
+        }
         normalize(x, w, eps, n as usize, true, row, tmp);
         quant(row, n as usize, tmp, out, scale);
     }
