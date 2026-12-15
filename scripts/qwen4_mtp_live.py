@@ -325,7 +325,10 @@ def check_target(target, args):
             response = target.ask(op="forced", tokens=seq[i:-1][:4])
             for j, h in enumerate(response["h"]):
                 require(
-                    ref.blake3.blake3(h.numpy()).hexdigest() == refrow["hc"][i + j],
+                    ref.blake3.blake3(
+                        h.numpy().astype("<f4", copy=False).tobytes()
+                    ).hexdigest()
+                    == refrow["hc"][i + j],
                     f"forced state differs: {refrow['id']} position {i + j}",
                 )
             offset = max(0, refrow["prompt"] - 1 - i)
