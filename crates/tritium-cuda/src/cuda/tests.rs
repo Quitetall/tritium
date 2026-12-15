@@ -7374,6 +7374,134 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
         .collect()
 }
 
+/// Exercise the same launches as the greedy graph on a small table.
+/// The threshold kernel always reads 128256 slots. Pad unused slots
+/// with negative infinity so they can never displace the test rows.
+#[cfg(gemv_pilot)]
+#[test]
+fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
+    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    use cudarc::nvrtc::Ptx;
+    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.default_stream();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    let bounds = module.load_function("head_bounds").unwrap();
+    let threshold = module.load_function("head_threshold").unwrap();
+    let refine = module.load_function("head_refine").unwrap();
+    let full = module.load_function("lm_head_warp_f16").unwrap();
+    let (rows, width) = (32usize, 2560usize);
+    let mut table = vec![0u16; rows * width];
+    // Rows 0 and 31 tie, while row 12 has a larger rounded score.
+    // The outlier at index 1 sets the row scale but contributes zero.
+    for r in [0, 31] {
+        table[r * width] = f16::from_f32(1.25).to_bits();
+        table[r * width + 1] = f16::from_f32(127.0).to_bits();
+    }
+    table[12 * width] = f16::from_f32(1.125).to_bits();
+    table[12 * width + 1] = f16::from_f32(88.0).to_bits();
+    table[width] = f16::NAN.to_bits();
+    table[2 * width] = 1;
+    for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
+        *x = f16::from_f32(((i * 61) % 101) as f32 / 128.0 - 0.4).to_bits();
+    }
+    let (bytes, scale) = pack_head(&table);
+    let weights = stream.clone_htod(&table).unwrap();
+    let bytes = stream.clone_htod(&bytes).unwrap();
+    let scale = stream.clone_htod(&scale).unwrap();
+    let mut lower = stream.clone_htod(&vec![f32::NEG_INFINITY; 128256]).unwrap();
+    let mut upper = stream.alloc_zeros::<f32>(rows).unwrap();
+    let mut exact = stream.alloc_zeros::<f32>(rows).unwrap();
+    let cfg = LaunchConfig {
+        grid_dim: (4, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let one = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (512, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    for case in 0..6 {
+        let mut hidden = vec![0.0f32; width];
+        match case {
+            0 => hidden[0] = 1.0,
+            1 => hidden.fill(0.0),
+            2 => hidden = seeded_f32(550, width, -3.0, 3.0),
+            3 => hidden[0] = 1.0e29,
+            4 => hidden[0] = f32::NAN,
+            _ => hidden[0] = f32::MIN_POSITIVE,
+        }
+        let h = stream.clone_htod(&hidden).unwrap();
+        CudaDecodeModel::bl_lm_head_f16(&stream, &full, &h, &weights, width, rows, &mut exact)
+            .unwrap();
+        // SAFETY: four full 8-warp blocks own 32 rows and threshold uses
+        // a single block over the padded lower-bound allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            stream
+                .launch_builder(&bounds)
+                .arg(&h)
+                .arg(&bytes)
+                .arg(&scale)
+                .arg(&mut lower)
+                .arg(&mut upper)
+                .launch(cfg)
+                .unwrap();
+        }
+        let lo = stream.clone_dtoh(&lower).unwrap();
+        let hi = stream.clone_dtoh(&upper).unwrap();
+        let scores = stream.clone_dtoh(&exact).unwrap();
+        for (r, &score) in scores.iter().enumerate() {
+            if score.is_finite() {
+                assert!(lo[r] <= score && score <= hi[r], "case {case} row {r}");
+            }
+            if r == 1 || matches!(case, 3 | 4) {
+                assert_eq!((lo[r], hi[r]), (f32::NEG_INFINITY, f32::INFINITY));
+            }
+        }
+        // SAFETY: identical buffers and geometry to the checked graph ABI.
+        #[allow(unsafe_code)]
+        unsafe {
+            stream
+                .launch_builder(&threshold)
+                .arg(&mut lower)
+                .launch(one)
+                .unwrap();
+            stream
+                .launch_builder(&refine)
+                .arg(&h)
+                .arg(&weights)
+                .arg(&lower)
+                .arg(&mut upper)
+                .launch(cfg)
+                .unwrap();
+        }
+        let got = stream.clone_dtoh(&upper).unwrap();
+        let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for (r, &score) in scores.iter().enumerate() {
+            if got[r] != f32::NEG_INFINITY {
+                assert_eq!(got[r].to_bits(), score.to_bits());
+            }
+            if score == best {
+                assert_eq!(got[r], score);
+            }
+        }
+        if case == 0 {
+            assert_eq!(got[0], 1.25);
+            assert_eq!(got[31], 1.25);
+            assert_eq!(got[30], f32::NEG_INFINITY);
+        }
+    }
+}
+
 #[cfg(gemv_pilot)]
 #[test]
 fn pack_five_gpu_matches_integer_dots() {

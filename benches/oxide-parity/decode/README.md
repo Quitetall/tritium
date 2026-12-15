@@ -111,6 +111,8 @@ winning index, and reports the number of retained rows for finite inputs.
 
 ```sh
 TRITIUM_GEMV_PILOT=rust TRITIUM_AUDIT_HEAD=1 "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" > "$OUT/audit.jsonl" 2> "$OUT/audit.log"
+python3 benches/oxide-parity/decode/audit_head.py "$OUT/audit.log" "$OUT/results/base.jsonl"
+cargo test --locked -p tritium-cuda --features cuda --lib -- head_screen_ --test-threads=1
 ```
 
 ## QTEA V1
@@ -190,6 +192,7 @@ ternary forward and three gradients, SGD, standard and cautious AdamW,
 Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
 mask, column copies, transpose, embedding gradients, bias, MSE, dense
 cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
+HESTIA relaxation and its weight and temperature gradients,
 projected weight gradients and row-wise SALT (including bounded scratch
 and the optional Sherry blend). The compact SALT
 packer, embedding gather, scalar and tiled contractions also use Oxide.
@@ -206,7 +209,7 @@ mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
-cargo test --locked -p tritium-cuda --features cuda --lib -- salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
 
 ## Check the GPU launch inventory
