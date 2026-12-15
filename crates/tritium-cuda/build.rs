@@ -33,6 +33,7 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_training)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -179,6 +180,19 @@ fn main() {
         },
     );
 
+    if oxide_image(
+        &out_dir,
+        "oxide_train",
+        "TRITIUM_TRAIN_OXIDE_PTX",
+        "aa89ba700f265d4bef69a7cf6ff786d3d8781797c9e644ed2a23a3541324aad9",
+    ) {
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("linux"),
+            "pilot requires LP64 CUDA ABI"
+        );
+        println!("cargo:rustc-cfg=oxide_training");
+    }
     // The v0.50 training backward kernels (f32, ADR 0007). `--fmad=false` so the
     // multiply/add rounding matches the host CPU vjp oracle bit-for-bit; compute_75
     // floor (plain f32, no tensor cores).

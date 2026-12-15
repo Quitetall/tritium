@@ -1283,16 +1283,27 @@ impl CudaBackend {
         let grad_module = ctx
             .load_module(Ptx::from_src(TRAIN_GRAD_PTX))
             .map_err(|e| driver_err("load train_grad ptx", &e))?;
-        let func_train_forward = grad_module
+        // Only migrated entries use the pinned image. Remaining training
+        // kernels retain their original module and numerical contracts.
+        #[cfg(oxide_training)]
+        let portable_module = ctx
+            .load_module(Ptx::from_src(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/oxide_train.ptx"
+            ))))
+            .map_err(|e| driver_err("load Oxide training kernels", &e))?;
+        #[cfg(not(oxide_training))]
+        let portable_module = &grad_module;
+        let func_train_forward = portable_module
             .load_function(KERNEL_NAME_TRAIN_FWD)
             .map_err(|e| driver_err("resolve train_forward kernel", &e))?;
-        let func_grad_a = grad_module
+        let func_grad_a = portable_module
             .load_function(KERNEL_NAME_GRAD_A)
             .map_err(|e| driver_err("resolve grad_a kernel", &e))?;
-        let func_grad_w = grad_module
+        let func_grad_w = portable_module
             .load_function(KERNEL_NAME_GRAD_W)
             .map_err(|e| driver_err("resolve grad_w kernel", &e))?;
-        let func_grad_s = grad_module
+        let func_grad_s = portable_module
             .load_function(KERNEL_NAME_GRAD_S)
             .map_err(|e| driver_err("resolve grad_s kernel", &e))?;
         let func_projected_grad_a = grad_module
@@ -1304,7 +1315,7 @@ impl CudaBackend {
         let func_salt_quantize_fwd = grad_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_FWD)
             .map_err(|e| driver_err("resolve salt_quantize_forward kernel", &e))?;
-        let func_adamw_step = grad_module
+        let func_adamw_step = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP)
             .map_err(|e| driver_err("resolve adamw_step kernel", &e))?;
         let func_salt_quantize_grouped_geometric = grad_module
@@ -1354,67 +1365,67 @@ impl CudaBackend {
                 .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
                 .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
         // P2.2 device-resident glue ops (same `--fmad=false` train_grad.ptx module).
-        let func_silu_fwd = grad_module
+        let func_silu_fwd = portable_module
             .load_function(KERNEL_NAME_SILU_FWD)
             .map_err(|e| driver_err("resolve silu_forward kernel", &e))?;
-        let func_silu_bwd = grad_module
+        let func_silu_bwd = portable_module
             .load_function(KERNEL_NAME_SILU_BWD)
             .map_err(|e| driver_err("resolve silu_backward kernel", &e))?;
-        let func_ew_mul_fwd = grad_module
+        let func_ew_mul_fwd = portable_module
             .load_function(KERNEL_NAME_EW_MUL_FWD)
             .map_err(|e| driver_err("resolve ew_mul_forward kernel", &e))?;
-        let func_ew_mul_bwd = grad_module
+        let func_ew_mul_bwd = portable_module
             .load_function(KERNEL_NAME_EW_MUL_BWD)
             .map_err(|e| driver_err("resolve ew_mul_backward kernel", &e))?;
-        let func_ew_add_fwd = grad_module
+        let func_ew_add_fwd = portable_module
             .load_function(KERNEL_NAME_EW_ADD_FWD)
             .map_err(|e| driver_err("resolve ew_add_forward kernel", &e))?;
-        let func_accumulate = grad_module
+        let func_accumulate = portable_module
             .load_function(KERNEL_NAME_ACCUMULATE)
             .map_err(|e| driver_err("resolve accumulate kernel", &e))?;
-        let func_rmsnorm_train_fwd = grad_module
+        let func_rmsnorm_train_fwd = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_FWD)
             .map_err(|e| driver_err("resolve rmsnorm_train_forward kernel", &e))?;
-        let func_rmsnorm_train_inv = grad_module
+        let func_rmsnorm_train_inv = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_INV)
             .map_err(|e| driver_err("resolve rmsnorm_train_inv kernel", &e))?;
-        let func_rmsnorm_train_grad_x = grad_module
+        let func_rmsnorm_train_grad_x = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_GRAD_X)
             .map_err(|e| driver_err("resolve rmsnorm_train_grad_x kernel", &e))?;
-        let func_rmsnorm_train_grad_w = grad_module
+        let func_rmsnorm_train_grad_w = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_GRAD_W)
             .map_err(|e| driver_err("resolve rmsnorm_train_grad_w kernel", &e))?;
-        let func_softmax_fwd = grad_module
+        let func_softmax_fwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_FWD)
             .map_err(|e| driver_err("resolve softmax_forward kernel", &e))?;
-        let func_softmax_bwd = grad_module
+        let func_softmax_bwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_BWD)
             .map_err(|e| driver_err("resolve softmax_backward kernel", &e))?;
-        let func_causal_mask_fwd = grad_module
+        let func_causal_mask_fwd = portable_module
             .load_function(KERNEL_NAME_CAUSAL_MASK_FWD)
             .map_err(|e| driver_err("resolve causal_mask_forward kernel", &e))?;
-        let func_causal_mask_bwd = grad_module
+        let func_causal_mask_bwd = portable_module
             .load_function(KERNEL_NAME_CAUSAL_MASK_BWD)
             .map_err(|e| driver_err("resolve causal_mask_backward kernel", &e))?;
         let func_rope_apply = grad_module
             .load_function(KERNEL_NAME_ROPE_APPLY)
             .map_err(|e| driver_err("resolve rope_apply kernel", &e))?;
-        let func_slice_cols_fwd = grad_module
+        let func_slice_cols_fwd = portable_module
             .load_function(KERNEL_NAME_SLICE_COLS_FWD)
             .map_err(|e| driver_err("resolve slice_cols_forward kernel", &e))?;
-        let func_copy_into_cols = grad_module
+        let func_copy_into_cols = portable_module
             .load_function(KERNEL_NAME_COPY_INTO_COLS)
             .map_err(|e| driver_err("resolve copy_into_cols kernel", &e))?;
-        let func_transpose_fwd = grad_module
+        let func_transpose_fwd = portable_module
             .load_function(KERNEL_NAME_TRANSPOSE_FWD)
             .map_err(|e| driver_err("resolve transpose_forward kernel", &e))?;
-        let func_embed_gather_fwd = grad_module
+        let func_embed_gather_fwd = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_FWD)
             .map_err(|e| driver_err("resolve embed_gather_forward kernel", &e))?;
-        let func_embed_gather_bwd = grad_module
+        let func_embed_gather_bwd = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_BWD)
             .map_err(|e| driver_err("resolve embed_gather_backward kernel", &e))?;
-        let func_embed_gather_bwd_segmented = grad_module
+        let func_embed_gather_bwd_segmented = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_BWD_SEGMENTED)
             .map_err(|e| driver_err("resolve embed_gather_backward_segmented kernel", &e))?;
         let func_softmax_xent_bwd = grad_module
@@ -1423,25 +1434,25 @@ impl CudaBackend {
         let func_topk_kd_bwd = grad_module
             .load_function(KERNEL_NAME_TOPK_KD_BWD)
             .map_err(|e| driver_err("resolve topk_kd_backward kernel", &e))?;
-        let func_scale_const = grad_module
+        let func_scale_const = portable_module
             .load_function(KERNEL_NAME_SCALE_CONST)
             .map_err(|e| driver_err("resolve scale_const kernel", &e))?;
-        let func_bias_fwd = grad_module
+        let func_bias_fwd = portable_module
             .load_function(KERNEL_NAME_BIAS_FWD)
             .map_err(|e| driver_err("resolve bias_forward kernel", &e))?;
-        let func_bias_bwd = grad_module
+        let func_bias_bwd = portable_module
             .load_function(KERNEL_NAME_BIAS_BWD)
             .map_err(|e| driver_err("resolve bias_backward kernel", &e))?;
-        let func_relu2_fwd = grad_module
+        let func_relu2_fwd = portable_module
             .load_function(KERNEL_NAME_RELU2_FWD)
             .map_err(|e| driver_err("resolve relu2_forward kernel", &e))?;
-        let func_relu2_bwd = grad_module
+        let func_relu2_bwd = portable_module
             .load_function(KERNEL_NAME_RELU2_BWD)
             .map_err(|e| driver_err("resolve relu2_backward kernel", &e))?;
-        let func_mse_fwd = grad_module
+        let func_mse_fwd = portable_module
             .load_function(KERNEL_NAME_MSE_FWD)
             .map_err(|e| driver_err("resolve mse_forward kernel", &e))?;
-        let func_mse_bwd = grad_module
+        let func_mse_bwd = portable_module
             .load_function(KERNEL_NAME_MSE_BWD)
             .map_err(|e| driver_err("resolve mse_backward kernel", &e))?;
         let func_softmax_xent_fwd = grad_module
@@ -1489,16 +1500,16 @@ impl CudaBackend {
         let func_salt_bounded_fwd = grad_module
             .load_function(KERNEL_NAME_SALT_BOUNDED_FWD)
             .map_err(|e| driver_err("resolve salt_quantize_forward_bounded kernel", &e))?;
-        let func_sgd_step = grad_module
+        let func_sgd_step = portable_module
             .load_function(KERNEL_NAME_SGD_STEP)
             .map_err(|e| driver_err("resolve sgd_step kernel", &e))?;
-        let func_cautious_adamw_prepare = grad_module
+        let func_cautious_adamw_prepare = portable_module
             .load_function(KERNEL_NAME_CAUTIOUS_ADAMW_PREPARE)
             .map_err(|e| driver_err("resolve cautious_adamw_prepare kernel", &e))?;
-        let func_cautious_adamw_apply = grad_module
+        let func_cautious_adamw_apply = portable_module
             .load_function(KERNEL_NAME_CAUTIOUS_ADAMW_APPLY)
             .map_err(|e| driver_err("resolve cautious_adamw_apply kernel", &e))?;
-        let func_muon_step = grad_module
+        let func_muon_step = portable_module
             .load_function(KERNEL_NAME_MUON_STEP)
             .map_err(|e| driver_err("resolve muon_step kernel", &e))?;
         let func_conv1d_fwd = grad_module

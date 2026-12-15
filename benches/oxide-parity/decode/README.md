@@ -129,3 +129,19 @@ The separate eight-layer BitNet drafter uses width 768, FFN 2048,
 12 query and three KV heads and 64 dimensions per head. The same checked
 Rust paths support this second geometry. Run cuda_truncate_kv_matches_fresh_prefill
 with the local drafter to check cache rollback.
+
+## Portable training pilot (Linux, 64-bit)
+
+The training image replaces a subset of train_grad.cu. It covers the
+ternary forward and three gradients, SGD, standard and cautious AdamW,
+Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
+mask, column copies, transpose, embedding gradients, bias and MSE. Keep the
+host launch ABI and the existing numerical order. Remaining symbols still
+resolve from NVCC. Do not use these results to qualify training performance.
+
+```sh
+mkdir "$OUT/train"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
+export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
+cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
+```
