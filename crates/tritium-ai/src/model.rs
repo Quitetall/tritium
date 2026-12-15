@@ -86,7 +86,7 @@ impl Runtime {
                     device,
                     tokenizer,
                     template,
-                    generator: Mutex::new(remote),
+                    generator: Mutex::new(Engine::Standard(remote)),
                 });
             }
             if self.execution == Execution::Connect {
@@ -122,7 +122,7 @@ impl Runtime {
                 Device::Cpu
             }
         }
-        let (generator, tokenizer, template): (Box<dyn Generator>, TextTokenizer, ChatTemplate) =
+        let (generator, tokenizer, template): (Engine, TextTokenizer, ChatTemplate) =
             match artifact.data {
                 Data::BitNet(header, tokenizer) => {
                     let bytes = crate::artifact::read(&info.location.path, info.checkpoint_bytes)?;
@@ -146,7 +146,7 @@ impl Runtime {
                     let backend = cpu();
                     let runner = tritium_nn::ModelRunner::load(&header, &bytes, backend)?;
                     (
-                        Box::new(RunnerGenerator::new(runner, tokenizer.eos())),
+                        Engine::Standard(Box::new(RunnerGenerator::new(runner, tokenizer.eos()))),
                         Arc::new(tokenizer),
                         ChatTemplate::RoleEot,
                     )
@@ -170,7 +170,11 @@ impl Runtime {
                             info.stop_ids.clone(),
                             tokenizer.eos(),
                         )?;
-                        (Box::new(model), Arc::new(tokenizer), ChatTemplate::Concat)
+                        (
+                            Engine::Qwen(model),
+                            Arc::new(tokenizer),
+                            ChatTemplate::Concat,
+                        )
                     }
                 }
             };
@@ -185,14 +189,46 @@ impl Runtime {
     }
 }
 
-/// One loaded model. Conversations own their history, and each request resets execution state.
+// Only direct Qwen chat has an identity for the lifetime of a conversation.
+// The public Generator interface (including managed and HTTP) stays stateless.
+enum Engine {
+    Standard(Box<dyn Generator>),
+    #[cfg(feature = "cuda")]
+    Qwen(crate::qwen::Qwen),
+}
+
+impl Engine {
+    fn into_generator(self) -> Box<dyn Generator> {
+        match self {
+            Self::Standard(generator) => generator,
+            #[cfg(feature = "cuda")]
+            Self::Qwen(qwen) => Box::new(qwen),
+        }
+    }
+
+    fn run(
+        &mut self,
+        req: &GenRequest,
+        emit: &mut dyn FnMut(tritium_serve::Step) -> bool,
+        cancelled: &dyn Fn() -> bool,
+        #[cfg(feature = "cuda")] session: Option<Arc<()>>,
+    ) -> std::result::Result<(), tritium_serve::GenError> {
+        match self {
+            Self::Standard(generator) => generator.generate_cancellable(req, emit, cancelled),
+            #[cfg(feature = "cuda")]
+            Self::Qwen(qwen) => qwen.run(req, emit, cancelled, session),
+        }
+    }
+}
+
+/// One loaded model. Conversations own their history.
 pub struct Model {
     info: ModelInfo,
     context: usize,
     device: Device,
     tokenizer: TextTokenizer,
     template: ChatTemplate,
-    generator: Mutex<Box<dyn Generator>>,
+    generator: Mutex<Engine>,
 }
 
 impl std::fmt::Debug for Model {
@@ -247,13 +283,16 @@ impl Model {
         Session {
             model: self,
             messages: Vec::new(),
+            #[cfg(feature = "cuda")]
+            identity: Arc::new(()),
         }
     }
     pub fn into_parts(self) -> Result<(Box<dyn Generator>, TextTokenizer, ChatTemplate)> {
         Ok((
             self.generator
                 .into_inner()
-                .map_err(|_| Error::invalid("generation worker failed"))?,
+                .map_err(|_| Error::invalid("generation worker failed"))?
+                .into_generator(),
             self.tokenizer,
             self.template,
         ))
@@ -297,6 +336,24 @@ impl Model {
         mut emit: impl FnMut(&str) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<GenerationResult> {
+        self.respond_inner(
+            messages,
+            max_tokens,
+            &mut emit,
+            cancelled,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+    }
+
+    fn respond_inner(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: usize,
+        mut emit: impl FnMut(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
+        #[cfg(feature = "cuda")] session: Option<Arc<()>>,
+    ) -> Result<GenerationResult> {
         let started = Instant::now();
         let prompt_tokens = self.encode(messages)?;
         let n = prompt_tokens.len();
@@ -331,7 +388,7 @@ impl Model {
             .generator
             .try_lock()
             .map_err(|_| Error::invalid("model busy or unavailable"))?;
-        generator.generate_cancellable(
+        generator.run(
             &req,
             &mut |step| {
                 if !self.info.stop_ids.contains(&step.token) {
@@ -359,6 +416,8 @@ impl Model {
                 true
             },
             cancelled,
+            #[cfg(feature = "cuda")]
+            session,
         )?;
         if let Some(e) = failure {
             return Err(e);
@@ -375,13 +434,19 @@ impl Model {
 pub struct Session<'a> {
     model: &'a Model,
     messages: Vec<ChatMessage>,
+    #[cfg(feature = "cuda")]
+    identity: Arc<()>,
 }
 impl Session<'_> {
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
     }
     pub fn clear(&mut self) {
-        self.messages.clear()
+        self.messages.clear();
+        #[cfg(feature = "cuda")]
+        {
+            self.identity = Arc::new(());
+        }
     }
     pub fn tokens(&self) -> Result<usize> {
         if self.messages.is_empty() {
@@ -429,6 +494,7 @@ impl Session<'_> {
         if !turns.is_empty() && self.model.encode(&messages)?.len() > ctx {
             return Err(Error::invalid("conversation exceeds context"));
         }
+        self.clear();
         self.messages = messages;
         Ok(())
     }
@@ -444,12 +510,10 @@ impl Session<'_> {
         if turn.len() != 2 {
             return Err(Error::invalid("no completed turn to retry"));
         }
-        let mut staged = Session {
-            model: self.model,
-            messages: previous.to_vec(),
-        };
+        let mut staged = self.model.chat();
+        staged.messages = previous.to_vec();
         let result = staged.stream(&turn[0].content, limit, emit, cancelled)?;
-        self.messages = staged.messages;
+        *self = staged;
         Ok(result)
     }
     pub fn set_system(&mut self, text: &str) {
@@ -477,7 +541,22 @@ impl Session<'_> {
             role: "user".into(),
             content: prompt.into(),
         });
-        let result = self.model.respond(&messages, limit, emit, cancelled)?;
+        // Return the identity to this session only after successful delivery.
+        // The worker can finish ahead of a cancelled or failed callback.
+        #[cfg(feature = "cuda")]
+        let identity = std::mem::take(&mut self.identity);
+        let result = self.model.respond_inner(
+            &messages,
+            limit,
+            emit,
+            cancelled,
+            #[cfg(feature = "cuda")]
+            Some(identity.clone()),
+        )?;
+        #[cfg(feature = "cuda")]
+        {
+            self.identity = identity;
+        }
         messages.push(ChatMessage {
             role: "assistant".into(),
             content: result.text.clone(),
@@ -515,8 +594,35 @@ mod tests {
             context: 8,
             tokenizer: Arc::new(IdPassthroughTokenizer::default()),
             template: ChatTemplate::Concat,
-            generator: Mutex::new(Box::new(MockGenerator::new(vec![11, 12, 13]))),
+            generator: Mutex::new(Engine::Standard(Box::new(MockGenerator::new(vec![
+                11, 12, 13,
+            ])))),
         }
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn only_successful_continuations_keep_the_worker_identity() {
+        let model = model();
+        let mut session = model.chat();
+        let key = session.identity.clone();
+        assert!(!Arc::ptr_eq(&key, &model.chat().identity));
+        session.stream("1", 1, |_| true, &|| false).unwrap();
+        assert!(Arc::ptr_eq(&key, &session.identity));
+        session.retry(1, |_| true, &|| false).unwrap();
+        assert!(!Arc::ptr_eq(&key, &session.identity));
+        let key = session.identity.clone();
+        assert!(matches!(
+            session.stream("2", 1, |_| false, &|| false),
+            Err(Error::Cancelled)
+        ));
+        assert!(!Arc::ptr_eq(&key, &session.identity));
+        let key = session.identity.clone();
+        session.clear();
+        assert!(!Arc::ptr_eq(&key, &session.identity));
+        let key = session.identity.clone();
+        session.set_system("3");
+        assert!(!Arc::ptr_eq(&key, &session.identity));
     }
 
     #[test]
@@ -548,7 +654,11 @@ mod tests {
         first.save(&path).unwrap();
         assert!(first.save(&path).is_err());
         let mut restored = model.chat();
+        #[cfg(feature = "cuda")]
+        let before_restore = restored.identity.clone();
         restored.restore(&path).unwrap();
+        #[cfg(feature = "cuda")]
+        assert!(!Arc::ptr_eq(&before_restore, &restored.identity));
         assert_eq!(restored.messages()[1].content, "11 12");
         model.context = 7;
         assert!(model.chat().restore(&path).is_err());
