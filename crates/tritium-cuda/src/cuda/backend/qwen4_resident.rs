@@ -57,6 +57,7 @@ pub use lowrank::{
     Qwen4ResidentCorrection,
 };
 mod qsa_probe;
+mod verify;
 
 /// Largest context the executor allocates KV for: the checkpoint's QSA indexer
 /// budget, past which dense attention is no longer the model's attention.
@@ -782,6 +783,9 @@ pub struct Qwen4Resident {
     head: Vec<Op>,
     /// The batched prefill; `None` when the model needs token-by-token prefill.
     prefill: Option<Prefill>,
+    // Optional short verification graphs; ordinary decode never allocates
+    // the rollback image or per-row logits.
+    verification: Option<verify::Verification>,
     /// Low-rank correction kernels' scratch and tensors.
     _lowrank: LowRank,
     body_graph: Option<SendGraph>,
@@ -3632,6 +3636,42 @@ impl CudaBackend {
             Qwen4ResidentPhase::Argmax,
         );
         let head = std::mem::take(&mut planner.ops);
+        let verification = if let Some(rb) = &rows_buffers
+            && qsa.is_none()
+            && std::env::var_os("TRITIUM_QWEN4_VERIFY").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            let mut mix = Vec::new();
+            hyper_rows(&mut mix, rb, &norm, true, &down, &up, r)?;
+            let n = verify::MAX_ROWS.min(chunk);
+            let logits = zeros(n * spec.vocab, "allocate Qwen4 verification logits")?;
+            let mut projection = Vec::new();
+            gemv_rows(
+                &mut projection,
+                dptr(&lm_head, stream),
+                dptr(&rb.mixed, stream),
+                h,
+                dptr(&logits, stream),
+                spec.vocab,
+                h,
+                0,
+                0,
+                spec.vocab,
+                0,
+                Qwen4ResidentPhase::Head,
+            )?;
+            Some(verify::Verification::new(
+                stream,
+                &resettable,
+                logits,
+                mix,
+                projection,
+                k_argmax_partial,
+                k_argmax_final,
+            )?)
+        } else {
+            None
+        };
         // KV caches need no reset (positions overwrite them); DeltaNet and PLE
         // states were registered above.
 
@@ -3655,6 +3695,7 @@ impl CudaBackend {
             }),
             buffers,
             resettable,
+            verification,
             body,
             head,
             prefill: rows_buffers.map(|buffers| Prefill {
@@ -3716,6 +3757,9 @@ impl Qwen4Resident {
     /// # Errors
     /// A driver failure.
     pub fn reset(&mut self) -> Result<(), BackendError> {
+        if let Some(v) = &mut self.verification {
+            v.saved = None;
+        }
         for &(pointer, bytes) in &self.resettable {
             // SAFETY: each entry is an executor-owned device buffer of `bytes`.
             #[allow(unsafe_code)]

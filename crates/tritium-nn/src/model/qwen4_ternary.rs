@@ -2649,6 +2649,54 @@ mod resident {
             Ok((embeddings, ple_rows))
         }
 
+        /// Experimental greedy block, for short-context MTP verification.
+        /// Only rows preceding the first mismatch plus the pending input
+        /// become permanent. On any error discard the request and reset.
+        #[doc(hidden)]
+        pub fn verify_chain(
+            &mut self,
+            tokens: &[u32],
+            speculative: bool,
+        ) -> Result<(Vec<u32>, Vec<f32>), NnError> {
+            if !(1..=4).contains(&tokens.len()) || tokens.iter().any(|&t| t >= self.vocab) {
+                return Err(NnError::Backend("invalid Qwen4 verification tokens".into()));
+            }
+            let saved = self.ple.as_ref().map(|p| p.context.clone());
+            if speculative {
+                self.executor.save_verify_state().map_err(backend_error)?;
+            }
+            let attempt = (|| {
+                let (e, ple) = self.gather_rows(tokens)?;
+                self.executor.verify_rows(&e, &ple).map_err(backend_error)
+            })();
+            if !speculative {
+                return attempt;
+            }
+            let keep = attempt.as_ref().map_or(0, |(ids, _)| {
+                1 + tokens[1..]
+                    .iter()
+                    .zip(ids)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            let commit = keep == tokens.len();
+            self.executor
+                .finish_verify_state(commit)
+                .map_err(backend_error)?;
+            if !commit {
+                if let (Some(ple), Some(ctx)) = (&mut self.ple, saved) {
+                    ple.context = ctx;
+                }
+                if keep != 0 {
+                    self.feed_batch(&tokens[..keep])?;
+                }
+            }
+            let (mut ids, mut states) = attempt?;
+            ids.truncate(keep);
+            states.truncate(keep * (states.len() / tokens.len()));
+            Ok((ids, states))
+        }
+
         /// Consume a prompt and return the greedy token after it.
         ///
         /// # Errors
