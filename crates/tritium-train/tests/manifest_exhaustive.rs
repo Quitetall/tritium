@@ -42,6 +42,15 @@ const OPTIMIZERS: &[(&str, &str)] = &[
     ("Muon", "optimizer.muon"),
 ];
 
+/// Optimizers deliberately outside the frozen cross-backend manifest. Each one is
+/// experimental and CPU-only; adding one here is a decision, not a fix. Promote it
+/// into `OPTIMIZERS` (with a manifest ID) before any backend or checkpoint format
+/// depends on it.
+const EXPERIMENTAL_OPTIMIZERS: &[&str] = &[
+    // EAT-O residual carry (#142): exploratory, see the ternary lab examples.
+    "Eat",
+];
+
 fn public_functions(source: &str) -> BTreeSet<&str> {
     source
         .lines()
@@ -103,9 +112,15 @@ fn every_public_tape_operation_has_one_frozen_manifest_id() {
 fn every_optimizer_implementation_has_one_frozen_manifest_id() {
     let actual = optimizer_impls(include_str!("../src/optim.rs"));
     let mapped: BTreeSet<_> = OPTIMIZERS.iter().map(|(name, _)| *name).collect();
+    let experimental: BTreeSet<_> = EXPERIMENTAL_OPTIMIZERS.iter().copied().collect();
+    assert!(
+        mapped.is_disjoint(&experimental),
+        "an optimizer is both manifest-mapped and experimental"
+    );
+    let classified: BTreeSet<_> = mapped.union(&experimental).copied().collect();
     assert_eq!(
-        actual, mapped,
-        "Optimizer implementation set changed; amend manifest mapping"
+        actual, classified,
+        "Optimizer implementation set changed; amend manifest mapping or mark it experimental"
     );
 
     let manifest: BTreeSet<_> = TrainingOpManifestV3::operations()
