@@ -3,7 +3,7 @@
 // Compare fused attention against the previous split Oxide bundle.
 // Include both model geometries, value load tails, and multiple CTA strides.
 int main(int argc, char **argv) {
-  if (argc != 3)
+  if (argc != 3 && (argc != 4 || std::string(argv[3]) != "time"))
     return 2;
   CUDA(cuInit(0));
   CUdevice dev;
@@ -66,6 +66,22 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "dim=%d n=%d at %td: %08x vs %08x\n", dim, n, i,
                      a[i], b[i]);
         return 1;
+      }
+      if (argc == 4 && dim == 128 && n <= 257) {
+        CUevent start, end;
+        CUDA(cuEventCreate(&start, 0));
+        CUDA(cuEventCreate(&end, 0));
+        CUDA(cuEventRecord(start, nullptr));
+        for (int rep = 0; rep < 512; ++rep)
+          CUDA(cuLaunchKernel(fused, nh * (dim / 32) + 64, 1, 1, 256, 1, 1,
+                              cap * 4, nullptr, f, nullptr));
+        CUDA(cuEventRecord(end, nullptr));
+        CUDA(cuEventSynchronize(end));
+        float ms;
+        CUDA(cuEventElapsedTime(&ms, start, end));
+        std::printf("time %d %.4f us\n", n, ms * 1000 / 512);
+        CUDA(cuEventDestroy(start));
+        CUDA(cuEventDestroy(end));
       }
       std::printf("dim=%d n=%d PASS\n", dim, n);
     }

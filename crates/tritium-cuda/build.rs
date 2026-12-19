@@ -159,7 +159,7 @@ fn main() {
             "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
-            "103deb6832da50a1101f79805d7534340c2c0620869d567a75a2349ce9732afb" => {
+            "54781e0f9e78e1b8d5cc7c3c246374180fa3fbd22712cf9bb55f26c6c38a550d" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
             }
             _ => panic!("unrecognized GEMV pilot PTX"),

@@ -133,13 +133,13 @@ pub unsafe fn attention_exact(
             j += 256;
         }
         let stride = nkv as usize * dim as usize;
-        let mut first = [0.0f32; 64];
-        let col = block % stripes * 32 + t;
-        if t < 32 && count >= 64 {
+        let mut first = [0.0f32; 128];
+        let col = block % stripes * 32 + t % 32;
+        if t >= 224 && count >= 128 {
             let column = v.add(kv * dim as usize + col);
             let mut i = 0;
             #[unroll]
-            while i < 64 {
+            while i < 128 {
                 let val: f32;
                 let ptr = column.add(i * stride);
                 ptx_asm!("ld.global.f32 %0, [%1];",out("=f") val,in("l") ptr);
@@ -193,6 +193,15 @@ pub unsafe fn attention_exact(
                 }
                 j += 32;
             }
+            while j + 8 <= count {
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    sum += *sc.add(j + i);
+                    i += 1;
+                }
+                j += 8;
+            }
             while j < count {
                 sum += *sc.add(j);
                 j += 1;
@@ -201,16 +210,16 @@ pub unsafe fn attention_exact(
         }
         thread::sync_threads();
         let inv = *red;
-        if t >= 32 {
+        if t < 224 {
             return;
         }
         let mut acc = 0.0;
         let column = v.add(kv * dim as usize + col);
         j = 0;
-        if count >= 64 {
+        if count >= 128 {
             let mut i = 0;
             #[unroll]
-            while i < 64 {
+            while i < 128 {
                 let weight = *sc.add(i) * inv;
                 acc += if weight != 0.0 {
                     weight * first[i]
@@ -219,7 +228,7 @@ pub unsafe fn attention_exact(
                 };
                 i += 1;
             }
-            j = 64;
+            j = 128;
         }
         while j + 32 <= count {
             let mut i = 0;
@@ -243,12 +252,18 @@ pub unsafe fn attention_exact(
             }
             j += 8;
         }
-        while j < count {
-            let weight = *sc.add(j) * inv;
-            if weight != 0.0 {
-                acc += weight * *column.add(j * stride);
+        if j < count {
+            let mut i = 0;
+            #[unroll]
+            while i < 8 {
+                let r = (j + i).min(count - 1);
+                let weight = *sc.add(r) * inv;
+                let value = *column.add(r * stride);
+                if j + i < count && weight != 0.0 {
+                    acc += weight * value;
+                }
+                i += 1;
             }
-            j += 1;
         }
         *out.add(h * dim as usize + col) = acc;
     }
@@ -423,15 +438,10 @@ unsafe fn quant_factor(
 ) -> f32 {
     unsafe {
         // Each warp contributes one maximum. All warps are full.
-        let mut level = 0u32;
-        #[unroll]
-        while level < 5 {
-            let off = 16u32 >> level;
-            let other: f32;
-            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") mx,in("r") off);
-            mx = mx.max(other);
-            level += 1;
-        }
+        // Absolute values have the same order as unsigned IEEE bits.
+        let bits: u32;
+        ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") mx.to_bits());
+        mx = f32::from_bits(bits);
         if t % 32 == 0 {
             *scratch.add(t / 32) = mx;
         }
@@ -442,15 +452,9 @@ unsafe fn quant_factor(
             } else {
                 0.0
             };
-            let mut level = 0u32;
-            #[unroll]
-            while level < 4 {
-                let delta = 8u32 >> level;
-                let other: f32;
-                ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") peak,in("r") delta);
-                peak = peak.max(other);
-                level += 1;
-            }
+            let bits: u32;
+            ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") peak.to_bits());
+            peak = f32::from_bits(bits);
             if t == 0 {
                 *scratch = peak;
             }
@@ -480,11 +484,16 @@ unsafe fn norm_registers<const SLOTS: usize>(
     let t = thread::threadIdx_x() as usize;
     unsafe {
         let mut values = [0.0f32; SLOTS];
+        let mut weights = [0.0f32; SLOTS];
         let mut sum = 0.0;
         let mut i = 0;
         #[unroll]
         while i < SLOTS {
             let idx = t + i * 256;
+            let wt: f32;
+            let ptr = w.add(idx);
+            ptx_asm!("ld.global.f32 %0, [%1];",out("=f") wt,in("l") ptr);
+            weights[i] = wt;
             let mut a = *x.add(idx);
             if gate {
                 a = a.max(0.0);
@@ -500,7 +509,7 @@ unsafe fn norm_registers<const SLOTS: usize>(
         let mut j = 0;
         #[unroll]
         while j < SLOTS {
-            let v = values[j] * inv * *w.add(t + j * 256);
+            let v = values[j] * inv * weights[j];
             values[j] = v;
             peak = peak.max(v.abs());
             j += 1;

@@ -46,8 +46,8 @@ context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
 Each 256-thread block computes the scores and softmax of one query head
-and writes 32 output columns. The first 64 values per output lane can
-load before the denominator is ready. All dot products, the denominator
+and writes 32 output columns. The last warp can load the first 128 values per lane
+before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
@@ -269,7 +269,9 @@ g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-pa
 
 Build the split reference from bebfd92d with the same Oxide compiler and
 set PRIOR_PTX to its decode.ptx. Compare the two head widths at sequence
-lengths through 4096, including tails and block boundaries.
+lengths through 4096, including tails and block boundaries. Append `time`
+to measure 512 repeated launches per short target length using CUDA events.
+These repeated reads are cache-resident and exclude graph replay.
 
 ```sh
 g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/attention_check.cpp -lcuda -o "$OUT/attention_check"
