@@ -1279,14 +1279,9 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_RELU2_GATE)
             .map_err(|e| driver_err("resolve relu2_gate kernel", &e))?;
 
-        // The portable training backend resolves every entry from one
-        // image. External framework launches still use TRAIN_GRAD_PTX.
-        #[cfg(oxide_training)]
-        let training_ptx = include_str!(concat!(env!("OUT_DIR"), "/oxide_train.ptx"));
-        #[cfg(not(oxide_training))]
-        let training_ptx = TRAIN_GRAD_PTX;
+        // Portable and external framework calls use the same pinned image.
         let portable_module = ctx
-            .load_module(Ptx::from_src(training_ptx))
+            .load_module(Ptx::from_src(TRAIN_GRAD_PTX))
             .map_err(|e| driver_err("load portable training kernels", &e))?;
         let func_train_forward = portable_module
             .load_function(KERNEL_NAME_TRAIN_FWD)

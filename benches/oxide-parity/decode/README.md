@@ -46,8 +46,8 @@ context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
 Each 256-thread block computes the scores and softmax of one query head
-and writes 32 output columns. The first 64 values per output lane can
-load before the denominator is ready. All dot products, the denominator
+and writes 32 output columns. The last warp can load the first 128 values per lane
+before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
@@ -216,12 +216,23 @@ plane order of the corresponding NVCC kernels. Grouped SALT uses
 the geometric ladder support rotated groups and ragged tails. The ladder
 uses the host's quarter-octave constants and tie order. Grouped 1D and 2D
 convolution and grouped-query attention include forward and backward passes.
-External framework launches still use NVCC. Do not use these results to qualify training performance.
+The same opt-in image now provides all 13 external Linear entry points,
+two shared with portable training. Its 89 symbols replace train_grad.cu
+as a unit. Without the image the build still uses NVCC. Other CUDA modules
+remain separate. Functional parity does not qualify training performance.
+
+The external comparison uses a C++20 compiler with _Float16 support.
+It checks packing, both forward geometries with and without bias, input
+and master gradients, autocast and bias gradients at five widths.
 
 ```sh
 mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
+nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/train_grad.cu -o "$OUT/train/ref.ptx"
+g++ -std=c++20 -Wall -Wextra -Werror -O3 -I"$CUDA_HOME/include" benches/oxide-parity/decode/external_check.cpp -lcuda -o "$OUT/train/external_check"
+compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/train/external_check" "$OUT/train/ref.ptx" "$TRITIUM_TRAIN_OXIDE_PTX"
+cargo test --locked -p tritium-cuda --features cuda --lib -- external_linear_tiled_matches external_linear_tiled_f16_matches --nocapture --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --lib -- adamw_step_8bit adamw_step_bf16 stochastic_grid packed_projected_vjp device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
@@ -258,7 +269,9 @@ g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-pa
 
 Build the split reference from bebfd92d with the same Oxide compiler and
 set PRIOR_PTX to its decode.ptx. Compare the two head widths at sequence
-lengths through 4096, including tails and block boundaries.
+lengths through 4096, including tails and block boundaries. Append `time`
+to measure 512 repeated launches per short target length using CUDA events.
+These repeated reads are cache-resident and exclude graph replay.
 
 ```sh
 g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/attention_check.cpp -lcuda -o "$OUT/attention_check"

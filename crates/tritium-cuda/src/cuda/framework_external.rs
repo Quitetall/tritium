@@ -524,9 +524,7 @@ impl CudaBackend {
         // The tiled kernel stages the activation row in shared memory once per block and gives each
         // warp one output column, so weight bytes coalesce and the row is reused N times.
         //
-        // Two conditions gate it, and both fall back rather than fail:
-        //   * f32 only -- there is no f16 tiled variant yet, so half precision keeps the old path;
-        //   * `k * 4` bytes of dynamic shared memory must fit the 48 KiB default block limit.
+        // Both scalar types can tile if the activation row fits in 48 KiB.
         let shared_bytes = geometry
             .k
             .checked_mul(size_of::<f32>())

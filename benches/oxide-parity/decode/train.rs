@@ -2976,3 +2976,390 @@ pub unsafe fn conv2d_backward_portable(
         );
     }
 }
+
+// External Linear ABI. Half inputs accumulate in binary32. Autocast keeps
+// the master and its gradient in binary32 even with binary16 activations.
+#[inline(always)]
+unsafe fn linear_load<const HALF: bool>(p: *const u8, i: usize) -> f32 {
+    unsafe {
+        if HALF {
+            let x = *p.cast::<u16>().add(i);
+            let y: f32;
+            ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") y,in("h") x,options(register_only));
+            y
+        } else {
+            *p.cast::<f32>().add(i)
+        }
+    }
+}
+#[inline(always)]
+unsafe fn linear_store<const HALF: bool>(p: *mut u8, i: usize, x: f32) {
+    unsafe {
+        if HALF {
+            let y: u16;
+            ptx_asm!("cvt.rn.f16.f32 %0, %1;",out("=h") y,in("f") x,options(register_only));
+            *p.cast::<u16>().add(i) = y;
+        } else {
+            *p.cast::<f32>().add(i) = x;
+        }
+    }
+}
+
+#[inline(always)]
+fn linear_offset(i: usize) -> usize {
+    i / 256 * 66 + (i / 128 % 2) * 32 + i % 32
+}
+
+#[device]
+unsafe fn linear_pack<const HALF: bool>(
+    master: *const u8,
+    scales: *const f32,
+    w: *mut u8,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    let r = thread::index_1d().get();
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        let row = w.add(r * bytes as usize);
+        let scale = *scales.add(r);
+        let denom = scale.max(if HALF {
+            0.00006103515625
+        } else {
+            f32::MIN_POSITIVE
+        });
+        for block in 0..(k as usize).div_ceil(256) {
+            let ptr = row.add(block * 66);
+            for i in 0..64 {
+                *ptr.add(i) = 0x55;
+            }
+            *ptr.add(64) = 0;
+            *ptr.add(65) = 0x3c;
+        }
+        if scale <= 0.0 || !scale.is_finite() {
+            return;
+        }
+        for c in 0..k as usize {
+            let q = linear_load::<HALF>(master, r * k as usize + c) / denom;
+            // Round to nearest even then clip. fmaxf(-1,NaN) returns -1.
+            let code = if q.is_nan() || q < -0.5 {
+                0u8
+            } else if q > 0.5 {
+                2
+            } else {
+                1
+            };
+            let ptr = row.add(linear_offset(c));
+            let shift = 2 * (c / 32 % 4);
+            *ptr = (*ptr & !(3 << shift)) | (code << shift);
+        }
+    }
+}
+
+#[device]
+unsafe fn linear_forward<const HALF: bool, const TILED: bool>(
+    a: *const u8,
+    w: *const u8,
+    scales: *const f32,
+    bias: *const u8,
+    out: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    let (n, k) = (n as usize, k as usize);
+    let t = thread::threadIdx_x() as usize;
+    // The tiled grid uses Y for batch rows. index_1d rejects such grids.
+    let idx = thread::blockIdx_x() as usize * thread::blockDim_x() as usize + t;
+    let (r, c, lane, step) = if TILED {
+        (thread::blockIdx_y() as usize, idx / 32, t % 32, 32)
+    } else {
+        (idx / n, idx % n, 0, 1)
+    };
+    if r >= m as usize {
+        return;
+    }
+    unsafe {
+        let shared = cuda_device::DynamicSharedArray::<f32>::get();
+        if TILED {
+            let mut i = t;
+            while i < k {
+                let v = linear_load::<HALF>(a, r * k + i);
+                *shared.add(i) = if v.is_finite() { v } else { f32::NAN };
+                i += thread::blockDim_x() as usize;
+            }
+            thread::sync_threads();
+        }
+        if c >= n {
+            return;
+        }
+        let scale = *scales.add(c);
+        let mut acc = if scale.is_finite() { 0.0 } else { f32::NAN };
+        let row = w.add(c * bytes as usize);
+        let mut i = lane;
+        while i < k {
+            let code = (*row.add(linear_offset(i)) >> (2 * (i / 32 % 4))) & 3;
+            if TILED {
+                // NaNs also propagate through zero weights, as required by the ABI.
+                acc += *shared.add(i) * (code as i32 - 1) as f32;
+            } else {
+                let v = linear_load::<HALF>(a, r * k + i);
+                if !v.is_finite() {
+                    acc = f32::NAN;
+                    break;
+                }
+                if code == 2 {
+                    acc += v;
+                } else if code == 0 {
+                    acc -= v;
+                }
+            }
+            i += step;
+        }
+        if TILED {
+            let mut off = 16u32;
+            while off > 0 {
+                let other: f32;
+                ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") acc,in("r") off);
+                acc += other;
+                off >>= 1;
+            }
+        }
+        if lane == 0 {
+            let mut y = acc * scale;
+            if !bias.is_null() {
+                y += linear_load::<HALF>(bias, c);
+            }
+            linear_store::<HALF>(out, r * n + c, y);
+        }
+    }
+}
+
+#[device]
+unsafe fn linear_ste<const HALF: bool, const MASTER_HALF: bool>(
+    gy: *const u8,
+    a: *const u8,
+    master: *const u8,
+    scales: *const f32,
+    gm: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+) {
+    let idx = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if idx >= n * k {
+        return;
+    }
+    unsafe {
+        let scale = *scales.add(idx / k);
+        let denom = scale.max(if MASTER_HALF {
+            0.00006103515625
+        } else {
+            f32::MIN_POSITIVE
+        });
+        let mask = if scale > 0.0 && (linear_load::<MASTER_HALF>(master, idx) / denom).abs() < 1.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let mut acc = 0.0;
+        for i in 0..m as usize {
+            acc +=
+                linear_load::<HALF>(gy, i * n + idx / k) * linear_load::<HALF>(a, i * k + idx % k);
+        }
+        linear_store::<MASTER_HALF>(gm, idx, acc * mask);
+    }
+}
+#[kernel]
+pub unsafe fn tq2_projected_grad_a_f16(
+    gy: *const u8,
+    weights: *const u8,
+    scales: *const f32,
+    ga: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if i >= m as usize * k {
+        return;
+    }
+    let c = i % k;
+    let offset = c / 256 * 66 + (c / 128 % 2) * 32 + c % 32;
+    let shift = 2 * (c / 32 % 4);
+    unsafe {
+        let mut acc = 0.0;
+        for row in 0..n {
+            let g = linear_load::<true>(gy, i / k * n + row);
+            let scale = *scales.add(row);
+            if !g.is_finite() || !scale.is_finite() {
+                acc = f32::NAN;
+                break;
+            }
+            let code = (*weights.add(row * bytes as usize + offset) >> shift) & 3;
+            if code == 2 {
+                acc += g * scale;
+            } else if code == 0 {
+                acc -= g * scale;
+            }
+        }
+        linear_store::<true>(ga, i, acc);
+    }
+}
+
+#[kernel]
+pub unsafe fn bias_backward_f16(gy: *const u8, gb: *mut u8, rows: i32, cols: i32) {
+    let i = thread::index_1d().get();
+    if i < cols as usize {
+        unsafe {
+            let mut sum = 0.0;
+            for r in 0..rows as usize {
+                sum += linear_load::<true>(gy, r * cols as usize + i);
+            }
+            linear_store::<true>(gb, i, sum);
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn tq2_pack_from_master_scale(
+    master: *const u8,
+    scales: *const f32,
+    w: *mut u8,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    unsafe {
+        linear_pack::<false>(master, scales, w, n, k, bytes);
+    }
+}
+#[kernel]
+pub unsafe fn tq2_projected_linear_forward(
+    a: *const u8,
+    w: *const u8,
+    scales: *const f32,
+    bias: *const u8,
+    out: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    unsafe {
+        linear_forward::<false, false>(a, w, scales, bias, out, m, n, k, bytes);
+    }
+}
+#[kernel]
+pub unsafe fn tq2_0_add_mpgemm_tiled_f32_bias(
+    a: *const u8,
+    w: *const u8,
+    scales: *const f32,
+    bias: *const u8,
+    out: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    unsafe {
+        linear_forward::<false, true>(a, w, scales, bias, out, m, n, k, bytes);
+    }
+}
+#[kernel]
+pub unsafe fn tq2_pack_from_master_scale_f16(
+    master: *const u8,
+    scales: *const f32,
+    w: *mut u8,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    unsafe {
+        linear_pack::<true>(master, scales, w, n, k, bytes);
+    }
+}
+#[kernel]
+pub unsafe fn tq2_projected_linear_forward_f16(
+    a: *const u8,
+    w: *const u8,
+    scales: *const f32,
+    bias: *const u8,
+    out: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    unsafe {
+        linear_forward::<true, false>(a, w, scales, bias, out, m, n, k, bytes);
+    }
+}
+#[kernel]
+pub unsafe fn tq2_0_add_mpgemm_tiled_f16_bias(
+    a: *const u8,
+    w: *const u8,
+    scales: *const f32,
+    bias: *const u8,
+    out: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    unsafe {
+        linear_forward::<true, true>(a, w, scales, bias, out, m, n, k, bytes);
+    }
+}
+#[kernel]
+pub unsafe fn linear_grad_master_ste(
+    gy: *const u8,
+    a: *const u8,
+    master: *const u8,
+    scales: *const f32,
+    gm: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+) {
+    unsafe {
+        linear_ste::<false, false>(gy, a, master, scales, gm, m, n, k);
+    }
+}
+#[kernel]
+pub unsafe fn linear_grad_master_ste_f16(
+    gy: *const u8,
+    a: *const u8,
+    master: *const u8,
+    scales: *const f32,
+    gm: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+) {
+    unsafe {
+        linear_ste::<true, true>(gy, a, master, scales, gm, m, n, k);
+    }
+}
+#[kernel]
+pub unsafe fn linear_grad_master_ste_autocast(
+    gy: *const u8,
+    a: *const u8,
+    master: *const u8,
+    scales: *const f32,
+    gm: *mut u8,
+    m: i32,
+    n: i32,
+    k: i32,
+) {
+    unsafe {
+        linear_ste::<true, false>(gy, a, master, scales, gm, m, n, k);
+    }
+}
