@@ -21,6 +21,29 @@ pub struct Qwen4MtpPolicy {
 }
 
 impl Qwen4MtpPolicy {
+    /// The draft never proposes either canonical stop. Other stop sets
+    /// could end in the middle of a batch and invalidate the prefix.
+    pub fn eligible(&self, reuse: bool, cap: usize, stop_eos: bool, stops: &[u32]) -> bool {
+        !reuse
+            && stop_eos
+            && matches!(stops, [248044, 248046] | [248046, 248044])
+            && self.depth(cap.saturating_sub(1)) > 0
+    }
+
+    /// Require a positive lower bound of the paired two-sided 95% interval
+    /// and a 2.5% mean improvement in five independent ABBA blocks.
+    pub fn admit(cost: [f64; 4], pairs: [[f64; 2]; 5]) -> Option<Self> {
+        if pairs.iter().flatten().any(|&x| !x.is_finite() || x <= 0.) {
+            return None;
+        }
+        let serial = pairs.iter().map(|p| p[0]).sum::<f64>() / 5.;
+        let delta = pairs.map(|[a, b]| b - a);
+        let gain = delta.iter().sum::<f64>() / 5.;
+        let se = (delta.iter().map(|d| (d - gain).powi(2)).sum::<f64>() / 20.).sqrt();
+        let policy = Self::calibrated(cost);
+        (gain > 2.776445 * se && gain > 0.025 * serial && policy.depth(4) > 0).then_some(policy)
+    }
+
     /// Advance from the last batch of target decisions. The last token is
     /// the only unconsumed input. An ordinary step permanently retires KV.
     pub fn advance(

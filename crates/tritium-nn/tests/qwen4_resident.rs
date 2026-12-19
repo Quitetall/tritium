@@ -1444,6 +1444,25 @@ fn verify_chain_preserves_continuation_on_every_reject() {
 }
 
 #[test]
+fn adaptive_decode_requires_a_repeated_paired_win() {
+    use tritium_nn::Qwen4MtpPolicy;
+    let costs = [0.007, 0.012, 0.016, 0.019];
+    let mut pairs = [[100., 110.]; 5];
+    assert!(Qwen4MtpPolicy::admit(costs, pairs).is_some());
+    pairs[4] = [100., 86.];
+    assert!(Qwen4MtpPolicy::admit(costs, pairs).is_none());
+    pairs[4] = [100., f64::NAN];
+    assert!(Qwen4MtpPolicy::admit(costs, pairs).is_none());
+    assert!(Qwen4MtpPolicy::admit(costs, [[100., 101.]; 5]).is_none());
+    let policy = Qwen4MtpPolicy::admit(costs, [[100., 110.]; 5]).unwrap();
+    assert!(policy.eligible(false, 128, true, &[248044, 248046]));
+    assert!(!policy.eligible(true, 128, true, &[248044, 248046]));
+    assert!(!policy.eligible(false, 2, true, &[248044, 248046]));
+    assert!(!policy.eligible(false, 128, false, &[248044, 248046]));
+    assert!(!policy.eligible(false, 128, true, &[248044, 248046, 10]));
+}
+
+#[test]
 fn adaptive_decode_backs_off_to_serial_after_expensive_misses() {
     use tritium_nn::Qwen4MtpPolicy;
     // Seconds for a serial step and each depth on an independent warmup.

@@ -280,9 +280,9 @@ mod app {
             };
             let plain = generate(&mut model, &tok, &req, 0, None)?;
             costs[0].extend(plain.times.windows(2).map(|t| t[1] - t[0]));
-            for k in 1..=3 {
+            for (k, samples) in costs.iter_mut().enumerate().skip(1) {
                 let trial = generate(&mut model, &tok, &req, k, None)?;
-                costs[k].extend(
+                samples.extend(
                     trial
                         .rounds
                         .iter()
