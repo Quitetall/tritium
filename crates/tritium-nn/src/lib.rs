@@ -73,6 +73,7 @@ pub use model::HostQteaHybridModelLimits;
 #[cfg(feature = "host-qtea")]
 pub use model::HostQteaModelLimits;
 pub use model::QWEN4_DISTILLED_DENSE_EXTENSION;
+pub use model::QWEN4_PLE_T2_EXTENSION;
 #[cfg(all(feature = "host-qtea", feature = "tokenizer"))]
 pub use model::QteaLoadConfig;
 pub use model::{ArchitectureSpec, CacheAdmission, LayerKind, Runner, StreamLimits};

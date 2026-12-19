@@ -133,6 +133,11 @@ controlled comparison follows. The paired NVMe run remains next.
 
 ## Next gates
 
+- [ADR 0195](../adr/0195-qwen4-ple-t2.md): compare P2 + Q8 with a file-backed
+  T2 table. Check the full conversion against the MMLU rows, then use the
+  same pilot prompts and scoring. Keep this run separate from pilot v1:
+  table format, asset hashes and binary differ. Do not count a dequantized
+  MMLU forward as a packed-runtime measurement.
 - Cross-check exact prompt IDs and both stop IDs against the existing JSONL
   engine and HF reference. Add prefill/context sweeps and wall-clock CLI,
   managed HTTP and concurrent latency; keep device timing separate.
