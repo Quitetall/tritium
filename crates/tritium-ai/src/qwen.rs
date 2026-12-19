@@ -1,10 +1,104 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
+use tritium_nn::Qwen4MtpPolicy;
 use tritium_nn::{
     Qwen4PleEmbeddingTable, Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
 };
 use tritium_serve::{FinishReason, GenError, GenRequest, Generator, Sampling, Step};
+
+// Private, operator-pinned benchmark profile. Never discover arbitrary
+// sidecar paths from an untrusted model directory.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    version: u32,
+    device: String,
+    prepack: String,
+    draft: std::path::PathBuf,
+    compact: Option<std::path::PathBuf>,
+    draft_hash: String,
+    compact_hash: Option<String>,
+    costs: [f64; 4],
+    mixed: [[f64; 2]; 5],
+    chat: [[f64; 2]; 5],
+    long: [[f64; 2]; 5],
+}
+
+struct Dispatch {
+    short: Option<Qwen4MtpPolicy>,
+    long: Option<Qwen4MtpPolicy>,
+}
+
+impl Profile {
+    fn dispatch(&self) -> Option<Dispatch> {
+        Qwen4MtpPolicy::admit(self.costs, self.mixed)?;
+        let short = Qwen4MtpPolicy::admit(self.costs, self.chat);
+        let long = Qwen4MtpPolicy::admit(self.costs, self.long);
+        (short.is_some() || long.is_some()).then_some(Dispatch { short, long })
+    }
+}
+
+fn dispatch(
+    cuda: &tritium_cuda::CudaBackend,
+    model: &mut Qwen4TernaryResident,
+    free: u64,
+    context: usize,
+) -> Option<Dispatch> {
+    use std::path::PathBuf;
+    use tritium_spec::TernaryBackend;
+    let path = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_MTP_PROFILE")?);
+    if !path.is_absolute()
+        || context != 2048
+        // Match the benchmark's 22,000 MiB floor, not 22 GiB. This sample
+        // is after CUDA context creation; also check current headroom below.
+        || free < 22_000 << 20
+        || std::env::var_os("TRITIUM_QWEN4_VERIFY")?.as_os_str() != "1"
+    {
+        return None;
+    }
+    let bytes = crate::artifact::read(&path, 64 * 1024).ok()?;
+    if path.file_name()?.to_str()? != blake3::hash(&bytes).to_hex().as_str() {
+        return None;
+    }
+    let p: Profile = serde_json::from_slice(&bytes).ok()?;
+    let pin = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_PREPACK")?);
+    if p.version != 1
+        || p.device != cuda.capabilities().device_name
+        || pin.file_name()?.to_str()? != p.prepack
+    {
+        return None;
+    }
+    let selected = p.dispatch()?;
+    let (_, telemetry) = cuda.start_memory_telemetry().ok()?;
+    let headroom = telemetry.sample_synchronized().ok()?.device_free_bytes;
+    // Includes the shared embedding upload and room for transient buffers.
+    let required = if p.compact.is_some() { 3 } else { 4 };
+    if headroom < required << 30 {
+        return None;
+    }
+    let matches = |path: &std::path::Path, expected: &str| -> Option<()> {
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !path.is_absolute() || !meta.is_file() || meta.len() > 2 << 30 {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(file).ok()?;
+        (hash.finalize().to_hex().as_str() == expected).then_some(())
+    };
+    matches(&p.draft, &p.draft_hash)?;
+    if p.compact.is_some() != p.compact_hash.is_some() {
+        return None;
+    }
+    if let Some(child) = &p.compact {
+        matches(child, p.compact_hash.as_deref()?)?;
+    }
+    model
+        .attach_mtp(cuda, &p.draft, p.compact.as_deref())
+        .ok()?;
+    Some(selected)
+}
 
 // One resident state: KV, DeltaNet/conv, PLE history and position move
 // together. Never splice, truncate or transfer any subset to another model.
@@ -24,6 +118,7 @@ impl Prefix {
 
 struct Decoder {
     prefix: Option<Prefix>,
+    mtp: Option<Dispatch>,
     model: Qwen4TernaryResident,
     pub context: usize,
     pub vocab: usize,
@@ -72,10 +167,19 @@ impl Decoder {
             self.model.reset().map_err(err)?;
             0
         };
-        let mut token = self
-            .model
-            .prefill(&req.prompt_tokens[start..])
-            .map_err(err)?;
+        let mut policy = self
+            .mtp
+            .as_ref()
+            .and_then(|d| if req.max_new > 256 { d.long } else { d.short })
+            .filter(|p| p.eligible(reuse, req.max_new, req.stop_eos, &self.end));
+        let mut token = if policy.is_some() {
+            self.model.prefill_mtp(&req.prompt_tokens)
+        } else {
+            self.model.prefill(&req.prompt_tokens[start..])
+        }
+        .map_err(err)?;
+        let mut batch = vec![token];
+        let mut cursor = 0;
         let mut next = session.map(|owner| Prefix {
             owner,
             consumed: req.prompt_tokens.clone(),
@@ -108,7 +212,19 @@ impl Decoder {
                 break;
             }
             let input = token;
-            token = self.model.step(input).map_err(err)?;
+            if let Some(policy) = &mut policy {
+                cursor += 1;
+                if cursor == batch.len() {
+                    batch = policy
+                        .advance(&mut self.model, &batch, req.max_new - i)
+                        .map_err(err)?
+                        .tokens;
+                    cursor = 0;
+                }
+                token = batch[cursor];
+            } else {
+                token = self.model.step(input).map_err(err)?;
+            }
             if let Some(prefix) = &mut next {
                 prefix.consumed.push(input);
             }
@@ -164,11 +280,13 @@ impl Qwen {
                         capture_layers: false,
                         layers: None,
                     };
-                    let model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
+                    let mut model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
+                    let mtp = dispatch(&cuda, &mut model, free, context);
                     Ok((
                         cuda,
                         Decoder {
                             model,
+                            mtp,
                             prefix: None,
                             context,
                             vocab,

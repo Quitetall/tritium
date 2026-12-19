@@ -118,7 +118,7 @@ pub use model::{
     Qwen4Q8Embedding, Qwen4TokenEmbedding, qwen4_gguf_ple_table_in_memory, qwen4_mixer_config,
 };
 #[cfg(feature = "cuda")]
-pub use model::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
+pub use model::{Qwen4MtpPolicy, Qwen4ResidentLoadOptions, Qwen4TernaryResident};
 #[cfg(feature = "cuda")]
 pub use model::{
     SaltV2LoadedTensorReceipt, SaltV2ModelAllocationReceipt, SaltV2PreservedTensorReceipt,
