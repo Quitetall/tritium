@@ -33,6 +33,7 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_semantic)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -159,7 +160,7 @@ fn main() {
             "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
-            "54781e0f9e78e1b8d5cc7c3c246374180fa3fbd22712cf9bb55f26c6c38a550d" => {
+            "a6588dfc5b6cbf2d9ea17c64fb66ce50cb8b60c415be6f92f00f5e9d099891c1" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
             }
             _ => panic!("unrecognized GEMV pilot PTX"),
@@ -276,6 +277,15 @@ fn main() {
         add_min_arch,
         &["--fmad=false"],
     );
+    // The decoder primitives and basis transforms share an optional module.
+    if oxide_image(
+        &out_dir,
+        "semantic_ops",
+        "TRITIUM_SEMANTIC_OXIDE_PTX",
+        "b65fb64b28fccde993df45670d7dacd2d73c70994e46219ea39fe33d1244151e",
+    ) {
+        println!("cargo:rustc-cfg=oxide_semantic");
+    }
     if !oxide_image(
         &out_dir,
         "qtea",

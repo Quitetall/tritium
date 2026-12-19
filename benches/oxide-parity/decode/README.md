@@ -45,9 +45,10 @@ layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
 context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
-Each 256-thread block computes the scores and softmax of one query head
-and writes 32 output columns. The last warp can load the first 128 values per lane
-before the denominator is ready. All dot products, the denominator
+One 256-thread block computes scores and softmax once per query head.
+Four output warps on the target and two on the drafter share those scores.
+Each writes a different 32-column stripe and can load the first 128 values
+per lane before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
@@ -277,4 +278,23 @@ These repeated reads are cache-resident and exclude graph replay.
 g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/attention_check.cpp -lcuda -o "$OUT/attention_check"
 "$OUT/attention_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX"
 cargo test --locked -p tritium-cuda --features cuda --lib -- pack_five_ --test-threads=1
+```
+
+## Resident decoder and basis operations
+
+The optional semantic image supplies dense gather, RMSNorm, bias, residual
+addition, squared ReLU gating, rotary embedding, Qwen query/gate splitting
+and the three signed Hadamard operations. Other semantic operations still
+load from the NVCC module. The driver test compares raw output bits against
+that module over five widths, including partial rotary dimensions, both
+normalization conventions and multiple butterfly stages.
+
+```sh
+mkdir "$OUT/semantic"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/semantic" semantic "$PWD/benches/oxide-parity/decode/semantic.rs"
+export TRITIUM_SEMANTIC_OXIDE_PTX="$OUT/semantic/ptx/semantic.ptx"
+nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/semantic_additive.cu -o "$OUT/semantic/ref.ptx"
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/semantic_check.cpp -lcuda -o "$OUT/semantic/check"
+compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/semantic/check" "$OUT/semantic/ref.ptx" "$TRITIUM_SEMANTIC_OXIDE_PTX"
+cargo test --locked -p tritium-cuda --features cuda --test semantic_basis --test semantic_dense --test semantic_packed --test semantic_additive -- --nocapture --test-threads=1
 ```

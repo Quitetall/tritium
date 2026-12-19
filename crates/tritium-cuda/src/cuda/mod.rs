@@ -4618,8 +4618,7 @@ impl CudaDecodeModel {
             return raw_launch(
                 self.raw().attn_reduce_g,
                 (
-                    (self.n_head * self.head_dim / 32) as u32
-                        + if self.five_rows.is_empty() { 0 } else { 64 },
+                    self.n_head as u32 + if self.five_rows.is_empty() { 0 } else { 64 },
                     1,
                     1,
                 ),
