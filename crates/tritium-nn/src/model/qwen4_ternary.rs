@@ -2728,7 +2728,11 @@ mod resident {
             if !(1..=4).contains(&tokens.len()) || tokens.iter().any(|&t| t >= self.vocab) {
                 return Err(NnError::Backend("invalid Qwen4 verification tokens".into()));
             }
-            let saved = self.ple.as_ref().map(|p| p.context.clone());
+            let saved = self
+                .ple
+                .as_ref()
+                .filter(|_| speculative)
+                .map(|p| p.context.clone());
             if speculative {
                 self.executor.save_verify_state().map_err(backend_error)?;
             }
@@ -2754,9 +2758,15 @@ mod resident {
                     .count()
             });
             let commit = keep == tokens.len();
-            self.executor
-                .finish_verify_state(commit)
-                .map_err(backend_error)?;
+            if !commit && keep != 0 && !readback {
+                self.executor
+                    .repair_verify_prefix(keep)
+                    .map_err(backend_error)?;
+            } else {
+                self.executor
+                    .finish_verify_state(commit)
+                    .map_err(backend_error)?;
+            }
             if !commit {
                 if let (Some(ple), Some(ctx)) = (&mut self.ple, saved) {
                     ple.context = ctx;
@@ -2765,12 +2775,17 @@ mod resident {
                     if readback {
                         self.feed_batch(&tokens[..keep])?;
                     } else {
-                        // Restore the accepted residuals in the target's HC
-                        // scratch without the vocabulary head or host copy.
-                        let (e, ple) = self.gather_rows(&tokens[..keep])?;
-                        self.executor
-                            .feed_device_hc(&e, &ple)
-                            .map_err(backend_error)?;
+                        // Restore only the raw n-gram history. No table reads.
+                        if let Some(ple) = &mut self.ple
+                            && !ple.context.is_empty()
+                        {
+                            for &id in &tokens[..keep] {
+                                ple.context.rotate_left(1);
+                                if let Some(last) = ple.context.last_mut() {
+                                    *last = i64::from(id);
+                                }
+                            }
+                        }
                     }
                 }
             }

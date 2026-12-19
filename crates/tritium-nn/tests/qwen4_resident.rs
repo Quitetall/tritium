@@ -1414,10 +1414,13 @@ fn verify_chain_preserves_continuation_on_every_reject() {
                     "readback depth {depth} hits {accepted} step {i}"
                 );
             }
-            // The no-readback path uses a different rollback replay.
+            // The native verifier must commit the exact accepted prefix
+            // independently of the configured prompt chunk size.
             model.reset().unwrap();
+            model.executor_mut().set_prefill_chunk(1);
             assert_eq!(model.prefill(&TOKENS).unwrap(), ids[0]);
             assert_eq!(model.verify_mtp(&chain).unwrap(), verified);
+            model.executor_mut().set_prefill_chunk(64);
             assert_eq!(model.position(), TOKENS.len() + accepted + 1);
             for i in accepted + 1..9 {
                 assert_eq!(

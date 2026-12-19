@@ -1402,6 +1402,7 @@ impl CudaBackend {
             None => None,
         };
         let mut rows_ops: Vec<RowsOp> = Vec::new();
+        let mut replay = verify::Replay::default();
         let mut corrector = LowRank::new(
             stream,
             k_lowrank_down,
@@ -2349,6 +2350,7 @@ impl CudaBackend {
                         phase: Qwen4ResidentPhase::Ple,
                     });
                     let channel_blocks = blocks(ch, ELEMENTWISE_THREADS)?;
+                    replay.ple = Some(rows_ops.len());
                     rows_ops.push(RowsOp {
                         function: k_ple_conv_rows,
                         grid: Box::new(move |_| (channel_blocks, 1, 1)),
@@ -2565,6 +2567,7 @@ impl CudaBackend {
                             Qwen4ResidentPhase::DeltaNetProjection,
                         )?;
                         let conv_blocks = blocks(conv_width, ELEMENTWISE_THREADS)?;
+                        let conv_index = rows_ops.len();
                         rows_ops.push(RowsOp {
                             function: k_conv_rows,
                             grid: Box::new(move |_| (conv_blocks, 1, 1)),
@@ -2651,6 +2654,7 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::DeltaNetCore,
                         });
+                        replay.delta.push(conv_index);
                         let rows_out = rotate_rows(
                             &mut rows_ops,
                             rot_mixer_out,
@@ -3665,12 +3669,13 @@ impl CudaBackend {
                 0,
                 Qwen4ResidentPhase::Head,
             )?;
+            replay.allocate(stream, rb, conv_width, value_heads, n)?;
             Some(verify::Verification::new(
                 stream,
                 &resettable,
                 logits,
-                mix,
-                projection,
+                (mix, projection),
+                replay,
                 k_argmax_partial,
                 k_argmax_final,
             )?)
