@@ -3032,7 +3032,7 @@ mod q8_checkpoint_tests {
         let ids: Vec<_> = (0..8193).map(|i| i % 2).collect();
         let mut repeated = vec![0.; ids.len() * 128];
         table.gather_rows(&ids, &mut repeated).unwrap();
-        for (i, actual) in repeated.chunks_exact(128).enumerate() {
+        for (i, actual) in repeated.as_chunks::<128>().0.iter().enumerate() {
             assert_eq!(
                 actual,
                 if i % 2 == 0 {
