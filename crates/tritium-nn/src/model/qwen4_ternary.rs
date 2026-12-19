@@ -107,6 +107,7 @@ pub const QWEN4_DISTILLED_DENSE_EXTENSION: &str = "distilled-dense";
 const Q8_BLOCK: usize = 32;
 
 mod lowrank;
+mod prepack;
 pub use lowrank::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
 
 /// Fills `buf` from `file` at `offset` without moving a shared cursor.
@@ -1671,25 +1672,7 @@ mod resident {
             let (scale_here, scale_tail) = scale_rest.split_at_mut(shape.b3_scales_len(shape.rows));
             payload_rest = payload_tail;
             scale_rest = scale_tail;
-            let chunk_rows = 256usize;
-            payload_here
-                .par_chunks_mut(shape.b3_payload_len(chunk_rows))
-                .zip(scale_here.par_chunks_mut(shape.b3_scales_len(chunk_rows)))
-                .enumerate()
-                .try_for_each(|(chunk, (payload, scales))| {
-                    let first_row = chunk * chunk_rows;
-                    let rows = chunk_rows.min(shape.rows - first_row);
-                    pack_d2_planes_b3_into(
-                        shape,
-                        &part.trits_d2,
-                        &part.scales,
-                        first_row,
-                        rows,
-                        payload,
-                        scales,
-                    )
-                })
-                .map_err(backend_error)?;
+            prepack::pack(part, payload_here, scale_here)?;
         }
         let tensor = cuda
             .upload_salt_v2_b3_uniform(rows, first.cols, first.planes, &payload, &scales)
@@ -2050,6 +2033,7 @@ mod resident {
                 })
             };
 
+            let prepacked = prepack::Cache::selected(checkpoint)?;
             let mut layers = Vec::with_capacity(layer_count);
             let mut layer_rotations = Vec::with_capacity(layer_count);
             for index in 0..layer_count {
@@ -2118,30 +2102,34 @@ mod resident {
                     checkpoint.linear(index, "mlp.shared_expert.up_proj.weight", inter, h)?;
                 let shared_down =
                     checkpoint.linear(index, "mlp.shared_expert.down_proj.weight", h, inter)?;
-                let routed_gate_up = checkpoint.ternary(
-                    index,
-                    "mlp.experts.gate_up_proj",
-                    experts * 2 * inter,
-                    h,
-                )?;
-                let routed_down =
-                    checkpoint.ternary(index, "mlp.experts.down_proj", experts * h, inter)?;
-                // Experts with extra planes (the `expert-extra-planes` extension)
-                // make the stack ragged; every other layer uploads it uniform.
                 let extra = checkpoint.expert_extra_planes(index)?;
-                let stack = |stem: &str,
-                             routed: &Qwen4TernaryTensor,
+                let stack = |slot: usize,
+                             rows: usize,
+                             cols: usize,
                              tail: &[&Qwen4TernaryTensor]|
                  -> Result<Arc<SaltV2ResidentTensor>, NnError> {
+                    if let Some(image) = &prepacked {
+                        let shape = prepack::shape(slot);
+                        if !tail.is_empty() || (rows, cols) != (shape.rows, shape.cols) {
+                            return Err(backend_error("incompatible prepacked expert geometry"));
+                        }
+                        let (payload, scales) = image.tensor(index, slot)?;
+                        let tensor = cuda
+                            .upload_salt_v2_b3_uniform(rows, cols, shape.planes, &payload, &scales)
+                            .map_err(backend_error)?;
+                        return Ok(Arc::new(tensor));
+                    }
+                    let stem = EXPERT_STEMS[slot];
+                    let routed = checkpoint.ternary(index, stem, rows, cols)?;
                     match extra
                         .as_ref()
                         .and_then(|extra| extra.projection(stem).map(|planes| (extra, planes)))
                     {
                         Some((extra, planes)) => {
-                            upload_expert_stack(cuda, routed, extra, planes, tail)
+                            upload_expert_stack(cuda, &routed, extra, planes, tail)
                         }
                         None => {
-                            let mut parts = vec![routed];
+                            let mut parts = vec![&routed];
                             parts.extend_from_slice(tail);
                             upload_stacked(cuda, &parts)
                         }
@@ -2153,13 +2141,13 @@ mod resident {
                         Qwen4Linear::Ternary(up),
                         Qwen4Linear::Ternary(shared_down),
                     ) => (
-                        stack("mlp.experts.gate_up_proj", &routed_gate_up, &[gate, up])?,
-                        stack("mlp.experts.down_proj", &routed_down, &[shared_down])?,
+                        stack(0, experts * 2 * inter, h, &[gate, up])?,
+                        stack(1, experts * h, inter, &[shared_down])?,
                         None,
                     ),
                     (Qwen4Linear::Q8(gate), Qwen4Linear::Q8(up), Qwen4Linear::Q8(shared_down)) => (
-                        stack("mlp.experts.gate_up_proj", &routed_gate_up, &[])?,
-                        stack("mlp.experts.down_proj", &routed_down, &[])?,
+                        stack(0, experts * 2 * inter, h, &[])?,
+                        stack(1, experts * h, inter, &[])?,
                         Some(Qwen4ResidentSharedExpert {
                             gate_up: upload_q8(cuda, &[gate, up])?,
                             down: upload_q8(cuda, &[shared_down])?,
