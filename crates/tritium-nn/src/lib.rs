@@ -106,6 +106,7 @@ pub use model::{
     Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4PleShardTable, Qwen4Q8Tensor,
     Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
 };
+pub use model::{QWEN4_PLE_T2_B3_EXTENSION, QWEN4_PLE_T2_EXTENSION};
 pub use model::{
     QWEN4_ROTATION_EXTENSION, QWEN4_ROTATION_KIND, QWEN4_ROTATION_SIGN_GENERATOR,
     Qwen4InputRotation, qwen4_rotation_signs,

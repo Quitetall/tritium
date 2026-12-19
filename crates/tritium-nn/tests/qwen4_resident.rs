@@ -1370,6 +1370,54 @@ fn prefill_parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path) {
     assert_eq!(generated, chain, "batched generate differs");
 }
 
+#[test]
+#[ignore = "requires CUDA and TRITIUM_QWEN4_VERIFY=1"]
+fn verify_chain_preserves_continuation_on_every_reject() {
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let (dir, _source) = write_checkpoint(0x1224, true);
+    let ck = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    let opts = Qwen4ResidentLoadOptions {
+        max_context: 64,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model = Qwen4TernaryResident::load(&ck, &cuda, None, &opts).unwrap();
+    let mut ids = vec![model.prefill(&TOKENS).unwrap()];
+    let mut logits = vec![];
+    for i in 0..9 {
+        let row = model.step_logits(ids[i]).unwrap();
+        ids.push(argmax(&row) as u32);
+        logits.push(row);
+    }
+    for depth in 1..=3 {
+        for accepted in 0..=depth {
+            model.reset().unwrap();
+            let (e, p) = model.gather_rows(&TOKENS[..19]).unwrap();
+            let hc = model.executor_mut().feed_hc(&e, &p).unwrap();
+            assert_eq!(hc.len(), 19 * C * H);
+            assert_eq!(
+                model.verify_chain(&TOKENS[19..], false).unwrap().0,
+                [ids[0]]
+            );
+            let mut chain = ids[..=depth].to_vec();
+            if accepted < depth {
+                chain[accepted + 1] ^= 1;
+            }
+            let (verified, hidden) = model.verify_chain(&chain, true).unwrap();
+            assert_eq!(verified, ids[1..=accepted + 1]);
+            assert_eq!(hidden.len(), (accepted + 1) * C * H);
+            assert_eq!(model.position(), TOKENS.len() + accepted + 1);
+            for i in accepted + 1..9 {
+                assert_eq!(
+                    model.step_logits(ids[i]).unwrap(),
+                    logits[i],
+                    "depth {depth} hits {accepted} step {i}"
+                );
+            }
+        }
+    }
+}
+
 // ------------------------------------------------- expert extra planes
 
 /// Experts given one extra plane per layer: a few, none, every one, and two at

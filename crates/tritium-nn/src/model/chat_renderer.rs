@@ -58,6 +58,18 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT: usize = 4;
 const GUEST_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const GUEST_FUEL: u64 = 50_000_000;
+// Exact normalized source, not a model name or a checkpoint declaration.
+// The alternating assistant path exhausts 50M by turn eight. Keep validation
+// and all other templates at the original limit, with no retry after a trap.
+const QWEN4_TEXT: &str = "f406e20bcf1fe88dd218862a727bd636ddb860d8905ea75b2423cae41daeea48";
+
+fn render_fuel(template: &str, messages: usize) -> u64 {
+    if messages > 8 && blake3::hash(template.as_bytes()).to_hex().as_str() == QWEN4_TEXT {
+        GUEST_FUEL + 3_000_000 * (messages.min(128) - 8) as u64
+    } else {
+        GUEST_FUEL
+    }
+}
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
@@ -115,7 +127,7 @@ impl Renderer {
             .map_err(error)
     }
 
-    fn render(&self, input: &[u8], max_output_bytes: usize) -> Result<String, NnError> {
+    fn render(&self, input: &[u8], max_output_bytes: usize, fuel: u64) -> Result<String, NnError> {
         let _admission = Admission::acquire()?;
         let limits = StoreLimitsBuilder::new()
             .memory_size(GUEST_MEMORY_BYTES)
@@ -127,7 +139,7 @@ impl Renderer {
             .build();
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|limits: &mut StoreLimits| limits);
-        store.set_fuel(GUEST_FUEL).map_err(error)?;
+        store.set_fuel(fuel).map_err(error)?;
         let instance = Linker::<StoreLimits>::new(&self.engine)
             .instantiate_and_start(&mut store, &self.module)
             .map_err(error)?;
@@ -255,7 +267,7 @@ impl SourceChatTemplate {
             special_tokens,
         };
         let input = serde_json::to_vec(&json!({"template":template.text,"context":{},"max_output_bytes":1,"validate_only":true})).map_err(error)?;
-        Renderer::shared()?.render(&input, 1)?;
+        Renderer::shared()?.render(&input, 1, GUEST_FUEL)?;
         Ok(Some(template))
     }
 
@@ -307,7 +319,11 @@ impl SourceChatTemplate {
         };
         let mut input = BoundedInput::default();
         serde_json::to_writer(&mut input, &request).map_err(error)?;
-        Renderer::shared()?.render(&input.0, max_output_bytes)
+        Renderer::shared()?.render(
+            &input.0,
+            max_output_bytes,
+            render_fuel(&self.text, messages.len()),
+        )
     }
 }
 
@@ -316,6 +332,12 @@ mod tests {
     use super::*;
 
     use super::TEST_SERIAL as SERIAL;
+
+    #[test]
+    fn an_untrusted_template_cannot_request_more_work() {
+        assert_eq!(render_fuel("Qwen4-35B-A3B", MAX_MESSAGES), GUEST_FUEL);
+        assert_eq!(render_fuel(QWEN4_TEXT, usize::MAX), GUEST_FUEL);
+    }
 
     fn source(text: &str) -> SourceChatTemplate {
         SourceChatTemplate::from_config(json!({"chat_template":text}).as_object().unwrap())
