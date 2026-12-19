@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
 use tritium_nn::{
@@ -5,7 +6,24 @@ use tritium_nn::{
 };
 use tritium_serve::{FinishReason, GenError, GenRequest, Generator, Sampling, Step};
 
+// One resident state: KV, DeltaNet/conv, PLE history and position move
+// together. Never splice, truncate or transfer any subset to another model.
+struct Prefix {
+    owner: Arc<()>,
+    consumed: Vec<u32>,
+}
+
+impl Prefix {
+    fn reusable(&self, session: &Arc<()>, position: usize, prompt: &[u32]) -> bool {
+        Arc::ptr_eq(&self.owner, session)
+            && position == self.consumed.len()
+            && position < prompt.len()
+            && prompt.starts_with(&self.consumed)
+    }
+}
+
 struct Decoder {
+    prefix: Option<Prefix>,
     model: Qwen4TernaryResident,
     pub context: usize,
     pub vocab: usize,
@@ -17,9 +35,11 @@ impl Decoder {
     fn run(
         &mut self,
         req: &GenRequest,
+        session: Option<Arc<()>>,
         emit: &mut dyn FnMut(Step) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
+        let previous = self.prefix.take();
         if !matches!(req.sampling, Sampling::Greedy) || req.logprobs.is_some() {
             return Err(GenError::Backend(
                 "Qwen4 requires greedy decoding without logprobs".into(),
@@ -41,8 +61,25 @@ impl Decoder {
             return Ok(());
         }
         let err = |e: tritium_nn::NnError| GenError::Backend(e.to_string());
-        self.model.reset().map_err(err)?;
-        let mut token = self.model.prefill(&req.prompt_tokens).map_err(err)?;
+        let position = self.model.position();
+        let reuse = previous
+            .as_ref()
+            .zip(session.as_ref())
+            .is_some_and(|(prefix, owner)| prefix.reusable(owner, position, &req.prompt_tokens));
+        let start = if reuse {
+            position
+        } else {
+            self.model.reset().map_err(err)?;
+            0
+        };
+        let mut token = self
+            .model
+            .prefill(&req.prompt_tokens[start..])
+            .map_err(err)?;
+        let mut next = session.map(|owner| Prefix {
+            owner,
+            consumed: req.prompt_tokens.clone(),
+        });
         for i in 1..=req.max_new {
             if cancelled() {
                 break;
@@ -61,12 +98,20 @@ impl Decoder {
                 finished: finish_reason.is_some(),
                 finish_reason,
                 logprobs: None,
-            }) || finish_reason.is_some()
-                || cancelled()
+            }) || cancelled()
             {
                 break;
             }
-            token = self.model.step(token).map_err(err)?;
+            if finish_reason.is_some() {
+                // The terminal sample (including a length cap) wasn't fed.
+                self.prefix = next;
+                break;
+            }
+            let input = token;
+            token = self.model.step(input).map_err(err)?;
+            if let Some(prefix) = &mut next {
+                prefix.consumed.push(input);
+            }
         }
         Ok(())
     }
@@ -74,7 +119,11 @@ impl Decoder {
 
 // CUDA graph handles are thread-affine. Construct, run and destroy them on
 // one owning thread. Only token requests and bounded replies cross threads.
-type Job = (GenRequest, SyncSender<Result<Step, GenError>>);
+struct Job {
+    req: GenRequest,
+    session: Option<Arc<()>>,
+    reply: SyncSender<Result<Step, GenError>>,
+}
 pub(super) struct Qwen {
     jobs: Option<SyncSender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -120,6 +169,7 @@ impl Qwen {
                         cuda,
                         Decoder {
                             model,
+                            prefix: None,
                             context,
                             vocab,
                             end,
@@ -137,9 +187,9 @@ impl Qwen {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for (req, reply) in rx {
+                for Job {req, reply, session} in rx {
                     if let Err(e) =
-                        decoder.run(&req, &mut |step| reply.send(Ok(step)).is_ok(), &|| false)
+                        decoder.run(&req, session, &mut |step| reply.send(Ok(step)).is_ok(), &|| false)
                     {
                         let _ = reply.send(Err(e));
                     }
@@ -183,6 +233,18 @@ impl Generator for Qwen {
         emit: &mut dyn FnMut(Step) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
+        self.run(req, emit, cancelled, None)
+    }
+}
+
+impl Qwen {
+    pub(super) fn run(
+        &mut self,
+        req: &GenRequest,
+        emit: &mut dyn FnMut(Step) -> bool,
+        cancelled: &dyn Fn() -> bool,
+        session: Option<Arc<()>>,
+    ) -> Result<(), GenError> {
         if cancelled() || req.max_new == 0 {
             return Ok(());
         }
@@ -191,7 +253,11 @@ impl Generator for Qwen {
         self.jobs
             .as_ref()
             .ok_or_else(offline)?
-            .send((req.clone(), tx))
+            .send(Job {
+                req: req.clone(),
+                reply: tx,
+                session,
+            })
             .map_err(|_| offline())?;
         while !cancelled() {
             match rx.recv_timeout(Duration::from_millis(25)) {
@@ -207,5 +273,26 @@ impl Generator for Qwen {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_can_extend_the_exact_consumed_prefix() {
+        let owner = Arc::new(());
+        let prefix = Prefix {
+            owner: owner.clone(),
+            consumed: vec![7, 3, 1],
+        };
+        let prompt = [7, 3, 1, 4];
+        assert!(prefix.reusable(&owner, 3, &prompt));
+        assert!(!prefix.reusable(&Arc::new(()), 3, &prompt));
+        assert!(!prefix.reusable(&owner, 2, &prompt));
+        assert!(!prefix.reusable(&owner, 3, &prompt[..3]));
+        assert!(!prefix.reusable(&owner, 3, &prompt[..2]));
+        assert!(!prefix.reusable(&owner, 3, &[7, 3, 2, 4]));
     }
 }
