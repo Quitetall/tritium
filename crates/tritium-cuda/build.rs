@@ -33,6 +33,7 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_semantic)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -276,6 +277,15 @@ fn main() {
         add_min_arch,
         &["--fmad=false"],
     );
+    // The decoder primitives and basis transforms share an optional module.
+    if oxide_image(
+        &out_dir,
+        "semantic_ops",
+        "TRITIUM_SEMANTIC_OXIDE_PTX",
+        "b65fb64b28fccde993df45670d7dacd2d73c70994e46219ea39fe33d1244151e",
+    ) {
+        println!("cargo:rustc-cfg=oxide_semantic");
+    }
     if !oxide_image(
         &out_dir,
         "qtea",

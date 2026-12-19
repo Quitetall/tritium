@@ -278,3 +278,22 @@ g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-pa
 "$OUT/attention_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX"
 cargo test --locked -p tritium-cuda --features cuda --lib -- pack_five_ --test-threads=1
 ```
+
+## Resident decoder and basis operations
+
+The optional semantic image supplies dense gather, RMSNorm, bias, residual
+addition, squared ReLU gating, rotary embedding, Qwen query/gate splitting
+and the three signed Hadamard operations. Other semantic operations still
+load from the NVCC module. The driver test compares raw output bits against
+that module over five widths, including partial rotary dimensions, both
+normalization conventions and multiple butterfly stages.
+
+```sh
+mkdir "$OUT/semantic"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/semantic" semantic "$PWD/benches/oxide-parity/decode/semantic.rs"
+export TRITIUM_SEMANTIC_OXIDE_PTX="$OUT/semantic/ptx/semantic.ptx"
+nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/semantic_additive.cu -o "$OUT/semantic/ref.ptx"
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/semantic_check.cpp -lcuda -o "$OUT/semantic/check"
+compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/semantic/check" "$OUT/semantic/ref.ptx" "$TRITIUM_SEMANTIC_OXIDE_PTX"
+cargo test --locked -p tritium-cuda --features cuda --test semantic_basis --test semantic_dense --test semantic_packed --test semantic_additive -- --nocapture --test-threads=1
+```
