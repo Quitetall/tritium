@@ -2541,19 +2541,15 @@ mod resident {
             Ok(())
         }
 
-        fn ple_input(&self) -> Option<&[f32]> {
-            self.ple.as_ref().map(|_| self.ple_scratch.as_slice())
-        }
-
         /// Consume `token` without computing logits.
         ///
         /// # Errors
         /// An out-of-vocabulary token, a full context, a table or device error.
         pub fn feed(&mut self, token: u32) -> Result<(), NnError> {
             self.gather(token)?;
-            let ple = self.ple.as_ref().map(|_| self.ple_scratch.clone());
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .feed(&self.scratch, ple.as_deref())
+                .feed(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2563,10 +2559,9 @@ mod resident {
         /// As [`Self::feed`].
         pub fn step(&mut self, token: u32) -> Result<u32, NnError> {
             self.gather(token)?;
-            let (embedding, ple) = (&self.scratch, self.ple_input());
-            let ple = ple.map(<[f32]>::to_vec);
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .step(embedding, ple.as_deref())
+                .step(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2576,9 +2571,9 @@ mod resident {
         /// As [`Self::feed`].
         pub fn step_logits(&mut self, token: u32) -> Result<Vec<f32>, NnError> {
             self.gather(token)?;
-            let ple = self.ple_input().map(<[f32]>::to_vec);
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .step_logits(&self.scratch, ple.as_deref())
+                .step_logits(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2591,9 +2586,9 @@ mod resident {
             token: u32,
         ) -> Result<tritium_cuda::Qwen4ResidentProfile, NnError> {
             self.gather(token)?;
-            let ple = self.ple_input().map(<[f32]>::to_vec);
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .profile_step(&self.scratch, ple.as_deref())
+                .profile_step(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2643,13 +2638,32 @@ mod resident {
             let h = self.embedding.hidden;
             let ple_dim = self.ple_scratch.len();
             let mut embeddings = Vec::with_capacity(tokens.len() * h);
-            let mut ple_rows = Vec::with_capacity(tokens.len() * ple_dim);
             for &token in tokens {
-                self.gather(token)?;
-                embeddings.extend_from_slice(&self.scratch);
-                if self.ple.is_some() {
-                    ple_rows.extend_from_slice(&self.ple_scratch);
+                if token >= self.vocab {
+                    return Err(NnError::Shape {
+                        expected: self.vocab as usize,
+                        got: token as usize,
+                    });
                 }
+                let start = token as usize * h;
+                embeddings.extend(
+                    self.embedding.bits[start..start + h]
+                        .iter()
+                        .map(|&b| bf16::from_bits(b).to_f32()),
+                );
+            }
+            let mut ple_rows = vec![0.; tokens.len() * ple_dim];
+            if let Some(ple) = &mut self.ple
+                && !tokens.is_empty()
+            {
+                let ids = tokens.iter().copied().map(i64::from).collect::<Vec<_>>();
+                let mut rows = vec![0; tokens.len() * ple.rows.len()];
+                ple.hasher.hash_tokens(&ple.context, &ids, &mut rows)?;
+                ple.table.gather_rows(&rows, &mut ple_rows)?;
+                let n = ple.context.len().min(tokens.len());
+                ple.context.rotate_left(n);
+                let start = ple.context.len() - n;
+                ple.context[start..].copy_from_slice(&ids[ids.len() - n..]);
             }
             Ok((embeddings, ple_rows))
         }
@@ -3008,10 +3022,29 @@ mod q8_checkpoint_tests {
         let open = || Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::B3);
         assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
         let mut out = [0f32; 384];
-        open().unwrap().gather_rows(&[1, 0, 1], &mut out).unwrap();
+        let table = open().unwrap();
+        table.gather_rows(&[1, 0, 1], &mut out).unwrap();
         assert_eq!(&out[..128], &[0.5; 128]);
         assert_eq!(&out[128..132], &[-1., 0., 1., -1.]);
         assert_eq!(&out[..128], &out[256..]);
+        // A prompt may repeat a row across chunks, and the serving path
+        // must never return an earlier cached value after truncation.
+        let ids: Vec<_> = (0..8193).map(|i| i % 2).collect();
+        let mut repeated = vec![0.; ids.len() * 128];
+        table.gather_rows(&ids, &mut repeated).unwrap();
+        for (i, actual) in repeated.chunks_exact(128).enumerate() {
+            assert_eq!(
+                actual,
+                if i % 2 == 0 {
+                    &out[128..256]
+                } else {
+                    &out[..128]
+                }
+            );
+        }
+        write(&bytes[..111]);
+        assert!(table.gather_rows(&[0], &mut out[..128]).is_err());
+        drop(table);
         for (i, v) in [
             (0, 243),
             (26, 255),

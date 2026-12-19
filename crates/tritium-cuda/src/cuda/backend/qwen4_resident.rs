@@ -3867,6 +3867,42 @@ impl Qwen4Resident {
         Ok(SendGraph(graph))
     }
 
+    /// Prepare the graphs that otherwise stall the first request. Capture and
+    /// upload only: no artificial prompt or state transitions.
+    #[doc(hidden)]
+    pub fn prepare_serving_graphs(&mut self) -> Result<(), BackendError> {
+        if self.position != 0
+            || self
+                .verification
+                .as_ref()
+                .is_some_and(|v| v.saved.is_some())
+        {
+            return Err(invalid(
+                "serving preparation requires a fresh Qwen4 sequence",
+            ));
+        }
+        if self.use_graph {
+            if self.body_graph.is_none() {
+                self.body_graph = Some(self.capture_graph(&self.body)?);
+            }
+            if self.head_graph.is_none() {
+                self.head_graph = Some(self.capture_graph(&self.head)?);
+            }
+            for graph in self.body_graph.iter().chain(&self.head_graph) {
+                graph
+                    .upload()
+                    .map_err(|e| driver_err("upload Qwen4 decode graph", &e))?;
+            }
+        }
+        if self.draft.is_some() {
+            self.prepare_verification()?;
+            self.prepare_draft()?;
+        }
+        self.stream
+            .synchronize()
+            .map_err(|e| driver_err("prepare Qwen4 serving", &e))
+    }
+
     fn run_body(&mut self) -> Result<(), BackendError> {
         if self.use_graph {
             if self.body_graph.is_none() {

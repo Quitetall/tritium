@@ -19,13 +19,13 @@ fn bad(error: impl std::fmt::Display) -> NnError {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Stamp {
+pub(super) struct Stamp {
     bytes: u64,
     #[cfg(target_os = "linux")]
     local: (u64, u64, i64, i64, i64, i64),
 }
 
-fn stamp(f: &File) -> Result<Stamp> {
+pub(super) fn stamp(f: &File) -> Result<Stamp> {
     let m = f.metadata().map_err(bad)?;
     if !m.is_file() {
         return Err(bad("not a regular file"));

@@ -88,6 +88,14 @@ pub trait Tokenizer {
     /// decodes to invalid UTF-8.
     fn decode(&self, tokens: &[u32]) -> Result<String, NnError>;
 
+    /// Internal streaming optimization. True only for a concatenation of
+    /// independent byte pieces followed by lossy UTF-8 decoding. Any decoder
+    /// with spacing, cleanup, or other cross-token context must keep false.
+    #[doc(hidden)]
+    fn independent_byte_pieces(&self) -> bool {
+        false
+    }
+
     /// The beginning-of-sequence token ID.
     fn bos(&self) -> u32;
 

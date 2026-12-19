@@ -252,6 +252,13 @@ impl HfJsonTokenizer {
 }
 
 impl Tokenizer for HfJsonTokenizer {
+    fn independent_byte_pieces(&self) -> bool {
+        matches!(
+            self.inner.get_decoder(),
+            Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))
+        )
+    }
+
     fn render_chat_prompt_with_options(
         &self,
         messages: &[(&str, &str)],

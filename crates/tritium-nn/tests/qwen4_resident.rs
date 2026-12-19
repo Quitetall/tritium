@@ -1382,7 +1382,11 @@ fn verify_chain_preserves_continuation_on_every_reject() {
         layers: None,
     };
     let mut model = Qwen4TernaryResident::load(&ck, &cuda, None, &opts).unwrap();
+    model.executor_mut().prepare_serving_graphs().unwrap();
+    assert_eq!(model.position(), 0);
     let mut ids = vec![model.prefill(&TOKENS).unwrap()];
+    assert!(model.executor_mut().prepare_serving_graphs().is_err());
+    assert_eq!(model.position(), TOKENS.len());
     let mut logits = vec![];
     for i in 0..9 {
         let row = model.step_logits(ids[i]).unwrap();

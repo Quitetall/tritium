@@ -741,6 +741,23 @@ impl Qwen4Resident {
         Ok(proposals)
     }
 
+    pub(super) fn prepare_draft(&mut self) -> Result<()> {
+        for n in 1..=verify::MAX_ROWS {
+            let d = self
+                .draft
+                .as_ref()
+                .ok_or_else(|| invalid("missing draft"))?;
+            if !d.graphs.contains_key(&(n, true)) {
+                let graph = self.capture_graph(&d.plan(self, n, true)?)?;
+                graph
+                    .upload()
+                    .map_err(|e| driver_err("upload Qwen4 draft graph", &e))?;
+                self.draft.as_mut().unwrap().graphs.insert((n, true), graph);
+            }
+        }
+        Ok(())
+    }
+
     fn mtp_advance(&mut self, ids: &[u32], predict: bool) -> Result<u32> {
         let n = ids.len();
         let d = self

@@ -251,16 +251,7 @@ impl Qwen4Resident {
     /// recurrence and convolution spans need copies; QSA is not admitted.
     #[doc(hidden)]
     pub fn save_verify_state(&mut self) -> Result<(), BackendError> {
-        if let Some(v) = &self.verification
-            && v.backup_graph.is_none()
-            && !v.backup.is_empty()
-        {
-            let backup = self.capture_graph(&v.backup)?;
-            let restore = self.capture_graph(&v.restore)?;
-            let v = self.verification.as_mut().unwrap();
-            v.backup_graph = Some(backup);
-            v.restore_graph = Some(restore);
-        }
+        self.prepare_snapshot()?;
         let v = self
             .verification
             .as_mut()
@@ -274,6 +265,20 @@ impl Qwen4Resident {
                 .map_err(|e| driver_err("save Qwen4 recurrent state", &e))?;
         }
         v.saved = Some(self.position);
+        Ok(())
+    }
+
+    fn prepare_snapshot(&mut self) -> Result<(), BackendError> {
+        if let Some(v) = &self.verification
+            && v.backup_graph.is_none()
+            && !v.backup.is_empty()
+        {
+            let backup = self.capture_graph(&v.backup)?;
+            let restore = self.capture_graph(&v.restore)?;
+            let v = self.verification.as_mut().unwrap();
+            v.backup_graph = Some(backup);
+            v.restore_graph = Some(restore);
+        }
         Ok(())
     }
 
@@ -325,6 +330,23 @@ impl Qwen4Resident {
         {
             return Err(invalid("invalid repair prefix"));
         }
+        self.prepare_repair(keep)?;
+        let v = self.verification.as_mut().unwrap();
+        if let Some(graph) = &v.repair[keep - 1] {
+            graph
+                .launch()
+                .map_err(|e| driver_err("Qwen4 prefix repair", &e))?;
+        }
+        self.position = start + keep;
+        v.saved = None;
+        Ok(())
+    }
+
+    fn prepare_repair(&mut self, keep: usize) -> Result<(), BackendError> {
+        let v = self
+            .verification
+            .as_ref()
+            .ok_or_else(|| invalid("verification not enabled"))?;
         if v.repair[keep - 1].is_none() {
             let p = self.prefill.as_ref().unwrap();
             let rb = &p.buffers;
@@ -349,14 +371,50 @@ impl Qwen4Resident {
                 self.verification.as_mut().unwrap().repair[keep - 1] = Some(graph);
             }
         }
-        let v = self.verification.as_mut().unwrap();
-        if let Some(graph) = &v.repair[keep - 1] {
-            graph
-                .launch()
-                .map_err(|e| driver_err("Qwen4 prefix repair", &e))?;
+        Ok(())
+    }
+
+    pub(super) fn prepare_verification(&mut self) -> Result<(), BackendError> {
+        self.prepare_snapshot()?;
+        let capacity = self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| invalid("no row plan"))?
+            .capacity;
+        for n in 1..=MAX_ROWS.min(capacity) {
+            self.prepare_rows(n)?;
+            if n > 1 {
+                self.prepare_repair(n - 1)?;
+            }
         }
-        self.position = start + keep;
-        v.saved = None;
+        let v = self.verification.as_ref().unwrap();
+        for graph in v
+            .graphs
+            .iter()
+            .chain(&v.repair)
+            .chain([&v.backup_graph, &v.restore_graph])
+            .flatten()
+        {
+            graph
+                .upload()
+                .map_err(|e| driver_err("upload verification graph", &e))?;
+        }
+        Ok(())
+    }
+
+    fn prepare_rows(&mut self, n: usize) -> Result<(), BackendError> {
+        let v = self
+            .verification
+            .as_ref()
+            .ok_or_else(|| invalid("verification not enabled"))?;
+        if v.graphs[n - 1].is_none() {
+            let p = self
+                .prefill
+                .as_ref()
+                .ok_or_else(|| invalid("no row plan"))?;
+            let graph = self.capture_graph(&v.ops(self, p, n)?)?;
+            self.verification.as_mut().unwrap().graphs[n - 1] = Some(graph);
+        }
         Ok(())
     }
     #[doc(hidden)]
@@ -378,14 +436,7 @@ impl Qwen4Resident {
         {
             return Err(invalid("invalid verification geometry"));
         }
-        let v = self
-            .verification
-            .as_ref()
-            .ok_or_else(|| invalid("verification not enabled"))?;
-        if v.graphs[n - 1].is_none() {
-            let graph = self.capture_graph(&v.ops(self, p, n)?)?;
-            self.verification.as_mut().unwrap().graphs[n - 1] = Some(graph);
-        }
+        self.prepare_rows(n)?;
         let rb = &mut self.prefill.as_mut().unwrap().buffers;
         let mut input = Vec::with_capacity(embeddings.len() + ple.len());
         let mut ctrl = Vec::with_capacity(n * 4);

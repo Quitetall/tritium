@@ -1,7 +1,10 @@
 //! ADR 0195: two independently scaled ternary planes per hashed PLE row.
 use super::{
-    NnError, Path, PleStorage, Qwen4PleShardTable, SafetensorsFile, io_error, read_exact_at,
+    NnError, Path, PleStorage, Qwen4PleShardTable, SafetensorsFile, io_error, prepack,
+    read_exact_at,
 };
+use rayon::prelude::*;
+use std::sync::Mutex;
 
 /// Qwen4 checkpoint extension: a file-backed, two-plane G128 n-gram table.
 pub const QWEN4_PLE_T2_EXTENSION: &str = "ple-t2-v1";
@@ -31,7 +34,22 @@ impl Codec {
 pub(super) struct PackedRows {
     file: SafetensorsFile,
     codec: Codec,
+    stamp: prepack::Stamp,
+    cache: Mutex<Vec<Record>>,
 }
+
+// Fixed resident budget, not proportional to the 160M-row vocabulary.
+// The tag must match in full. Store the original bytes, never expanded f32.
+#[derive(Debug, Clone, Copy)]
+struct Record {
+    tag: u64,
+    data: [u8; WIDTH],
+}
+const EMPTY: Record = Record {
+    tag: u64::MAX,
+    data: [0; WIDTH],
+};
+const CACHE_ROWS: usize = 1 << 17;
 
 impl Qwen4PleShardTable {
     pub(super) fn open_t2(dir: &Path, rows: u64, codec: Codec) -> Result<Self, NnError> {
@@ -57,10 +75,21 @@ impl Qwen4PleShardTable {
                 format!("expected one U8 {name} tensor with {width} bytes per row"),
             ));
         }
+        let stamp = prepack::stamp(&file.file)?;
+        let slots = if cfg!(target_os = "linux") {
+            rows.min(CACHE_ROWS as u64) as usize
+        } else {
+            0
+        };
         Ok(Self {
             rows,
             row_dim: DIM,
-            storage: PleStorage::T2(PackedRows { file, codec }),
+            storage: PleStorage::T2(PackedRows {
+                file,
+                codec,
+                stamp,
+                cache: Mutex::new(vec![EMPTY; slots]),
+            }),
         })
     }
 }
@@ -68,27 +97,92 @@ impl Qwen4PleShardTable {
 impl PackedRows {
     pub(super) fn gather(&self, rows: &[u64], out: &mut [f32], count: u64) -> Result<(), NnError> {
         let file = &self.file;
-        let mut record = [0u8; WIDTH];
+        if prepack::stamp(&file.file)? != self.stamp {
+            return Err(io_error(&file.path, "PLE table changed after open"));
+        }
+        if let Some(row) = rows.iter().find(|&&r| r >= count) {
+            return Err(io_error(
+                &file.path,
+                format!("PLE row {row} outside 0..{count}"),
+            ));
+        }
+        // Bound scratch even for a long prefill. One token normally has 16 heads.
+        for (ids, dst) in rows.chunks(512).zip(out.chunks_mut(512 * DIM)) {
+            let mut small = [EMPTY; 16];
+            let mut large;
+            let records = if ids.len() <= small.len() {
+                &mut small[..ids.len()]
+            } else {
+                large = vec![EMPTY; ids.len()];
+                &mut large[..]
+            };
+            self.read_batch(ids, records, dst)?;
+        }
+        Ok(())
+    }
+
+    fn read_batch(
+        &self,
+        rows: &[u64],
+        records: &mut [Record],
+        out: &mut [f32],
+    ) -> Result<(), NnError> {
+        let file = &self.file;
         let (_, width) = self.codec.layout();
-        for (&row, values) in rows.iter().zip(out.as_chunks_mut::<DIM>().0) {
-            if row >= count {
-                return Err(io_error(
-                    &file.path,
-                    format!("PLE row {row} outside 0..{count}"),
-                ));
+        let cache = || {
+            self.cache
+                .lock()
+                .map_err(|_| io_error(&file.path, "PLE cache poisoned"))
+        };
+        let mut misses = 0;
+        {
+            let slots = cache()?;
+            for (&id, record) in rows.iter().zip(records.iter_mut()) {
+                if !slots.is_empty() && slots[id as usize % slots.len()].tag == id {
+                    *record = slots[id as usize % slots.len()];
+                } else {
+                    misses += 1;
+                }
             }
-            // The entire span was checked at open. No heap allocation per token.
-            read_exact_at(
-                &file.file,
-                &mut record[..width],
-                file.data_start + row * width as u64,
-            )
-            .map_err(|e| io_error(&file.path, e))?;
+        }
+        let read = |(&id, record): (&u64, &mut Record)| -> Result<(), NnError> {
+            if record.tag != id {
+                read_exact_at(
+                    &file.file,
+                    &mut record.data[..width],
+                    file.data_start + id * width as u64,
+                )
+                .map_err(|e| io_error(&file.path, e))?;
+                record.tag = id;
+            }
+            Ok(())
+        };
+        // Never hold the cache mutex across I/O. Preserve the file format's
+        // independent positioned reads, with at most eight chunks in flight.
+        if misses >= 8 {
+            let n = rows.len().div_ceil(8);
+            rows.par_chunks(n)
+                .zip(records.par_chunks_mut(n))
+                .try_for_each(|(r, b)| r.iter().zip(b).try_for_each(read))?;
+        } else if misses != 0 {
+            rows.iter().zip(records.iter_mut()).try_for_each(read)?;
+        }
+        for (entry, values) in records.iter().zip(out.as_chunks_mut::<DIM>().0) {
+            let record = &entry.data;
             match self.codec {
-                Codec::D2 => decode(&record, values),
+                Codec::D2 => decode(record, values),
                 Codec::B3 => decode_b3(record.first_chunk().unwrap(), values),
             }
-            .map_err(|e| io_error(&file.path, format!("row {row}: {e}")))?;
+            .map_err(|e| io_error(&file.path, format!("row {}: {e}", entry.tag)))?;
+        }
+        if misses != 0 {
+            let mut slots = cache()?;
+            let len = slots.len();
+            if len != 0 {
+                for record in records {
+                    slots[record.tag as usize % len] = *record;
+                }
+            }
         }
         Ok(())
     }

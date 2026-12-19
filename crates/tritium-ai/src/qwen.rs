@@ -131,7 +131,7 @@ impl Decoder {
         &mut self,
         req: &GenRequest,
         session: Option<Arc<()>>,
-        emit: &mut dyn FnMut(Step) -> bool,
+        emit: &mut dyn FnMut(Reply) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
         let previous = self.prefix.take();
@@ -172,64 +172,99 @@ impl Decoder {
             .as_ref()
             .and_then(|d| if req.max_new > 256 { d.long } else { d.short })
             .filter(|p| p.eligible(reuse, req.max_new, req.stop_eos, &self.end));
-        let mut token = if policy.is_some() {
+        let token = if policy.is_some() {
             self.model.prefill_mtp(&req.prompt_tokens)
         } else {
             self.model.prefill(&req.prompt_tokens[start..])
         }
         .map_err(err)?;
         let mut batch = vec![token];
-        let mut cursor = 0;
         let mut next = session.map(|owner| Prefix {
             owner,
             consumed: req.prompt_tokens.clone(),
         });
-        for i in 1..=req.max_new {
-            if cancelled() {
-                break;
+        let mut emitted = 0;
+        while !cancelled() {
+            let Some(&last) = batch.last() else {
+                return Err(GenError::Backend("empty Qwen4 batch".into()));
+            };
+            emitted += batch.len();
+            if emitted > req.max_new
+                || (req.stop_eos
+                    && batch[..batch.len() - 1]
+                        .iter()
+                        .any(|t| self.end.contains(t)))
+            {
+                return Err(GenError::Backend("invalid Qwen4 verified prefix".into()));
             }
-            let stop = req.stop_eos && self.end.contains(&token);
-            let finish_reason = if stop {
+            let finish = if req.stop_eos && self.end.contains(&last) {
+                *batch.last_mut().unwrap() = self.eos;
                 Some(FinishReason::Stop)
-            } else if i == req.max_new {
+            } else if emitted == req.max_new {
                 Some(FinishReason::Length)
             } else {
                 None
             };
-            // The existing serving worker consumes one canonical end sentinel.
-            if !emit(Step {
-                token: if stop { self.eos } else { token },
-                finished: finish_reason.is_some(),
-                finish_reason,
-                logprobs: None,
-            }) || cancelled()
-            {
+            if !emit(Reply::new(&batch, finish)?) || cancelled() {
                 break;
             }
-            if finish_reason.is_some() {
-                // The terminal sample (including a length cap) wasn't fed.
+            if let Some(prefix) = &mut next {
+                // The current final sample has not been fed to the target yet.
+                let fed = batch.len() - usize::from(finish.is_some());
+                prefix.consumed.extend_from_slice(&batch[..fed]);
+            }
+            if finish.is_some() {
                 self.prefix = next;
                 break;
             }
-            let input = token;
             if let Some(policy) = &mut policy {
-                cursor += 1;
-                if cursor == batch.len() {
-                    batch = policy
-                        .advance(&mut self.model, &batch, req.max_new - i)
-                        .map_err(err)?
-                        .tokens;
-                    cursor = 0;
-                }
-                token = batch[cursor];
+                batch = policy
+                    .advance(&mut self.model, &batch, req.max_new - emitted)
+                    .map_err(err)?
+                    .tokens;
             } else {
-                token = self.model.step(input).map_err(err)?;
-            }
-            if let Some(prefix) = &mut next {
-                prefix.consumed.push(input);
+                batch[0] = self.model.step(last).map_err(err)?;
             }
         }
         Ok(())
+    }
+}
+
+// One channel transfer per verified round. Do not wait for another round
+// to fill the packet: first token, serial fallback, and EOS are immediate.
+struct Reply {
+    tokens: [u32; 4],
+    len: usize,
+    finish: Option<FinishReason>,
+}
+impl Reply {
+    fn new(ids: &[u32], finish: Option<FinishReason>) -> Result<Self, GenError> {
+        let mut tokens = [0; 4];
+        if ids.is_empty() || ids.len() > tokens.len() {
+            return Err(GenError::Backend("invalid Qwen4 batch size".into()));
+        }
+        tokens[..ids.len()].copy_from_slice(ids);
+        Ok(Self {
+            tokens,
+            len: ids.len(),
+            finish,
+        })
+    }
+    fn deliver(&self, emit: &mut dyn FnMut(Step) -> bool, cancelled: &dyn Fn() -> bool) -> bool {
+        for (i, &token) in self.tokens[..self.len].iter().enumerate() {
+            let finish_reason = if i + 1 == self.len { self.finish } else { None };
+            if cancelled()
+                || !emit(Step {
+                    token,
+                    finished: finish_reason.is_some(),
+                    finish_reason,
+                    logprobs: None,
+                })
+            {
+                return false;
+            }
+        }
+        self.finish.is_none()
     }
 }
 
@@ -238,7 +273,7 @@ impl Decoder {
 struct Job {
     req: GenRequest,
     session: Option<Arc<()>>,
-    reply: SyncSender<Result<Step, GenError>>,
+    reply: SyncSender<Result<Reply, GenError>>,
 }
 pub(super) struct Qwen {
     jobs: Option<SyncSender<Job>>,
@@ -282,6 +317,8 @@ impl Qwen {
                     };
                     let mut model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
                     let mtp = dispatch(&cuda, &mut model, free, context);
+                    model.executor_mut().prepare_serving_graphs()
+                        .map_err(|e| crate::Error::invalid(e.to_string()))?;
                     Ok((
                         cuda,
                         Decoder {
@@ -380,9 +417,7 @@ impl Qwen {
         while !cancelled() {
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(result) => {
-                    let step = result?;
-                    let done = step.finished;
-                    if cancelled() || !emit(step) || done {
+                    if !result?.deliver(emit, cancelled) {
                         return Ok(());
                     }
                 }
@@ -397,6 +432,42 @@ impl Qwen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_tokens_stream_individually_and_cancel_inside_a_round() {
+        for reason in [FinishReason::Stop, FinishReason::Length] {
+            let packet = Reply::new(&[3, 5, 7, 11], Some(reason)).unwrap();
+            let mut received = Vec::new();
+            assert!(!packet.deliver(
+                &mut |s| {
+                    received.push((s.token, s.finished, s.finish_reason));
+                    true
+                },
+                &|| false
+            ));
+            assert_eq!(
+                received,
+                vec![
+                    (3, false, None),
+                    (5, false, None),
+                    (7, false, None),
+                    (11, true, Some(reason))
+                ]
+            );
+            let mut seen = Vec::new();
+            assert!(!packet.deliver(
+                &mut |s| {
+                    seen.push(s.token);
+                    seen.len() < 2
+                },
+                &|| false
+            ));
+            assert_eq!(seen, [3, 5]);
+            assert!(!packet.deliver(&mut |_| panic!("delivery after cancellation"), &|| true));
+        }
+        assert!(Reply::new(&[], None).is_err());
+        assert!(Reply::new(&[0; 5], None).is_err());
+    }
 
     #[test]
     fn only_the_owner_can_extend_the_exact_consumed_prefix() {
