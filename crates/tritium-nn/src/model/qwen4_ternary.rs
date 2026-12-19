@@ -106,6 +106,11 @@ pub const QWEN4_DISTILLED_DENSE_EXTENSION: &str = "distilled-dense";
 /// Columns per Q8_0 scale.
 const Q8_BLOCK: usize = 32;
 
+#[cfg(feature = "cuda")]
+mod adaptive;
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub use adaptive::Qwen4MtpPolicy;
 mod lowrank;
 mod ple_t2;
 mod prepack;

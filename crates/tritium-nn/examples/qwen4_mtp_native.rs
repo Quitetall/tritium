@@ -1,5 +1,5 @@
 //! Private Rust/CUDA benchmark. Arguments: CHECKPOINT DRAFT P2_OR_DASH
-//! TRACE REQUESTS BLOCKS DEPTH. Set TRITIUM_QWEN4_VERIFY=1. No Python IPC.
+//! TRACE REQUESTS BLOCKS DEPTH_OR_AUTO. Set TRITIUM_QWEN4_VERIFY=1. No Python IPC.
 #[cfg(not(all(feature = "cuda", feature = "tokenizer")))]
 fn main() {
     eprintln!("requires cuda,tokenizer");
@@ -16,8 +16,8 @@ mod app {
     use serde_json::json;
     use std::{fs, path::PathBuf, time::Instant};
     use tritium_nn::{
-        ChatRenderOptions, HfJsonTokenizer, Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint,
-        Qwen4TernaryResident as Model, Tokenizer,
+        ChatRenderOptions, HfJsonTokenizer, Qwen4MtpPolicy, Qwen4ResidentLoadOptions,
+        Qwen4TernaryCheckpoint, Qwen4TernaryResident as Model, Tokenizer,
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -68,6 +68,7 @@ mod app {
         tok: &HfJsonTokenizer,
         req: &Prompt,
         depth: usize,
+        mut auto: Option<Qwen4MtpPolicy>,
     ) -> Result<Output> {
         let now = Instant::now();
         model.reset()?;
@@ -88,7 +89,7 @@ mod app {
         if prompt.is_empty() || cap == 0 || cap.saturating_add(prompt.len()) > 2048 || depth > 3 {
             return Err("invalid request".into());
         }
-        let first = if depth == 0 {
+        let first = if auto.as_ref().map_or(depth, |p| p.depth(cap - 1)) == 0 {
             model.prefill(&prompt)?
         } else {
             model.prefill_mtp(&prompt)?
@@ -99,6 +100,21 @@ mod app {
         let mut pending = 0;
         while tokens.len() < cap && !stop(*tokens.last().unwrap()) {
             let current = *tokens.last().unwrap();
+            if let Some(policy) = &mut auto {
+                let batch = policy.advance(model, &tokens[pending..], cap - tokens.len())?;
+                pending = tokens.len();
+                tokens.extend_from_slice(&batch.tokens);
+                times.resize(tokens.len(), now.elapsed().as_secs_f64());
+                rounds.push(Round {
+                    depth: batch.depth,
+                    proposed: batch.proposed,
+                    accepted: batch.tokens.len() - 1,
+                    draft: batch.draft_seconds,
+                    verify: batch.seconds - batch.draft_seconds,
+                    seconds: batch.seconds,
+                });
+                continue;
+            }
             let k = depth.min(cap - tokens.len() - 1);
             if k == 0 {
                 tokens.push(model.step(current)?);
@@ -208,9 +224,14 @@ mod app {
             return Err("CHECKPOINT DRAFT P2_OR_DASH TRACE REQUESTS BLOCKS DEPTH".into());
         }
         let blocks = args[5].to_str().ok_or("blocks")?.parse::<usize>()?;
-        let depth = args[6].to_str().ok_or("depth")?.parse::<usize>()?;
-        if !(1..=5).contains(&blocks) || !(1..=3).contains(&depth) {
-            return Err("blocks 1..5, depth 1..3".into());
+        let adaptive = args[6].as_os_str() == "auto";
+        let depth = if adaptive {
+            0
+        } else {
+            args[6].to_str().ok_or("depth")?.parse::<usize>()?
+        };
+        if !(1..=5).contains(&blocks) || (!adaptive && !(1..=3).contains(&depth)) {
+            return Err("blocks 1..5, depth 1..3 or auto".into());
         }
         let requests: Vec<Prompt> = fs::read_to_string(&args[4])?
             .lines()
@@ -238,11 +259,12 @@ mod app {
         model.attach_mtp(&cuda, &args[1], child)?;
         println!(
             "{}",
-            json!({"stage":"ready","target_load":target_load,"load":start.elapsed().as_secs_f64(),"compact":child.is_some(),"depth":depth})
+            json!({"stage":"ready","target_load":target_load,"load":start.elapsed().as_secs_f64(),"compact":child.is_some(),"depth":depth,"adaptive":adaptive})
         );
         for trace in &traces {
             check(&mut model, trace)?;
         }
+        let mut costs: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::new());
         for query in [
             "Give a four line poem about the ocean.",
             "Output the first 25 square numbers separated by spaces.",
@@ -256,9 +278,17 @@ mod app {
                 }],
                 max_new_tokens: 40,
             };
-            let plain = generate(&mut model, &tok, &req, 0)?;
+            let plain = generate(&mut model, &tok, &req, 0, None)?;
+            costs[0].extend(plain.times.windows(2).map(|t| t[1] - t[0]));
             for k in 1..=3 {
-                let trial = generate(&mut model, &tok, &req, k)?;
+                let trial = generate(&mut model, &tok, &req, k, None)?;
+                costs[k].extend(
+                    trial
+                        .rounds
+                        .iter()
+                        .filter(|r| r.depth == k)
+                        .map(|r| r.seconds),
+                );
                 if signature(&plain) != signature(&trial) {
                     return Err(format!("warmup mismatch at depth {k}").into());
                 }
@@ -268,12 +298,29 @@ mod app {
                 );
             }
         }
+        let costs = costs.map(|mut samples| {
+            samples.sort_by(f64::total_cmp);
+            if samples.len() < 8 {
+                0.0
+            } else {
+                samples[samples.len() / 2]
+            }
+        });
+        let policy = Qwen4MtpPolicy::calibrated(costs);
+        if adaptive {
+            println!(
+                "{}",
+                json!({"stage":"calibration","costs":costs,"initial":policy.depth(128)})
+            );
+        }
         let mut refs = Vec::new();
         for block in 0..blocks {
             for (leg, k) in [0, depth, depth, 0].into_iter().enumerate() {
                 for (i, request) in requests.iter().enumerate() {
-                    let result = generate(&mut model, &tok, request, k)?;
+                    let auto = adaptive && matches!(leg, 1 | 2);
+                    let result = generate(&mut model, &tok, request, k, auto.then_some(policy))?;
                     let mut row = serde_json::to_value(&result)?;
+                    row["adaptive"] = json!(auto);
                     row["id"] = json!(request.id);
                     row["stage"] = json!("bench");
                     row["block"] = json!(block);
