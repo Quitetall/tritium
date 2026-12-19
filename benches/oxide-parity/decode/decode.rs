@@ -51,7 +51,8 @@ pub unsafe fn rope_kv_fused_g(
     }
 }
 
-// Compute scores and consume them within each 32-column stripe.
+// One block per query head. The last dim/32 warps each consume a
+// different 32-column stripe from the same ordered softmax.
 #[kernel]
 pub unsafe fn attention_exact(
     q: *const f32,
@@ -67,11 +68,11 @@ pub unsafe fn attention_exact(
 ) {
     let block = thread::blockIdx_x() as usize;
     let heads = nkv as usize * 4;
-    let stripes = dim as usize / 32;
-    if block >= heads * stripes {
+    let columns = dim as usize;
+    if block >= heads {
         // One line per thread per iteration. Limit extra CTAs so
         // attention can occupy the SM while the fetches are pending.
-        let lane = (block - heads * stripes) * 256 + thread::threadIdx_x() as usize;
+        let lane = (block - heads) * 256 + thread::threadIdx_x() as usize;
         unsafe {
             let mut j = 0usize;
             #[unroll]
@@ -88,7 +89,7 @@ pub unsafe fn attention_exact(
         }
         return;
     }
-    let h = block / stripes;
+    let h = block;
     let kv = h / 4;
     let t = thread::threadIdx_x() as usize;
     let sc = DynamicSharedArray::<f32>::get();
@@ -134,8 +135,8 @@ pub unsafe fn attention_exact(
         }
         let stride = nkv as usize * dim as usize;
         let mut first = [0.0f32; 128];
-        let col = block % stripes * 32 + t % 32;
-        if t >= 224 && count >= 128 {
+        let col = t & (columns - 1);
+        if t >= 256 - columns && count >= 128 {
             let column = v.add(kv * dim as usize + col);
             let mut i = 0;
             #[unroll]
@@ -210,7 +211,7 @@ pub unsafe fn attention_exact(
         }
         thread::sync_threads();
         let inv = *red;
-        if t < 224 {
+        if t < 256 - columns {
             return;
         }
         let mut acc = 0.0;

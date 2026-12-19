@@ -45,9 +45,10 @@ layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
 context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
-Each 256-thread block computes the scores and softmax of one query head
-and writes 32 output columns. The last warp can load the first 128 values per lane
-before the denominator is ready. All dot products, the denominator
+One 256-thread block computes scores and softmax once per query head.
+Four output warps on the target and two on the drafter share those scores.
+Each writes a different 32-column stripe and can load the first 128 values
+per lane before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
