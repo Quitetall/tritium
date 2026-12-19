@@ -1864,6 +1864,11 @@ fn cuda_draft_chain_matches_per_step() {
         tok = *per_step.last().expect("k >= 1");
     }
 
+    // Phase two starts from the prompt again. Free both completed KV caches
+    // before allocating the independent EOS and reference runners.
+    drop(r_step);
+    drop(r_chain);
+
     // EOS semantics: fresh third runner, chain with eos == the known first
     // drafted id -> exactly one id back, watermark advanced by one, and the
     // NEXT chain continues bit-identically with the lockstep runner.
