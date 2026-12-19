@@ -33,7 +33,6 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(oxide_training)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -182,28 +181,27 @@ fn main() {
 
     if oxide_image(
         &out_dir,
-        "oxide_train",
+        "train_grad",
         "TRITIUM_TRAIN_OXIDE_PTX",
-        "f0c5c6b564a873470aa1b0ee4318549bdd4bcd0a2bac88046d0a6be37a050a82",
+        "889fd4c05a81d7757dd9844e719b77fbc6fe2ab1f14574ca97188d5e099dff55",
     ) {
         assert_eq!(
             std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
             Ok("linux"),
             "pilot requires LP64 CUDA ABI"
         );
-        println!("cargo:rustc-cfg=oxide_training");
+    } else {
+        // The v0.50 training backward kernels (f32, ADR 0007). `--fmad=false` so the
+        // multiply/add rounding matches the host CPU vjp oracle bit-for-bit; compute_75
+        // floor (plain f32, no tensor cores).
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/train_grad.cu"),
+            &out_dir.join("train_grad.ptx"),
+            add_min_arch,
+            &["--fmad=false"],
+        );
     }
-    // The v0.50 training backward kernels (f32, ADR 0007). `--fmad=false` so the
-    // multiply/add rounding matches the host CPU vjp oracle bit-for-bit; compute_75
-    // floor (plain f32, no tensor cores).
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/train_grad.cu"),
-        &out_dir.join("train_grad.ptx"),
-        add_min_arch,
-        &["--fmad=false"],
-    );
-
     // SALT V2 freezes multiply/add rounding to the scalar CPU reference. The
     // first fast entry point deliberately aliases this exact image.
     let salt_v2_flags: &[&str] =

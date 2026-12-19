@@ -216,12 +216,23 @@ plane order of the corresponding NVCC kernels. Grouped SALT uses
 the geometric ladder support rotated groups and ragged tails. The ladder
 uses the host's quarter-octave constants and tie order. Grouped 1D and 2D
 convolution and grouped-query attention include forward and backward passes.
-External framework launches still use NVCC. Do not use these results to qualify training performance.
+The same opt-in image now provides all 13 external Linear entry points,
+two shared with portable training. Its 89 symbols replace train_grad.cu
+as a unit. Without the image the build still uses NVCC. Other CUDA modules
+remain separate. Functional parity does not qualify training performance.
+
+The external comparison uses a C++20 compiler with _Float16 support.
+It checks packing, both forward geometries with and without bias, input
+and master gradients, autocast and bias gradients at five widths.
 
 ```sh
 mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
+nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/train_grad.cu -o "$OUT/train/ref.ptx"
+g++ -std=c++20 -Wall -Wextra -Werror -O3 -I"$CUDA_HOME/include" benches/oxide-parity/decode/external_check.cpp -lcuda -o "$OUT/train/external_check"
+compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/train/external_check" "$OUT/train/ref.ptx" "$TRITIUM_TRAIN_OXIDE_PTX"
+cargo test --locked -p tritium-cuda --features cuda --lib -- external_linear_tiled_matches external_linear_tiled_f16_matches --nocapture --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --lib -- adamw_step_8bit adamw_step_bf16 stochastic_grid packed_projected_vjp device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
