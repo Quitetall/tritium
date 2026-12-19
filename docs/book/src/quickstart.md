@@ -50,6 +50,10 @@ The referenced source directory supplies config, generation settings,
 `tokenizer-compat/` (tokenizer JSON, tokenizer config and chat template) and
 the BF16 n-gram table. If the source moved, pass `--source DIR` to `add`.
 For an existing file-backed INT8 table, add `--ple-int8 DIR` at registration.
+An experimental checkpoint declaring `ple-t2-v1` already includes its
+two-plane n-gram table, `ple-t2.safetensors`. Register that checkpoint
+as-is, without an INT8 override. The source config and tokenizer are
+still needed. Check for `+ T2` in the format reported by `show`.
 
 ```sh
 tritium add qwen4 /path/to/qwen4-35b-a3b-ternary-ptq

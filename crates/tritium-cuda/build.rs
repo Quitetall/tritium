@@ -69,6 +69,7 @@ fn main() {
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
+    println!("cargo:rerun-if-changed=kernels/qwen4_mtp.cuh");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

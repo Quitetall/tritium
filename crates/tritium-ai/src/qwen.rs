@@ -1,11 +1,124 @@
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
+use tritium_nn::Qwen4MtpPolicy;
 use tritium_nn::{
     Qwen4PleEmbeddingTable, Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
 };
 use tritium_serve::{FinishReason, GenError, GenRequest, Generator, Sampling, Step};
 
+// Private, operator-pinned benchmark profile. Never discover arbitrary
+// sidecar paths from an untrusted model directory.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    version: u32,
+    device: String,
+    prepack: String,
+    draft: std::path::PathBuf,
+    compact: Option<std::path::PathBuf>,
+    draft_hash: String,
+    compact_hash: Option<String>,
+    costs: [f64; 4],
+    mixed: [[f64; 2]; 5],
+    chat: [[f64; 2]; 5],
+    long: [[f64; 2]; 5],
+}
+
+struct Dispatch {
+    short: Option<Qwen4MtpPolicy>,
+    long: Option<Qwen4MtpPolicy>,
+}
+
+impl Profile {
+    fn dispatch(&self) -> Option<Dispatch> {
+        Qwen4MtpPolicy::admit(self.costs, self.mixed)?;
+        let short = Qwen4MtpPolicy::admit(self.costs, self.chat);
+        let long = Qwen4MtpPolicy::admit(self.costs, self.long);
+        (short.is_some() || long.is_some()).then_some(Dispatch { short, long })
+    }
+}
+
+fn dispatch(
+    cuda: &tritium_cuda::CudaBackend,
+    model: &mut Qwen4TernaryResident,
+    free: u64,
+    context: usize,
+) -> Option<Dispatch> {
+    use std::path::PathBuf;
+    use tritium_spec::TernaryBackend;
+    let path = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_MTP_PROFILE")?);
+    if !path.is_absolute()
+        || context != 2048
+        // Match the benchmark's 22,000 MiB floor, not 22 GiB. This sample
+        // is after CUDA context creation; also check current headroom below.
+        || free < 22_000 << 20
+        || std::env::var_os("TRITIUM_QWEN4_VERIFY")?.as_os_str() != "1"
+    {
+        return None;
+    }
+    let bytes = crate::artifact::read(&path, 64 * 1024).ok()?;
+    if path.file_name()?.to_str()? != blake3::hash(&bytes).to_hex().as_str() {
+        return None;
+    }
+    let p: Profile = serde_json::from_slice(&bytes).ok()?;
+    let pin = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_PREPACK")?);
+    if p.version != 1
+        || p.device != cuda.capabilities().device_name
+        || pin.file_name()?.to_str()? != p.prepack
+    {
+        return None;
+    }
+    let selected = p.dispatch()?;
+    let (_, telemetry) = cuda.start_memory_telemetry().ok()?;
+    let headroom = telemetry.sample_synchronized().ok()?.device_free_bytes;
+    // Includes the shared embedding upload and room for transient buffers.
+    let required = if p.compact.is_some() { 3 } else { 4 };
+    if headroom < required << 30 {
+        return None;
+    }
+    let matches = |path: &std::path::Path, expected: &str| -> Option<()> {
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !path.is_absolute() || !meta.is_file() || meta.len() > 2 << 30 {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(file).ok()?;
+        (hash.finalize().to_hex().as_str() == expected).then_some(())
+    };
+    matches(&p.draft, &p.draft_hash)?;
+    if p.compact.is_some() != p.compact_hash.is_some() {
+        return None;
+    }
+    if let Some(child) = &p.compact {
+        matches(child, p.compact_hash.as_deref()?)?;
+    }
+    model
+        .attach_mtp(cuda, &p.draft, p.compact.as_deref())
+        .ok()?;
+    Some(selected)
+}
+
+// One resident state: KV, DeltaNet/conv, PLE history and position move
+// together. Never splice, truncate or transfer any subset to another model.
+struct Prefix {
+    owner: Arc<()>,
+    consumed: Vec<u32>,
+}
+
+impl Prefix {
+    fn reusable(&self, session: &Arc<()>, position: usize, prompt: &[u32]) -> bool {
+        Arc::ptr_eq(&self.owner, session)
+            && position == self.consumed.len()
+            && position < prompt.len()
+            && prompt.starts_with(&self.consumed)
+    }
+}
+
 struct Decoder {
+    prefix: Option<Prefix>,
+    mtp: Option<Dispatch>,
     model: Qwen4TernaryResident,
     pub context: usize,
     pub vocab: usize,
@@ -17,9 +130,11 @@ impl Decoder {
     fn run(
         &mut self,
         req: &GenRequest,
-        emit: &mut dyn FnMut(Step) -> bool,
+        session: Option<Arc<()>>,
+        emit: &mut dyn FnMut(Reply) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
+        let previous = self.prefix.take();
         if !matches!(req.sampling, Sampling::Greedy) || req.logprobs.is_some() {
             return Err(GenError::Backend(
                 "Qwen4 requires greedy decoding without logprobs".into(),
@@ -41,40 +156,125 @@ impl Decoder {
             return Ok(());
         }
         let err = |e: tritium_nn::NnError| GenError::Backend(e.to_string());
-        self.model.reset().map_err(err)?;
-        let mut token = self.model.prefill(&req.prompt_tokens).map_err(err)?;
-        for i in 1..=req.max_new {
-            if cancelled() {
-                break;
+        let position = self.model.position();
+        let reuse = previous
+            .as_ref()
+            .zip(session.as_ref())
+            .is_some_and(|(prefix, owner)| prefix.reusable(owner, position, &req.prompt_tokens));
+        let start = if reuse {
+            position
+        } else {
+            self.model.reset().map_err(err)?;
+            0
+        };
+        let mut policy = self
+            .mtp
+            .as_ref()
+            .and_then(|d| if req.max_new > 256 { d.long } else { d.short })
+            .filter(|p| p.eligible(reuse, req.max_new, req.stop_eos, &self.end));
+        let token = if policy.is_some() {
+            self.model.prefill_mtp(&req.prompt_tokens)
+        } else {
+            self.model.prefill(&req.prompt_tokens[start..])
+        }
+        .map_err(err)?;
+        let mut batch = vec![token];
+        let mut next = session.map(|owner| Prefix {
+            owner,
+            consumed: req.prompt_tokens.clone(),
+        });
+        let mut emitted = 0;
+        while !cancelled() {
+            let Some(&last) = batch.last() else {
+                return Err(GenError::Backend("empty Qwen4 batch".into()));
+            };
+            emitted += batch.len();
+            if emitted > req.max_new
+                || (req.stop_eos
+                    && batch[..batch.len() - 1]
+                        .iter()
+                        .any(|t| self.end.contains(t)))
+            {
+                return Err(GenError::Backend("invalid Qwen4 verified prefix".into()));
             }
-            let stop = req.stop_eos && self.end.contains(&token);
-            let finish_reason = if stop {
+            let finish = if req.stop_eos && self.end.contains(&last) {
+                *batch.last_mut().unwrap() = self.eos;
                 Some(FinishReason::Stop)
-            } else if i == req.max_new {
+            } else if emitted == req.max_new {
                 Some(FinishReason::Length)
             } else {
                 None
             };
-            // The existing serving worker consumes one canonical end sentinel.
-            if !emit(Step {
-                token: if stop { self.eos } else { token },
-                finished: finish_reason.is_some(),
-                finish_reason,
-                logprobs: None,
-            }) || finish_reason.is_some()
-                || cancelled()
-            {
+            if !emit(Reply::new(&batch, finish)?) || cancelled() {
                 break;
             }
-            token = self.model.step(token).map_err(err)?;
+            if let Some(prefix) = &mut next {
+                // The current final sample has not been fed to the target yet.
+                let fed = batch.len() - usize::from(finish.is_some());
+                prefix.consumed.extend_from_slice(&batch[..fed]);
+            }
+            if finish.is_some() {
+                self.prefix = next;
+                break;
+            }
+            if let Some(policy) = &mut policy {
+                batch = policy
+                    .advance(&mut self.model, &batch, req.max_new - emitted)
+                    .map_err(err)?
+                    .tokens;
+            } else {
+                batch[0] = self.model.step(last).map_err(err)?;
+            }
         }
         Ok(())
     }
 }
 
+// One channel transfer per verified round. Do not wait for another round
+// to fill the packet: first token, serial fallback, and EOS are immediate.
+struct Reply {
+    tokens: [u32; 4],
+    len: usize,
+    finish: Option<FinishReason>,
+}
+impl Reply {
+    fn new(ids: &[u32], finish: Option<FinishReason>) -> Result<Self, GenError> {
+        let mut tokens = [0; 4];
+        if ids.is_empty() || ids.len() > tokens.len() {
+            return Err(GenError::Backend("invalid Qwen4 batch size".into()));
+        }
+        tokens[..ids.len()].copy_from_slice(ids);
+        Ok(Self {
+            tokens,
+            len: ids.len(),
+            finish,
+        })
+    }
+    fn deliver(&self, emit: &mut dyn FnMut(Step) -> bool, cancelled: &dyn Fn() -> bool) -> bool {
+        for (i, &token) in self.tokens[..self.len].iter().enumerate() {
+            let finish_reason = if i + 1 == self.len { self.finish } else { None };
+            if cancelled()
+                || !emit(Step {
+                    token,
+                    finished: finish_reason.is_some(),
+                    finish_reason,
+                    logprobs: None,
+                })
+            {
+                return false;
+            }
+        }
+        self.finish.is_none()
+    }
+}
+
 // CUDA graph handles are thread-affine. Construct, run and destroy them on
 // one owning thread. Only token requests and bounded replies cross threads.
-type Job = (GenRequest, SyncSender<Result<Step, GenError>>);
+struct Job {
+    req: GenRequest,
+    session: Option<Arc<()>>,
+    reply: SyncSender<Result<Reply, GenError>>,
+}
 pub(super) struct Qwen {
     jobs: Option<SyncSender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -115,11 +315,16 @@ impl Qwen {
                         capture_layers: false,
                         layers: None,
                     };
-                    let model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
+                    let mut model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
+                    let mtp = dispatch(&cuda, &mut model, free, context);
+                    model.executor_mut().prepare_serving_graphs()
+                        .map_err(|e| crate::Error::invalid(e.to_string()))?;
                     Ok((
                         cuda,
                         Decoder {
                             model,
+                            mtp,
+                            prefix: None,
                             context,
                             vocab,
                             end,
@@ -137,9 +342,9 @@ impl Qwen {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for (req, reply) in rx {
+                for Job {req, reply, session} in rx {
                     if let Err(e) =
-                        decoder.run(&req, &mut |step| reply.send(Ok(step)).is_ok(), &|| false)
+                        decoder.run(&req, session, &mut |step| reply.send(Ok(step)).is_ok(), &|| false)
                     {
                         let _ = reply.send(Err(e));
                     }
@@ -183,6 +388,18 @@ impl Generator for Qwen {
         emit: &mut dyn FnMut(Step) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
+        self.run(req, emit, cancelled, None)
+    }
+}
+
+impl Qwen {
+    pub(super) fn run(
+        &mut self,
+        req: &GenRequest,
+        emit: &mut dyn FnMut(Step) -> bool,
+        cancelled: &dyn Fn() -> bool,
+        session: Option<Arc<()>>,
+    ) -> Result<(), GenError> {
         if cancelled() || req.max_new == 0 {
             return Ok(());
         }
@@ -191,14 +408,16 @@ impl Generator for Qwen {
         self.jobs
             .as_ref()
             .ok_or_else(offline)?
-            .send((req.clone(), tx))
+            .send(Job {
+                req: req.clone(),
+                reply: tx,
+                session,
+            })
             .map_err(|_| offline())?;
         while !cancelled() {
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(result) => {
-                    let step = result?;
-                    let done = step.finished;
-                    if cancelled() || !emit(step) || done {
+                    if !result?.deliver(emit, cancelled) {
                         return Ok(());
                     }
                 }
@@ -207,5 +426,62 @@ impl Generator for Qwen {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_tokens_stream_individually_and_cancel_inside_a_round() {
+        for reason in [FinishReason::Stop, FinishReason::Length] {
+            let packet = Reply::new(&[3, 5, 7, 11], Some(reason)).unwrap();
+            let mut received = Vec::new();
+            assert!(!packet.deliver(
+                &mut |s| {
+                    received.push((s.token, s.finished, s.finish_reason));
+                    true
+                },
+                &|| false
+            ));
+            assert_eq!(
+                received,
+                vec![
+                    (3, false, None),
+                    (5, false, None),
+                    (7, false, None),
+                    (11, true, Some(reason))
+                ]
+            );
+            let mut seen = Vec::new();
+            assert!(!packet.deliver(
+                &mut |s| {
+                    seen.push(s.token);
+                    seen.len() < 2
+                },
+                &|| false
+            ));
+            assert_eq!(seen, [3, 5]);
+            assert!(!packet.deliver(&mut |_| panic!("delivery after cancellation"), &|| true));
+        }
+        assert!(Reply::new(&[], None).is_err());
+        assert!(Reply::new(&[0; 5], None).is_err());
+    }
+
+    #[test]
+    fn only_the_owner_can_extend_the_exact_consumed_prefix() {
+        let owner = Arc::new(());
+        let prefix = Prefix {
+            owner: owner.clone(),
+            consumed: vec![7, 3, 1],
+        };
+        let prompt = [7, 3, 1, 4];
+        assert!(prefix.reusable(&owner, 3, &prompt));
+        assert!(!prefix.reusable(&Arc::new(()), 3, &prompt));
+        assert!(!prefix.reusable(&owner, 2, &prompt));
+        assert!(!prefix.reusable(&owner, 3, &prompt[..3]));
+        assert!(!prefix.reusable(&owner, 3, &prompt[..2]));
+        assert!(!prefix.reusable(&owner, 3, &[7, 3, 2, 4]));
     }
 }

@@ -161,6 +161,11 @@ an unambiguous `default`; standalone unbound template files are not loaded.
 The fixed MiniJinja 3.0 guest is interpreted by Wasmi 2.0 without imports. Each
 compile/render gets fresh state, 32 MiB maximum linear memory, 50 million Wasm
 fuel, bounded stack/tables and a four-request nonblocking concurrency limit.
+Only rendering the exact normalized Qwen4 text template pinned in
+`chat_renderer.rs` gets 3 million additional fuel per message after eight,
+capped at 410 million. The alternating assistant branch otherwise exhausts
+fuel at turn eight even for single-letter replies. Validation, other templates
+and all other limits are unchanged. No retry on failure.
 Templates are at most 32 KiB, configurations/input/output at most 1 MiB, and
 conversations at most 256 messages. These are experimental policy limits, not
 whole-process RSS limits, guaranteed wall deadlines or security qualification.

@@ -56,7 +56,9 @@ pub use lowrank::{
     QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
     Qwen4ResidentCorrection,
 };
+mod mtp;
 mod qsa_probe;
+mod verify;
 
 /// Largest context the executor allocates KV for: the checkpoint's QSA indexer
 /// budget, past which dense attention is no longer the model's attention.
@@ -440,6 +442,7 @@ pub enum Qwen4ResidentPhase {
     Capture,
 }
 
+#[derive(Clone)]
 enum Op {
     Launch {
         function: sys::CUfunction,
@@ -764,6 +767,9 @@ impl Kernels {
 /// Built by [`CudaBackend::build_qwen4_resident`]. Holds its own KV cache and
 /// recurrent state; [`Self::reset`] starts a new sequence.
 pub struct Qwen4Resident {
+    // Dropped before the target allocations referenced by the draft graphs.
+    draft: Option<mtp::Draft>,
+    draft_profile: bool,
     stream: Arc<CudaStream>,
     _kernels: Kernels,
     _layers: Vec<LayerState>,
@@ -782,6 +788,9 @@ pub struct Qwen4Resident {
     head: Vec<Op>,
     /// The batched prefill; `None` when the model needs token-by-token prefill.
     prefill: Option<Prefill>,
+    // Optional short verification graphs; ordinary decode never allocates
+    // the rollback image or per-row logits.
+    verification: Option<verify::Verification>,
     /// Low-rank correction kernels' scratch and tensors.
     _lowrank: LowRank,
     body_graph: Option<SendGraph>,
@@ -1393,6 +1402,7 @@ impl CudaBackend {
             None => None,
         };
         let mut rows_ops: Vec<RowsOp> = Vec::new();
+        let mut replay = verify::Replay::default();
         let mut corrector = LowRank::new(
             stream,
             k_lowrank_down,
@@ -2340,6 +2350,7 @@ impl CudaBackend {
                         phase: Qwen4ResidentPhase::Ple,
                     });
                     let channel_blocks = blocks(ch, ELEMENTWISE_THREADS)?;
+                    replay.ple = Some(rows_ops.len());
                     rows_ops.push(RowsOp {
                         function: k_ple_conv_rows,
                         grid: Box::new(move |_| (channel_blocks, 1, 1)),
@@ -2556,6 +2567,7 @@ impl CudaBackend {
                             Qwen4ResidentPhase::DeltaNetProjection,
                         )?;
                         let conv_blocks = blocks(conv_width, ELEMENTWISE_THREADS)?;
+                        let conv_index = rows_ops.len();
                         rows_ops.push(RowsOp {
                             function: k_conv_rows,
                             grid: Box::new(move |_| (conv_blocks, 1, 1)),
@@ -2642,6 +2654,7 @@ impl CudaBackend {
                             ],
                             phase: Qwen4ResidentPhase::DeltaNetCore,
                         });
+                        replay.delta.push(conv_index);
                         let rows_out = rotate_rows(
                             &mut rows_ops,
                             rot_mixer_out,
@@ -3632,10 +3645,65 @@ impl CudaBackend {
             Qwen4ResidentPhase::Argmax,
         );
         let head = std::mem::take(&mut planner.ops);
+        let verification = if let Some(rb) = &rows_buffers
+            && qsa.is_none()
+            && std::env::var_os("TRITIUM_QWEN4_VERIFY").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            let mut mix = Vec::new();
+            hyper_rows(&mut mix, rb, &norm, true, &down, &up, r)?;
+            let n = verify::MAX_ROWS.min(chunk);
+            let logits = zeros(n * spec.vocab, "allocate Qwen4 verification logits")?;
+            let mut projection = Vec::new();
+            gemv_rows(
+                &mut projection,
+                dptr(&lm_head, stream),
+                dptr(&rb.mixed, stream),
+                h,
+                dptr(&logits, stream),
+                spec.vocab,
+                h,
+                0,
+                0,
+                spec.vocab,
+                0,
+                Qwen4ResidentPhase::Head,
+            )?;
+            replay.allocate(stream, rb, conv_width, value_heads, n)?;
+            Some(verify::Verification::new(
+                stream,
+                &resettable,
+                logits,
+                (mix, projection),
+                replay,
+                k_argmax_partial,
+                k_argmax_final,
+            )?)
+        } else {
+            None
+        };
         // KV caches need no reset (positions overwrite them); DeltaNet and PLE
         // states were registered above.
 
         let mut resident = Qwen4Resident {
+            draft: None,
+            draft_profile: h == 2048
+                && c == 4
+                && r == 256
+                && spec.vocab == 248320
+                && spec.max_context == 2048
+                && spec.layers.len() == 40
+                && spec.attention_heads == 16
+                && spec.attention_kv_heads == 2
+                && spec.attention_head_dim == 256
+                && spec.attention_rotary_dim == 64
+                && spec.rope_theta == 10_000_000.0
+                && spec.rms_norm_eps == 1e-6
+                && top_k == 8
+                && inter == 512
+                && experts == 256
+                && ple_dim == 2048
+                && qsa.is_none(),
             stream: Arc::clone(stream),
             _kernels: kernels,
             _layers: layer_states,
@@ -3655,6 +3723,7 @@ impl CudaBackend {
             }),
             buffers,
             resettable,
+            verification,
             body,
             head,
             prefill: rows_buffers.map(|buffers| Prefill {
@@ -3716,6 +3785,12 @@ impl Qwen4Resident {
     /// # Errors
     /// A driver failure.
     pub fn reset(&mut self) -> Result<(), BackendError> {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.position = 0;
+        }
+        if let Some(v) = &mut self.verification {
+            v.saved = None;
+        }
         for &(pointer, bytes) in &self.resettable {
             // SAFETY: each entry is an executor-owned device buffer of `bytes`.
             #[allow(unsafe_code)]
@@ -3790,6 +3865,42 @@ impl Qwen4Resident {
             .map_err(|error| driver_err("Qwen4 end capture", &error))?
             .ok_or_else(|| BackendError::Backend("Qwen4 graph capture produced no graph".into()))?;
         Ok(SendGraph(graph))
+    }
+
+    /// Prepare the graphs that otherwise stall the first request. Capture and
+    /// upload only: no artificial prompt or state transitions.
+    #[doc(hidden)]
+    pub fn prepare_serving_graphs(&mut self) -> Result<(), BackendError> {
+        if self.position != 0
+            || self
+                .verification
+                .as_ref()
+                .is_some_and(|v| v.saved.is_some())
+        {
+            return Err(invalid(
+                "serving preparation requires a fresh Qwen4 sequence",
+            ));
+        }
+        if self.use_graph {
+            if self.body_graph.is_none() {
+                self.body_graph = Some(self.capture_graph(&self.body)?);
+            }
+            if self.head_graph.is_none() {
+                self.head_graph = Some(self.capture_graph(&self.head)?);
+            }
+            for graph in self.body_graph.iter().chain(&self.head_graph) {
+                graph
+                    .upload()
+                    .map_err(|e| driver_err("upload Qwen4 decode graph", &e))?;
+            }
+        }
+        if self.draft.is_some() {
+            self.prepare_verification()?;
+            self.prepare_draft()?;
+        }
+        self.stream
+            .synchronize()
+            .map_err(|e| driver_err("prepare Qwen4 serving", &e))
     }
 
     fn run_body(&mut self) -> Result<(), BackendError> {

@@ -1370,6 +1370,133 @@ fn prefill_parity_of(cuda: &tritium_cuda::CudaBackend, dir: &Path) {
     assert_eq!(generated, chain, "batched generate differs");
 }
 
+#[test]
+#[ignore = "requires CUDA and TRITIUM_QWEN4_VERIFY=1"]
+fn verify_chain_preserves_continuation_on_every_reject() {
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let (dir, _source) = write_checkpoint(0x1224, true);
+    let ck = Qwen4TernaryCheckpoint::open(&dir, None).unwrap();
+    let opts = Qwen4ResidentLoadOptions {
+        max_context: 64,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model = Qwen4TernaryResident::load(&ck, &cuda, None, &opts).unwrap();
+    model.executor_mut().prepare_serving_graphs().unwrap();
+    assert_eq!(model.position(), 0);
+    let mut ids = vec![model.prefill(&TOKENS).unwrap()];
+    assert!(model.executor_mut().prepare_serving_graphs().is_err());
+    assert_eq!(model.position(), TOKENS.len());
+    let mut logits = vec![];
+    for i in 0..9 {
+        let row = model.step_logits(ids[i]).unwrap();
+        ids.push(argmax(&row) as u32);
+        logits.push(row);
+    }
+    for depth in 1..=3 {
+        for accepted in 0..=depth {
+            model.reset().unwrap();
+            let (e, p) = model.gather_rows(&TOKENS[..19]).unwrap();
+            let hc = model.executor_mut().feed_hc(&e, &p).unwrap();
+            assert_eq!(hc.len(), 19 * C * H);
+            assert_eq!(
+                model.verify_chain(&TOKENS[19..], false).unwrap().0,
+                [ids[0]]
+            );
+            let mut chain = ids[..=depth].to_vec();
+            if accepted < depth {
+                chain[accepted + 1] ^= 1;
+            }
+            let (verified, hidden) = model.verify_chain(&chain, true).unwrap();
+            assert_eq!(verified, ids[1..=accepted + 1]);
+            assert_eq!(hidden.len(), (accepted + 1) * C * H);
+            assert_eq!(model.position(), TOKENS.len() + accepted + 1);
+            for i in accepted + 1..9 {
+                assert_eq!(
+                    model.step_logits(ids[i]).unwrap(),
+                    logits[i],
+                    "readback depth {depth} hits {accepted} step {i}"
+                );
+            }
+            // The native verifier must commit the exact accepted prefix
+            // independently of the configured prompt chunk size.
+            model.reset().unwrap();
+            model.executor_mut().set_prefill_chunk(1);
+            assert_eq!(model.prefill(&TOKENS).unwrap(), ids[0]);
+            assert_eq!(model.verify_mtp(&chain).unwrap(), verified);
+            model.executor_mut().set_prefill_chunk(64);
+            assert_eq!(model.position(), TOKENS.len() + accepted + 1);
+            for i in accepted + 1..9 {
+                assert_eq!(
+                    model.step_logits(ids[i]).unwrap(),
+                    logits[i],
+                    "depth {depth} hits {accepted} step {i}"
+                );
+            }
+        }
+    }
+    // A losing calibration must use ordinary serial steps even without
+    // a draft attached. No draft KV may be accessed after fallback.
+    let mut off = tritium_nn::Qwen4MtpPolicy::calibrated([0.007, 0.016, 0.024, 0.032]);
+    model.reset().unwrap();
+    assert_eq!(model.prefill(&TOKENS).unwrap(), ids[0]);
+    for i in 0..9 {
+        let batch = off.advance(&mut model, &ids[i..=i], 9 - i).unwrap();
+        assert_eq!(batch.tokens, [ids[i + 1]]);
+        assert_eq!(batch.depth, 0);
+    }
+}
+
+#[test]
+fn adaptive_decode_requires_a_repeated_paired_win() {
+    use tritium_nn::Qwen4MtpPolicy;
+    let costs = [0.007, 0.012, 0.016, 0.019];
+    let mut pairs = [[100., 110.]; 5];
+    assert!(Qwen4MtpPolicy::admit(costs, pairs).is_some());
+    pairs[4] = [100., 86.];
+    assert!(Qwen4MtpPolicy::admit(costs, pairs).is_none());
+    pairs[4] = [100., f64::NAN];
+    assert!(Qwen4MtpPolicy::admit(costs, pairs).is_none());
+    assert!(Qwen4MtpPolicy::admit(costs, [[100., 101.]; 5]).is_none());
+    let policy = Qwen4MtpPolicy::admit(costs, [[100., 110.]; 5]).unwrap();
+    assert!(policy.eligible(false, 128, true, &[248044, 248046]));
+    assert!(!policy.eligible(true, 128, true, &[248044, 248046]));
+    assert!(!policy.eligible(false, 2, true, &[248044, 248046]));
+    assert!(!policy.eligible(false, 128, false, &[248044, 248046]));
+    assert!(!policy.eligible(false, 128, true, &[248044, 248046, 10]));
+}
+
+#[test]
+fn adaptive_decode_backs_off_to_serial_after_expensive_misses() {
+    use tritium_nn::Qwen4MtpPolicy;
+    // Seconds for a serial step and each depth on an independent warmup.
+    let mut policy = Qwen4MtpPolicy::calibrated([0.007, 0.012, 0.016, 0.019]);
+    assert_eq!(policy.depth(1), 0);
+    assert_eq!(policy.depth(2), 1);
+    assert_eq!(policy.depth(128), 1);
+    for _ in 0..8 {
+        let k = policy.depth(128);
+        policy.observe(k, k, [0.007, 0.012, 0.016, 0.019][k]);
+    }
+    assert_eq!(policy.depth(128), 3);
+    for _ in 0..5 {
+        let k = policy.depth(128);
+        if k == 0 {
+            break;
+        }
+        policy.observe(k, 0, 0.024);
+    }
+    assert_eq!(policy.depth(128), 0);
+    assert_eq!(
+        Qwen4MtpPolicy::calibrated([0.007, 0.016, 0.024, 0.030]).depth(128),
+        0
+    );
+    assert_eq!(
+        Qwen4MtpPolicy::calibrated([f64::NAN, 0.012, 0.016, 0.019]).depth(128),
+        0
+    );
+}
+
 // ------------------------------------------------- expert extra planes
 
 /// Experts given one extra plane per layer: a few, none, every one, and two at
