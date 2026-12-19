@@ -9,6 +9,8 @@ pub(super) struct Verification {
     _snapshot: CudaSlice<u8>,
     backup: Vec<Op>,
     restore: Vec<Op>,
+    backup_graph: Option<SendGraph>,
+    restore_graph: Option<SendGraph>,
     logits: CudaSlice<f32>,
     tokens: CudaSlice<u32>,
     mix: Vec<RowsOp>,
@@ -59,6 +61,8 @@ impl Verification {
             _snapshot: snapshot,
             backup,
             restore,
+            backup_graph: None,
+            restore_graph: None,
             tokens,
             logits,
             mix,
@@ -125,6 +129,12 @@ impl Qwen4Resident {
     /// vocabulary projection on every prompt token. One chunk only.
     #[doc(hidden)]
     pub fn feed_hc(&mut self, embeddings: &[f32], ple: &[f32]) -> Result<Vec<f32>, BackendError> {
+        self.feed_device_hc(embeddings, ple)?;
+        self.read_hc(embeddings.len() / self.hidden)
+    }
+
+    #[doc(hidden)]
+    pub fn feed_device_hc(&mut self, embeddings: &[f32], ple: &[f32]) -> Result<(), BackendError> {
         let n = embeddings.len() / self.hidden;
         if n == 0
             || self.verification.is_none()
@@ -135,6 +145,9 @@ impl Qwen4Resident {
         self.feed_rows(embeddings, Some(ple))?;
         let v = self.verification.as_ref().unwrap();
         v.mix[0].instantiate(n).run(self.stream.cu_stream())?;
+        Ok(())
+    }
+    fn read_hc(&self, n: usize) -> Result<Vec<f32>, BackendError> {
         let rb = &self.prefill.as_ref().unwrap().buffers;
         let mut states = vec![0.; n * self.hidden * self.hc_count];
         self.stream
@@ -147,6 +160,16 @@ impl Qwen4Resident {
     /// recurrence and convolution spans need copies; QSA is not admitted.
     #[doc(hidden)]
     pub fn save_verify_state(&mut self) -> Result<(), BackendError> {
+        if let Some(v) = &self.verification
+            && v.backup_graph.is_none()
+            && !v.backup.is_empty()
+        {
+            let backup = self.capture_graph(&v.backup)?;
+            let restore = self.capture_graph(&v.restore)?;
+            let v = self.verification.as_mut().unwrap();
+            v.backup_graph = Some(backup);
+            v.restore_graph = Some(restore);
+        }
         let v = self
             .verification
             .as_mut()
@@ -154,8 +177,10 @@ impl Qwen4Resident {
         if v.saved.is_some() {
             return Err(invalid("nested verification"));
         }
-        for op in &v.backup {
-            op.run(self.stream.cu_stream())?;
+        if let Some(graph) = &v.backup_graph {
+            graph
+                .launch()
+                .map_err(|e| driver_err("save Qwen4 recurrent state", &e))?;
         }
         v.saved = Some(self.position);
         Ok(())
@@ -170,8 +195,10 @@ impl Qwen4Resident {
             .ok_or_else(|| invalid("verification not enabled"))?;
         let position = v.saved.take().ok_or_else(|| invalid("missing snapshot"))?;
         if !commit {
-            for op in &v.restore {
-                op.run(self.stream.cu_stream())?;
+            if let Some(graph) = &v.restore_graph {
+                graph
+                    .launch()
+                    .map_err(|e| driver_err("restore Qwen4 recurrent state", &e))?;
             }
             self.position = position;
         }
@@ -185,6 +212,16 @@ impl Qwen4Resident {
         embeddings: &[f32],
         ple: &[f32],
     ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
+        let tokens = self.verify_device_rows(embeddings, ple)?;
+        let states = self.read_hc(tokens.len())?;
+        Ok((tokens, states))
+    }
+    #[doc(hidden)]
+    pub fn verify_device_rows(
+        &mut self,
+        embeddings: &[f32],
+        ple: &[f32],
+    ) -> Result<Vec<u32>, BackendError> {
         let n = embeddings.len() / self.hidden;
         let p = self
             .prefill
@@ -227,14 +264,10 @@ impl Qwen4Resident {
             .launch()
             .map_err(|e| driver_err("verify graph", &e))?;
         let mut tokens = vec![0u32; n];
-        let mut states = vec![0f32; n * self.hc_count * self.hidden];
         self.stream
             .memcpy_dtoh(&v.tokens.slice(..n), &mut tokens)
             .map_err(|e| driver_err("verify tokens", &e))?;
-        self.stream
-            .memcpy_dtoh(&rb.state.slice(..states.len()), &mut states)
-            .map_err(|e| driver_err("verify residuals", &e))?;
         self.position += n;
-        Ok((tokens, states))
+        Ok(tokens)
     }
 }

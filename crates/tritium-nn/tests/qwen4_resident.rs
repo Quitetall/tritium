@@ -1411,6 +1411,18 @@ fn verify_chain_preserves_continuation_on_every_reject() {
                 assert_eq!(
                     model.step_logits(ids[i]).unwrap(),
                     logits[i],
+                    "readback depth {depth} hits {accepted} step {i}"
+                );
+            }
+            // The no-readback path uses a different rollback replay.
+            model.reset().unwrap();
+            assert_eq!(model.prefill(&TOKENS).unwrap(), ids[0]);
+            assert_eq!(model.verify_mtp(&chain).unwrap(), verified);
+            assert_eq!(model.position(), TOKENS.len() + accepted + 1);
+            for i in accepted + 1..9 {
+                assert_eq!(
+                    model.step_logits(ids[i]).unwrap(),
+                    logits[i],
                     "depth {depth} hits {accepted} step {i}"
                 );
             }

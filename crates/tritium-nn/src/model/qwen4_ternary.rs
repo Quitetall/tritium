@@ -2658,6 +2658,73 @@ mod resident {
             tokens: &[u32],
             speculative: bool,
         ) -> Result<(Vec<u32>, Vec<f32>), NnError> {
+            self.verify_impl(tokens, speculative, true)
+        }
+
+        /// Benchmark-only native MTP for greedy, dense-equivalent Qwen4.
+        #[doc(hidden)]
+        pub fn attach_mtp(
+            &mut self,
+            backend: &CudaBackend,
+            path: &Path,
+            compact: Option<&Path>,
+        ) -> Result<(), NnError> {
+            let draft = SafetensorsFile::open(path)?;
+            let child = compact.map(SafetensorsFile::open).transpose()?;
+            self.executor
+                .attach_mtp(
+                    backend,
+                    &self.embedding.bits,
+                    child.is_some(),
+                    |key, ty, shape| {
+                        let data = if ty == "BF16" {
+                            draft.bytes(&format!("mtp.{key}"), ty, shape)
+                        } else {
+                            child
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    tritium_spec::BackendError::InvalidInput("missing P2".into())
+                                })?
+                                .bytes(key, ty, shape)
+                        };
+                        data.map_err(|e| tritium_spec::BackendError::InvalidInput(e.to_string()))
+                    },
+                )
+                .map_err(backend_error)
+        }
+
+        /// Prime target and draft with shifted prefix pairs. The final
+        /// prompt row stays on device for the first proposal.
+        #[doc(hidden)]
+        pub fn prefill_mtp(&mut self, prompt: &[u32]) -> Result<u32, NnError> {
+            let (&last, body) = prompt
+                .split_last()
+                .ok_or_else(|| backend_error("empty MTP prompt"))?;
+            if self.position() != 0 || prompt.len() >= self.executor.max_context() {
+                return Err(backend_error("invalid MTP prompt position or length"));
+            }
+            for (chunk, shifted) in body.chunks(256).zip(prompt[1..].chunks(256)) {
+                let (e, ple) = self.gather_rows(chunk)?;
+                self.executor
+                    .mtp_prefix(&e, &ple, shifted)
+                    .map_err(backend_error)?;
+            }
+            Ok(self.verify_mtp(&[last])?[0])
+        }
+
+        /// Commit the pending input and just the matching draft prefix.
+        #[doc(hidden)]
+        pub fn verify_mtp(&mut self, tokens: &[u32]) -> Result<Vec<u32>, NnError> {
+            self.verify_impl(tokens, tokens.len() > 1, false)
+                .map(|(ids, _)| ids)
+        }
+
+        fn verify_impl(
+            &mut self,
+            tokens: &[u32],
+            speculative: bool,
+            readback: bool,
+        ) -> Result<(Vec<u32>, Vec<f32>), NnError> {
             if !(1..=4).contains(&tokens.len()) || tokens.iter().any(|&t| t >= self.vocab) {
                 return Err(NnError::Backend("invalid Qwen4 verification tokens".into()));
             }
@@ -2667,7 +2734,14 @@ mod resident {
             }
             let attempt = (|| {
                 let (e, ple) = self.gather_rows(tokens)?;
-                self.executor.verify_rows(&e, &ple).map_err(backend_error)
+                if readback {
+                    self.executor.verify_rows(&e, &ple).map_err(backend_error)
+                } else {
+                    self.executor
+                        .verify_device_rows(&e, &ple)
+                        .map(|ids| (ids, Vec::new()))
+                        .map_err(backend_error)
+                }
             })();
             if !speculative {
                 return attempt;
@@ -2688,7 +2762,16 @@ mod resident {
                     ple.context = ctx;
                 }
                 if keep != 0 {
-                    self.feed_batch(&tokens[..keep])?;
+                    if readback {
+                        self.feed_batch(&tokens[..keep])?;
+                    } else {
+                        // Restore the accepted residuals in the target's HC
+                        // scratch without the vocabulary head or host copy.
+                        let (e, ple) = self.gather_rows(&tokens[..keep])?;
+                        self.executor
+                            .feed_device_hc(&e, &ple)
+                            .map_err(backend_error)?;
+                    }
                 }
             }
             let (mut ids, mut states) = attempt?;

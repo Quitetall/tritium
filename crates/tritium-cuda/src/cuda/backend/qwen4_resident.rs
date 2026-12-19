@@ -56,6 +56,7 @@ pub use lowrank::{
     QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
     Qwen4ResidentCorrection,
 };
+mod mtp;
 mod qsa_probe;
 mod verify;
 
@@ -441,6 +442,7 @@ pub enum Qwen4ResidentPhase {
     Capture,
 }
 
+#[derive(Clone)]
 enum Op {
     Launch {
         function: sys::CUfunction,
@@ -765,6 +767,9 @@ impl Kernels {
 /// Built by [`CudaBackend::build_qwen4_resident`]. Holds its own KV cache and
 /// recurrent state; [`Self::reset`] starts a new sequence.
 pub struct Qwen4Resident {
+    // Dropped before the target allocations referenced by the draft graphs.
+    draft: Option<mtp::Draft>,
+    draft_profile: bool,
     stream: Arc<CudaStream>,
     _kernels: Kernels,
     _layers: Vec<LayerState>,
@@ -3676,6 +3681,24 @@ impl CudaBackend {
         // states were registered above.
 
         let mut resident = Qwen4Resident {
+            draft: None,
+            draft_profile: h == 2048
+                && c == 4
+                && r == 256
+                && spec.vocab == 248320
+                && spec.max_context == 2048
+                && spec.layers.len() == 40
+                && spec.attention_heads == 16
+                && spec.attention_kv_heads == 2
+                && spec.attention_head_dim == 256
+                && spec.attention_rotary_dim == 64
+                && spec.rope_theta == 10_000_000.0
+                && spec.rms_norm_eps == 1e-6
+                && top_k == 8
+                && inter == 512
+                && experts == 256
+                && ple_dim == 2048
+                && qsa.is_none(),
             stream: Arc::clone(stream),
             _kernels: kernels,
             _layers: layer_states,
@@ -3757,6 +3780,9 @@ impl Qwen4Resident {
     /// # Errors
     /// A driver failure.
     pub fn reset(&mut self) -> Result<(), BackendError> {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.position = 0;
+        }
         if let Some(v) = &mut self.verification {
             v.saved = None;
         }
