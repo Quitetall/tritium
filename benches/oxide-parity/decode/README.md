@@ -188,7 +188,9 @@ live in separate modules.
 ## Portable training pilot (Linux, 64-bit)
 
 The training image replaces a subset of train_grad.cu. It covers the
-ternary forward and three gradients, SGD, standard and cautious AdamW,
+ternary forward and three gradients, TQ2 projected input gradients, SGD,
+standard and cautious AdamW, 8-bit moments, BF16 master updates and
+stochastic BF16 grid rounding,
 Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
 mask, column copies, transpose, embedding gradients, bias, MSE, dense
 cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
@@ -209,7 +211,7 @@ mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
-cargo test --locked -p tritium-cuda --features cuda --lib -- device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- adamw_step_8bit adamw_step_bf16 stochastic_grid packed_projected_vjp device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
 
 ## Check the GPU launch inventory

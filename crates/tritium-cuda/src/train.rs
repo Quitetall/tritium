@@ -12022,6 +12022,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stochastic_grid_matches_host_bits() {
+        use tritium_train::bf16;
+        let Ok(backend) = CudaBackend::new(0) else {
+            eprintln!("skipping stochastic grid parity: no CUDA device");
+            return;
+        };
+        let mut values = seeded_uniform(0x550, 257, -5.0, 5.0);
+        values.extend([
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(1),
+        ]);
+        for seed in [0, 0x1234_5678_9abc_def0, u64::MAX] {
+            let mut device = backend.stream().clone_htod(&values).unwrap();
+            backend.sr_round_to_bf16grid_dev(&mut device, seed).unwrap();
+            let got = backend.stream().clone_dtoh(&device).unwrap();
+            for (i, &v) in values.iter().enumerate() {
+                let expected = bf16::from_f32_stochastic(v, bf16::dither16(seed, i));
+                assert_eq!(
+                    got[i].to_bits(),
+                    u32::from(expected) << 16,
+                    "seed {seed} index {i}"
+                );
+            }
+        }
+    }
+
     /// Lever 5: the device `adamw_step_bf16_master` kernel must be bit-identical to a host AdamW loop
     /// that keeps the master in bf16 and stochastic-rounds each update via `tritium_train::bf16`. Same
     /// dither stream (seed ^ step, index), same `--fmad=false` correctly-rounded ops ⇒ exact match on

@@ -1095,12 +1095,17 @@ pub unsafe fn rope_apply(
 
 // Match the per-element xorshift stream in the training reference.
 #[inline(always)]
-fn fsq_uniform(seed: u64, index: usize) -> f32 {
+fn random_word(seed: u64, index: usize) -> u64 {
     let mut state = (seed ^ (index as u64).wrapping_mul(0x9E3779B97F4A7C15)) | 1;
     state ^= state << 13;
     state ^= state >> 7;
     state ^= state << 17;
-    (state % 1_000_000) as f32 / 1_000_000.0
+    state
+}
+
+#[inline(always)]
+fn fsq_uniform(seed: u64, index: usize) -> f32 {
+    (random_word(seed, index) % 1_000_000) as f32 / 1_000_000.0
 }
 
 #[inline(always)]
@@ -2206,5 +2211,174 @@ pub unsafe fn hestia_relax_backward_tau_finalize(parts: *const f32, out: *mut f3
             i += 256;
         }
         tau_reduce(SharedArray::as_raw_mut_ptr(&raw mut SUM), sum, out);
+    }
+}
+
+#[inline(always)]
+fn stochastic_bf16(value: f32, seed: u64, i: usize) -> u16 {
+    let bits = value.to_bits();
+    if !value.is_finite() {
+        let high = (bits >> 16) as u16;
+        return if value.is_nan() { high | 0x40 } else { high };
+    }
+    let dither = (random_word(seed, i) >> 32) as u16;
+    (bits.wrapping_add(dither as u32) >> 16) as u16
+}
+
+#[kernel]
+pub unsafe fn sr_round_to_bf16grid(buf: *mut f32, n: i32, seed: u64) {
+    let i = thread::index_1d().get();
+    if i < n as usize {
+        unsafe {
+            let rounded = stochastic_bf16(*buf.add(i), seed, i);
+            *buf.add(i) = f32::from_bits((rounded as u32) << 16);
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn adamw_step_bf16_master(
+    master: *mut u16,
+    grad: *const f32,
+    m: *mut f32,
+    v: *mut f32,
+    n: i32,
+    seed: u64,
+    lr: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    c1: f32,
+    c2: f32,
+    eps: f32,
+    shrink: f32,
+) {
+    let i = thread::index_1d().get();
+    if i < n as usize {
+        unsafe {
+            let w = f32::from_bits((*master.add(i) as u32) << 16);
+            let g = *grad.add(i);
+            let mean = b1 * *m.add(i) + a1 * g;
+            let second = b2 * *v.add(i) + a2 * g * g;
+            *m.add(i) = mean;
+            *v.add(i) = second;
+            let updated = w * shrink - lr * (mean / c1 / ((second / c2).sqrt() + eps));
+            *master.add(i) = stochastic_bf16(updated, seed, i);
+        }
+    }
+}
+
+// One CTA per optimizer block. Inactive lanes must reach each barrier.
+// The second moment is stored in square-root space.
+#[kernel]
+pub unsafe fn adamw_step_8bit(
+    param: *mut f32,
+    grad: *const f32,
+    mq: *mut i8,
+    vq: *mut u8,
+    ms: *mut f32,
+    vs: *mut f32,
+    n: i32,
+    lr: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    c1: f32,
+    c2: f32,
+    eps: f32,
+    shrink: f32,
+) {
+    static mut PEAKS: SharedArray<f32, 512> = SharedArray::UNINIT;
+    let block = thread::blockIdx_x() as usize;
+    let t = thread::threadIdx_x() as usize;
+    let i = block * 256 + t;
+    let mut mean = 0.0f32;
+    let mut root = 0.0f32;
+    unsafe {
+        if i < n as usize {
+            let g = *grad.add(i);
+            let m = *mq.add(i) as f32 * *ms.add(block);
+            let r = *vq.add(i) as f32 * *vs.add(block);
+            mean = b1 * m + a1 * g;
+            let second = b2 * (r * r) + a2 * g * g;
+            *param.add(i) =
+                *param.add(i) * shrink - lr * (mean / c1 / ((second / c2).sqrt() + eps));
+            root = second.sqrt();
+        }
+        let a = SharedArray::as_raw_mut_ptr(&raw mut PEAKS);
+        let b = a.add(256);
+        *a.add(t) = mean.abs();
+        *b.add(t) = root;
+        thread::sync_threads();
+        let mut stride = 128;
+        while stride > 0 {
+            if t < stride {
+                *a.add(t) = (*a.add(t)).max(*a.add(t + stride));
+                *b.add(t) = (*b.add(t)).max(*b.add(t + stride));
+            }
+            thread::sync_threads();
+            stride /= 2;
+        }
+        if t == 0 {
+            *a = if *a > 0.0 { *a / 127.0 } else { 0.0 };
+            *b = if *b > 0.0 { *b / 255.0 } else { 0.0 };
+            *ms.add(block) = *a;
+            *vs.add(block) = *b;
+        }
+        thread::sync_threads();
+        if i < n as usize {
+            *mq.add(i) = if *a > 0.0 {
+                (mean / *a).round().max(-127.0).min(127.0) as i8
+            } else {
+                0
+            };
+            // A positive root must survive the next quiet step.
+            *vq.add(i) = if *b > 0.0 && root > 0.0 {
+                (root / *b).round().max(1.0).min(255.0) as u8
+            } else {
+                0
+            };
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn tq2_projected_grad_a(
+    gy: *const f32,
+    weights: *const u8,
+    scales: *const f32,
+    ga: *mut f32,
+    m: i32,
+    n: i32,
+    k: i32,
+    bytes: i32,
+) {
+    let i = thread::index_1d().get();
+    let (n, k) = (n as usize, k as usize);
+    if i >= m as usize * k {
+        return;
+    }
+    let c = i % k;
+    let offset = c / 256 * 66 + (c / 128 % 2) * 32 + c % 32;
+    let shift = 2 * (c / 32 % 4);
+    unsafe {
+        let mut acc = 0.0;
+        for row in 0..n {
+            let g = *gy.add(i / k * n + row);
+            let scale = *scales.add(row);
+            if !g.is_finite() || !scale.is_finite() {
+                acc = f32::NAN;
+                break;
+            }
+            let code = (*weights.add(row * bytes as usize + offset) >> shift) & 3;
+            if code == 2 {
+                acc += g * scale;
+            } else if code == 0 {
+                acc -= g * scale;
+            }
+        }
+        *ga.add(i) = acc;
     }
 }

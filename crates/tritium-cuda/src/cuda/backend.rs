@@ -1306,7 +1306,7 @@ impl CudaBackend {
         let func_grad_s = portable_module
             .load_function(KERNEL_NAME_GRAD_S)
             .map_err(|e| driver_err("resolve grad_s kernel", &e))?;
-        let func_projected_grad_a = grad_module
+        let func_projected_grad_a = portable_module
             .load_function(KERNEL_NAME_PROJECTED_GRAD_A)
             .map_err(|e| driver_err("resolve tq2_projected_grad_a kernel", &e))?;
         let func_projected_grad_weight = portable_module
@@ -1324,13 +1324,13 @@ impl CudaBackend {
         let func_salt_quantize_grouped = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_GROUPED)
             .map_err(|e| driver_err("resolve salt_quantize_forward_grouped kernel", &e))?;
-        let func_adamw_step_8bit = grad_module
+        let func_adamw_step_8bit = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP_8BIT)
             .map_err(|e| driver_err("resolve adamw_step_8bit kernel", &e))?;
-        let func_adamw_step_bf16_master = grad_module
+        let func_adamw_step_bf16_master = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP_BF16_MASTER)
             .map_err(|e| driver_err("resolve adamw_step_bf16_master kernel", &e))?;
-        let func_sr_round_to_bf16grid = grad_module
+        let func_sr_round_to_bf16grid = portable_module
             .load_function(KERNEL_NAME_SR_ROUND_TO_BF16GRID)
             .map_err(|e| driver_err("resolve sr_round_to_bf16grid kernel", &e))?;
         let func_salt_pack_training = portable_module
