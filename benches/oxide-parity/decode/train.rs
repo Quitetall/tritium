@@ -2382,3 +2382,597 @@ pub unsafe fn tq2_projected_grad_a(
         *ga.add(i) = acc;
     }
 }
+
+// The portable kernels use a single thread and the host-provided scratch
+// spans. Preserve the reference contraction order for shared KV heads.
+#[inline(always)]
+unsafe fn attention_probs(
+    q: *const f32,
+    k: *const f32,
+    p: *mut f32,
+    seq: usize,
+    heads: usize,
+    kv: usize,
+    d: usize,
+    causal: i32,
+    h: usize,
+    scale: f32,
+) {
+    let vh = h / (heads / kv);
+    unsafe {
+        for r in 0..seq {
+            let row = p.add(r * seq);
+            let mut peak = f32::NEG_INFINITY;
+            for c in 0..seq {
+                let mut dot = 0.0;
+                for j in 0..d {
+                    dot += *q.add((r * heads + h) * d + j) * *k.add((c * kv + vh) * d + j);
+                }
+                let score = if causal != 0 && c > r {
+                    f32::NEG_INFINITY
+                } else {
+                    dot * scale
+                };
+                *row.add(c) = score;
+                peak = peak.max(score);
+            }
+            let mut total = 0.0;
+            for c in 0..seq {
+                let ex = if causal != 0 && c > r {
+                    0.0
+                } else {
+                    (*row.add(c) - peak).exp()
+                };
+                *row.add(c) = ex;
+                total += ex;
+            }
+            for c in 0..seq {
+                *row.add(c) /= total;
+            }
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn attention_forward_portable(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    p: *mut f32,
+    seq: i32,
+    heads: i32,
+    kv: i32,
+    d: i32,
+    causal: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    let (seq, heads, kv, d) = (seq as usize, heads as usize, kv as usize, d as usize);
+    let scale = 1.0 / (d as f32).sqrt();
+    unsafe {
+        for h in 0..heads {
+            let vh = h / (heads / kv);
+            attention_probs(q, k, p, seq, heads, kv, d, causal, h, scale);
+            for r in 0..seq {
+                for j in 0..d {
+                    let mut acc = 0.0;
+                    for c in 0..seq {
+                        acc += *p.add(r * seq + c) * *v.add((c * kv + vh) * d + j);
+                    }
+                    *out.add((r * heads + h) * d + j) = acc;
+                }
+            }
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn attention_backward_portable(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    gy: *const f32,
+    gq: *mut f32,
+    gk: *mut f32,
+    gv: *mut f32,
+    p: *mut f32,
+    gp: *mut f32,
+    seq: i32,
+    heads: i32,
+    kv: i32,
+    d: i32,
+    causal: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    let (seq, heads, kv, d) = (seq as usize, heads as usize, kv as usize, d as usize);
+    let scale = 1.0 / (d as f32).sqrt();
+    unsafe {
+        let mut h = heads;
+        while h > 0 {
+            h -= 1;
+            let vh = h / (heads / kv);
+            attention_probs(q, k, p, seq, heads, kv, d, causal, h, scale);
+            for r in 0..seq {
+                let row = r * seq;
+                for c in 0..seq {
+                    *gp.add(row + c) = 0.0;
+                }
+                for j in 0..d {
+                    let g = *gy.add((r * heads + h) * d + j);
+                    for c in 0..seq {
+                        let vi = (c * kv + vh) * d + j;
+                        *gp.add(row + c) += g * *v.add(vi);
+                        *gv.add(vi) += g * *p.add(row + c);
+                    }
+                }
+                let mut dot = 0.0;
+                for c in 0..seq {
+                    dot += *p.add(row + c) * *gp.add(row + c);
+                }
+                for c in 0..seq {
+                    let g = if causal != 0 && c > r {
+                        0.0
+                    } else {
+                        *p.add(row + c) * (*gp.add(row + c) - dot) * scale
+                    };
+                    *gp.add(row + c) = g;
+                    for j in 0..d {
+                        let qi = (r * heads + h) * d + j;
+                        let ki = (c * kv + vh) * d + j;
+                        *gq.add(qi) += g * *k.add(ki);
+                        *gk.add(ki) += g * *q.add(qi);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Use height one for 1D. Flatten patches in channel, height, width
+// order. The host validates all dimensions and owns the scratch spans.
+#[inline(always)]
+fn patch_index(
+    row: usize,
+    col: usize,
+    b: usize,
+    g: usize,
+    ci: usize,
+    groups: usize,
+    ih: usize,
+    iw: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    dw: usize,
+    top: usize,
+    left: usize,
+    ow: usize,
+) -> usize {
+    let y = row / ow * sh + (col / kw % kh) * dh;
+    let x = row % ow * sw + (col % kw) * dw;
+    if y < top || x < left || y - top >= ih || x - left >= iw {
+        return usize::MAX;
+    }
+    let channel = g * (ci / groups) + col / (kw * kh);
+    ((b * ci + channel) * ih + (y - top)) * iw + (x - left)
+}
+
+#[inline(always)]
+unsafe fn conv_forward(
+    x: *const f32,
+    w: *const f32,
+    s: *const f32,
+    y: *mut f32,
+    batch: usize,
+    ci: usize,
+    co: usize,
+    ih: usize,
+    iw: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    dw: usize,
+    top: usize,
+    left: usize,
+    groups: usize,
+    oh: usize,
+    ow: usize,
+) {
+    let rows = oh * ow;
+    let cols = ci / groups * kh * kw;
+    let channels = co / groups;
+    unsafe {
+        for b in 0..batch {
+            for g in 0..groups {
+                for r in 0..rows {
+                    for n in 0..channels {
+                        let out = g * channels + n;
+                        let mut sum = 0.0;
+                        for c in 0..cols {
+                            let idx = patch_index(
+                                r, c, b, g, ci, groups, ih, iw, kh, kw, sh, sw, dh, dw, top, left,
+                                ow,
+                            );
+                            let value = if idx == usize::MAX { 0.0 } else { *x.add(idx) };
+                            sum += value * *w.add(out * cols + c);
+                        }
+                        *y.add((b * co + out) * rows + r) = *s.add(out) * sum;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Match the host reduction boundaries. 1D accumulates a complete group
+// before scattering. 2D uses a 32-row scratch tile including the final tail.
+#[inline(always)]
+unsafe fn conv_backward(
+    x: *const f32,
+    w: *const f32,
+    s: *const f32,
+    gy: *const f32,
+    gx: *mut f32,
+    gw: *mut f32,
+    gs: *mut f32,
+    patch: *mut f32,
+    go: *mut f32,
+    gpatch: *mut f32,
+    local_w: *mut f32,
+    local_s: *mut f32,
+    batch: usize,
+    ci: usize,
+    co: usize,
+    ih: usize,
+    iw: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    dw: usize,
+    top: usize,
+    left: usize,
+    groups: usize,
+    oh: usize,
+    ow: usize,
+    tile: usize,
+) {
+    let rows = oh * ow;
+    let cols = ci / groups * kh * kw;
+    let channels = co / groups;
+    unsafe {
+        for b in 0..batch {
+            for g in 0..groups {
+                let mut start = 0;
+                while start < rows {
+                    let count = (rows - start).min(tile);
+                    for r in 0..count {
+                        for c in 0..cols {
+                            let idx = patch_index(
+                                start + r,
+                                c,
+                                b,
+                                g,
+                                ci,
+                                groups,
+                                ih,
+                                iw,
+                                kh,
+                                kw,
+                                sh,
+                                sw,
+                                dh,
+                                dw,
+                                top,
+                                left,
+                                ow,
+                            );
+                            *patch.add(r * cols + c) =
+                                if idx == usize::MAX { 0.0 } else { *x.add(idx) };
+                            *gpatch.add(r * cols + c) = 0.0;
+                        }
+                        for n in 0..channels {
+                            *go.add(r * channels + n) =
+                                *gy.add((b * co + g * channels + n) * rows + start + r);
+                        }
+                    }
+                    for i in 0..channels * cols {
+                        *local_w.add(i) = 0.0;
+                    }
+                    for n in 0..channels {
+                        *local_s.add(n) = 0.0;
+                    }
+                    for r in 0..count {
+                        for n in 0..channels {
+                            let out = g * channels + n;
+                            let grad = *go.add(r * channels + n);
+                            let scaled = grad * *s.add(out);
+                            let mut dot = 0.0;
+                            for c in 0..cols {
+                                let value = *patch.add(r * cols + c);
+                                let weight = *w.add(out * cols + c);
+                                dot += value * weight;
+                                *gpatch.add(r * cols + c) += scaled * weight;
+                                *local_w.add(n * cols + c) += scaled * value;
+                            }
+                            *local_s.add(n) += grad * dot;
+                        }
+                    }
+                    for n in 0..channels {
+                        let out = g * channels + n;
+                        *gs.add(out) += *local_s.add(n);
+                        for c in 0..cols {
+                            *gw.add(out * cols + c) += *local_w.add(n * cols + c);
+                        }
+                    }
+                    for r in 0..count {
+                        for c in 0..cols {
+                            let idx = patch_index(
+                                start + r,
+                                c,
+                                b,
+                                g,
+                                ci,
+                                groups,
+                                ih,
+                                iw,
+                                kh,
+                                kw,
+                                sh,
+                                sw,
+                                dh,
+                                dw,
+                                top,
+                                left,
+                                ow,
+                            );
+                            if idx != usize::MAX {
+                                *gx.add(idx) += *gpatch.add(r * cols + c);
+                            }
+                        }
+                    }
+                    start += count;
+                }
+            }
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn conv1d_forward_portable(
+    x: *const f32,
+    w: *const f32,
+    s: *const f32,
+    y: *mut f32,
+    batch: i32,
+    ci: i32,
+    co: i32,
+    iw: i32,
+    kw: i32,
+    sw: i32,
+    dw: i32,
+    left: i32,
+    groups: i32,
+    ow: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        conv_forward(
+            x,
+            w,
+            s,
+            y,
+            batch as usize,
+            ci as usize,
+            co as usize,
+            1,
+            iw as usize,
+            1,
+            kw as usize,
+            1,
+            sw as usize,
+            1,
+            dw as usize,
+            0,
+            left as usize,
+            groups as usize,
+            1,
+            ow as usize,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn conv1d_backward_portable(
+    x: *const f32,
+    w: *const f32,
+    s: *const f32,
+    gy: *const f32,
+    gx: *mut f32,
+    gw: *mut f32,
+    gs: *mut f32,
+    patch: *mut f32,
+    go: *mut f32,
+    gpatch: *mut f32,
+    local_w: *mut f32,
+    local_s: *mut f32,
+    batch: i32,
+    ci: i32,
+    co: i32,
+    iw: i32,
+    kw: i32,
+    sw: i32,
+    dw: i32,
+    left: i32,
+    groups: i32,
+    ow: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        conv_backward(
+            x,
+            w,
+            s,
+            gy,
+            gx,
+            gw,
+            gs,
+            patch,
+            go,
+            gpatch,
+            local_w,
+            local_s,
+            batch as usize,
+            ci as usize,
+            co as usize,
+            1,
+            iw as usize,
+            1,
+            kw as usize,
+            1,
+            sw as usize,
+            1,
+            dw as usize,
+            0,
+            left as usize,
+            groups as usize,
+            1,
+            ow as usize,
+            ow as usize,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn conv2d_forward_portable(
+    x: *const f32,
+    w: *const f32,
+    s: *const f32,
+    y: *mut f32,
+    batch: i32,
+    ci: i32,
+    co: i32,
+    ih: i32,
+    iw: i32,
+    kh: i32,
+    kw: i32,
+    sh: i32,
+    sw: i32,
+    dh: i32,
+    dw: i32,
+    top: i32,
+    left: i32,
+    groups: i32,
+    oh: i32,
+    ow: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        conv_forward(
+            x,
+            w,
+            s,
+            y,
+            batch as usize,
+            ci as usize,
+            co as usize,
+            ih as usize,
+            iw as usize,
+            kh as usize,
+            kw as usize,
+            sh as usize,
+            sw as usize,
+            dh as usize,
+            dw as usize,
+            top as usize,
+            left as usize,
+            groups as usize,
+            oh as usize,
+            ow as usize,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn conv2d_backward_portable(
+    x: *const f32,
+    w: *const f32,
+    s: *const f32,
+    gy: *const f32,
+    gx: *mut f32,
+    gw: *mut f32,
+    gs: *mut f32,
+    patch: *mut f32,
+    go: *mut f32,
+    gpatch: *mut f32,
+    local_w: *mut f32,
+    local_s: *mut f32,
+    batch: i32,
+    ci: i32,
+    co: i32,
+    ih: i32,
+    iw: i32,
+    kh: i32,
+    kw: i32,
+    sh: i32,
+    sw: i32,
+    dh: i32,
+    dw: i32,
+    top: i32,
+    left: i32,
+    groups: i32,
+    oh: i32,
+    ow: i32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    unsafe {
+        conv_backward(
+            x,
+            w,
+            s,
+            gy,
+            gx,
+            gw,
+            gs,
+            patch,
+            go,
+            gpatch,
+            local_w,
+            local_s,
+            batch as usize,
+            ci as usize,
+            co as usize,
+            ih as usize,
+            iw as usize,
+            kh as usize,
+            kw as usize,
+            sh as usize,
+            sw as usize,
+            dh as usize,
+            dw as usize,
+            top as usize,
+            left as usize,
+            groups as usize,
+            oh as usize,
+            ow as usize,
+            32,
+        );
+    }
+}
