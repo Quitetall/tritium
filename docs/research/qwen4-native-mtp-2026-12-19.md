@@ -1,7 +1,8 @@
 # Native Qwen4 MTP: experimental short-context benchmark
 
 Extends the [live benchmark](qwen4-live-mtp-2026-12-14.md) for the exact
-P2 + Q8 + T2/B3 35B A3B target, no session or serving dispatch. No change
+P2 + Q8 + T2/B3 35B A3B target. The native benchmark bypasses serving;
+an optional pinned profile exercises direct inference separately. No change
 to inference defaults or to the separate compiler migration. Requires a
 quiet CUDA device. This benchmark is not a qualification receipt.
 
@@ -17,7 +18,10 @@ target decisions are authoritative.
 Prompt body rows advance draft KV with shifted embeddings. Verification
 leaves HC rows in device scratch. A proposal miss restores recurrent
 and convolution buffers via a cached graph and rewinds host PLE history
-and KV position. Only committed inputs replay. Draft KV positions past
+and KV position. Native verification records per-layer projected QKV and
+gate rows. A miss replays only the committed convolution, prep and
+recurrence steps, using scratch for the PLE residual add. The diagnostic
+readback path retains full replay as a reference. Draft KV positions past
 the last committed pair are overwritten from target features at the
 next round. Only IDs and host embedding/PLE inputs cross devices during
 timed generation. The explicit trace preflight reads HC for comparison.
@@ -51,3 +55,71 @@ blocks and 95% t intervals. Report warm count decode and chat separately.
 Do not pool variants or treat a comparison with an earlier binary as a
 same-run speedup. Failure, contention or loss of exact parity invalidates
 a timing claim. Leave speculation off absent a verified net improvement.
+
+## Adaptive experiment and opt-in dispatch
+
+Replace the final depth with `auto` for the five-block comparison. Median
+serial step time and median round times at each depth come from three
+separate warmup prompts (minimum eight samples each). The request starts
+at depth one if predicted throughput beats serial by 2.5%. After three
+and six consecutive full hits the controller can also choose depths two
+and three. It compares expected committed tokens per second, using a
+geometric survival estimate, with 20% updates to acceptance and cost.
+Stops count as lost capacity. A serial step retires the draft for the rest
+of the request. The JSONL `adaptive` flag distinguishes adaptive legs from
+serial controls; use each round's depth, not the top-level zero.
+
+For local experiments only, use the checked run and its trusted launcher
+manifest to pin a profile. Do not treat a hash as independent approval.
+The manifest maps raw file stem to exact command in `commands`, absolute
+input names to SHA-256 in `sha256`. Keep sibling `.samples` and `.log`.
+The verifier output contains the raw and telemetry SHA-256, checked count,
+ready record and five serial/trial pairs per metric. The supplied local
+run includes these files, the checker, and exact command lines.
+
+```sh
+python3 scripts/qwen4-mtp-profile.py "$RAW" "$CHECKED" "$REQUESTS" "$IMAGE" "$DRAFT" "$OUT" "$INPUTS" --compact "$P2"
+TRITIUM_QWEN4_MTP_PROFILE="$OUT/$HASH" "$BIN/qwen4_pilot" "$B3" < "$REQUESTS"
+```
+
+Keep the prepack and verifier environment from above. Profile path is
+absolute, filename the BLAKE3 of its contents. The same CUDA name, pinned
+prepack, draft bytes and 2048 context are required. Allow 22,000 MiB
+after CUDA initialization plus 3 GiB free after target load (4 for BF16).
+Mixed and relevant subgroup must each gain over 2.5% with positive lower
+paired 95% bound. The short-budget proxy uses chat, the >256 budget proxy
+the eight 512-cap math prompts; not a guarantee for arbitrary workloads.
+Prefix reuse, other stop sets and absent or invalid profiles stay serial.
+No public flags or changes to the installed launcher. Unset the profile
+and verifier at process start to roll back.
+
+## December 19 development measurements
+
+One RTX 4090, driver 620.85.02, Linux x86-64, P2 routed draft. Fixed
+screens, one block each at 6da9102e, serial → trial mixed tokens/s:
+K1 119.07 → 131.30, K2 107.84 → 135.06, K3 119.09 → 140.41. K2 first
+serial pass was 97.06 versus 118.62 at end. Do not rank from single blocks.
+All 408 prompt/output/position signatures matched the prior serial control.
+
+Native auto at 997ecc44, five uninterrupted ABBA blocks, 680/680 exact:
+
+| tokens/s | serial | auto | paired difference 95% interval |
+|---|---:|---:|---:|
+| Mixed | 116.09 | 143.44 | +23.71 to +31.01 |
+| Chat | 101.21 | 110.91 | +3.85 to +15.54 |
+| GSM8K | 119.62 | 148.09 | +24.69 to +32.25 |
+| Warm counting | 142.49 | 227.51 | +82.35 to +87.70 |
+
+Excluding block one: mixed +22.13%, chat +7.38% (sensitivity only).
+Chat p95 token-availability gap increased 9.10 → 14.67 ms. Peak sampled
+process VRAM 18,908 MiB. Dynamic depths 0/1/2/3: 2815/4317/2572/2825
+rounds. No sampled concurrent compute in included trials. CPU load varied.
+This measures repeated prompts, not accuracy or generalization.
+
+Direct `qwen4_pilot` at 2bf43b67 includes detokenization and streaming.
+Three consecutive passes per process, separate serial and profiled loads,
+204/204 responses identical including finish reason and usage. Aggregate
+mixed 109.06 → 114.80; chat 92.56 → 89.05. Individual profiled passes
+104.93/132.54/110.39 mixed. Variable host I/O, no paired serving claim.
+Keep the profile experimental. A matched, interleaved direct serving gate
+with cold and warm I/O controls is still needed before rollout.
