@@ -282,7 +282,7 @@ fn main() {
         &out_dir,
         "semantic_ops",
         "TRITIUM_SEMANTIC_OXIDE_PTX",
-        "b65fb64b28fccde993df45670d7dacd2d73c70994e46219ea39fe33d1244151e",
+        "b45245096e5ed53e52d90a5a3b42a3ea1a87cad22829f93dec6b7cbdaf233808",
     ) {
         println!("cargo:rustc-cfg=oxide_semantic");
     }
