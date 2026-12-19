@@ -51,8 +51,8 @@ pub unsafe fn rope_kv_fused_g(
     }
 }
 
-// One block per query head. The last dim/32 warps each consume a
-// different 32-column stripe from the same ordered softmax.
+// The graph grid is fixed at capture. Select the active stripe count from
+// the live KV length and leave prefetch blocks at a fixed offset.
 #[kernel]
 pub unsafe fn attention_exact(
     q: *const f32,
@@ -68,11 +68,11 @@ pub unsafe fn attention_exact(
 ) {
     let block = thread::blockIdx_x() as usize;
     let heads = nkv as usize * 4;
-    let columns = dim as usize;
-    if block >= heads {
+    let max_blocks = heads * (dim as usize / 32);
+    if block >= max_blocks {
         // One line per thread per iteration. Limit extra CTAs so
         // attention can occupy the SM while the fetches are pending.
-        let lane = (block - heads) * 256 + thread::threadIdx_x() as usize;
+        let lane = (block - max_blocks) * 256 + thread::threadIdx_x() as usize;
         unsafe {
             let mut j = 0usize;
             #[unroll]
@@ -89,14 +89,25 @@ pub unsafe fn attention_exact(
         }
         return;
     }
-    let h = block;
+    let count = unsafe { *ctrl.add(2) as usize + 1 };
+    let columns = if count <= 64 {
+        32
+    } else if count < 128 {
+        64
+    } else {
+        dim as usize
+    };
+    let stripes = dim as usize / columns;
+    if block >= heads * stripes {
+        return;
+    }
+    let h = block / stripes;
     let kv = h / 4;
     let t = thread::threadIdx_x() as usize;
     let sc = DynamicSharedArray::<f32>::get();
     static mut MAX: SharedArray<f32, 256> = SharedArray::UNINIT;
     unsafe {
         let red = SharedArray::as_raw_mut_ptr(&raw mut MAX);
-        let count = *ctrl.add(2) as usize + 1;
         let mut local = f32::NEG_INFINITY;
         let mut j = t;
         while j < count {
@@ -135,7 +146,7 @@ pub unsafe fn attention_exact(
         }
         let stride = nkv as usize * dim as usize;
         let mut first = [0.0f32; 128];
-        let col = t & (columns - 1);
+        let col = block % stripes * columns + (t & (columns - 1));
         if t >= 256 - columns && count >= 128 {
             let column = v.add(kv * dim as usize + col);
             let mut i = 0;
@@ -859,6 +870,45 @@ pub unsafe fn head_refine(
         };
         if lane == 0 {
             *ptr = score;
+        }
+    }
+}
+
+// Experimental target QKV: each CTA normalizes the original activation
+// independently. Never alias the input with the projected output.
+#[kernel]
+pub unsafe fn packed5_norm_qkv(
+    x: *const f32,
+    gain: *const f32,
+    eps: f32,
+    w: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+) {
+    static mut S: SharedArray<f32, 1153> = SharedArray::UNINIT;
+    let t = thread::threadIdx_x() as usize;
+    let block = thread::blockIdx_x() as usize;
+    unsafe {
+        let tmp = SharedArray::as_raw_mut_ptr(&raw mut S);
+        let a = tmp.add(512).cast::<i8>();
+        let scale = tmp.add(1152);
+        // Each of 120 blocks processes 32 rows. Issue hints before the reductions.
+        let line = block * 128 + t;
+        if t < 128 {
+            let ptr = w.add(line * 128);
+            ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+        }
+        norm_registers::<10>(false, x, gain, eps, a, scale, tmp);
+        thread::sync_threads();
+        let mut i = 0;
+        #[unroll]
+        while i < 4 {
+            let row = block * 32 + t / 32 + i * 8;
+            let sum = five_dot::<4, 20>(a, w.add(row * 512), (t % 32) as u32);
+            if t % 32 == 0 {
+                *out.add(row) = sum as f32 * *scales.add(row) * *scale;
+            }
+            i += 1;
         }
     }
 }
