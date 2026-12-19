@@ -45,10 +45,14 @@ layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
 context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
-One 256-thread block per query head computes attention scores, the
-softmax and the weighted sum. The first 32 values per output lane can
+Each 256-thread block computes the scores and softmax of one query head
+and writes 32 output columns. The first 64 values per output lane can
 load before the denominator is ready. All dot products, the denominator
-and the value accumulation retain their original order.
+and the value accumulation retain their original order. On the packed target,
+64 extra blocks issue L2 prefetch hints for the output and gate/up weights
+during attention. Each of their 256 threads requests four 128-byte lines.
+Normalization also prefetches a prefix of the following projection.
+The drafter does not use these prefetch blocks.
 
 Before capture, Rust mode packs the target's QKV, gate/up, output and
 down projections on the CPU. Each byte holds five trits 128 columns
@@ -84,22 +88,28 @@ greedy traces. The stored Transformers reference is a separate comparison.
 Only single-step greedy selection on the 2560-wide Rust target uses the
 screen. Prefill, full logits, the drafter and draft chains retain the
 exhaustive FP16 head. Set TRITIUM_FULL_HEAD=1 to disable screening. The
-extra graph and one-byte copy are built before warm timing. The copy,
-scale and lower-bound buffers cost 128256 × (2560 + 8) bytes. The existing
+extra graph and five-bit copy are built before warm timing. The copy,
+scale and estimate buffers cost 128256 × (1600 + 8) bytes. Each lane
+packs 16 offset codes into five 16-bit words. The words are interleaved
+across the warp so that each load reads consecutive addresses. The existing
 logits buffer holds upper bounds and then the retained exact scores.
 
-For a row with scale s = max(abs(w)) / 127, the host rounds w/s to
-the nearest signed byte q. A warp estimates the score as s times the
+For a row with scale s = max(abs(w)) / 15, the host rounds w/s to
+the nearest integer q in [-15, 15]. A warp estimates the score as s times the
 ordered dot of q and the hidden vector h. The interval radius is
-0.505 × s × sum(abs(h)) + 1e-25. Only rows strictly below the largest
-lower bound can be dropped. Survivors use the same FP16 dot and tie
+0.505 × s × sum(abs(h)) + 1e-25. Each of 16 warps selects its highest
+estimated row and recomputes the FP16 score. The best finite score among
+those rows is a lower bound on the full maximum, regardless of how the
+estimates ranked the rows. A row is dropped only when its upper bound
+is strictly below that cutoff. With no finite candidate the cutoff is
+negative infinity. Survivors use the same FP16 dot and tie
 rule as the exhaustive implementation. No fixed candidate cap applies.
 
 For the admitted width, each path through the f32 dot has at most 80
 additions, five shuffle additions, one product and one final rescaling.
 With u = 2^-24, 87u/(1-87u) is below 5.2e-6. The two dot errors cost
-at most 2 × 128 × 5.2e-6 in units of s times the true L1 norm. The
-division and byte rounding error is below 0.50002 in those units.
+at most 2 × 16 × 5.2e-6 in units of s times the true L1 norm. The
+division and integer rounding error is below 0.50002 in those units.
 The remaining margin covers the rounded norm, radius and endpoints.
 The absolute term covers subnormal rounding. A nonfinite weight forces
 its row to be read in full. A nonfinite or excessively large hidden L1
@@ -187,8 +197,11 @@ live in separate modules.
 
 ## Portable training pilot (Linux, 64-bit)
 
-The training image replaces a subset of train_grad.cu. It covers the
-ternary forward and three gradients, SGD, standard and cautious AdamW,
+The pinned training image supplies all 78 kernels used by the portable
+CUDA training backend. It covers the
+ternary forward and three gradients, TQ2 projected input gradients, SGD,
+standard and cautious AdamW, 8-bit moments, BF16 master updates and
+stochastic BF16 grid rounding,
 Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
 mask, column copies, transpose, embedding gradients, bias, MSE, dense
 cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
@@ -201,15 +214,16 @@ across 16 rows. Fast kernels use four rows and preserve the group and
 plane order of the corresponding NVCC kernels. Grouped SALT uses
 128 threads per group and 384 shared floats. Both iterative fitting and
 the geometric ladder support rotated groups and ragged tails. The ladder
-uses the host's quarter-octave constants and tie order. Other unmigrated
-kernels still resolve from NVCC. Do not use these results to qualify training performance.
+uses the host's quarter-octave constants and tie order. Grouped 1D and 2D
+convolution and grouped-query attention include forward and backward passes.
+External framework launches still use NVCC. Do not use these results to qualify training performance.
 
 ```sh
 mkdir "$OUT/train"
 CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
 export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
-cargo test --locked -p tritium-cuda --features cuda --lib -- device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- adamw_step_8bit adamw_step_bf16 stochastic_grid packed_projected_vjp device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
 ```
 
 ## Check the GPU launch inventory

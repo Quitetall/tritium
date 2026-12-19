@@ -51,7 +51,7 @@ pub unsafe fn rope_kv_fused_g(
     }
 }
 
-// Compute scores and consume them within one block per head.
+// Compute scores and consume them within each 32-column stripe.
 #[kernel]
 pub unsafe fn attention_exact(
     q: *const f32,
@@ -62,8 +62,33 @@ pub unsafe fn attention_exact(
     nkv: i32,
     dim: i32,
     scale: f32,
+    proj: *const u8,
+    gate: *const u8,
 ) {
-    let h = thread::blockIdx_x() as usize;
+    let block = thread::blockIdx_x() as usize;
+    let heads = nkv as usize * 4;
+    let stripes = dim as usize / 32;
+    if block >= heads * stripes {
+        // One line per thread per iteration. Limit extra CTAs so
+        // attention can occupy the SM while the fetches are pending.
+        let lane = (block - heads * stripes) * 256 + thread::threadIdx_x() as usize;
+        unsafe {
+            let mut j = 0usize;
+            #[unroll]
+            while j < 4 {
+                let i = lane + j * 16384;
+                let ptr = if i < 10240 {
+                    proj.add(i * 128)
+                } else {
+                    gate.add((i - 10240) * 128)
+                };
+                ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+                j += 1;
+            }
+        }
+        return;
+    }
+    let h = block / stripes;
     let kv = h / 4;
     let t = thread::threadIdx_x() as usize;
     let sc = DynamicSharedArray::<f32>::get();
@@ -107,14 +132,14 @@ pub unsafe fn attention_exact(
             local = local.max(x);
             j += 256;
         }
-        // Issue loads before the ordered softmax denominator.
         let stride = nkv as usize * dim as usize;
-        let mut first = [0.0f32; 32];
-        if t < dim as usize && count >= 32 {
-            let column = v.add(kv * dim as usize + t);
+        let mut first = [0.0f32; 64];
+        let col = block % stripes * 32 + t;
+        if t < 32 && count >= 64 {
+            let column = v.add(kv * dim as usize + col);
             let mut i = 0;
             #[unroll]
-            while i < 32 {
+            while i < 64 {
                 let val: f32;
                 let ptr = column.add(i * stride);
                 ptx_asm!("ld.global.f32 %0, [%1];",out("=f") val,in("l") ptr);
@@ -176,16 +201,16 @@ pub unsafe fn attention_exact(
         }
         thread::sync_threads();
         let inv = *red;
-        if t >= dim as usize {
+        if t >= 32 {
             return;
         }
         let mut acc = 0.0;
-        let column = v.add(kv * dim as usize + t);
+        let column = v.add(kv * dim as usize + col);
         j = 0;
-        if count >= 32 {
+        if count >= 64 {
             let mut i = 0;
             #[unroll]
-            while i < 32 {
+            while i < 64 {
                 let weight = *sc.add(i) * inv;
                 acc += if weight != 0.0 {
                     weight * first[i]
@@ -194,7 +219,7 @@ pub unsafe fn attention_exact(
                 };
                 i += 1;
             }
-            j = 32;
+            j = 64;
         }
         while j + 32 <= count {
             let mut i = 0;
@@ -225,7 +250,7 @@ pub unsafe fn attention_exact(
             }
             j += 1;
         }
-        *out.add(h * dim as usize + t) = acc;
+        *out.add(h * dim as usize + col) = acc;
     }
 }
 
@@ -524,7 +549,17 @@ pub unsafe fn rmsnorm_quant_i8(
     n: i32,
     out: *mut i8,
     scale: *mut f32,
+    next_weights: *const u8,
 ) {
+    if thread::blockIdx_x() != 0 {
+        let line = (thread::blockIdx_x() as usize - 1) * 256 + thread::threadIdx_x() as usize;
+        unsafe {
+            let ptr = next_weights.add(line * 128);
+            ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+        }
+        return;
+    }
+
     static mut S: SharedArray<f32, 512> = SharedArray::UNINIT;
     let row = DynamicSharedArray::<f32>::get();
     unsafe {
@@ -546,7 +581,17 @@ pub unsafe fn gate_norm_quant_i8(
     n: i32,
     out: *mut i8,
     scale: *mut f32,
+    next_weights: *const u8,
 ) {
+    if thread::blockIdx_x() != 0 {
+        let line = (thread::blockIdx_x() as usize - 1) * 256 + thread::threadIdx_x() as usize;
+        unsafe {
+            let ptr = next_weights.add(line * 128);
+            ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+        }
+        return;
+    }
+
     static mut S: SharedArray<f32, 512> = SharedArray::UNINIT;
     let row = DynamicSharedArray::<f32>::get();
     unsafe {
@@ -652,7 +697,7 @@ pub unsafe fn head_bounds(
     h: *const f32,
     bytes: *const i8,
     meta: *const f32,
-    lower: *mut f32,
+    estimates: *mut f32,
     upper: *mut f32,
 ) {
     let t = thread::threadIdx_x() as usize;
@@ -663,13 +708,19 @@ pub unsafe fn head_bounds(
         let mut norm = 0.0f32;
         let mut i = 0;
         #[unroll]
-        while i < 20 {
-            let word = *bytes.cast::<i32>().add(row * 640 + i * 32 + lane);
+        while i < 5 {
+            let ptr = bytes.cast::<u16>().add(row * 800 + i * 160 + lane);
             let mut j = 0;
             #[unroll]
-            while j < 4 {
-                let x = *h.add(i * 128 + j * 32 + lane);
-                let q = (word >> (8 * j)) as i8;
+            while j < 16 {
+                let bit = j * 5;
+                let p = ptr.add(bit / 16 * 32);
+                let mut word = (*p as u32) >> (bit % 16);
+                if bit % 16 > 11 {
+                    word |= (*p.add(32) as u32) << (16 - bit % 16);
+                }
+                let q = (word & 31) as i32 - 15;
+                let x = *h.add(i * 512 + j * 32 + lane);
                 sum += x * q as f32;
                 norm += x.abs();
                 j += 1;
@@ -690,17 +741,13 @@ pub unsafe fn head_bounds(
         if lane == 0 {
             let scale = *meta.add(row);
             let center = sum * scale;
-            // Nearest i8 rounding costs <= 0.50002 scale per weight.
+            // Nearest five-bit rounding costs <= 0.50002 scale per weight.
             // Each ordered dot has at most 87 roundings on a path, so
             // both f32 errors and norm/endpoint rounding cost < 0.002
             // scale per unit L1. Include an absolute underflow margin.
             let radius = norm * (0.505 * scale) + 1.0e-25;
             let valid = norm < 1.0e28 && scale.is_finite();
-            *lower.add(row) = if valid {
-                center - radius
-            } else {
-                f32::NEG_INFINITY
-            };
+            *estimates.add(row) = if valid { center } else { f32::NEG_INFINITY };
             *upper.add(row) = if valid {
                 center + radius
             } else {
@@ -711,35 +758,76 @@ pub unsafe fn head_bounds(
 }
 
 #[kernel]
-pub unsafe fn head_threshold(lower: *mut f32) {
+pub unsafe fn head_threshold(estimates: *mut f32, h: *const f32, table: *const u16) {
     let t = thread::threadIdx_x() as usize;
-    static mut VALUES: SharedArray<f32, 512> = SharedArray::UNINIT;
+    let lane = t % 32;
+    let warp = t / 32;
+    static mut VALUES: SharedArray<f32, 16> = SharedArray::UNINIT;
     unsafe {
         let v = SharedArray::as_raw_mut_ptr(&raw mut VALUES);
         let mut peak = f32::NEG_INFINITY;
+        let mut id = 0u32;
         let mut j = t;
         while j < 128256 {
-            peak = peak.max(*lower.add(j));
-            j += 512;
-        }
-        *v.add(t) = peak;
-        thread::sync_threads();
-        let mut half = 256;
-        while half > 0 {
-            if t < half {
-                *v.add(t) = (*v.add(t)).max(*v.add(t + half));
+            let mut i = 0;
+            #[unroll]
+            while i < 16 {
+                let row = j + i * 512;
+                if row < 128256 {
+                    let val = *estimates.add(row);
+                    let take = val > peak;
+                    id = if take { row as u32 } else { id };
+                    peak = peak.max(val);
+                }
+                i += 1;
             }
-            thread::sync_threads();
-            half /= 2;
+            j += 8192;
         }
+        let mut level = 0;
+        #[unroll]
+        while level < 5 {
+            let off = 16u32 >> level;
+            let other: f32;
+            let index: u32;
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") peak,in("r") off);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=r") index,in("r") id,in("r") off);
+            if other > peak {
+                id = index;
+            }
+            peak = peak.max(other);
+            level += 1;
+        }
+        let winner: u32;
+        ptx_asm!("shfl.sync.idx.b32 %0, %1, 0, 31, 0xffffffff;",out("=r") winner,in("r") id);
+        let value = head_dot(h, table, 2560, winner, lane as u32);
+        if lane == 0 {
+            *v.add(warp) = if value.is_finite() {
+                value
+            } else {
+                f32::NEG_INFINITY
+            };
+        }
+        thread::sync_threads();
         if t == 0 {
-            *lower = *v;
+            let mut best = f32::NEG_INFINITY;
+            let mut i = 0;
+            #[unroll]
+            while i < 16 {
+                best = best.max(*v.add(i));
+                i += 1;
+            }
+            *estimates = best;
         }
     }
 }
 
 #[kernel]
-pub unsafe fn head_refine(h: *const f32, table: *const u16, lower: *const f32, upper: *mut f32) {
+pub unsafe fn head_refine(
+    h: *const f32,
+    table: *const u16,
+    estimates: *const f32,
+    upper: *mut f32,
+) {
     let tid = thread::threadIdx_x();
     let row = thread::blockIdx_x() * 8 + tid / 32;
     let lane = tid % 32;
@@ -747,7 +835,7 @@ pub unsafe fn head_refine(h: *const f32, table: *const u16, lower: *const f32, u
         let ptr = upper.add(row as usize);
         // Only the writer reads this slot. Broadcast the decision so
         // independent thread scheduling cannot race a skipped-row store.
-        let take = if lane == 0 && *ptr >= *lower {
+        let take = if lane == 0 && *ptr >= *estimates {
             1u32
         } else {
             0u32

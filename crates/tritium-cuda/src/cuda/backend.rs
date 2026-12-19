@@ -1279,21 +1279,15 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_RELU2_GATE)
             .map_err(|e| driver_err("resolve relu2_gate kernel", &e))?;
 
-        // The v0.50 training backward kernels (their own `--fmad=false` PTX, compute_75).
-        let grad_module = ctx
-            .load_module(Ptx::from_src(TRAIN_GRAD_PTX))
-            .map_err(|e| driver_err("load train_grad ptx", &e))?;
-        // Only migrated entries use the pinned image. Remaining training
-        // kernels retain their original module and numerical contracts.
+        // The portable training backend resolves every entry from one
+        // image. External framework launches still use TRAIN_GRAD_PTX.
         #[cfg(oxide_training)]
-        let portable_module = ctx
-            .load_module(Ptx::from_src(include_str!(concat!(
-                env!("OUT_DIR"),
-                "/oxide_train.ptx"
-            ))))
-            .map_err(|e| driver_err("load Oxide training kernels", &e))?;
+        let training_ptx = include_str!(concat!(env!("OUT_DIR"), "/oxide_train.ptx"));
         #[cfg(not(oxide_training))]
-        let portable_module = &grad_module;
+        let training_ptx = TRAIN_GRAD_PTX;
+        let portable_module = ctx
+            .load_module(Ptx::from_src(training_ptx))
+            .map_err(|e| driver_err("load portable training kernels", &e))?;
         let func_train_forward = portable_module
             .load_function(KERNEL_NAME_TRAIN_FWD)
             .map_err(|e| driver_err("resolve train_forward kernel", &e))?;
@@ -1306,7 +1300,7 @@ impl CudaBackend {
         let func_grad_s = portable_module
             .load_function(KERNEL_NAME_GRAD_S)
             .map_err(|e| driver_err("resolve grad_s kernel", &e))?;
-        let func_projected_grad_a = grad_module
+        let func_projected_grad_a = portable_module
             .load_function(KERNEL_NAME_PROJECTED_GRAD_A)
             .map_err(|e| driver_err("resolve tq2_projected_grad_a kernel", &e))?;
         let func_projected_grad_weight = portable_module
@@ -1324,13 +1318,13 @@ impl CudaBackend {
         let func_salt_quantize_grouped = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_GROUPED)
             .map_err(|e| driver_err("resolve salt_quantize_forward_grouped kernel", &e))?;
-        let func_adamw_step_8bit = grad_module
+        let func_adamw_step_8bit = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP_8BIT)
             .map_err(|e| driver_err("resolve adamw_step_8bit kernel", &e))?;
-        let func_adamw_step_bf16_master = grad_module
+        let func_adamw_step_bf16_master = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP_BF16_MASTER)
             .map_err(|e| driver_err("resolve adamw_step_bf16_master kernel", &e))?;
-        let func_sr_round_to_bf16grid = grad_module
+        let func_sr_round_to_bf16grid = portable_module
             .load_function(KERNEL_NAME_SR_ROUND_TO_BF16GRID)
             .map_err(|e| driver_err("resolve sr_round_to_bf16grid kernel", &e))?;
         let func_salt_pack_training = portable_module
@@ -1511,22 +1505,22 @@ impl CudaBackend {
         let func_muon_step = portable_module
             .load_function(KERNEL_NAME_MUON_STEP)
             .map_err(|e| driver_err("resolve muon_step kernel", &e))?;
-        let func_conv1d_fwd = grad_module
+        let func_conv1d_fwd = portable_module
             .load_function(KERNEL_NAME_CONV1D_FWD)
             .map_err(|e| driver_err("resolve conv1d_forward_portable kernel", &e))?;
-        let func_conv1d_bwd = grad_module
+        let func_conv1d_bwd = portable_module
             .load_function(KERNEL_NAME_CONV1D_BWD)
             .map_err(|e| driver_err("resolve conv1d_backward_portable kernel", &e))?;
-        let func_conv2d_fwd = grad_module
+        let func_conv2d_fwd = portable_module
             .load_function(KERNEL_NAME_CONV2D_FWD)
             .map_err(|e| driver_err("resolve conv2d_forward_portable kernel", &e))?;
-        let func_conv2d_bwd = grad_module
+        let func_conv2d_bwd = portable_module
             .load_function(KERNEL_NAME_CONV2D_BWD)
             .map_err(|e| driver_err("resolve conv2d_backward_portable kernel", &e))?;
-        let func_attention_fwd = grad_module
+        let func_attention_fwd = portable_module
             .load_function(KERNEL_NAME_ATTENTION_FWD)
             .map_err(|e| driver_err("resolve attention_forward_portable kernel", &e))?;
-        let func_attention_bwd = grad_module
+        let func_attention_bwd = portable_module
             .load_function(KERNEL_NAME_ATTENTION_BWD)
             .map_err(|e| driver_err("resolve attention_backward_portable kernel", &e))?;
 
@@ -1745,7 +1739,7 @@ impl CudaBackend {
             func_act_quant_tiled,
             func_scale_mul,
             func_relu2_gate,
-            _grad_module: grad_module,
+            _grad_module: portable_module,
             func_train_forward,
             func_grad_a,
             func_grad_w,
@@ -7360,7 +7354,7 @@ impl CudaBackend {
                     .clone_htod(&bytes)
                     .map_err(|e| driver_err("head bytes", &e))?,
                 scale: upload(&scale, "head scales")?,
-                lower: alloc(vocab, "head bounds")?,
+                estimates: alloc(vocab, "head bounds")?,
             })
         } else {
             None

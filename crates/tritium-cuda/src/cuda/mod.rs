@@ -796,19 +796,19 @@ struct TreeGraphs {
 struct HeadFilter {
     bytes: CudaSlice<i8>,
     scale: CudaSlice<f32>,
-    lower: CudaSlice<f32>,
+    estimates: CudaSlice<f32>,
     audit: bool,
 }
 
 #[cfg(gemv_pilot)]
 fn pack_head(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
-    let mut bytes = vec![0i8; table.len()];
+    let mut bytes = vec![0i8; table.len() / 8 * 5];
     let mut scales = Vec::with_capacity(table.len() / 2560);
     for (row, dst) in table
         .as_chunks::<2560>()
         .0
         .iter()
-        .zip(bytes.as_chunks_mut::<2560>().0)
+        .zip(bytes.as_chunks_mut::<1600>().0)
     {
         let mut peak = 0.0f32;
         for &bits in row {
@@ -819,12 +819,23 @@ fn pack_head(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
             }
             peak = peak.max(x.abs());
         }
-        let scale = peak / 127.0;
+        let scale = peak / 15.0;
         scales.push(scale);
         if scale > 0.0 && scale.is_finite() {
-            for (i, &bits) in row.iter().enumerate() {
-                let x = half::f16::from_bits(bits).to_f32();
-                dst[i / 128 * 128 + i % 32 * 4 + i % 128 / 32] = (x / scale).round() as i8;
+            for lane in 0..32 {
+                for block in 0..5 {
+                    let mut word = 0u128;
+                    for j in 0..16 {
+                        let x = half::f16::from_bits(row[block * 512 + j * 32 + lane]).to_f32();
+                        let code = ((x / scale).round() as i32 + 15) as u128;
+                        word |= code << (5 * j);
+                    }
+                    for j in 0..5 {
+                        let k = (block * 5 + j) * 64 + lane * 2;
+                        dst[k] = (word >> (16 * j)) as i8;
+                        dst[k + 1] = (word >> (16 * j + 8)) as i8;
+                    }
+                }
             }
         }
     }
@@ -4005,7 +4016,7 @@ impl CudaDecodeModel {
             .head_filter
             .as_ref()
             .filter(|_| _greedy)
-            .map(|f| (dptr(&f.bytes, s), dptr(&f.scale, s), dptr(&f.lower, s)));
+            .map(|f| (dptr(&f.bytes, s), dptr(&f.scale, s), dptr(&f.estimates, s)));
         // Drain the events the device_ptr extraction recorded, so the capture (which
         // uses only raw launches) carries no pre-capture dependency.
         s.synchronize()
@@ -4025,7 +4036,7 @@ impl CudaDecodeModel {
             }
             self.g_rmsnorm(p.d_x, p.d_output_norm, self.n_embd, p.d_normed)?;
             #[cfg(gemv_pilot)]
-            if let Some((bytes, scales, lower)) = filter {
+            if let Some((bytes, scales, estimates)) = filter {
                 let [bound, threshold, refine] =
                     self.raw().head_filter.expect("checked Rust module");
                 let grid = (self.vocab as u32 / 8, 1, 1);
@@ -4040,7 +4051,7 @@ impl CudaDecodeModel {
                         pp(&p.d_normed),
                         pp(&bytes),
                         pp(&scales),
-                        pp(&lower),
+                        pp(&estimates),
                         pp(&p.d_logits),
                     ],
                 )?;
@@ -4050,7 +4061,7 @@ impl CudaDecodeModel {
                     (512, 1, 1),
                     0,
                     stream,
-                    &mut [pp(&lower)],
+                    &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
                 )?;
                 return raw_launch(
                     refine,
@@ -4061,7 +4072,7 @@ impl CudaDecodeModel {
                     &mut [
                         pp(&p.d_normed),
                         pp(&p.d_token_embd_f16),
-                        pp(&lower),
+                        pp(&estimates),
                         pp(&p.d_logits),
                     ],
                 );
@@ -4102,7 +4113,7 @@ impl CudaDecodeModel {
         // pre-norm attention. q/k/v are FUSED into one GEMM over `d_normed`; q/k/v are then
         // offset slices of the `[q_width + 2·kv_width]` output `d_qkv` (f32 → 4 bytes/elt).
         // Fused rmsnorm+quant (v0.7.0): eliminates intermediate d_normed + 1 launch.
-        self.g_rmsnorm_quant(p.d_x, l.attn_norm, n_embd, p.d_qact, p.d_act_scale)?;
+        self.g_rmsnorm_quant(p.d_x, l.attn_norm, n_embd, p.d_qact, p.d_act_scale, &l.qkv)?;
         self.g_matmul(&l.qkv, p.d_qact, p.d_act_scale, p.d_qkv)?;
         let q_ptr = p.d_qkv;
         let knew_ptr = p.d_qkv + (q_width * 4) as sys::CUdeviceptr;
@@ -4114,11 +4125,12 @@ impl CudaDecodeModel {
             p.d_ctrl,
         )?;
         self.g_attn(
-            q_ptr, l.kv_k, l.kv_v, l.kv_k_sc, l.kv_v_sc, p.d_attn, p.d_scores, p.d_ctrl,
+            q_ptr, l.kv_k, l.kv_v, l.kv_k_sc, l.kv_v_sc, p.d_attn, p.d_scores, p.d_ctrl, l.o.w,
+            l.gateup.w,
         )?;
         if let Some(sn) = l.attn_sub_norm {
             // Fused sub-norm + quant: skips intermediate attn_sn buffer.
-            self.g_rmsnorm_quant(p.d_attn, sn, q_width, p.d_qact, p.d_act_scale)?;
+            self.g_rmsnorm_quant(p.d_attn, sn, q_width, p.d_qact, p.d_act_scale, &l.o)?;
         } else {
             self.g_quant(p.d_attn, q_width, p.d_qact, p.d_act_scale)?;
         }
@@ -4129,7 +4141,14 @@ impl CudaDecodeModel {
         // pre-norm ReLU² MLP. gate/up are FUSED; gate/up are halves of `d_gateup` [2·n_ff].
         let n_ff = self.n_ff;
         // Fused rmsnorm+quant (v0.7.0).
-        self.g_rmsnorm_quant(p.d_x, l.ffn_norm, n_embd, p.d_qact, p.d_act_scale)?;
+        self.g_rmsnorm_quant(
+            p.d_x,
+            l.ffn_norm,
+            n_embd,
+            p.d_qact,
+            p.d_act_scale,
+            &l.gateup,
+        )?;
         self.g_matmul(&l.gateup, p.d_qact, p.d_act_scale, p.d_gateup)?;
         let gate_ptr = p.d_gateup;
         let up_ptr = p.d_gateup + (n_ff * 4) as sys::CUdeviceptr;
@@ -4142,11 +4161,11 @@ impl CudaDecodeModel {
         let gate_norm: Option<sys::CUfunction> = None;
         if let (Some(func), Some(sn)) = (gate_norm, l.ffn_sub_norm) {
             // gate and up are consecutive n_ff vectors in the same allocation.
-            self.g_norm_quant_kernel(func, gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale)?;
+            self.g_norm_quant_kernel(func, gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale, &l.down)?;
         } else {
             self.g_relu2(gate_ptr, up_ptr, n_ff)?;
             if let Some(sn) = l.ffn_sub_norm {
-                self.g_rmsnorm_quant(gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale)?;
+                self.g_rmsnorm_quant(gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale, &l.down)?;
             } else {
                 self.g_quant(gate_ptr, n_ff, p.d_qact, p.d_act_scale)?;
             }
@@ -4214,10 +4233,20 @@ impl CudaDecodeModel {
         n: usize,
         d_qact: sys::CUdeviceptr,
         d_act_scale: sys::CUdeviceptr,
+        _next: &LinPtrs,
     ) -> Result<(), BackendError> {
-        self.g_norm_quant_kernel(self.raw().rmsnorm_quant, x, w, n, d_qact, d_act_scale)
+        self.g_norm_quant_kernel(
+            self.raw().rmsnorm_quant,
+            x,
+            w,
+            n,
+            d_qact,
+            d_act_scale,
+            _next,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn g_norm_quant_kernel(
         &self,
         func: sys::CUfunction,
@@ -4226,6 +4255,7 @@ impl CudaDecodeModel {
         n: usize,
         d_qact: sys::CUdeviceptr,
         d_act_scale: sys::CUdeviceptr,
+        _next: &LinPtrs,
     ) -> Result<(), BackendError> {
         let eps = self.rms_eps;
         let n_i = n as i32;
@@ -4245,6 +4275,31 @@ impl CudaDecodeModel {
         } else {
             threads
         };
+        #[cfg(gemv_pilot)]
+        if self.raw().rust_decode {
+            let mut args = [
+                pp(&x),
+                pp(&w),
+                pp(&eps),
+                pp(&n_i),
+                pp(&d_qact),
+                pp(&d_act_scale),
+                pp(&_next.w),
+            ];
+            let blocks = if self.five_rows.is_empty() {
+                0
+            } else {
+                (_next.n * _next.rb / 32768).min(if n == 6912 { 96 } else { 48 }) as u32
+            };
+            return raw_launch(
+                func,
+                (blocks + 1, 1, 1),
+                (threads, 1, 1),
+                if blocks > 0 { 0 } else { smem },
+                self.cap_stream.cu_stream(),
+                &mut args,
+            );
+        }
         raw_launch(
             func,
             (1, 1, 1),
@@ -4535,6 +4590,8 @@ impl CudaDecodeModel {
         out: sys::CUdeviceptr,
         scores: sys::CUdeviceptr,
         ctrl: sys::CUdeviceptr,
+        _proj: sys::CUdeviceptr,
+        _gate: sys::CUdeviceptr,
     ) -> Result<(), BackendError> {
         let (mc_i, nh_i, nhkv_i, hd_i) = (
             self.max_ctx as i32,
@@ -4555,10 +4612,17 @@ impl CudaDecodeModel {
                 pp(&nhkv_i),
                 pp(&hd_i),
                 pp(&scale),
+                pp(&_proj),
+                pp(&_gate),
             ];
             return raw_launch(
                 self.raw().attn_reduce_g,
-                (self.n_head as u32, 1, 1),
+                (
+                    (self.n_head * self.head_dim / 32) as u32
+                        + if self.five_rows.is_empty() { 0 } else { 64 },
+                    1,
+                    1,
+                ),
                 (256, 1, 1),
                 (self.max_ctx * 4) as u32,
                 cs,

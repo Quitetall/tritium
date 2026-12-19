@@ -25,7 +25,8 @@ rows = [count for _, count, _ in samples]
 # Logical weight and scale reads only. Excludes scratch, hidden vector,
 # cache effects, transactions and the extra exhaustive audit launch.
 full = 128256 * 2560 * 2
-screen = 128256 * (2560 + 4) + statistics.mean(rows) * 2560 * 2
+# The threshold launch also scores one FP16 row per warp.
+screen = 128256 * (1600 + 4) + (16 + statistics.mean(rows)) * 2560 * 2
 print("decisions", len(rows), "refined rows min/median/mean/max",
       min(rows), statistics.median(rows), statistics.mean(rows), max(rows))
 print("logical head bytes/step", screen, "vs", full, "reduction %", (1 - screen / full) * 100)
