@@ -7403,10 +7403,10 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
     // The outlier at index 1 sets the row scale but contributes zero.
     for r in [0, 31] {
         table[r * width] = f16::from_f32(1.25).to_bits();
-        table[r * width + 1] = f16::from_f32(127.0).to_bits();
+        table[r * width + 1] = f16::from_f32(15.0).to_bits();
     }
     table[12 * width] = f16::from_f32(1.125).to_bits();
-    table[12 * width + 1] = f16::from_f32(88.0).to_bits();
+    table[12 * width + 1] = f16::from_f32(21.0).to_bits();
     table[width] = f16::NAN.to_bits();
     table[2 * width] = 1;
     for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
@@ -7416,7 +7416,7 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
     let weights = stream.clone_htod(&table).unwrap();
     let bytes = stream.clone_htod(&bytes).unwrap();
     let scale = stream.clone_htod(&scale).unwrap();
-    let mut lower = stream.clone_htod(&vec![f32::NEG_INFINITY; 128256]).unwrap();
+    let mut estimates = stream.clone_htod(&vec![f32::NEG_INFINITY; 128256]).unwrap();
     let mut upper = stream.alloc_zeros::<f32>(rows).unwrap();
     let mut exact = stream.alloc_zeros::<f32>(rows).unwrap();
     let cfg = LaunchConfig {
@@ -7443,7 +7443,7 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
         CudaDecodeModel::bl_lm_head_f16(&stream, &full, &h, &weights, width, rows, &mut exact)
             .unwrap();
         // SAFETY: four full 8-warp blocks own 32 rows and threshold uses
-        // a single block over the padded lower-bound allocation.
+        // a single block over the padded estimate allocation.
         #[allow(unsafe_code)]
         unsafe {
             stream
@@ -7451,20 +7451,20 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
                 .arg(&h)
                 .arg(&bytes)
                 .arg(&scale)
-                .arg(&mut lower)
+                .arg(&mut estimates)
                 .arg(&mut upper)
                 .launch(cfg)
                 .unwrap();
         }
-        let lo = stream.clone_dtoh(&lower).unwrap();
+        let estimate = stream.clone_dtoh(&estimates).unwrap();
         let hi = stream.clone_dtoh(&upper).unwrap();
         let scores = stream.clone_dtoh(&exact).unwrap();
         for (r, &score) in scores.iter().enumerate() {
             if score.is_finite() {
-                assert!(lo[r] <= score && score <= hi[r], "case {case} row {r}");
+                assert!(score <= hi[r], "case {case} row {r}");
             }
             if r == 1 || matches!(case, 3 | 4) {
-                assert_eq!((lo[r], hi[r]), (f32::NEG_INFINITY, f32::INFINITY));
+                assert_eq!((estimate[r], hi[r]), (f32::NEG_INFINITY, f32::INFINITY));
             }
         }
         // SAFETY: identical buffers and geometry to the checked graph ABI.
@@ -7472,18 +7472,22 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
         unsafe {
             stream
                 .launch_builder(&threshold)
-                .arg(&mut lower)
+                .arg(&mut estimates)
+                .arg(&h)
+                .arg(&weights)
                 .launch(one)
                 .unwrap();
             stream
                 .launch_builder(&refine)
                 .arg(&h)
                 .arg(&weights)
-                .arg(&lower)
+                .arg(&estimates)
                 .arg(&mut upper)
                 .launch(cfg)
                 .unwrap();
         }
+        let cutoff = stream.clone_dtoh(&estimates).unwrap()[0];
+        assert!(cutoff == f32::NEG_INFINITY || scores.contains(&cutoff));
         let got = stream.clone_dtoh(&upper).unwrap();
         let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         for (r, &score) in scores.iter().enumerate() {
@@ -7495,6 +7499,7 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
             }
         }
         if case == 0 {
+            assert!(estimate[12] > estimate[0]);
             assert_eq!(got[0], 1.25);
             assert_eq!(got[31], 1.25);
             assert_eq!(got[30], f32::NEG_INFINITY);

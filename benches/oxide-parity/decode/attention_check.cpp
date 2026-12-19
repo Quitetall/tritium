@@ -41,7 +41,10 @@ int main(int argc, char **argv) {
     CUDA(cuMemAlloc(&result, nh * dim * 4));
     void *s[] = {&q, &k, &scores, &ctrl, &cap, &nh, &nkv, &dim, &scale};
     void *r[] = {&v, &scores, &ref, &ctrl, &cap, &nh, &nkv, &dim};
-    void *f[] = {&q, &k, &v, &result, &ctrl, &nkv, &dim, &scale};
+    CUdeviceptr proj, gate;
+    CUDA(cuMemAlloc(&proj, 2560 * 512));
+    CUDA(cuMemAlloc(&gate, 13824 * 512));
+    void *f[] = {&q, &k, &v, &result, &ctrl, &nkv, &dim, &scale, &proj, &gate};
     for (int n :
          {1,   7,   8,   9,   31,  32,  33,  39,  40,  63,   64,   65,
           127, 128, 129, 255, 256, 257, 511, 512, 513, 1025, 4095, 4096}) {
@@ -53,8 +56,8 @@ int main(int argc, char **argv) {
                           nullptr));
       CUDA(cuLaunchKernel(reduce, nh, 1, 1, 128, 1, 1, cap * 4, nullptr, r,
                           nullptr));
-      CUDA(cuLaunchKernel(fused, nh, 1, 1, 256, 1, 1, cap * 4, nullptr, f,
-                          nullptr));
+      CUDA(cuLaunchKernel(fused, nh * (dim / 32) + (dim == 128 ? 64 : 0), 1, 1,
+                          256, 1, 1, cap * 4, nullptr, f, nullptr));
       std::vector<unsigned> a(nh * dim), b(nh * dim);
       CUDA(cuMemcpyDtoH(a.data(), ref, a.size() * 4));
       CUDA(cuMemcpyDtoH(b.data(), result, b.size() * 4));
@@ -66,7 +69,7 @@ int main(int argc, char **argv) {
       }
       std::printf("dim=%d n=%d PASS\n", dim, n);
     }
-    for (auto ptr : {q, k, v, ctrl, scores, ref, result})
+    for (auto ptr : {q, k, v, ctrl, scores, ref, result, proj, gate})
       CUDA(cuMemFree(ptr));
   }
   CUDA(cuModuleUnload(candidate));

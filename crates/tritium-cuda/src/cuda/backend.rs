@@ -7354,7 +7354,7 @@ impl CudaBackend {
                     .clone_htod(&bytes)
                     .map_err(|e| driver_err("head bytes", &e))?,
                 scale: upload(&scale, "head scales")?,
-                lower: alloc(vocab, "head bounds")?,
+                estimates: alloc(vocab, "head bounds")?,
             })
         } else {
             None
