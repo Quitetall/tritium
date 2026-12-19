@@ -1,0 +1,75 @@
+#include "../driver.hpp"
+
+// Compare fused attention against the previous split Oxide bundle.
+// Include both model geometries, value load tails, and multiple CTA strides.
+int main(int argc, char **argv) {
+  if (argc != 3)
+    return 2;
+  CUDA(cuInit(0));
+  CUdevice dev;
+  CUDA(cuDeviceGet(&dev, 0));
+  CUcontext ctx;
+  CUDA(cuDevicePrimaryCtxRetain(&ctx, dev));
+  CUDA(cuCtxSetCurrent(ctx));
+  CUmodule prior, candidate;
+  CUDA(cuModuleLoad(&prior, argv[1]));
+  CUDA(cuModuleLoad(&candidate, argv[2]));
+  CUfunction score, reduce, fused;
+  CUDA(cuModuleGetFunction(&score, prior, "gqa_attention_scores_g"));
+  CUDA(cuModuleGetFunction(&reduce, prior, "gqa_attention_reduce_g"));
+  CUDA(cuModuleGetFunction(&fused, candidate, "attention_exact"));
+  std::mt19937 rng(500);
+  int cap = 4096;
+  for (int dim : {64, 128}) {
+    int nkv = dim == 64 ? 3 : 5, nh = nkv * 4;
+    float scale = 1.0f / std::sqrt(float(dim));
+    auto random_input = [&](int count) {
+      std::vector<float> data(count);
+      for (auto &v : data)
+        v = float(int(rng() % 8193) - 4096) / 1024;
+      CUdeviceptr ptr;
+      CUDA(cuMemAlloc(&ptr, data.size() * 4));
+      CUDA(cuMemcpyHtoD(ptr, data.data(), data.size() * 4));
+      return ptr;
+    };
+    auto q = random_input(nh * dim), k = random_input(cap * nkv * dim),
+         v = random_input(cap * nkv * dim);
+    CUdeviceptr ctrl, scores, ref, result;
+    CUDA(cuMemAlloc(&ctrl, 16));
+    CUDA(cuMemAlloc(&scores, cap * nh * 4));
+    CUDA(cuMemAlloc(&ref, nh * dim * 4));
+    CUDA(cuMemAlloc(&result, nh * dim * 4));
+    void *s[] = {&q, &k, &scores, &ctrl, &cap, &nh, &nkv, &dim, &scale};
+    void *r[] = {&v, &scores, &ref, &ctrl, &cap, &nh, &nkv, &dim};
+    void *f[] = {&q, &k, &v, &result, &ctrl, &nkv, &dim, &scale};
+    for (int n :
+         {1,   7,   8,   9,   31,  32,  33,  39,  40,  63,   64,   65,
+          127, 128, 129, 255, 256, 257, 511, 512, 513, 1025, 4095, 4096}) {
+      int control[] = {0, n - 1, n - 1, 0};
+      CUDA(cuMemcpyHtoD(ctrl, control, sizeof(control)));
+      CUDA(cuMemsetD32(ref, 0x7fc00000, nh * dim));
+      CUDA(cuMemsetD32(result, 0x7fc00001, nh * dim));
+      CUDA(cuLaunchKernel(score, nh, cap / 32, 1, 32, 1, 1, 0, nullptr, s,
+                          nullptr));
+      CUDA(cuLaunchKernel(reduce, nh, 1, 1, 128, 1, 1, cap * 4, nullptr, r,
+                          nullptr));
+      CUDA(cuLaunchKernel(fused, nh, 1, 1, 256, 1, 1, cap * 4, nullptr, f,
+                          nullptr));
+      std::vector<unsigned> a(nh * dim), b(nh * dim);
+      CUDA(cuMemcpyDtoH(a.data(), ref, a.size() * 4));
+      CUDA(cuMemcpyDtoH(b.data(), result, b.size() * 4));
+      if (a != b) {
+        auto i = std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin();
+        std::fprintf(stderr, "dim=%d n=%d at %td: %08x vs %08x\n", dim, n, i,
+                     a[i], b[i]);
+        return 1;
+      }
+      std::printf("dim=%d n=%d PASS\n", dim, n);
+    }
+    for (auto ptr : {q, k, v, ctrl, scores, ref, result})
+      CUDA(cuMemFree(ptr));
+  }
+  CUDA(cuModuleUnload(candidate));
+  CUDA(cuModuleUnload(prior));
+  CUDA(cuDevicePrimaryCtxRelease(dev));
+}

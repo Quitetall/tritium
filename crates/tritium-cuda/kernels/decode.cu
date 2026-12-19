@@ -534,12 +534,24 @@ __global__ void act_quant_tiled_f32(const float* __restrict__ act, const int k,
 // every BitNet width (2560 and 6912) at 512 threads.
 constexpr int kRmsnormQuantWeightSlots = 14;
 
+#ifdef TRITIUM_GEMV_PILOT
+// The two entry points share the exact reduction and rounding order.
+} // extern "C"
+template <bool Gate>
+__device__ __forceinline__ void norm_quant_body(const float* __restrict__ x,
+                                 const float* __restrict__ w,
+                                 const float eps,
+                                 const int n,
+                                 signed char* __restrict__ q_out,
+                                 float* __restrict__ act_scale) {
+#else
 __global__ void rmsnorm_quant_i8(const float* __restrict__ x,
                                  const float* __restrict__ w,
                                  const float eps,
                                  const int n,
                                  signed char* __restrict__ q_out,
                                  float* __restrict__ act_scale) {
+#endif
   extern __shared__ float s_x[];
   __shared__ float s_inv;
   __shared__ float s_gamma;
@@ -556,7 +568,13 @@ __global__ void rmsnorm_quant_i8(const float* __restrict__ x,
     w_reg[j] = i < n ? w[i] : 0.0f;
   }
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    s_x[i] = x[i];
+#ifdef TRITIUM_GEMV_PILOT
+    if constexpr (Gate) {
+      const float r = fmaxf(x[i], 0.0f);
+      s_x[i] = __fmul_rn(__fmul_rn(r, r), x[i + n]);
+    } else
+#endif
+    { s_x[i] = x[i]; }
   }
   __syncthreads();
 
@@ -660,6 +678,18 @@ __global__ void rmsnorm_quant_i8(const float* __restrict__ x,
     q_out[i] = (signed char)fminf(fmaxf(scaled, -128.0f), 127.0f);
   }
 }
+
+#ifdef TRITIUM_GEMV_PILOT
+extern "C" {
+__global__ void rmsnorm_quant_i8(const float* x, const float* w, float eps, int n,
+                                  signed char* q, float* scale) {
+  norm_quant_body<false>(x, w, eps, n, q, scale);
+}
+__global__ void gate_norm_quant_i8(const float* gate_up, const float* w, float eps,
+                                   int n, signed char* q, float* scale) {
+  norm_quant_body<true>(gate_up, w, eps, n, q, scale);
+}
+#endif
 
 // i8 sibling of `act_quant_tiled_f32` (standalone A8 quant, M=1).
 __global__ void act_quant_tiled_i8(const float* __restrict__ act, const int k,

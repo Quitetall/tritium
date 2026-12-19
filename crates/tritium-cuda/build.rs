@@ -33,6 +33,9 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_training)");
+    println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
+    println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
     // Rebuild triggers regardless of feature state: cheap, and correct when the
     // feature is later toggled on.
@@ -62,6 +65,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/dflash.cu");
     println!("cargo:rerun-if-changed=kernels/semantic_additive.cu");
     println!("cargo:rerun-if-changed=kernels/qtea.cu");
+
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
@@ -146,14 +150,49 @@ fn main() {
     // compiler from fusing `a*b+c` into one rounded `fma`, so these reproduce the
     // host f32 ops bit-for-bit (the kernels also use `__fmul_rn`/`__fadd_rn`
     // explicitly; the flag is defence-in-depth for future kernels). compute_75 floor.
+    let pilot = std::env::var_os("TRITIUM_GEMV_PILOT_PTX");
+    if let Some(path) = &pilot {
+        let path = Path::new(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        // The graph launcher assumes the precise pointer ABI of this tested kernel.
+        let bytes = std::fs::read(path).expect("read benchmark PTX");
+        match blake3::hash(&bytes).to_hex().as_str() {
+            "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
+                println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
+            }
+            "98716b4216dd6268e172c11e940d4cb84521d85fa0e8274b7dfeb77eb5ff0755" => {
+                println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
+            }
+            _ => panic!("unrecognized GEMV pilot PTX"),
+        }
+        std::fs::write(out_dir.join("pilot.ptx"), bytes).expect("write benchmark PTX");
+        println!("cargo:rustc-cfg=gemv_pilot");
+    }
     compile_ptx(
         &nvcc,
         Path::new("kernels/decode.cu"),
         &out_dir.join("decode.ptx"),
         add_min_arch,
-        &["--fmad=false"],
+        if pilot.is_some() {
+            &["--fmad=false", "-DTRITIUM_GEMV_PILOT"]
+        } else {
+            &["--fmad=false"]
+        },
     );
 
+    if oxide_image(
+        &out_dir,
+        "oxide_train",
+        "TRITIUM_TRAIN_OXIDE_PTX",
+        "790320b420e51193ddf3a3d6adb0fbe096c2554e5e524e47e4dcf9b66cd0d4a6",
+    ) {
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("linux"),
+            "pilot requires LP64 CUDA ABI"
+        );
+        println!("cargo:rustc-cfg=oxide_training");
+    }
     // The v0.50 training backward kernels (f32, ADR 0007). `--fmad=false` so the
     // multiply/add rounding matches the host CPU vjp oracle bit-for-bit; compute_75
     // floor (plain f32, no tensor cores).
@@ -184,13 +223,20 @@ fn main() {
     // The Gated DeltaNet recurrent step, for the same reason: every scalar that
     // needs a transcendental is computed host-side and passed in, so what runs
     // here is multiply/add only and must round exactly as the host does.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qwen35_deltanet.cu"),
-        &out_dir.join("qwen35_deltanet.ptx"),
-        add_min_arch,
-        &["--fmad=false"],
-    );
+    if !oxide_image(
+        &out_dir,
+        "qwen35_deltanet",
+        "TRITIUM_DELTANET_OXIDE_PTX",
+        "7fb9d6e6dba1d5a06d01279143e013b3be9258334e03bf72887369e9726009cb",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qwen35_deltanet.cu"),
+            &out_dir.join("qwen35_deltanet.ptx"),
+            add_min_arch,
+            &["--fmad=false"],
+        );
+    }
 
     // The Qwen resident decode kernels are fast-tier by design: gated on relative
     // error and greedy-token identity against the host path, so FMA contraction
@@ -232,22 +278,36 @@ fn main() {
         add_min_arch,
         &["--fmad=false"],
     );
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qtea.cu"),
-        &out_dir.join("qtea.ptx"),
-        add_min_arch,
-        &["--fmad=false", "--ftz=false", "--prec-div=true"],
-    );
+    if !oxide_image(
+        &out_dir,
+        "qtea",
+        "TRITIUM_QTEA_OXIDE_PTX",
+        "05974708eb0c56d6174902ff864f5405153944ee21f1e24e7312550eac41e33e",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qtea.cu"),
+            &out_dir.join("qtea.ptx"),
+            add_min_arch,
+            &["--fmad=false", "--ftz=false", "--prec-div=true"],
+        );
+    }
     // Qwen4 MoE kernels: fast tier (CUDA `expf`, tree sums), but `--fmad=false`
     // so the combine's multiply-adds round as the host's do.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qwen4_moe.cu"),
-        &out_dir.join("qwen4_moe.ptx"),
-        add_min_arch,
-        &["--fmad=false"],
-    );
+    if !oxide_image(
+        &out_dir,
+        "qwen4_moe",
+        "TRITIUM_QWEN4_MOE_OXIDE_PTX",
+        "d8c5f498e282a0193b1f0388ef9434d887046071981d2632f76e856c0cd32825",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qwen4_moe.cu"),
+            &out_dir.join("qwen4_moe.ptx"),
+            add_min_arch,
+            &["--fmad=false"],
+        );
+    }
     // Qwen4 resident decode kernels (hyper-connections, bf16 GEMVs, PLE): fast
     // tier, gated on relative error and greedy agreement, so FMA contraction is
     // allowed.
@@ -329,4 +389,22 @@ fn find_nvcc() -> Option<PathBuf> {
     }
 
     None
+}
+
+// Opt-in whole-module replacement. Validate the exact bytes before embedding.
+fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
+    println!("cargo:rerun-if-env-changed={key}");
+    let Some(path) = std::env::var_os(key) else {
+        return false;
+    };
+    let path = Path::new(&path);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = std::fs::read(path).expect("read Oxide image");
+    assert_eq!(
+        blake3::hash(&bytes).to_hex().as_str(),
+        digest,
+        "unrecognized {name} ABI"
+    );
+    std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
+    true
 }

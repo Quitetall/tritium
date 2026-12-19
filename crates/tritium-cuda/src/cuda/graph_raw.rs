@@ -110,6 +110,48 @@ pub(super) struct GraphPtrs {
     pub(super) d_output_norm: sys::CUdeviceptr,
 }
 
+// Raw driver handles do not retain their owning context. Keep it alive
+// through unload, including on partial construction and cross-thread drop.
+struct GraphModules {
+    context: Arc<CudaContext>,
+    handles: Vec<sys::CUmodule>,
+}
+
+impl GraphModules {
+    fn new(context: &Arc<CudaContext>) -> Self {
+        Self {
+            context: Arc::clone(context),
+            handles: Vec::new(),
+        }
+    }
+
+    fn load(&mut self, ptx: &str) -> Result<sys::CUmodule, BackendError> {
+        let c = CString::new(ptx)
+            .map_err(|_| BackendError::InvalidInput("PTX has an interior NUL".into()))?;
+        // SAFETY: the caller bound this context and c owns a terminated PTX image.
+        #[allow(unsafe_code)]
+        let handle = unsafe { result::module::load_data(c.as_ptr() as *const c_void) }
+            .map_err(|e| driver_err("raw module load_data", &e))?;
+        self.handles.push(handle);
+        Ok(handle)
+    }
+}
+
+impl Drop for GraphModules {
+    fn drop(&mut self) {
+        if self.context.bind_to_thread().is_err() {
+            return;
+        }
+        for handle in self.handles.drain(..) {
+            // SAFETY: this owner registered each successful load exactly once.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = result::module::unload(handle);
+            }
+        }
+    }
+}
+
 /// Raw-loaded PTX modules + `CUfunction` handles for the v0.3.2 graph-captured decode.
 /// Raw (not the safe `CudaModule`/`CudaFunction`) because the captured launch needs the
 /// `sys::CUfunction` handle, which the safe `CudaFunction` keeps `pub(crate)`. These are
@@ -117,7 +159,19 @@ pub(super) struct GraphPtrs {
 /// the modules are unloaded on drop.
 #[allow(dead_code)] // CUDA-Graphs decode scaffolding; handles wired in as that path lands
 pub(super) struct RawGraphKernels {
-    pub(super) modules: Vec<sys::CUmodule>,
+    #[cfg(gemv_pilot)]
+    pub(super) oxide: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
+    pub(super) rust_decode: bool,
+    #[cfg(gemv_pilot)]
+    pub(super) head_filter: Option<[sys::CUfunction; 3]>,
+    #[cfg(gemv_pilot)]
+    pub(super) packed5: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
+    pub(super) packed5_add: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
+    pub(super) gate_norm: Option<sys::CUfunction>,
+    _modules: GraphModules,
     pub(super) embed_g: sys::CUfunction,
     pub(super) rope_g: sys::CUfunction,
     pub(super) kv_append: sys::CUfunction,
@@ -157,14 +211,7 @@ impl RawGraphKernels {
         let sel = |a, b, c| kv_dtype.pick(a, b, c);
         ctx.bind_to_thread()
             .map_err(|e| driver_err("raw kernels bind", &e))?;
-        let load_mod = |ptx: &str| -> Result<sys::CUmodule, BackendError> {
-            let c = CString::new(ptx)
-                .map_err(|_| BackendError::InvalidInput("PTX has an interior NUL".into()))?;
-            // SAFETY: `c` is a valid NUL-terminated PTX image; `load_data` JIT-compiles it.
-            #[allow(unsafe_code)]
-            unsafe { result::module::load_data(c.as_ptr() as *const c_void) }
-                .map_err(|e| driver_err("raw module load_data", &e))
-        };
+        let mut modules = GraphModules::new(ctx);
         let get = |m: sys::CUmodule, name: &str| -> Result<sys::CUfunction, BackendError> {
             let c = CString::new(name)
                 .map_err(|_| BackendError::InvalidInput("kernel name has a NUL".into()))?;
@@ -173,9 +220,53 @@ impl RawGraphKernels {
             unsafe { result::module::get_function(m, c) }
                 .map_err(|e| driver_err("raw get_function", &e))
         };
-        let dm = load_mod(DECODE_PTX)?;
-        let am = load_mod(TQ2_0_ADD_PTX)?;
-        Ok(Self {
+        #[cfg(gemv_pilot)]
+        let mode = std::env::var("TRITIUM_GEMV_PILOT").unwrap_or_else(|_| "base".into());
+        #[cfg(gemv_pilot)]
+        if !matches!(
+            mode.as_str(),
+            "base" | "dispatch" | "fusion" | "both" | "rust"
+        ) {
+            return Err(BackendError::InvalidInput("unknown GEMV pilot mode".into()));
+        }
+        #[cfg(gemv_pilot)]
+        if mode != "base" && !matches!(ctx.compute_capability(), Ok((8, 9))) {
+            return Err(BackendError::InvalidInput("GEMV pilot requires Ada".into()));
+        }
+        #[cfg(gemv_pilot)]
+        let rust_decode = mode == "rust";
+        #[cfg(gemv_pilot)]
+        if rust_decode && (env!("TRITIUM_DECODE_BUNDLE") != "1" || kv_dtype != KvDtype::F32) {
+            return Err(BackendError::InvalidInput(
+                "Rust decode requires the decode bundle and F32 KV".into(),
+            ));
+        }
+        let dm = modules.load(DECODE_PTX)?;
+        let am = modules.load(TQ2_0_ADD_PTX)?;
+        #[cfg(gemv_pilot)]
+        let oxide = if matches!(mode.as_str(), "dispatch" | "both" | "rust") {
+            let module = modules.load(include_str!(concat!(env!("OUT_DIR"), "/pilot.ptx")))?;
+            Some(get(module, "gemv")?)
+        } else {
+            None
+        };
+        let kernels = Self {
+            #[cfg(gemv_pilot)]
+            rust_decode,
+            #[cfg(gemv_pilot)]
+            head_filter: None,
+            #[cfg(gemv_pilot)]
+            packed5: None,
+            #[cfg(gemv_pilot)]
+            packed5_add: None,
+            #[cfg(gemv_pilot)]
+            oxide,
+            #[cfg(gemv_pilot)]
+            gate_norm: if matches!(mode.as_str(), "fusion" | "both") {
+                Some(get(dm, "gate_norm_quant_i8")?)
+            } else {
+                None
+            },
             embed_g: get(dm, KERNEL_NAME_EMBED_G)?,
             rope_g: get(dm, KERNEL_NAME_ROPE_G)?,
             kv_append: get(
@@ -247,25 +338,34 @@ impl RawGraphKernels {
             tq1_tiled_scaled_residual: get(am, KERNEL_NAME_TQ1_TILED_I8_SCALED_RESIDUAL)?,
             // Fused-scaled + residual: GEMM epilogue adds to residual (v0.7.0 Phase 2).
             tiled_scaled_residual: get(am, KERNEL_NAME_TILED_I8_SCALED_RESIDUAL)?,
-            modules: vec![dm, am],
-        })
-    }
-}
-
-impl Drop for RawGraphKernels {
-    fn drop(&mut self) {
-        for &m in &self.modules {
-            if !m.is_null() {
-                // SAFETY: each module was loaded by `load` and is unloaded exactly once
-                // here; the owning model's `graph` field is declared before `raw`, so the
-                // graph-exec referencing these functions is destroyed first, and nothing
-                // launches the graph after this point.
-                #[allow(unsafe_code)]
-                unsafe {
-                    let _ = result::module::unload(m);
-                }
-            }
+            _modules: modules,
+        };
+        #[cfg(gemv_pilot)]
+        if rust_decode {
+            let mut kernels = kernels;
+            let module = *kernels
+                ._modules
+                .handles
+                .last()
+                .expect("loaded Oxide module");
+            kernels.packed5_add = Some(get(module, "packed5_add")?);
+            kernels.packed5 = Some(get(module, "packed5_gemv")?);
+            kernels.head_filter = Some([
+                get(module, "head_bounds")?,
+                get(module, "head_threshold")?,
+                get(module, "head_refine")?,
+            ]);
+            kernels.embed_g = get(module, KERNEL_NAME_EMBED_G)?;
+            kernels.rope_kv = get(module, KERNEL_NAME_ROPE_KV_FUSED)?;
+            kernels.attn_reduce_g = get(module, "attention_exact")?;
+            kernels.rmsnorm = get(module, KERNEL_NAME_RMSNORM_SHARED)?;
+            kernels.rmsnorm_quant = get(module, KERNEL_NAME_RMSNORM_QUANT_I8)?;
+            kernels.gate_norm = Some(get(module, "gate_norm_quant_i8")?);
+            kernels.tiled_scaled_residual = get(module, "gemv_add")?;
+            kernels.lm_head = get(module, KERNEL_NAME_LM_HEAD_WARP_F16)?;
+            return Ok(kernels);
         }
+        Ok(kernels)
     }
 }
 
@@ -278,7 +378,7 @@ impl Drop for RawGraphKernels {
 /// each partial product is an exact integer and the running sum never leaves f32's exact
 /// integer range (the same equivalence the M=1 graph relies on).
 pub(super) struct BatchRawKernels {
-    pub(super) modules: Vec<sys::CUmodule>,
+    _modules: GraphModules,
     pub(super) embed: sys::CUfunction,
     pub(super) rmsnorm: sys::CUfunction,
     pub(super) quant: sys::CUfunction,
@@ -375,14 +475,7 @@ impl BatchRawKernels {
         let f16 = kv_dtype == KvDtype::F16;
         ctx.bind_to_thread()
             .map_err(|e| driver_err("batch raw kernels bind", &e))?;
-        let load_mod = |ptx: &str| -> Result<sys::CUmodule, BackendError> {
-            let c = CString::new(ptx)
-                .map_err(|_| BackendError::InvalidInput("PTX has an interior NUL".into()))?;
-            // SAFETY: `c` is a valid NUL-terminated PTX image; `load_data` JIT-compiles it.
-            #[allow(unsafe_code)]
-            unsafe { result::module::load_data(c.as_ptr() as *const c_void) }
-                .map_err(|e| driver_err("batch raw module load_data", &e))
-        };
+        let mut modules = GraphModules::new(ctx);
         let get = |m: sys::CUmodule, name: &str| -> Result<sys::CUfunction, BackendError> {
             let c = CString::new(name)
                 .map_err(|_| BackendError::InvalidInput("kernel name has a NUL".into()))?;
@@ -391,8 +484,8 @@ impl BatchRawKernels {
             unsafe { result::module::get_function(m, c) }
                 .map_err(|e| driver_err("batch raw get_function", &e))
         };
-        let dm = load_mod(DECODE_PTX)?;
-        let am = load_mod(TQ2_0_ADD_PTX)?;
+        let dm = modules.load(DECODE_PTX)?;
+        let am = modules.load(TQ2_0_ADD_PTX)?;
         Ok(Self {
             embed: get(dm, KERNEL_NAME_EMBED_BATCH)?,
             rmsnorm: get(dm, KERNEL_NAME_RMSNORM_BATCH)?,
@@ -575,24 +668,8 @@ impl BatchRawKernels {
                     KERNEL_NAME_ATTN_TREE_FUSED_SLOTS_PAGED
                 },
             )?,
-            modules: vec![dm, am],
+            _modules: modules,
         })
-    }
-}
-
-impl Drop for BatchRawKernels {
-    fn drop(&mut self) {
-        for &m in &self.modules {
-            if !m.is_null() {
-                // SAFETY: each module was loaded by `load` and is unloaded exactly once
-                // here; a `BatchKv`'s captured graph must be dropped before the model whose
-                // `batch_raw` these are, so nothing launches that graph after this point.
-                #[allow(unsafe_code)]
-                unsafe {
-                    let _ = result::module::unload(m);
-                }
-            }
-        }
     }
 }
 

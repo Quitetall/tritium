@@ -901,6 +901,119 @@ fn packed_projected_vjp_matches_cpu_backend() {
     }
 }
 
+/// Known bytes exercise both 128-column halves, a new 256-column block,
+/// a partial scale group, and the resident-token bounds guard.
+#[test]
+fn packed_training_salt_grouped_embedding_layout() {
+    let cuda = match CudaBackend::new(0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipping packed SALT embedding: no device ({e})");
+            return;
+        }
+    };
+    let (width, group) = (257usize, 100usize);
+    let mut codes = vec![0x55u8; 4 * 128];
+    // Plane zero, row one. Byte zero holds +1, -1, 0, +1.
+    codes[128] = 0b10_01_00_10;
+    codes[128 + 32] = 0x54;
+    codes[128 + 64] = 0x56;
+    // Plane one, row one. Subtract one at column 256.
+    codes[3 * 128 + 64] = 0x54;
+    let scales = [1., 1., 1., 2., 3., 4., 1., 1., 1., 5., 6., 7.];
+    let packed = cuda
+        .upload_training_salt_snapshot(&codes, &scales, 2, width, 2, group)
+        .unwrap();
+    let ids = [1i32, 0, -1, 2];
+    let tokens = cuda.stream.clone_htod(&ids).unwrap();
+    let mut out = cuda.dev_upload(&vec![42.0; ids.len() * width]).unwrap();
+    cuda.training_salt_embed_forward(&packed, &tokens, ids.len(), &mut out)
+        .unwrap();
+    let mut got = vec![0.0; ids.len() * width];
+    cuda.dev_download(&out, &mut got).unwrap();
+    let mut expected = vec![0.0; ids.len() * width];
+    for (col, value) in [(0, 2.), (32, -2.), (96, 2.), (128, -3.), (256, -3.)] {
+        expected[col] = value;
+    }
+    assert_eq!(got, expected);
+}
+
+/// The middle scale group spans two code blocks. Every dimension has
+/// a partial tile. Dyadic inputs keep both contraction orders exact.
+#[test]
+fn packed_training_salt_grouped_tile_tails() {
+    let cuda = match CudaBackend::new(0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipping grouped SALT tiles: no device ({e})");
+            return;
+        }
+    };
+    let (m, n, k) = (5usize, 65usize, 301usize);
+    let mut codes = vec![0x55u8; 3 * n * 128];
+    let mut scales = Vec::new();
+    let mut weights = vec![0.0f32; n * k];
+    for plane in 0..3 {
+        for row in 0..n {
+            let r = plane * n + row;
+            for g in 0..3 {
+                scales.push(((r + g) % 7 + 1) as f32 / 8.0);
+            }
+            for c in 0..k {
+                let code = ((row + c / 7 + plane) % 3) as u8;
+                let shift = (c % 128 / 32) * 2;
+                let off = r * 128 + c / 128 * 32 + c % 32;
+                codes[off] = (codes[off] & !(3 << shift)) | (code << shift);
+                weights[row * k + c] += (f32::from(code) - 1.0) * scales[r * 3 + c / 150];
+            }
+        }
+    }
+    let w = cuda
+        .upload_training_salt_snapshot(&codes, &scales, n, k, 3, 150)
+        .unwrap();
+    let input: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.0).collect();
+    let grad: Vec<_> = (0..m * n).map(|i| (i % 13) as f32 - 6.0).collect();
+    let a = cuda.dev_upload(&input).unwrap();
+    let gy = cuda.dev_upload(&grad).unwrap();
+    for fast in [false, true] {
+        let mut y = cuda.dev_alloc_zeros(m * n).unwrap();
+        let mut ga = cuda.dev_alloc_zeros(m * k).unwrap();
+        if fast {
+            cuda.training_salt_forward_fast(&a, &w, m, &mut y).unwrap();
+            cuda.training_salt_grad_a_fast(&gy, &w, m, &mut ga).unwrap();
+        } else {
+            cuda.training_salt_forward(&a, &w, m, &mut y).unwrap();
+            cuda.training_salt_grad_a(&gy, &w, m, &mut ga).unwrap();
+        }
+        let mut actual = vec![0.0; m * n];
+        let mut backward = vec![0.0; m * k];
+        cuda.dev_download(&y, &mut actual).unwrap();
+        cuda.dev_download(&ga, &mut backward).unwrap();
+        for b in 0..m {
+            for row in 0..n {
+                let expected = (0..k)
+                    .map(|c| input[b * k + c] * weights[row * k + c])
+                    .sum::<f32>();
+                assert_eq!(
+                    actual[b * n + row],
+                    expected,
+                    "forward fast={fast} b={b} row={row}"
+                );
+            }
+            for c in 0..k {
+                let expected = (0..n)
+                    .map(|row| grad[b * n + row] * weights[row * k + c])
+                    .sum::<f32>();
+                assert_eq!(
+                    backward[b * k + c],
+                    expected,
+                    "grad fast={fast} b={b} c={c}"
+                );
+            }
+        }
+    }
+}
+
 /// ADR 0027 Track D: the compact training-specific SALT planes must preserve
 /// Track A's per-row greedy quantizer while eliminating the dense quantized
 /// weight. Exercise every supported plane count, TQ2 tails, and the K>8192
@@ -7261,6 +7374,227 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
         .collect()
 }
 
+/// Exercise the same launches as the greedy graph on a small table.
+/// The threshold kernel always reads 128256 slots. Pad unused slots
+/// with negative infinity so they can never displace the test rows.
+#[cfg(gemv_pilot)]
+#[test]
+fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
+    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    use cudarc::nvrtc::Ptx;
+    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.default_stream();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    let bounds = module.load_function("head_bounds").unwrap();
+    let threshold = module.load_function("head_threshold").unwrap();
+    let refine = module.load_function("head_refine").unwrap();
+    let full = module.load_function("lm_head_warp_f16").unwrap();
+    let (rows, width) = (32usize, 2560usize);
+    let mut table = vec![0u16; rows * width];
+    // Rows 0 and 31 tie, while row 12 has a larger rounded score.
+    // The outlier at index 1 sets the row scale but contributes zero.
+    for r in [0, 31] {
+        table[r * width] = f16::from_f32(1.25).to_bits();
+        table[r * width + 1] = f16::from_f32(127.0).to_bits();
+    }
+    table[12 * width] = f16::from_f32(1.125).to_bits();
+    table[12 * width + 1] = f16::from_f32(88.0).to_bits();
+    table[width] = f16::NAN.to_bits();
+    table[2 * width] = 1;
+    for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
+        *x = f16::from_f32(((i * 61) % 101) as f32 / 128.0 - 0.4).to_bits();
+    }
+    let (bytes, scale) = pack_head(&table);
+    let weights = stream.clone_htod(&table).unwrap();
+    let bytes = stream.clone_htod(&bytes).unwrap();
+    let scale = stream.clone_htod(&scale).unwrap();
+    let mut lower = stream.clone_htod(&vec![f32::NEG_INFINITY; 128256]).unwrap();
+    let mut upper = stream.alloc_zeros::<f32>(rows).unwrap();
+    let mut exact = stream.alloc_zeros::<f32>(rows).unwrap();
+    let cfg = LaunchConfig {
+        grid_dim: (4, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let one = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (512, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    for case in 0..6 {
+        let mut hidden = vec![0.0f32; width];
+        match case {
+            0 => hidden[0] = 1.0,
+            1 => hidden.fill(0.0),
+            2 => hidden = seeded_f32(550, width, -3.0, 3.0),
+            3 => hidden[0] = 1.0e29,
+            4 => hidden[0] = f32::NAN,
+            _ => hidden[0] = f32::MIN_POSITIVE,
+        }
+        let h = stream.clone_htod(&hidden).unwrap();
+        CudaDecodeModel::bl_lm_head_f16(&stream, &full, &h, &weights, width, rows, &mut exact)
+            .unwrap();
+        // SAFETY: four full 8-warp blocks own 32 rows and threshold uses
+        // a single block over the padded lower-bound allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            stream
+                .launch_builder(&bounds)
+                .arg(&h)
+                .arg(&bytes)
+                .arg(&scale)
+                .arg(&mut lower)
+                .arg(&mut upper)
+                .launch(cfg)
+                .unwrap();
+        }
+        let lo = stream.clone_dtoh(&lower).unwrap();
+        let hi = stream.clone_dtoh(&upper).unwrap();
+        let scores = stream.clone_dtoh(&exact).unwrap();
+        for (r, &score) in scores.iter().enumerate() {
+            if score.is_finite() {
+                assert!(lo[r] <= score && score <= hi[r], "case {case} row {r}");
+            }
+            if r == 1 || matches!(case, 3 | 4) {
+                assert_eq!((lo[r], hi[r]), (f32::NEG_INFINITY, f32::INFINITY));
+            }
+        }
+        // SAFETY: identical buffers and geometry to the checked graph ABI.
+        #[allow(unsafe_code)]
+        unsafe {
+            stream
+                .launch_builder(&threshold)
+                .arg(&mut lower)
+                .launch(one)
+                .unwrap();
+            stream
+                .launch_builder(&refine)
+                .arg(&h)
+                .arg(&weights)
+                .arg(&lower)
+                .arg(&mut upper)
+                .launch(cfg)
+                .unwrap();
+        }
+        let got = stream.clone_dtoh(&upper).unwrap();
+        let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for (r, &score) in scores.iter().enumerate() {
+            if got[r] != f32::NEG_INFINITY {
+                assert_eq!(got[r].to_bits(), score.to_bits());
+            }
+            if score == best {
+                assert_eq!(got[r], score);
+            }
+        }
+        if case == 0 {
+            assert_eq!(got[0], 1.25);
+            assert_eq!(got[31], 1.25);
+            assert_eq!(got[30], f32::NEG_INFINITY);
+        }
+    }
+}
+
+#[cfg(gemv_pilot)]
+#[test]
+fn pack_five_gpu_matches_integer_dots() {
+    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    use cudarc::nvrtc::Ptx;
+    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
+        return;
+    }
+    let ctx = CudaContext::new(0).expect("CUDA device");
+    let stream = ctx.default_stream();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    for (k, add) in [(2560usize, false), (2560, true), (6912, true)] {
+        let func = module
+            .load_function(if add { "packed5_add" } else { "packed5_gemv" })
+            .unwrap();
+        let n = 37usize;
+        let residual = stream.clone_htod(&vec![0.5f32; n]).unwrap();
+        let trits = mixed_trits(n, k, 500);
+        let src = pack_tq2_0(&trits, GemmShape::new(1, n, k));
+        let packed = pack_five(&src, n, k).unwrap();
+        let weights = stream.clone_htod(&packed).unwrap();
+        let sc = stream.clone_htod(&vec![1.0f32; n]).unwrap();
+        let act = stream.clone_htod(&[1.0f32]).unwrap();
+        let input: Vec<i8> = (0..k).map(|i| ((i * 17 + i / 128) % 256) as i8).collect();
+        let a = stream.clone_htod(&input).unwrap();
+        let mut out = stream.alloc_zeros::<f32>(n).unwrap();
+        let (m_i, n_i, k_i, stride) = (1i32, n as i32, k as i32, (packed.len() / n) as i32);
+        for warps in [4u32, 8] {
+            stream.memset_zeros(&mut out).unwrap();
+            let cfg = LaunchConfig {
+                grid_dim: ((n as u32).div_ceil(warps), 1, 1),
+                block_dim: (warps * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = stream.launch_builder(&func);
+            launch.arg(&a).arg(&weights).arg(&sc).arg(&act);
+            if add {
+                launch.arg(&residual);
+            }
+            launch
+                .arg(&mut out)
+                .arg(&m_i)
+                .arg(&n_i)
+                .arg(&k_i)
+                .arg(&stride);
+            // SAFETY: one full warp per packed row with the validated width and matching residual ABI.
+            #[allow(unsafe_code)]
+            unsafe {
+                launch.launch(cfg).unwrap();
+            }
+            let got = stream.clone_dtoh(&out).unwrap();
+            for (r, row) in trits.chunks_exact(k).enumerate() {
+                let expected = row
+                    .iter()
+                    .zip(&input)
+                    .map(|(w, x)| i32::from(w.get()) * i32::from(*x))
+                    .sum::<i32>();
+                assert_eq!(got[r], expected as f32 + if add { 0.5 } else { 0.0 });
+            }
+        }
+    }
+}
+#[test]
+fn pack_five_preserves_all_codes_and_column_order() {
+    let mut trits = vec![tritium_core::Trit::ZERO; 2 * 2560];
+    for (i, t) in trits.iter_mut().enumerate() {
+        let c = i % 2560;
+        let digit = c / 128 % 5;
+        let word = (i / 2560 * 512 + c / 640 * 128 + c % 128) % 243;
+        let divisor = [81, 27, 9, 3, 1][digit];
+        *t = tritium_core::Trit::from_i8(((word / divisor) % 3) as i8 - 1).unwrap();
+    }
+    let mut src = pack_tq2_0(&trits, GemmShape::new(1, 2, 2560));
+    let packed = pack_five(&src, 2, 2560).unwrap();
+    assert_eq!(packed.len(), 1024);
+    for (i, byte) in packed.into_iter().enumerate() {
+        let mut q = u32::from(byte);
+        for divisor in [81, 27, 9, 3, 1] {
+            q *= 3;
+            assert_eq!(q >> 8, ((i % 243) / divisor % 3) as u32);
+            q &= 255;
+        }
+    }
+    assert!(pack_five(&src[..1319], 2, 2560).is_err());
+    src[0] = 0xff;
+    assert!(pack_five(&src, 2, 2560).is_err());
+}
+
 /// A4 harness: upload TB1 rows (concatenated variable-length + offsets) and
 /// launch the prototype kernel.
 #[cfg(test)]
@@ -8524,7 +8858,7 @@ fn sparsity_crossover_sweep() {
 /// and edge lengths, at the decode graph's 512 threads.
 #[test]
 fn rmsnorm_quant_i8_bit_matches_host() {
-    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    use cudarc::driver::CudaContext;
     use cudarc::nvrtc::Ptx;
 
     let ctx = match CudaContext::new(0) {
@@ -8534,7 +8868,6 @@ fn rmsnorm_quant_i8_bit_matches_host() {
             return;
         }
     };
-    let stream = ctx.default_stream();
     let dm = ctx
         .load_module(Ptx::from_src(DECODE_PTX))
         .expect("load decode module");
@@ -8550,60 +8883,102 @@ fn rmsnorm_quant_i8_bit_matches_host() {
             ((s >> 11) as f32 / (1u64 << 53) as f32) * 8.0 - 4.0
         };
         let x: Vec<f32> = (0..n).map(|_| next()).collect();
-        let w: Vec<f32> = (0..n).map(|_| next()).collect();
-        let eps = 1e-5f32;
+        check_norm_quant(&ctx, &f, &x, &x, (0..n).map(|_| next()).collect());
+    }
+}
 
-        let mut part = [0.0f32; 256];
-        for (i, &v) in x.iter().enumerate() {
-            part[i % 256] += v * v;
-        }
-        let mut off = 128;
-        while off > 0 {
-            for t in 0..off {
-                part[t] += part[t + off];
-            }
-            off >>= 1;
-        }
-        let inv = 1.0 / (part[0] / n as f32 + eps).sqrt();
-        let y: Vec<f32> = x.iter().zip(&w).map(|(&xi, &wi)| xi * inv * wi).collect();
-        let gamma = y.iter().fold(0.0f32, |g, v| g.max(v.abs()));
-        let scale = 127.0f32 / gamma;
-        let want: Vec<i8> = y
-            .iter()
-            .map(|&v| (v * scale).round_ties_even().clamp(-128.0, 127.0) as i8)
+#[cfg(gemv_pilot)]
+#[test]
+fn gate_norm_quant_matches_cpu() {
+    use cudarc::driver::CudaContext;
+    use cudarc::nvrtc::Ptx;
+    let ctx = CudaContext::new(0).expect("pilot test requires CUDA");
+    let dm = ctx.load_module(Ptx::from_src(DECODE_PTX)).unwrap();
+    let f = dm.load_function("gate_norm_quant_i8").unwrap();
+    for zero in [true, false] {
+        let n = 6912usize;
+        let mut s = 0x5EED_1234_ABCD_0001u64 ^ (n as u64).wrapping_mul(0x9E37_79B9);
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f32 / (1u64 << 53) as f32) * 8.0 - 4.0
+        };
+        let gate_up: Vec<f32> = (0..2 * n)
+            .map(|_| if zero { 0.0 } else { next() })
             .collect();
-        let want_scale = gamma / 127.0;
+        let x: Vec<f32> = (0..n)
+            .map(|i| {
+                let r = gate_up[i].max(0.0);
+                r * r * gate_up[n + i]
+            })
+            .collect();
+        check_norm_quant(&ctx, &f, &gate_up, &x, (0..n).map(|_| next()).collect());
+    }
+}
 
-        let d_x = stream.clone_htod(&x).unwrap();
-        let d_w = stream.clone_htod(&w).unwrap();
-        let mut d_q = stream.alloc_zeros::<i8>(n).unwrap();
-        let mut d_scale = stream.alloc_zeros::<f32>(1).unwrap();
-        let n_i = n as i32;
-        let mut launch = stream.launch_builder(&f);
+fn check_norm_quant(
+    ctx: &std::sync::Arc<cudarc::driver::CudaContext>,
+    f: &cudarc::driver::CudaFunction,
+    input: &[f32],
+    x: &[f32],
+    w: Vec<f32>,
+) {
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    let stream = ctx.default_stream();
+    let n = x.len();
+    let eps = 1e-5f32;
+
+    let mut part = [0.0f32; 256];
+    for (i, &v) in x.iter().enumerate() {
+        part[i % 256] += v * v;
+    }
+    let mut off = 128;
+    while off > 0 {
+        for t in 0..off {
+            part[t] += part[t + off];
+        }
+        off >>= 1;
+    }
+    let inv = 1.0 / (part[0] / n as f32 + eps).sqrt();
+    let y: Vec<f32> = x.iter().zip(&w).map(|(&xi, &wi)| xi * inv * wi).collect();
+    let gamma = y.iter().fold(0.0f32, |g, v| g.max(v.abs()));
+    let scale = if gamma == 0.0 { 0.0 } else { 127.0f32 / gamma };
+    let want: Vec<i8> = y
+        .iter()
+        .map(|&v| (v * scale).round_ties_even().clamp(-128.0, 127.0) as i8)
+        .collect();
+    let want_scale = gamma / 127.0;
+
+    let d_x = stream.clone_htod(input).unwrap();
+    let d_w = stream.clone_htod(&w).unwrap();
+    let mut d_q = stream.alloc_zeros::<i8>(n).unwrap();
+    let mut d_scale = stream.alloc_zeros::<f32>(1).unwrap();
+    let n_i = n as i32;
+    let mut launch = stream.launch_builder(f);
+    launch
+        .arg(&d_x)
+        .arg(&d_w)
+        .arg(&eps)
+        .arg(&n_i)
+        .arg(&mut d_q)
+        .arg(&mut d_scale);
+    // SAFETY: each kernel reads its complete input (n or 2*n) and n weights,
+    // writes n codes and one scale, and uses n shared floats.
+    #[allow(unsafe_code)]
+    unsafe {
         launch
-            .arg(&d_x)
-            .arg(&d_w)
-            .arg(&eps)
-            .arg(&n_i)
-            .arg(&mut d_q)
-            .arg(&mut d_scale);
-        // SAFETY: `rmsnorm_quant_i8(x, w, eps, n, q_out, act_scale)` with buffers
-        // of `n` elements and `n` floats of dynamic shared memory.
-        #[allow(unsafe_code)]
-        unsafe {
-            launch
-                .launch(LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (RMSNORM_QUANT_THREADS, 1, 1),
-                    shared_mem_bytes: (n * 4) as u32,
-                })
-                .unwrap();
-        }
-        let got = stream.clone_dtoh(&d_q).unwrap();
-        let got_scale = stream.clone_dtoh(&d_scale).unwrap()[0];
-        assert_eq!(got_scale.to_bits(), want_scale.to_bits(), "n={n}: scale");
-        for (i, (g, h)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(g, h, "n={n} i={i}: q {g} vs {h}");
-        }
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (RMSNORM_QUANT_THREADS, 1, 1),
+                shared_mem_bytes: (n * 4) as u32,
+            })
+            .unwrap();
+    }
+    let got = stream.clone_dtoh(&d_q).unwrap();
+    let got_scale = stream.clone_dtoh(&d_scale).unwrap()[0];
+    assert_eq!(got_scale.to_bits(), want_scale.to_bits(), "n={n}: scale");
+    for (i, (g, h)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, h, "n={n} i={i}: q {g} vs {h}");
     }
 }

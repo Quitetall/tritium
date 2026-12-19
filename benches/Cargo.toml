@@ -105,3 +105,7 @@ harness = false
 [[bench]]
 name = "salt_fit"
 harness = false
+
+[[example]]
+name = "gemv_decode"
+required-features = ["cuda"]

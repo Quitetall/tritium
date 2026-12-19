@@ -1283,34 +1283,45 @@ impl CudaBackend {
         let grad_module = ctx
             .load_module(Ptx::from_src(TRAIN_GRAD_PTX))
             .map_err(|e| driver_err("load train_grad ptx", &e))?;
-        let func_train_forward = grad_module
+        // Only migrated entries use the pinned image. Remaining training
+        // kernels retain their original module and numerical contracts.
+        #[cfg(oxide_training)]
+        let portable_module = ctx
+            .load_module(Ptx::from_src(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/oxide_train.ptx"
+            ))))
+            .map_err(|e| driver_err("load Oxide training kernels", &e))?;
+        #[cfg(not(oxide_training))]
+        let portable_module = &grad_module;
+        let func_train_forward = portable_module
             .load_function(KERNEL_NAME_TRAIN_FWD)
             .map_err(|e| driver_err("resolve train_forward kernel", &e))?;
-        let func_grad_a = grad_module
+        let func_grad_a = portable_module
             .load_function(KERNEL_NAME_GRAD_A)
             .map_err(|e| driver_err("resolve grad_a kernel", &e))?;
-        let func_grad_w = grad_module
+        let func_grad_w = portable_module
             .load_function(KERNEL_NAME_GRAD_W)
             .map_err(|e| driver_err("resolve grad_w kernel", &e))?;
-        let func_grad_s = grad_module
+        let func_grad_s = portable_module
             .load_function(KERNEL_NAME_GRAD_S)
             .map_err(|e| driver_err("resolve grad_s kernel", &e))?;
         let func_projected_grad_a = grad_module
             .load_function(KERNEL_NAME_PROJECTED_GRAD_A)
             .map_err(|e| driver_err("resolve tq2_projected_grad_a kernel", &e))?;
-        let func_projected_grad_weight = grad_module
+        let func_projected_grad_weight = portable_module
             .load_function(KERNEL_NAME_PROJECTED_GRAD_WEIGHT)
             .map_err(|e| driver_err("resolve linear_grad_projected_weight kernel", &e))?;
-        let func_salt_quantize_fwd = grad_module
+        let func_salt_quantize_fwd = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_FWD)
             .map_err(|e| driver_err("resolve salt_quantize_forward kernel", &e))?;
-        let func_adamw_step = grad_module
+        let func_adamw_step = portable_module
             .load_function(KERNEL_NAME_ADAMW_STEP)
             .map_err(|e| driver_err("resolve adamw_step kernel", &e))?;
-        let func_salt_quantize_grouped_geometric = grad_module
+        let func_salt_quantize_grouped_geometric = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_GROUPED_GEOMETRIC)
             .map_err(|e| driver_err("load salt_quantize_forward_grouped_geometric", &e))?;
-        let func_salt_quantize_grouped = grad_module
+        let func_salt_quantize_grouped = portable_module
             .load_function(KERNEL_NAME_SALT_QUANTIZE_GROUPED)
             .map_err(|e| driver_err("resolve salt_quantize_forward_grouped kernel", &e))?;
         let func_adamw_step_8bit = grad_module
@@ -1322,183 +1333,182 @@ impl CudaBackend {
         let func_sr_round_to_bf16grid = grad_module
             .load_function(KERNEL_NAME_SR_ROUND_TO_BF16GRID)
             .map_err(|e| driver_err("resolve sr_round_to_bf16grid kernel", &e))?;
-        let func_salt_pack_training = grad_module
+        let func_salt_pack_training = portable_module
             .load_function(KERNEL_NAME_SALT_PACK_TRAINING)
             .map_err(|e| driver_err("resolve salt_pack_training kernel", &e))?;
-        let func_salt_training_forward = grad_module
+        let func_salt_training_forward = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD)
             .map_err(|e| driver_err("resolve salt_training_forward kernel", &e))?;
-        let func_salt_training_grad_a = grad_module
+        let func_salt_training_grad_a = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A)
             .map_err(|e| driver_err("resolve salt_training_grad_a kernel", &e))?;
-        let func_salt_training_forward_exact = grad_module
+        let func_salt_training_forward_exact = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD_EXACT)
             .map_err(|e| driver_err("resolve salt_training_forward_exact kernel", &e))?;
-        let func_salt_training_grad_a_exact = grad_module
+        let func_salt_training_grad_a_exact = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_EXACT)
             .map_err(|e| driver_err("resolve salt_training_grad_a_exact kernel", &e))?;
-        let func_salt_training_forward_exact_tiled = grad_module
+        let func_salt_training_forward_exact_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD_EXACT_TILED)
             .map_err(|e| driver_err("resolve salt_training_forward_exact_tiled kernel", &e))?;
-        let func_salt_training_grad_a_exact_tiled = grad_module
+        let func_salt_training_grad_a_exact_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_EXACT_TILED)
             .map_err(|e| driver_err("resolve salt_training_grad_a_exact_tiled kernel", &e))?;
-        let func_salt_training_forward_tiled = grad_module
+        let func_salt_training_forward_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_FORWARD_TILED)
             .map_err(|e| driver_err("resolve salt_training_forward_tiled kernel", &e))?;
-        let func_salt_training_grad_a_tiled = grad_module
+        let func_salt_training_grad_a_tiled = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_GRAD_A_TILED)
             .map_err(|e| driver_err("resolve salt_training_grad_a_tiled kernel", &e))?;
-        let func_salt_training_embed =
-            grad_module
-                .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
-                .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
+        let func_salt_training_embed = portable_module
+            .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
+            .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
         // P2.2 device-resident glue ops (same `--fmad=false` train_grad.ptx module).
-        let func_silu_fwd = grad_module
+        let func_silu_fwd = portable_module
             .load_function(KERNEL_NAME_SILU_FWD)
             .map_err(|e| driver_err("resolve silu_forward kernel", &e))?;
-        let func_silu_bwd = grad_module
+        let func_silu_bwd = portable_module
             .load_function(KERNEL_NAME_SILU_BWD)
             .map_err(|e| driver_err("resolve silu_backward kernel", &e))?;
-        let func_ew_mul_fwd = grad_module
+        let func_ew_mul_fwd = portable_module
             .load_function(KERNEL_NAME_EW_MUL_FWD)
             .map_err(|e| driver_err("resolve ew_mul_forward kernel", &e))?;
-        let func_ew_mul_bwd = grad_module
+        let func_ew_mul_bwd = portable_module
             .load_function(KERNEL_NAME_EW_MUL_BWD)
             .map_err(|e| driver_err("resolve ew_mul_backward kernel", &e))?;
-        let func_ew_add_fwd = grad_module
+        let func_ew_add_fwd = portable_module
             .load_function(KERNEL_NAME_EW_ADD_FWD)
             .map_err(|e| driver_err("resolve ew_add_forward kernel", &e))?;
-        let func_accumulate = grad_module
+        let func_accumulate = portable_module
             .load_function(KERNEL_NAME_ACCUMULATE)
             .map_err(|e| driver_err("resolve accumulate kernel", &e))?;
-        let func_rmsnorm_train_fwd = grad_module
+        let func_rmsnorm_train_fwd = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_FWD)
             .map_err(|e| driver_err("resolve rmsnorm_train_forward kernel", &e))?;
-        let func_rmsnorm_train_inv = grad_module
+        let func_rmsnorm_train_inv = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_INV)
             .map_err(|e| driver_err("resolve rmsnorm_train_inv kernel", &e))?;
-        let func_rmsnorm_train_grad_x = grad_module
+        let func_rmsnorm_train_grad_x = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_GRAD_X)
             .map_err(|e| driver_err("resolve rmsnorm_train_grad_x kernel", &e))?;
-        let func_rmsnorm_train_grad_w = grad_module
+        let func_rmsnorm_train_grad_w = portable_module
             .load_function(KERNEL_NAME_RMSNORM_TRAIN_GRAD_W)
             .map_err(|e| driver_err("resolve rmsnorm_train_grad_w kernel", &e))?;
-        let func_softmax_fwd = grad_module
+        let func_softmax_fwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_FWD)
             .map_err(|e| driver_err("resolve softmax_forward kernel", &e))?;
-        let func_softmax_bwd = grad_module
+        let func_softmax_bwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_BWD)
             .map_err(|e| driver_err("resolve softmax_backward kernel", &e))?;
-        let func_causal_mask_fwd = grad_module
+        let func_causal_mask_fwd = portable_module
             .load_function(KERNEL_NAME_CAUSAL_MASK_FWD)
             .map_err(|e| driver_err("resolve causal_mask_forward kernel", &e))?;
-        let func_causal_mask_bwd = grad_module
+        let func_causal_mask_bwd = portable_module
             .load_function(KERNEL_NAME_CAUSAL_MASK_BWD)
             .map_err(|e| driver_err("resolve causal_mask_backward kernel", &e))?;
-        let func_rope_apply = grad_module
+        let func_rope_apply = portable_module
             .load_function(KERNEL_NAME_ROPE_APPLY)
             .map_err(|e| driver_err("resolve rope_apply kernel", &e))?;
-        let func_slice_cols_fwd = grad_module
+        let func_slice_cols_fwd = portable_module
             .load_function(KERNEL_NAME_SLICE_COLS_FWD)
             .map_err(|e| driver_err("resolve slice_cols_forward kernel", &e))?;
-        let func_copy_into_cols = grad_module
+        let func_copy_into_cols = portable_module
             .load_function(KERNEL_NAME_COPY_INTO_COLS)
             .map_err(|e| driver_err("resolve copy_into_cols kernel", &e))?;
-        let func_transpose_fwd = grad_module
+        let func_transpose_fwd = portable_module
             .load_function(KERNEL_NAME_TRANSPOSE_FWD)
             .map_err(|e| driver_err("resolve transpose_forward kernel", &e))?;
-        let func_embed_gather_fwd = grad_module
+        let func_embed_gather_fwd = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_FWD)
             .map_err(|e| driver_err("resolve embed_gather_forward kernel", &e))?;
-        let func_embed_gather_bwd = grad_module
+        let func_embed_gather_bwd = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_BWD)
             .map_err(|e| driver_err("resolve embed_gather_backward kernel", &e))?;
-        let func_embed_gather_bwd_segmented = grad_module
+        let func_embed_gather_bwd_segmented = portable_module
             .load_function(KERNEL_NAME_EMBED_GATHER_BWD_SEGMENTED)
             .map_err(|e| driver_err("resolve embed_gather_backward_segmented kernel", &e))?;
-        let func_softmax_xent_bwd = grad_module
+        let func_softmax_xent_bwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_XENT_BWD)
             .map_err(|e| driver_err("resolve softmax_xent_backward kernel", &e))?;
-        let func_topk_kd_bwd = grad_module
+        let func_topk_kd_bwd = portable_module
             .load_function(KERNEL_NAME_TOPK_KD_BWD)
             .map_err(|e| driver_err("resolve topk_kd_backward kernel", &e))?;
-        let func_scale_const = grad_module
+        let func_scale_const = portable_module
             .load_function(KERNEL_NAME_SCALE_CONST)
             .map_err(|e| driver_err("resolve scale_const kernel", &e))?;
-        let func_bias_fwd = grad_module
+        let func_bias_fwd = portable_module
             .load_function(KERNEL_NAME_BIAS_FWD)
             .map_err(|e| driver_err("resolve bias_forward kernel", &e))?;
-        let func_bias_bwd = grad_module
+        let func_bias_bwd = portable_module
             .load_function(KERNEL_NAME_BIAS_BWD)
             .map_err(|e| driver_err("resolve bias_backward kernel", &e))?;
-        let func_relu2_fwd = grad_module
+        let func_relu2_fwd = portable_module
             .load_function(KERNEL_NAME_RELU2_FWD)
             .map_err(|e| driver_err("resolve relu2_forward kernel", &e))?;
-        let func_relu2_bwd = grad_module
+        let func_relu2_bwd = portable_module
             .load_function(KERNEL_NAME_RELU2_BWD)
             .map_err(|e| driver_err("resolve relu2_backward kernel", &e))?;
-        let func_mse_fwd = grad_module
+        let func_mse_fwd = portable_module
             .load_function(KERNEL_NAME_MSE_FWD)
             .map_err(|e| driver_err("resolve mse_forward kernel", &e))?;
-        let func_mse_bwd = grad_module
+        let func_mse_bwd = portable_module
             .load_function(KERNEL_NAME_MSE_BWD)
             .map_err(|e| driver_err("resolve mse_backward kernel", &e))?;
-        let func_softmax_xent_fwd = grad_module
+        let func_softmax_xent_fwd = portable_module
             .load_function(KERNEL_NAME_SOFTMAX_XENT_FWD)
             .map_err(|e| driver_err("resolve softmax_xent_forward kernel", &e))?;
-        let func_topk_kd_fwd = grad_module
+        let func_topk_kd_fwd = portable_module
             .load_function(KERNEL_NAME_TOPK_KD_FWD)
             .map_err(|e| driver_err("resolve topk_kd_forward kernel", &e))?;
-        let func_ste_fwd = grad_module
+        let func_ste_fwd = portable_module
             .load_function(KERNEL_NAME_STE_FWD)
             .map_err(|e| driver_err("resolve ste_surrogate_forward kernel", &e))?;
-        let func_ste_bwd = grad_module
+        let func_ste_bwd = portable_module
             .load_function(KERNEL_NAME_STE_BWD)
             .map_err(|e| driver_err("resolve ste_surrogate_backward kernel", &e))?;
-        let func_lsq_fwd = grad_module
+        let func_lsq_fwd = portable_module
             .load_function(KERNEL_NAME_LSQ_FWD)
             .map_err(|e| driver_err("resolve lsq_forward kernel", &e))?;
-        let func_lsq_bwd_weight = grad_module
+        let func_lsq_bwd_weight = portable_module
             .load_function(KERNEL_NAME_LSQ_BWD_WEIGHT)
             .map_err(|e| driver_err("resolve lsq_backward_weight kernel", &e))?;
-        let func_lsq_bwd_alpha = grad_module
+        let func_lsq_bwd_alpha = portable_module
             .load_function(KERNEL_NAME_LSQ_BWD_ALPHA)
             .map_err(|e| driver_err("resolve lsq_backward_alpha kernel", &e))?;
-        let func_hestia_fwd = grad_module
+        let func_hestia_fwd = portable_module
             .load_function(KERNEL_NAME_HESTIA_FWD)
             .map_err(|e| driver_err("resolve hestia_relax_forward kernel", &e))?;
-        let func_hestia_bwd_weight = grad_module
+        let func_hestia_bwd_weight = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_WEIGHT)
             .map_err(|e| driver_err("resolve hestia_relax_backward_w kernel", &e))?;
-        let func_hestia_bwd_tau = grad_module
+        let func_hestia_bwd_tau = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau kernel", &e))?;
-        let func_hestia_bwd_tau_partial = grad_module
+        let func_hestia_bwd_tau_partial = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU_PARTIAL)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau_partial kernel", &e))?;
-        let func_hestia_bwd_tau_finalize = grad_module
+        let func_hestia_bwd_tau_finalize = portable_module
             .load_function(KERNEL_NAME_HESTIA_BWD_TAU_FINALIZE)
             .map_err(|e| driver_err("resolve hestia_relax_backward_tau_finalize kernel", &e))?;
-        let func_fsq_fwd = grad_module
+        let func_fsq_fwd = portable_module
             .load_function(KERNEL_NAME_FSQ_FWD)
             .map_err(|e| driver_err("resolve fsq_forward kernel", &e))?;
-        let func_fsq_bwd = grad_module
+        let func_fsq_bwd = portable_module
             .load_function(KERNEL_NAME_FSQ_BWD)
             .map_err(|e| driver_err("resolve fsq_backward kernel", &e))?;
-        let func_salt_bounded_fwd = grad_module
+        let func_salt_bounded_fwd = portable_module
             .load_function(KERNEL_NAME_SALT_BOUNDED_FWD)
             .map_err(|e| driver_err("resolve salt_quantize_forward_bounded kernel", &e))?;
-        let func_sgd_step = grad_module
+        let func_sgd_step = portable_module
             .load_function(KERNEL_NAME_SGD_STEP)
             .map_err(|e| driver_err("resolve sgd_step kernel", &e))?;
-        let func_cautious_adamw_prepare = grad_module
+        let func_cautious_adamw_prepare = portable_module
             .load_function(KERNEL_NAME_CAUTIOUS_ADAMW_PREPARE)
             .map_err(|e| driver_err("resolve cautious_adamw_prepare kernel", &e))?;
-        let func_cautious_adamw_apply = grad_module
+        let func_cautious_adamw_apply = portable_module
             .load_function(KERNEL_NAME_CAUTIOUS_ADAMW_APPLY)
             .map_err(|e| driver_err("resolve cautious_adamw_apply kernel", &e))?;
-        let func_muon_step = grad_module
+        let func_muon_step = portable_module
             .load_function(KERNEL_NAME_MUON_STEP)
             .map_err(|e| driver_err("resolve muon_step kernel", &e))?;
         let func_conv1d_fwd = grad_module
@@ -7238,6 +7248,11 @@ impl CudaBackend {
                 )));
             }
         } && imma_tune_policy != ImmaTunePolicy::Off;
+        // Rust prefill only dispatches dp4a. Avoid allocating unused weight
+        // shadows or running NVRTC tuning kernels during model construction.
+        #[cfg(gemv_pilot)]
+        let enable_imma =
+            enable_imma && std::env::var("TRITIUM_GEMV_PILOT").as_deref() != Ok("rust");
         if kv_dtype != KvDtype::F32 && !head_dim.is_multiple_of(4) {
             return Err(BackendError::InvalidInput(format!(
                 "TRITIUM_KV={kv_dtype:?} requires head_dim % 4 == 0 (got {head_dim})"
@@ -7332,6 +7347,24 @@ impl CudaBackend {
         let d_token_embd_f16 = s
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
+        #[cfg(gemv_pilot)]
+        let head_filter = if std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust")
+            && n_embd == 2560
+            && vocab == 128256
+            && std::env::var_os("TRITIUM_FULL_HEAD").is_none()
+        {
+            let (bytes, scale) = pack_head(&embd_f16);
+            Some(HeadFilter {
+                audit: std::env::var_os("TRITIUM_AUDIT_HEAD").is_some(),
+                bytes: s
+                    .clone_htod(&bytes)
+                    .map_err(|e| driver_err("head bytes", &e))?,
+                scale: upload(&scale, "head scales")?,
+                lower: alloc(vocab, "head bounds")?,
+            })
+        } else {
+            None
+        };
         // ADR 0036 L2 opt-in: int8 head table + per-64-group absmax/127 f32 scales,
         // built ONLY under TRITIUM_LM_HEAD=i8 (the f16 table above stays resident
         // regardless — embedding gather and the prefill head keep reading it).
@@ -7890,7 +7923,13 @@ impl CudaBackend {
                 .new_stream()
                 .map_err(|e| driver_err("decode capture stream", &e))?,
             graph: None,
+            #[cfg(gemv_pilot)]
+            greedy_graph: None,
+            #[cfg(gemv_pilot)]
+            head_filter,
             raw: None,
+            #[cfg(gemv_pilot)]
+            five_rows: Vec::new(),
             batch_raw: None,
             imma_funcs,
             imma_min_m,

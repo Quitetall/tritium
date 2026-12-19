@@ -1,0 +1,26 @@
+"""Compare Nsight cuda_gpu_kern_sum CSV names with the BitNet PTX bundle.
+
+Symbols can be shared by NVCC and Oxide. Check dispatch and digest separately.
+"""
+import csv
+import re
+import sys
+from pathlib import Path
+
+ptx, report = map(Path, sys.argv[1:])
+entries = set(re.findall(r"\.visible\s+\.entry\s+(\w+)\(", ptx.read_text()))
+with report.open(newline="") as stream:
+    rows = csv.reader(stream)
+    header = next((row for row in rows if "Name" in row and "Instances" in row), None)
+    if header is None:
+        raise SystemExit("missing Nsight kernel summary")
+    names = {row[header.index("Name")] for row in rows
+             if row and int(row[header.index("Instances")]) > 0}
+# This check is for the target. The hybrid and drafter use the original
+# TQ2 projections, which must never appear in a five-trit target trace.
+if not {"packed5_gemv", "packed5_add", "attention_exact", "head_bounds", "head_threshold", "head_refine"} <= entries:
+    raise SystemExit("expected a five-trit BitNet target bundle")
+entries -= {"gemv", "gemv_add"}
+if names != entries:
+    raise SystemExit(f"missing {sorted(entries - names)}, unexpected {sorted(names - entries)}")
+print(f"All {len(entries)} target entry names observed, no extra kernel names")

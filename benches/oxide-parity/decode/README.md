@@ -1,0 +1,253 @@
+# BitNet single-token CUDA Oxide graph
+
+This opt-in benchmark covers all kernels executed by the captured M=1
+BitNet 2B4T forward graph, the two greedy argmax launches and prompt prefill.
+Rust prefill uses the batched dp4a kernel for every prompt length and the
+ordered, warp-per-head attention route. The host still builds and initializes
+NVCC modules. Rust mode skips IMMA shadows and tuning automatically. Concurrent
+sequences, speculative verification, other KV formats, training and other
+model families remain separate. No change to the default backend.
+
+## Reproduce
+
+Use the [pinned NVIDIA toolchain](../README.md) through backend installation.
+Set CUDA_RUST to the checkout and OUT to an empty external scratch directory.
+Build the kernel crate separately from the host. The batch and hybrid kernels share
+the standalone GEMV source. The target decode kernels in compact.rs use
+a five-trit layout with a separate residual epilogue. Reusing an old output directory risks
+stale PTX. The host build refuses a bundle whose BLAKE3 digest differs from
+the pinned image. Verify any compiler or kernel change before updating it.
+
+```sh
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/decode/build.sh "$CUDA_RUST" "$OUT"
+export CARGO_TARGET_DIR="$OUT/host"
+export TRITIUM_GEMV_PILOT_PTX="$OUT/ptx/decode.ptx"
+unset RUSTUP_TOOLCHAIN RUSTC_BOOTSTRAP
+cargo build --release --locked -p tritium-benches --example gemv_decode --features cuda
+mkdir "$OUT/results"
+bash benches/oxide-parity/decode/run.sh "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" "$OUT/results"
+python3 benches/oxide-parity/decode/report.py "$OUT/results"
+```
+
+Use the same model and acceptance tests as the [graph pilot](../gemv/README.md).
+Run in a build slot. For the model-backed CUDA tests set TRITIUM_MODEL_DIR
+to the parent of bitnet-2b4t-gguf. The cache test also needs
+blut/data/drafter-8L768-s3.gguf. Check the log for skips.
+
+```sh
+TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct cuda_truncate_kv_matches_fresh_prefill
+```
+
+## Launch contracts
+
+Rust mode refuses incompatible geometry before capture. The target uses 30
+layers, f32 KV, 20 query heads, five KV heads, 128 dimensions per head,
+context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
+vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
+heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
+One 256-thread block per query head computes attention scores, the
+softmax and the weighted sum. The first 32 values per output lane can
+load before the denominator is ready. All dot products, the denominator
+and the value accumulation retain their original order.
+
+Before capture, Rust mode packs the target's QKV, gate/up, output and
+down projections on the CPU. Each byte holds five trits 128 columns
+apart. Four 128-byte groups cover width 2560. Eleven groups cover 6912,
+with the final 128 padded columns excluded from activation reads.
+Each warp decodes bytes with integer multiplies and uses signed dp4a.
+The residual epilogue supports aliased input and output. The original
+TQ2 buffers stay available for prefill and other paths. The extra target
+buffers require 30 × (20224 × 512 + 2560 × 1408) bytes, or 399.375 MiB,
+plus transient host packing space. Startup and packing are outside the
+warm decode measurement. The drafter keeps TQ2 projections.
+
+Normalization
+uses the canonical 256-slot reduction. For the 2560-wide target decode
+each thread owns ten elements and retains them through quantization.
+The 6912-wide fused FFN gate uses 27 elements per thread in the same
+256-thread layout.
+The final warp finishes the sum in the original tree order. Warp maxima
+use disjoint scratch so the sum remains readable. ReLU squared, gating, normalization
+and quantization share a kernel for the FFN. The host supplies dynamic shared
+memory for the full row or attention context. The head reads f16 weights
+in groups of eight warp-strided loads per lane. Both validated widths are
+multiples of 256. Each lane keeps the original f32 accumulation order.
+Greedy selection prefers the highest index on ties.
+
+Each run compares baseline, mixed, exhaustive Rust and screened Rust in forward and reverse
+order. Each mode gets two warmups and twelve measured generations. The
+script requires byte-identical teacher-forced logits and the report checks
+greedy traces. The stored Transformers reference is a separate comparison.
+
+## Bounded greedy FP16 head
+
+Only single-step greedy selection on the 2560-wide Rust target uses the
+screen. Prefill, full logits, the drafter and draft chains retain the
+exhaustive FP16 head. Set TRITIUM_FULL_HEAD=1 to disable screening. The
+extra graph and one-byte copy are built before warm timing. The copy,
+scale and lower-bound buffers cost 128256 × (2560 + 8) bytes. The existing
+logits buffer holds upper bounds and then the retained exact scores.
+
+For a row with scale s = max(abs(w)) / 127, the host rounds w/s to
+the nearest signed byte q. A warp estimates the score as s times the
+ordered dot of q and the hidden vector h. The interval radius is
+0.505 × s × sum(abs(h)) + 1e-25. Only rows strictly below the largest
+lower bound can be dropped. Survivors use the same FP16 dot and tie
+rule as the exhaustive implementation. No fixed candidate cap applies.
+
+For the admitted width, each path through the f32 dot has at most 80
+additions, five shuffle additions, one product and one final rescaling.
+With u = 2^-24, 87u/(1-87u) is below 5.2e-6. The two dot errors cost
+at most 2 × 128 × 5.2e-6 in units of s times the true L1 norm. The
+division and byte rounding error is below 0.50002 in those units.
+The remaining margin covers the rounded norm, radius and endpoints.
+The absolute term covers subnormal rounding. A nonfinite weight forces
+its row to be read in full. A nonfinite or excessively large hidden L1
+norm (at least 1e28) forces the entire table to be read in full.
+
+Check decisions outside timing. The audit recomputes the exhaustive
+head on each hidden vector, checks every retained logit bit and the
+winning index, and reports the number of retained rows for finite inputs.
+
+```sh
+TRITIUM_GEMV_PILOT=rust TRITIUM_AUDIT_HEAD=1 "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" > "$OUT/audit.jsonl" 2> "$OUT/audit.log"
+python3 benches/oxide-parity/decode/audit_head.py "$OUT/audit.log" "$OUT/results/base.jsonl"
+cargo test --locked -p tritium-cuda --features cuda --lib -- head_screen_ --test-threads=1
+```
+
+## QTEA V1
+
+A separate, optional Ada module supplies the three QTEA V1 kernels. It uses
+the checked layout and the existing Rust launchers. The ordered product
+uses four warps per block with 32 shared products per warp. The row gather
+and SwiGLU kernels use 1D launches. The latter reports non-finite values
+to device status and retains its tolerance-based contract.
+
+```sh
+mkdir "$OUT/qtea"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/qtea" qtea "$PWD/benches/oxide-parity/decode/qtea.rs"
+export TRITIUM_QTEA_OXIDE_PTX="$OUT/qtea/ptx/qtea.ptx"
+export TRITIUM_QTEA_CUDA_CASES_DIR="$CASES"
+cargo test --locked -p tritium-cuda --features cuda --test qtea -- --ignored --test-threads=1
+```
+
+CASES must hold the eight admitted case-000.qtea through case-007.qtea
+files. Only builds with the pinned Oxide QTEA image bypass NVCC for this
+module. Other modules remain independently selectable.
+
+## Qwen4 mixture of experts
+
+For the fast-tier router, expert SwiGLU and combine kernels use the
+same device-only compiler. Keep the existing MoE geometry checks and SALT
+projection implementations. This covers the three symbols in qwen4_moe.cu.
+It leaves the separate qwen4_resident.cu module in place.
+
+```sh
+mkdir "$OUT/moe"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/moe" qwen4_moe "$PWD/benches/oxide-parity/decode/qwen4_moe.rs"
+export TRITIUM_QWEN4_MOE_OXIDE_PTX="$OUT/moe/ptx/qwen4_moe.ptx"
+cargo test --locked -p tritium-cuda --features cuda --test qwen4_moe -- --nocapture --test-threads=1
+```
+
+Check for device skips in the log. These are functional tests. No Qwen4
+model-level performance claim follows from them.
+
+## Teardown regression check
+
+Use the pilot build above with the following command. The smoke path runs
+a real prefill and two greedy graph replays, then drops the runner and raw
+modules. Keep CUDA API error reporting enabled. A lost context at unload
+can otherwise pass a numerical comparison.
+
+```sh
+TRITIUM_DECODE_SMOKE=1 TRITIUM_IMMA_TUNE=off TRITIUM_GEMV_PILOT=rust \
+  compute-sanitizer --tool memcheck --error-exitcode 42 \
+  "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
+```
+
+## DeltaNet recurrence
+
+The two Qwen3.5/3.6 recurrence entry points accept host-normalized keys
+and queries. The multi-token path holds a 128-element column per lane
+and only commits the final state when requested. Use the same Ada setup.
+
+```sh
+mkdir "$OUT/delta"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/delta" deltanet "$PWD/benches/oxide-parity/decode/deltanet.rs"
+export TRITIUM_DELTANET_OXIDE_PTX="$OUT/delta/ptx/deltanet.ptx"
+nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/qwen35_deltanet.cu -o "$OUT/delta/ref.ptx"
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/delta_check.cpp -lcuda -o "$OUT/delta/check"
+compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/delta/check" "$OUT/delta/ref.ptx" "$TRITIUM_DELTANET_OXIDE_PTX"
+```
+
+Tests compare every state and output bit across both compilers, including
+partial warps, grouped heads, padded inputs and speculative reads. This
+module covers the recurrence only. Qwen projection and convolution code
+live in separate modules.
+
+## Portable training pilot (Linux, 64-bit)
+
+The training image replaces a subset of train_grad.cu. It covers the
+ternary forward and three gradients, SGD, standard and cautious AdamW,
+Muon, SiLU, ReLU squared, elementwise operations, RMSNorm, softmax, causal
+mask, column copies, transpose, embedding gradients, bias, MSE, dense
+cross-entropy, sparse top-k distillation, STE, LSQ, FSQ, training RoPE,
+HESTIA relaxation and its weight and temperature gradients,
+projected weight gradients and row-wise SALT (including bounded scratch
+and the optional Sherry blend). The compact SALT
+packer, embedding gather, scalar and tiled contractions also use Oxide.
+Exact forward and input gradients reuse a 64-deep reconstructed tile
+across 16 rows. Fast kernels use four rows and preserve the group and
+plane order of the corresponding NVCC kernels. Grouped SALT uses
+128 threads per group and 384 shared floats. Both iterative fitting and
+the geometric ladder support rotated groups and ragged tails. The ladder
+uses the host's quarter-octave constants and tie order. Other unmigrated
+kernels still resolve from NVCC. Do not use these results to qualify training performance.
+
+```sh
+mkdir "$OUT/train"
+CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
+export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
+cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
+```
+
+## Check the GPU launch inventory
+
+Profile separately from the timing run. Include graph nodes and omit the
+logits dump so the trace covers the greedy workload alone.
+
+```sh
+TRITIUM_GEMV_PILOT=rust nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none --output="$OUT/graph" "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
+nsys stats --report cuda_gpu_kern_sum --format csv "$OUT/graph.nsys-rep" > "$OUT/graph.csv"
+python3 benches/oxide-parity/decode/check_trace.py "$TRITIUM_GEMV_PILOT_PTX" "$OUT/graph.csv"
+```
+
+The inventory catches missing launches and unexpected symbols. Shared kernel
+names alone cannot identify the compiler. Also check the pinned PTX digest,
+the pilot selection messages and the parity report.
+
+## FP16 head comparison
+
+Use a prior decode bundle and a candidate with the same five-argument ABI.
+The driver checks every output bit on finite, seeded inputs at both supported
+widths. After four warmup pairs it alternates launch order for 40 pairs of
+16 launches per image. Times are microseconds per launch from CUDA events.
+Measure generation separately with run.sh.
+
+```sh
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/head_check.cpp -lcuda -o "$OUT/head_check"
+"$OUT/head_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX" > "$OUT/head.csv"
+```
+
+## Fused attention parity
+
+Build the split reference from bebfd92d with the same Oxide compiler and
+set PRIOR_PTX to its decode.ptx. Compare the two head widths at sequence
+lengths through 4096, including tails and block boundaries.
+
+```sh
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/attention_check.cpp -lcuda -o "$OUT/attention_check"
+"$OUT/attention_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX"
+cargo test --locked -p tritium-cuda --features cuda --lib -- pack_five_ --test-threads=1
+```
