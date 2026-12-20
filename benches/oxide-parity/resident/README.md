@@ -18,8 +18,8 @@ done
 for module in qwen35_decode dflash; do
     compute-sanitizer --tool memcheck --error-exitcode 42 python3 benches/oxide-parity/resident/compare.py "$module" "$OUT/$module.ptx" "$OUT/images/$module/ptx/$module.ptx"
 done
-cargo test --locked -p tritium-cuda --features cuda --test qwen35_basis --test dflash2_kernels -- --include-ignored --test-threads=1
-cargo test --release --locked -p tritium-nn --features cuda --test qwen4_resident -- --include-ignored --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --test qwen4_moe --test qwen35_basis --test dflash2_kernels -- --include-ignored --test-threads=1
+cargo test --release --locked -p tritium-nn --features cuda --test qwen35_deltanet_cuda --test qwen4_resident -- --include-ignored --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --lib -- native_imma_ tuned_config_matches --nocapture --test-threads=1
 ```
 

@@ -157,7 +157,8 @@ module. Other modules remain independently selectable.
 For the fast-tier router, expert SwiGLU and combine kernels use the
 same device-only compiler. Keep the existing MoE geometry checks and SALT
 projection implementations. This covers the three symbols in qwen4_moe.cu.
-It leaves the separate qwen4_resident.cu module in place.
+For the separate resident module and the combined Rust build see
+[resident parity](../resident/README.md).
 
 ```sh
 mkdir "$OUT/moe"

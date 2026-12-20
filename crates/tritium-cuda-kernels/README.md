@@ -6,7 +6,7 @@ or Rust compiler internals. Device crates are compiled out of tree because
 the Oxide backend requires a specific compiler. Existing parity harnesses
 link to these sources.
 
-## Build all nine images
+## Build all eleven images
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at
 6450374d9b346a46c0de11f283ebd4d8db036622 and Rust 1.99.1 with rustc-dev,
@@ -23,14 +23,11 @@ cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test
 ```
 
 The build helper emits sm_89 PTX with implicit FMA disabled and publishes
-the nine environment settings only after all builds succeed. The consumer
+the eleven environment settings only after all builds succeed. The consumer
 checks every selected digest against its ABI pin. Unset variables retain
 NVCC defaults. Other backend modules still need the CUDA toolkit. The
 device-loss qualification feature deliberately uses the special NVCC
-SALT image containing its test-only fault injector. The Rust IMMA image includes eight precompiled tile shapes. The backend
-compares their integer contractions and scale folds against a host oracle,
-times correct candidates and caches the winner by architecture, driver,
-shape bucket and image digest. The default image still uses NVRTC.
+SALT image containing its test-only fault injector.
 The Rust BitNet pilot uses DP4A, so its decode timing is independent
 of IMMA tuning.
 
@@ -41,6 +38,8 @@ of IMMA tuning.
 | imma.rs | TRITIUM_IMMA_OXIDE_PTX | Activation quantization and ahead-of-time integer MMA |
 | salt.rs | TRITIUM_SALT_OXIDE_PTX | Exact, tiled, warp, stream, expert and gather operations |
 | salt_mma.rs | TRITIUM_SALT_MMA_OXIDE_PTX | FP16 and three-limb integer tensor cores and split-K reduction |
+| deltanet.rs | TRITIUM_DELTANET_OXIDE_PTX | Single-step and batched DeltaNet recurrence |
+| qwen4_moe.rs | TRITIUM_QWEN4_MOE_OXIDE_PTX | Expert routing, SwiGLU and combination |
 | qwen35_decode.rs | TRITIUM_QWEN35_OXIDE_PTX | Attention, convolution, DeltaNet preparation, basis, projection and sampling |
 | qwen4_resident.rs | TRITIUM_QWEN4_OXIDE_PTX | Resident execution including sparse attention, hyperconnections, expert grouping and low-rank corrections |
 | dflash.rs | TRITIUM_DFLASH_OXIDE_PTX | Draft attention, W4/W8 tensor cores, grouped convolution and selection |

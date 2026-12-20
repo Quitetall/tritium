@@ -20,6 +20,8 @@ if __name__ == "__main__":
         ("imma", "tq2_0_imma"),
         ("salt", "salt_v2"),
         ("salt_mma", "salt_v2_mma"),
+        ("deltanet", "qwen35_deltanet"),
+        ("qwen4_moe", "qwen4_moe"),
         ("qwen35_decode", "qwen35_decode"),
         ("qwen4_resident", "qwen4_resident"),
         ("dflash", "dflash"),
