@@ -69,6 +69,8 @@ use crate::autotune::{
 use crate::codegen::{JIT_KERNEL_NAME, compile_imma};
 
 mod consts;
+#[cfg(gemv_pilot)]
+mod decode_tune;
 pub use consts::KV_PAGE_TOKENS;
 mod kv;
 
@@ -1029,7 +1031,7 @@ pub struct CudaDecodeModel {
     rms_eps: f32,
     attn_scale: f32,
     // --- v0.3.2 CUDA-graph decode path ---
-    /// Device control block `[token, pos, cache_len, _]`, rewritten per token so one
+    /// Device control block `[token, pos, cache_len, stripe_override]`, rewritten per token so one
     /// captured graph replays across tokens (the `_g` kernels read it).
     d_ctrl: CudaSlice<i32>,
     /// Dedicated capture/replay stream (capturing the default stream is disallowed).
@@ -1046,6 +1048,8 @@ pub struct CudaDecodeModel {
     raw: Option<RawGraphKernels>,
     #[cfg(gemv_pilot)]
     five_rows: Vec<PackedLayer>,
+    #[cfg(gemv_pilot)]
+    decode_config: decode_tune::Config,
     /// Raw batch (M=N) kernels for the graph-captured `decode_batch_graph`. A second JIT
     /// of the batch entry points, loaded lazily on first batched-graph decode. The per-N
     /// graph itself lives on the [`BatchKv`] (its buffers are N-specific). Held behind an
@@ -2030,18 +2034,24 @@ impl CudaDecodeModel {
         }
         self.ensure_am_scratch()?;
         let (pvals, pidx, out) = self.am_scratch.as_mut().expect("just seeded");
-        // Same stream as the graph replay, so ordering needs no sync.
-        Self::bl_argmax_rows_chunked(
-            &self.cap_stream,
-            &self.f_argmax_partial,
-            &self.f_argmax_combine,
-            &self.d_logits,
-            self.vocab,
-            1,
-            pvals,
-            pidx,
-            out,
-        )?;
+        #[cfg(gemv_pilot)]
+        let captured = self.greedy_graph.is_some();
+        #[cfg(not(gemv_pilot))]
+        let captured = false;
+        if !captured {
+            // Same stream as the graph replay, so ordering needs no sync.
+            Self::bl_argmax_rows_chunked(
+                &self.cap_stream,
+                &self.f_argmax_partial,
+                &self.f_argmax_combine,
+                &self.d_logits,
+                self.vocab,
+                1,
+                pvals,
+                pidx,
+                out,
+            )?;
+        }
         self.cap_stream
             .synchronize()
             .map_err(|e| driver_err("decode graph argmax sync", &e))?;
@@ -2105,7 +2115,11 @@ impl CudaDecodeModel {
 
         // Rewrite the control block, then replay. Both are on `cap_stream`, so the H2D
         // is ordered before the graph reads `d_ctrl`.
-        let ctrl = [token as i32, pos as i32, self.cache_len as i32, 0i32];
+        #[cfg(gemv_pilot)]
+        let columns = self.decode_config.columns(self.cache_len + 1);
+        #[cfg(not(gemv_pilot))]
+        let columns = 0;
+        let ctrl = [token as i32, pos as i32, self.cache_len as i32, columns];
         self.cap_stream
             .memcpy_htod(&ctrl, &mut self.d_ctrl)
             .map_err(|e| driver_err("decode ctrl htod", &e))?;
@@ -3904,9 +3918,14 @@ impl CudaDecodeModel {
             }
             self.raw = Some(raw);
         }
+        #[cfg(gemv_pilot)]
+        if !self.five_rows.is_empty() && option_env!("TRITIUM_DECODE_TUNABLE").is_some() {
+            self.configure_decode()?;
+        }
         let graph = self.record_graph(false)?;
         #[cfg(gemv_pilot)]
         if self.raw().rust_decode && self.head_filter.is_some() {
+            self.ensure_am_scratch()?;
             self.greedy_graph = Some(SendGraph(self.record_graph(true)?));
             eprintln!("Oxide bounded FP16 greedy head active");
         }
@@ -3920,7 +3939,11 @@ impl CudaDecodeModel {
 
     /// Extract every buffer's stable device pointer (guards dropped here, outside
     /// capture), then capture the full forward via raw launches on `cap_stream`.
-    fn record_graph(&self, _greedy: bool) -> Result<CudaGraph, BackendError> {
+    fn record_graph(&self, greedy: bool) -> Result<CudaGraph, BackendError> {
+        self.record_forward(greedy, false)
+    }
+
+    fn record_forward(&self, _greedy: bool, trunk_only: bool) -> Result<CudaGraph, BackendError> {
         let s = &self.cap_stream;
         let lin = |l: &ResidentLinear| LinPtrs {
             w: dptr(l.device.as_ref(), s),
@@ -4001,7 +4024,7 @@ impl CudaDecodeModel {
             d_output_norm: dptr(&self.d_output_norm, s),
         };
         #[cfg(gemv_pilot)]
-        if let Some(l) = layers.first() {
+        if !trunk_only && let Some(l) = layers.first() {
             eprintln!(
                 "pilot oxide={} fusion={} qkv={:?} gateup={:?} subnorm={} layers={}",
                 self.raw().oxide.is_some(),
@@ -4018,6 +4041,12 @@ impl CudaDecodeModel {
             .as_ref()
             .filter(|_| _greedy)
             .map(|f| (dptr(&f.bytes, s), dptr(&f.scale, s), dptr(&f.estimates, s)));
+        #[cfg(gemv_pilot)]
+        let greedy_out = self
+            .am_scratch
+            .as_ref()
+            .filter(|_| _greedy)
+            .map(|(v, i, o)| (dptr(v, s), dptr(i, s), dptr(o, s)));
         // Drain the events the device_ptr extraction recorded, so the capture (which
         // uses only raw launches) carries no pre-capture dependency.
         s.synchronize()
@@ -4034,6 +4063,10 @@ impl CudaDecodeModel {
             self.g_embed(p.d_token_embd, p.d_ctrl, p.d_x)?;
             for lp in &layers {
                 self.g_layer(&p, lp)?;
+            }
+            if trunk_only {
+                // The vocabulary head is invariant across decode configurations.
+                return Ok(());
             }
             self.g_rmsnorm(p.d_x, p.d_output_norm, self.n_embd, p.d_normed)?;
             #[cfg(gemv_pilot)]
@@ -4064,7 +4097,7 @@ impl CudaDecodeModel {
                     stream,
                     &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
                 )?;
-                return raw_launch(
+                raw_launch(
                     refine,
                     grid,
                     (256, 1, 1),
@@ -4076,6 +4109,28 @@ impl CudaDecodeModel {
                         pp(&estimates),
                         pp(&p.d_logits),
                     ],
+                )?;
+                let (vals, ids, out) = greedy_out.expect("argmax scratch allocated before capture");
+                // These handles belong to the graph's raw module. The scratch
+                // allocated before capture stays on the same stream for replay.
+                let [partial, combine] = self.raw().greedy_argmax.expect("Rust argmax");
+                let vocab = self.vocab as i32;
+                let rows = 1i32;
+                raw_launch(
+                    partial,
+                    (1, ARGMAX_CHUNKS as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [pp(&p.d_logits), pp(&vocab), pp(&rows), pp(&vals), pp(&ids)],
+                )?;
+                return raw_launch(
+                    combine,
+                    (1, 1, 1),
+                    (32, 1, 1),
+                    0,
+                    stream,
+                    &mut [pp(&vals), pp(&ids), pp(&rows), pp(&out)],
                 );
             }
             // Head dispatch (ADR 0036 L2): f16 warp head by default; the opt-in
@@ -4317,8 +4372,8 @@ impl CudaDecodeModel {
                 // Attention already requests all output and gate/up weights.
                 // Only prefetch QKV and down here, in whole 32 KiB blocks.
                 let budget = match (n, _next.n) {
-                    (2560, 3840) => 60,
-                    (6912, 2560) => 96,
+                    (2560, 3840) => self.decode_config.qkv,
+                    (6912, 2560) => self.decode_config.down,
                     _ => 0,
                 };
                 (_next.n * _next.rb / 32768).min(budget) as u32
@@ -4367,7 +4422,13 @@ impl CudaDecodeModel {
                 } else {
                     func
                 };
-                let warps = if lin.n == 3840 { 8 } else { 4 };
+                let warps = if self.five_rows.is_empty() {
+                    if lin.n == 3840 { 8 } else { 4 }
+                } else if lin.n == 3840 {
+                    self.decode_config.warps[0]
+                } else {
+                    self.decode_config.warps[1]
+                };
                 let mut params = [
                     pp(&d_qact),
                     pp(&lin.w),
@@ -4456,7 +4517,14 @@ impl CudaDecodeModel {
     ) -> Result<(), BackendError> {
         let cs = self.cap_stream.cu_stream();
         let (n_i, k_i, m_i, rb_i) = (lin.n as i32, lin.k as i32, 1i32, lin.rb as i32);
-        let grid = ((lin.n as u32).div_ceil(WARPS_PER_BLOCK), 1, 1);
+        let warps = WARPS_PER_BLOCK;
+        #[cfg(gemv_pilot)]
+        let warps = if self.five_rows.is_empty() {
+            warps
+        } else {
+            self.decode_config.warps[if lin.k == 2560 { 2 } else { 3 }]
+        };
+        let grid = ((lin.n as u32).div_ceil(warps), 1, 1);
         // DP4A i8 kernel: reads the packed-int8 row directly — no dynamic shared.
         let smem = 0u32;
         let mut params = [
@@ -4482,14 +4550,7 @@ impl CudaDecodeModel {
         } else {
             self.raw().packed5_add.expect("packed5 module loaded")
         };
-        raw_launch(
-            func,
-            grid,
-            (WARPS_PER_BLOCK * 32, 1, 1),
-            smem,
-            cs,
-            &mut params,
-        )
+        raw_launch(func, grid, (warps * 32, 1, 1), smem, cs, &mut params)
     }
 
     /// Fused rope(q)+rope(k)+append(k)+append(v) — one graph node per layer.
@@ -4526,7 +4587,7 @@ impl CudaDecodeModel {
         };
         #[cfg(gemv_pilot)]
         let grid = if self.raw().rust_decode && self.head_dim == 128 {
-            (30, 1, 1)
+            (9 + self.decode_config.kv, 1, 1)
         } else {
             grid
         };
@@ -4657,7 +4718,11 @@ impl CudaDecodeModel {
                 self.raw().attn_reduce_g,
                 (
                     (self.n_head * self.head_dim / 32) as u32
-                        + if self.five_rows.is_empty() { 0 } else { 64 },
+                        + if self.five_rows.is_empty() {
+                            0
+                        } else {
+                            self.decode_config.proj
+                        },
                     1,
                     1,
                 ),

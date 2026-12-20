@@ -9047,3 +9047,39 @@ fn native_imma_specializations_match_anchor_and_cache() {
     assert_eq!(cuda.resolve_imma_tile(shape), winner);
     eprintln!("Native IMMA winner {winner:?}");
 }
+
+#[cfg(gemv_pilot)]
+#[test]
+fn rust_argmax_preserves_ties_and_ignores_nan() {
+    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    let partial = module.load_function(KERNEL_NAME_ARGMAX_PARTIAL).unwrap();
+    let combine = module.load_function(KERNEL_NAME_ARGMAX_COMBINE).unwrap();
+    for n in [3, 257, 128256] {
+        let mut data = vec![f32::NAN; n * 3];
+        data[n..2 * n].fill(f32::NEG_INFINITY);
+        data[2 * n] = 2.0;
+        data[3 * n - 2] = 2.0;
+        let logits = stream.clone_htod(&data).unwrap();
+        let mut v = stream.alloc_zeros(3 * ARGMAX_CHUNKS).unwrap();
+        let mut idx = stream.alloc_zeros(3 * ARGMAX_CHUNKS).unwrap();
+        let mut out = stream.alloc_zeros(3).unwrap();
+        CudaDecodeModel::bl_argmax_rows_chunked(
+            &stream, &partial, &combine, &logits, n, 3, &mut v, &mut idx, &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            stream.clone_dtoh(&out).unwrap(),
+            [-1, n as i32 - 1, n as i32 - 2]
+        );
+    }
+}

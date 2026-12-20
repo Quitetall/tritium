@@ -7919,6 +7919,8 @@ impl CudaBackend {
             raw: None,
             #[cfg(gemv_pilot)]
             five_rows: Vec::new(),
+            #[cfg(gemv_pilot)]
+            decode_config: decode_tune::Config::default(),
             batch_raw: None,
             imma_funcs,
             imma_min_m,
@@ -9533,7 +9535,7 @@ fn query_sm_arch(ctx: &Arc<CudaContext>) -> String {
 /// Query the CUDA driver version via `cuDriverGetVersion` (e.g. `13030` for 13.3),
 /// used as the autotune cache invalidation axis. Returns `0` if the query fails,
 /// which still keys a stable (if uninformative) cache slot.
-fn query_driver_version() -> u32 {
+pub(super) fn query_driver_version() -> u32 {
     let mut version: core::ffi::c_int = 0;
     // SAFETY: `cuDriverGetVersion` writes a single `int` through the supplied
     // pointer and returns a `CUresult`; `version` is a live local `c_int` that

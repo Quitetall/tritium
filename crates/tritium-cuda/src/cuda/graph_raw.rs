@@ -166,6 +166,8 @@ pub(super) struct RawGraphKernels {
     #[cfg(gemv_pilot)]
     pub(super) head_filter: Option<[sys::CUfunction; 3]>,
     #[cfg(gemv_pilot)]
+    pub(super) greedy_argmax: Option<[sys::CUfunction; 2]>,
+    #[cfg(gemv_pilot)]
     pub(super) packed5: Option<sys::CUfunction>,
     #[cfg(gemv_pilot)]
     pub(super) norm_qkv: Option<sys::CUfunction>,
@@ -257,6 +259,8 @@ impl RawGraphKernels {
             rust_decode,
             #[cfg(gemv_pilot)]
             head_filter: None,
+            #[cfg(gemv_pilot)]
+            greedy_argmax: None,
             #[cfg(gemv_pilot)]
             packed5: None,
             #[cfg(gemv_pilot)]
@@ -357,6 +361,10 @@ impl RawGraphKernels {
             }
             kernels.packed5_add = Some(get(module, "packed5_add")?);
             kernels.packed5 = Some(get(module, "packed5_gemv")?);
+            kernels.greedy_argmax = Some([
+                get(module, KERNEL_NAME_ARGMAX_PARTIAL)?,
+                get(module, KERNEL_NAME_ARGMAX_COMBINE)?,
+            ]);
             kernels.head_filter = Some([
                 get(module, "head_bounds")?,
                 get(module, "head_threshold")?,

@@ -48,42 +48,45 @@ int main(int argc, char **argv) {
     for (int n :
          {1,  7,   8,   9,   31,  32,  33,  39,  40,  63,  64,   65,   95,  96,
           97, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1025, 4095, 4096}) {
-      int control[] = {0, n - 1, n - 1, 0};
-      CUDA(cuMemcpyHtoD(ctrl, control, sizeof(control)));
-      CUDA(cuMemsetD32(ref, 0x7fc00000, nh * dim));
-      CUDA(cuMemsetD32(result, 0x7fc00001, nh * dim));
-      CUDA(cuLaunchKernel(score, nh, cap / 32, 1, 32, 1, 1, 0, nullptr, s,
-                          nullptr));
-      CUDA(cuLaunchKernel(reduce, nh, 1, 1, 128, 1, 1, cap * 4, nullptr, r,
-                          nullptr));
-      CUDA(cuLaunchKernel(fused, nh * (dim / 32) + (dim == 128 ? 64 : 0), 1, 1,
-                          256, 1, 1, cap * 4, nullptr, f, nullptr));
-      std::vector<unsigned> a(nh * dim), b(nh * dim);
-      CUDA(cuMemcpyDtoH(a.data(), ref, a.size() * 4));
-      CUDA(cuMemcpyDtoH(b.data(), result, b.size() * 4));
-      if (a != b) {
-        auto i = std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin();
-        std::fprintf(stderr, "dim=%d n=%d at %td: %08x vs %08x\n", dim, n, i,
-                     a[i], b[i]);
-        return 1;
+      for (int columns : {0, 32, 64, 128}) {
+        if (dim == 64 && columns != 0) continue;
+        int control[] = {0, n - 1, n - 1, columns};
+        CUDA(cuMemcpyHtoD(ctrl, control, sizeof(control)));
+        CUDA(cuMemsetD32(ref, 0x7fc00000, nh * dim));
+        CUDA(cuMemsetD32(result, 0x7fc00001, nh * dim));
+        CUDA(cuLaunchKernel(score, nh, cap / 32, 1, 32, 1, 1, 0, nullptr, s,
+                            nullptr));
+        CUDA(cuLaunchKernel(reduce, nh, 1, 1, 128, 1, 1, cap * 4, nullptr, r,
+                            nullptr));
+        CUDA(cuLaunchKernel(fused, nh * (dim / 32) + (dim == 128 ? 64 : 0), 1, 1,
+                            256, 1, 1, cap * 4, nullptr, f, nullptr));
+        std::vector<unsigned> a(nh * dim), b(nh * dim);
+        CUDA(cuMemcpyDtoH(a.data(), ref, a.size() * 4));
+        CUDA(cuMemcpyDtoH(b.data(), result, b.size() * 4));
+        if (a != b) {
+          auto i = std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin();
+          std::fprintf(stderr, "dim=%d n=%d at %td: %08x vs %08x\n", dim, n, i,
+                       a[i], b[i]);
+          return 1;
+        }
+        if (columns == 0 && argc == 4 && dim == 128 && n <= 257) {
+          CUevent start, end;
+          CUDA(cuEventCreate(&start, 0));
+          CUDA(cuEventCreate(&end, 0));
+          CUDA(cuEventRecord(start, nullptr));
+          for (int rep = 0; rep < 512; ++rep)
+            CUDA(cuLaunchKernel(fused, nh * (dim / 32) + 64, 1, 1, 256, 1, 1,
+                                cap * 4, nullptr, f, nullptr));
+          CUDA(cuEventRecord(end, nullptr));
+          CUDA(cuEventSynchronize(end));
+          float ms;
+          CUDA(cuEventElapsedTime(&ms, start, end));
+          std::printf("time %d %.4f us\n", n, ms * 1000 / 512);
+          CUDA(cuEventDestroy(start));
+          CUDA(cuEventDestroy(end));
+        }
+        std::printf("dim=%d n=%d columns=%d PASS\n", dim, n, columns);
       }
-      if (argc == 4 && dim == 128 && n <= 257) {
-        CUevent start, end;
-        CUDA(cuEventCreate(&start, 0));
-        CUDA(cuEventCreate(&end, 0));
-        CUDA(cuEventRecord(start, nullptr));
-        for (int rep = 0; rep < 512; ++rep)
-          CUDA(cuLaunchKernel(fused, nh * (dim / 32) + 64, 1, 1, 256, 1, 1,
-                              cap * 4, nullptr, f, nullptr));
-        CUDA(cuEventRecord(end, nullptr));
-        CUDA(cuEventSynchronize(end));
-        float ms;
-        CUDA(cuEventElapsedTime(&ms, start, end));
-        std::printf("time %d %.4f us\n", n, ms * 1000 / 512);
-        CUDA(cuEventDestroy(start));
-        CUDA(cuEventDestroy(end));
-      }
-      std::printf("dim=%d n=%d PASS\n", dim, n);
     }
     for (auto ptr : {q, k, v, ctrl, scores, ref, result, proj, gate})
       CUDA(cuMemFree(ptr));
