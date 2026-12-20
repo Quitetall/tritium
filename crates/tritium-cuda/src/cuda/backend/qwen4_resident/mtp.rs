@@ -212,7 +212,13 @@ impl Draft {
             (2, &["q4_router_topk", "q4_expert_swiglu"][..]),
         ] {
             for &name in names {
-                let f = modules[module]
+                #[cfg(oxide_qwen4)]
+                let image = &target._kernels.oxide;
+                #[cfg(oxide_qwen4)]
+                let _ = module;
+                #[cfg(not(oxide_qwen4))]
+                let image = &modules[module];
+                let f = image
                     .load_function(name)
                     .map_err(|e| driver_err("draft kernel", &e))?;
                 fun.insert(name, f.cu_function());
@@ -692,6 +698,8 @@ impl Qwen4Resident {
             return Err(invalid("draft already attached"));
         }
         self.draft = Some(Draft::new(self, device, embedding, packed, read)?);
+        #[cfg(oxide_qwen4)]
+        eprintln!("Qwen4 Oxide MTP active; packed={packed}");
         Ok(())
     }
 

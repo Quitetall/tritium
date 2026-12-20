@@ -33,6 +33,9 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_qwen4)");
+    println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_OXIDE_PTX");
+    println!("cargo:rerun-if-changed=kernels/oxide/qwen4.rs");
     println!("cargo:rustc-check-cfg=cfg(oxide_semantic)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
@@ -87,6 +90,10 @@ fn main() {
     // at runtime. This is what lets a hosted CI runner clippy the cuda feature
     // (see the gpu-feature-check lane) — never ship artifacts from this mode.
     if check_only() {
+        assert!(
+            std::env::var_os("TRITIUM_QWEN4_OXIDE_PTX").is_none(),
+            "Qwen4 Oxide requires a real CUDA build, not check-only PTX"
+        );
         let out_dir = PathBuf::from(
             std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
         );
@@ -123,6 +130,14 @@ fn main() {
         std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
     );
 
+    if oxide_image(
+        &out_dir,
+        "qwen4_oxide",
+        "TRITIUM_QWEN4_OXIDE_PTX",
+        "8cd3f502e9b03b7b6b3332fa990cef93e0772e4903c01d49279fdabfd434e576",
+    ) {
+        println!("cargo:rustc-cfg=oxide_qwen4");
+    }
     // The add-only kernel: PTX for the lowest supported virtual arch; the driver
     // JITs it up to the device's actual SM at load time (one PTX covers sm_75..90).
     let add_min_arch = SUPPORTED_SM_ARCHS
