@@ -54,7 +54,8 @@ per lane before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
-Normalization also prefetches a prefix of the following projection.
+Normalization skips these two projections. It requests all 60 blocks
+of QKV weights and the first 96 blocks of down weights (32 KiB per block).
 The target also reserves 21 additional 256-thread blocks during RoPE.
 Each thread requests one 128-byte line from each committed K and V prefix
 (up to 5,376 lines each). The current token is excluded. These are cache

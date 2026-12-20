@@ -4314,7 +4314,14 @@ impl CudaDecodeModel {
             let blocks = if self.five_rows.is_empty() {
                 0
             } else {
-                (_next.n * _next.rb / 32768).min(if n == 6912 { 96 } else { 48 }) as u32
+                // Attention already requests all output and gate/up weights.
+                // Only prefetch QKV and down here, in whole 32 KiB blocks.
+                let budget = match (n, _next.n) {
+                    (2560, 3840) => 60,
+                    (6912, 2560) => 96,
+                    _ => 0,
+                };
+                (_next.n * _next.rb / 32768).min(budget) as u32
             };
             return raw_launch(
                 func,
