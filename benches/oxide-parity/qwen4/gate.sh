@@ -40,6 +40,7 @@ for check in memcheck synccheck; do
     timeout 180 compute-sanitizer --error-exitcode 42 --tool "$check" \
         python3 "$here/device_checks.py" "$out" --tile "$out/tile.cubin" 2>&1 | tee "$out/$check.log"
 done
+timeout 120 python3 "$here/q8_timing.py" "$out" --check
 TRITIUM_QWEN4_VERIFY=1 cargo test --locked --release -p tritium-nn --features cuda,tokenizer \
     --test qwen4_resident -- --include-ignored --test-threads=1 \
     verify_chain_preserves_continuation_on_every_reject resident_matches_the_host_reference \

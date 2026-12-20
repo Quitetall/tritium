@@ -1,10 +1,11 @@
 """Offline checks for the developer-only Qwen4 serving comparison."""
+
 import copy
 import importlib.util
 import math
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2] / "benches/oxide-parity/qwen4"
@@ -49,32 +50,52 @@ class TestOxide(unittest.TestCase):
             paired.trace(line, rows)
 
     def test_output_drift_or_invalid_timing(self):
-        ref = [dict(event="response", id=f"{('chat','count','gsm8k')[i%3]}/{i}",
-                    first_visible_seconds=0.1,
-                    result=dict(text="a", prompt_tokens=2, completion_tokens=4,
-                                finish_reason="length", elapsed_seconds=2)) for i in range(34)]
+        ref = [
+            {
+                "event": "response",
+                "id": f"{('chat', 'count', 'gsm8k')[i % 3]}/{i}",
+                "first_visible_seconds": 0.1,
+                "result": {
+                    "text": "a",
+                    "prompt_tokens": 2,
+                    "completion_tokens": 4,
+                    "finish_reason": "length",
+                    "elapsed_seconds": 2,
+                },
+            }
+            for i in range(34)
+        ]
         self.assertEqual(paired.metrics(ref, ref)["mixed"], 2)
-        for key, value in [("text","b"), ("completion_tokens",5),
-                           ("elapsed_seconds",math.nan), ("finish_reason","stop")]:
+        for key, value in [
+            ("text", "b"),
+            ("completion_tokens", 5),
+            ("elapsed_seconds", math.nan),
+            ("finish_reason", "stop"),
+        ]:
             batch = copy.deepcopy(ref)
             batch[-1]["result"][key] = value
             with self.assertRaises(ValueError):
                 paired.metrics(batch, ref)
 
     def test_balanced_blocks_only(self):
-        legs = [{"warm": dict.fromkeys(("mixed","chat","math","count"),v)}
-                for v in [100,109,111,100]*5]
+        legs = [
+            {"warm": dict.fromkeys(("mixed", "chat", "math", "count"), v)}
+            for v in [100, 109, 111, 100] * 5
+        ]
         with self.assertRaises(ValueError):
             paired.summarize(legs[:-1])
         result = paired.summarize(legs)["mixed"]
         self.assertAlmostEqual(result["change"], 0.1)
-        self.assertEqual(result["ci95"], [10,10])
+        self.assertEqual(result["ci95"], [10, 10])
 
     def test_contention_is_not_evicted_or_accepted(self):
-        busy = dict(free=23000,util=0,other=[["123","server","100"]])
-        with patch.object(paired,"sample",return_value=busy), patch.object(paired.time,"sleep"):
-            with self.assertRaisesRegex(RuntimeError,"busy"):
-                paired.admit()
+        busy = {"free": 23000, "util": 0, "other": [["123", "server", "100"]]}
+        with (
+            patch.object(paired, "sample", return_value=busy),
+            patch.object(paired.time, "sleep"),
+            self.assertRaisesRegex(RuntimeError, "busy"),
+        ):
+            paired.admit()
 
 
 if __name__ == "__main__":
