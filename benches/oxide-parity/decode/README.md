@@ -47,7 +47,7 @@ vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
 The captured grid reserves one 256-thread block per 32-column stripe.
 The live KV length selects 32 columns per active block through token 64,
-64 columns at lengths 65–127 and a full head from length 128. Unused blocks
+64 columns at lengths 65–255 and a full head from length 256. Unused blocks
 return before the first barrier. Each output warp writes a different
 32-column stripe and can load the first 128 values
 per lane before the denominator is ready. All dot products, the denominator
@@ -55,7 +55,10 @@ and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
 Normalization also prefetches a prefix of the following projection.
-The drafter does not use these prefetch blocks.
+The target also reserves 21 additional 256-thread blocks during RoPE.
+Each thread requests one 128-byte line from each committed K and V prefix
+(up to 5,376 lines each). The current token is excluded. These are cache
+hints only. The drafter does not use these prefetch blocks.
 
 Before capture, Rust mode packs the target's QKV, gate/up, output and
 down projections on the CPU. Each byte holds five trits 128 columns

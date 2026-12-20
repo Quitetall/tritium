@@ -22,5 +22,8 @@ build_image tq TRITIUM_TQ_OXIDE_PTX
 build_image imma TRITIUM_IMMA_OXIDE_PTX
 build_image salt TRITIUM_SALT_OXIDE_PTX
 build_image salt_mma TRITIUM_SALT_MMA_OXIDE_PTX
+build_image qwen35_decode TRITIUM_QWEN35_OXIDE_PTX
+build_image qwen4_resident TRITIUM_QWEN4_OXIDE_PTX
+build_image dflash TRITIUM_DFLASH_OXIDE_PTX
 build_image decode TRITIUM_GEMV_PILOT_PTX
 /usr/bin/mv "$out/images/env.tmp" "$out/images/env.sh"

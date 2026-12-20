@@ -3038,7 +3038,11 @@ fn imma_jit_staging_matches_aot_bitwise_at_unaligned_k() {
         let d_ws = cuda.stream.clone_htod(&wscale).expect("ws htod");
 
         let run = |tile: TileConfig| -> Vec<f32> {
-            let func = cuda.imma_function_for_tile(tile).expect("tile function");
+            let func = if tile == TileConfig::AOT_EQUIVALENT {
+                cuda.imma_function_for_tile(tile).expect("anchor")
+            } else {
+                cuda.imma_jit_function(tile).expect("JIT staging probe").1
+            };
             let mut d_out: cudarc::driver::CudaSlice<f32> =
                 cuda.stream.alloc_zeros(m * n).expect("out alloc");
             launch_imma_tile_on(
@@ -9012,4 +9016,34 @@ fn check_norm_quant(
     for (i, (g, h)) in got.iter().zip(&want).enumerate() {
         assert_eq!(g, h, "n={n} i={i}: q {g} vs {h}");
     }
+}
+
+#[cfg(oxide_imma)]
+#[test]
+fn native_imma_specializations_match_anchor_and_cache() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for (m, n, k) in [(33, 32, 40), (20, 24, 96), (64, 128, 256)] {
+        let shape = GemmShape::new(m, n, k);
+        let (a, sa, sw, trits) = jit_probe_inputs(m, n, k);
+        let w = pack_i2s_int8_tiles(&trits, n, k);
+        let run = |tile| {
+            let f = cuda.imma_function_for_tile(tile).unwrap();
+            run_imma_tile(&cuda, &f, tile, &a, &w, &sa, &sw, m, n, k)
+        };
+        let baseline = run(TileConfig::AOT_EQUIVALENT);
+        for (tile, name) in crate::autotune::native_tiles() {
+            let got = run(tile);
+            assert!(
+                got.iter()
+                    .zip(&baseline)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{name} {shape:?}"
+            );
+        }
+    }
+    let shape = GemmShape::new(64, 128, 256);
+    let winner = cuda.resolve_imma_tile(shape);
+    assert!(crate::autotune::native_tiles().any(|(tile, _)| tile == winner));
+    assert_eq!(cuda.resolve_imma_tile(shape), winner);
+    eprintln!("Native IMMA winner {winner:?}");
 }

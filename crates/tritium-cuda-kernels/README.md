@@ -6,7 +6,7 @@ or Rust compiler internals. Device crates are compiled out of tree because
 the Oxide backend requires a specific compiler. Existing parity harnesses
 link to these sources.
 
-## Build the semantic, TQ, SALT and BitNet images
+## Build all nine images
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at
 6450374d9b346a46c0de11f283ebd4d8db036622 and Rust 1.99.1 with rustc-dev,
@@ -23,12 +23,16 @@ cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test
 ```
 
 The build helper emits sm_89 PTX with implicit FMA disabled and publishes
-the six environment settings only after all builds succeed. The consumer
+the nine environment settings only after all builds succeed. The consumer
 checks every selected digest against its ABI pin. Unset variables retain
 NVCC defaults. Other backend modules still need the CUDA toolkit. The
 device-loss qualification feature deliberately uses the special NVCC
-SALT image containing its test-only fault injector. Runtime IMMA tile
-specialization continues to use NVRTC.
+SALT image containing its test-only fault injector. The Rust IMMA image includes eight precompiled tile shapes. The backend
+compares their integer contractions and scale folds against a host oracle,
+times correct candidates and caches the winner by architecture, driver,
+shape bucket and image digest. The default image still uses NVRTC.
+The Rust BitNet pilot uses DP4A, so its decode timing is independent
+of IMMA tuning.
 
 | Source | Opt-in variable | Coverage |
 |---|---|---|
@@ -37,6 +41,9 @@ specialization continues to use NVRTC.
 | imma.rs | TRITIUM_IMMA_OXIDE_PTX | Activation quantization and ahead-of-time integer MMA |
 | salt.rs | TRITIUM_SALT_OXIDE_PTX | Exact, tiled, warp, stream, expert and gather operations |
 | salt_mma.rs | TRITIUM_SALT_MMA_OXIDE_PTX | FP16 and three-limb integer tensor cores and split-K reduction |
+| qwen35_decode.rs | TRITIUM_QWEN35_OXIDE_PTX | Attention, convolution, DeltaNet preparation, basis, projection and sampling |
+| qwen4_resident.rs | TRITIUM_QWEN4_OXIDE_PTX | Resident execution including sparse attention, hyperconnections, expert grouping and low-rank corrections |
+| dflash.rs | TRITIUM_DFLASH_OXIDE_PTX | Draft attention, W4/W8 tensor cores, grouped convolution and selection |
 | decode.sh | TRITIUM_GEMV_PILOT_PTX | BitNet pilot, enabled at runtime with TRITIUM_GEMV_PILOT=rust |
 
 The SALT MMA activation layouts are private to each image. Never mix a
@@ -45,3 +52,14 @@ points share the same signed-bit decoder in Rust. Their names preserve the
 existing ABI, without a distinct LUT optimization. Correctness tests do
 not establish performance parity. See the [parity harness](../../benches/oxide-parity/decode/README.md)
 for the other optional images and validation commands.
+
+## Resident models and tuning
+
+See [resident parity](../../benches/oxide-parity/resident/README.md) for the
+Qwen and DFlash comparisons. The Rust IMMA image contains an anchor and
+seven additional warp layouts generated from one const-generic kernel.
+The tuner checks candidates against the host reference before timing
+them. The cache key includes the PTX digest, architecture, driver and
+shape bucket. A hit skips building the reference. No NVRTC compilation
+is needed for this path. This tunes batched integer matrix multiplication,
+independently of the single-token BitNet graph.

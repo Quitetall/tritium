@@ -21,7 +21,17 @@ path = "$name.rs"
 cuda-device = { path = "$oxide/crates/cuda-device" }
 cuda-macros = { path = "$oxide/crates/cuda-macros", default-features = false }
 TOML
-/usr/bin/cp "${4:-$src/device/$name.rs}" "$out/kernel/"
+input=${4:-$src/device/$name.rs}
+case "$name" in
+    qwen35_decode|qwen4_resident|dflash)
+        cat "$src/device/resident_common.rs" "$input" >"$out/kernel/$name.rs" ;;
+    *) /usr/bin/cp "$input" "$out/kernel/" ;;
+esac
 backend=${CUDA_OXIDE_BACKEND:?absolute path to librustc_codegen_cuda.so}
 test -f "$backend"
+# Keep the standalone legacy harnesses on their existing ABI pins.
+case "$name" in
+    semantic|tq|imma|salt|salt_mma|qwen35_decode|qwen4_resident|dflash|decode)
+        export RUSTC_WORKSPACE_WRAPPER="$src/rustc-device.sh" ;;
+esac
 cargo rustc --manifest-path "$out/kernel/Cargo.toml" --release --lib -- -Zcodegen-backend="$backend"

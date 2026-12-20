@@ -1906,10 +1906,10 @@ fn qsa_parity(
         let tokens = qsa_tokens(context);
         let runner = qsa_host_runner(&checkpoint);
         let mut cache = runner.new_cache(context).unwrap();
-        let mut host = Vec::with_capacity(context * VOCAB);
-        for chunk in tokens.chunks(512) {
-            host.extend(runner.forward_all(chunk, &mut cache).unwrap());
-        }
+        // DeltaNet only accepts a multi-token input on an empty cache.
+        // Compute the entire reference prefill in one pass.
+        let host = runner.forward_all(&tokens, &mut cache).unwrap();
+        assert_eq!(host.len(), context * VOCAB);
         let options = Qwen4ResidentLoadOptions {
             max_context: context,
             capture_layers: false,
