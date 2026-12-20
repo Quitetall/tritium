@@ -17,13 +17,10 @@ fn function(backend: &CudaBackend) -> cudarc::driver::CudaFunction {
     backend
         .stream
         .context()
-        .load_module(cudarc::nvrtc::Ptx::from_src({
-            #[cfg(oxide_semantic)]
-            let image = include_str!(concat!(env!("OUT_DIR"), "/semantic_ops.ptx"));
-            #[cfg(not(oxide_semantic))]
-            let image = include_str!(concat!(env!("OUT_DIR"), "/semantic_additive.ptx"));
-            image
-        }))
+        .load_module(cudarc::nvrtc::Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/semantic_additive.ptx"
+        ))))
         .unwrap()
         .load_function("semantic_additive_matmul_b3_groups")
         .expect("private group candidate must exist before physical comparison")

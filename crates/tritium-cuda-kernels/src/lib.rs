@@ -1,0 +1,49 @@
+//! Build-time support for Tritium's CUDA Oxide kernels.
+//! Device code lives under device/ and uses a separate, pinned compiler.
+//! Host builds never import compiler internals or require a GPU.
+use std::path::Path;
+
+/// Embed a selected image only after validating its complete byte identity.
+///
+/// # Panics
+/// Fails the build if a requested image is unreadable, unexpected or unwritable.
+pub fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
+    println!("cargo:rerun-if-env-changed={key}");
+    let Some(path) = std::env::var_os(key) else {
+        return false;
+    };
+    let path = Path::new(&path);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = std::fs::read(path).expect("read Oxide image");
+    assert_eq!(
+        blake3::hash(&bytes).to_hex().as_str(),
+        digest,
+        "unrecognized {name} ABI"
+    );
+    std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn production_entry_inventories() {
+        for (name, source, count) in [
+            ("semantic", include_str!("../device/semantic.rs"), 23),
+            ("tq", include_str!("../device/tq.rs"), 13),
+            ("imma", include_str!("../device/imma.rs"), 2),
+            ("salt", include_str!("../device/salt.rs"), 13),
+            ("salt_mma", include_str!("../device/salt_mma.rs"), 8),
+        ] {
+            let entries: BTreeSet<_> = source
+                .lines()
+                .filter_map(|line| line.strip_prefix("pub unsafe fn "))
+                .map(|s| s.split('(').next().unwrap())
+                .collect();
+            assert_eq!(entries.len(), count, "{name}");
+            assert_eq!(source.matches("#[kernel]").count(), count, "{name}");
+        }
+    }
+}

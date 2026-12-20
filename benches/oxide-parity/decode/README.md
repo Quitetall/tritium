@@ -290,10 +290,10 @@ and the three signed Hadamard operations. The same image supplies packed
 gather, finite checks for weights and activations, scalar and ordered-warp
 matmul, two base-three row tiles and grouped matmul. The ordered path
 keeps the original column order even for skipped compact tiles.
-The mixer, convolution, attention, attention gate and SwiGLU still
-load from the NVCC module. The driver test compares raw output bits against
-that module over five widths, including partial rotary dimensions, both
-normalization conventions and multiple butterfly stages.
+The image also provides the mixer, convolution, causal attention, attention
+gate and SwiGLU. The driver harness checks the original primitives bitwise
+and compares the five operations using device transcendental functions
+against NVCC with a 1e-5 absolute bound, including recurrent state.
 
 ```sh
 mkdir "$OUT/semantic"

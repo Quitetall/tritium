@@ -7092,9 +7092,35 @@ fn attn_v2_consts_match_decode_cu_defines() {
 #[test]
 fn adr_0022_twin_family_table_matches_decode_cu() {
     let src = include_str!("../../kernels/decode.cu");
-    let names: Vec<&str> = src
-        .lines()
-        .filter_map(|l| l.strip_prefix("__global__ void "))
+    // Count each build configuration independently. The pilot replaces
+    // rmsnorm_quant_i8 and adds gate_norm_quant_i8. A raw grep double
+    // counts the former and incorrectly treats the latter as default.
+    let declarations = |pilot: bool| {
+        let mut active = true;
+        let mut conditional = false;
+        src.lines().filter_map(move |line| {
+            match line.trim() {
+                "#ifdef TRITIUM_GEMV_PILOT" => {
+                    conditional = true;
+                    active = pilot;
+                }
+                "#else" if conditional => active = !pilot,
+                "#endif" if conditional => {
+                    conditional = false;
+                    active = true;
+                }
+                _ if active => return line.strip_prefix("__global__ void "),
+                _ => {}
+            }
+            None
+        })
+    };
+    let pilot: Vec<_> = declarations(true).collect();
+    assert_eq!(pilot.len(), 110);
+    for symbol in ["rmsnorm_quant_i8(", "gate_norm_quant_i8("] {
+        assert_eq!(pilot.iter().filter(|s| s.starts_with(symbol)).count(), 1);
+    }
+    let names: Vec<&str> = declarations(false)
         .map(|l| {
             // Skip an optional `__launch_bounds__(N)` qualifier before the name
             // (the v2 attention twins carry one).

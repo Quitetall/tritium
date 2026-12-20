@@ -172,6 +172,14 @@ diff -rq /tmp/before /tmp/after   # expect: only the two justified kernels
 Run alongside the GPU lane's gate suite; a NEW divergence means the new
 compiler treats the template differently — re-justify or fix before shipping.
 
+## Decode pilot inventory
+
+The default translation unit contains 109 kernels. The GEMV pilot
+replaces the RMSNorm quantizer and adds one gated normalization entry,
+for 110. Counting both mutually exclusive declarations would give 111.
+These normalization operations add no KV format or attention family.
+The existing revisit conditions therefore remain unchanged.
+
 ## Revisit trigger
 
 Consolidate into codec-templated bodies (store/load functor + scale-arena

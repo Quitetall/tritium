@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tritium_cuda_kernels::oxide_image;
 
 /// SM architectures this kernel is validated to run on: Turing, Ampere, Ada,
 /// Hopper. The emitted PTX is built for the *first* (lowest) of these; PTX is
@@ -33,7 +34,6 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(oxide_semantic)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -127,24 +127,38 @@ fn main() {
     let add_min_arch = SUPPORTED_SM_ARCHS
         .first()
         .expect("SUPPORTED_SM_ARCHS is never empty");
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/tq2_0_add.cu"),
-        &out_dir.join("tq2_0_add.ptx"),
-        add_min_arch,
-        &[],
-    );
+    if !oxide_image(
+        &out_dir,
+        "tq2_0_add",
+        "TRITIUM_TQ_OXIDE_PTX",
+        "a17d06f51d3843cdbb646a413ac7aa6db1a5f04f738e06f753bb112649c6619d",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/tq2_0_add.cu"),
+            &out_dir.join("tq2_0_add.ptx"),
+            add_min_arch,
+            &[],
+        );
+    }
 
     // The IMMA prefill kernel: its `mma.m16n8k32` int8 shape needs sm_80+, so it
     // gets a SECOND PTX target at compute_80 (the sm_75 floor cannot assemble it).
     // PTX is forward-compatible, so this image still JITs up to Ada/Hopper/etc.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/tq2_0_imma.cu"),
-        &out_dir.join("tq2_0_imma.ptx"),
-        IMMA_MIN_ARCH,
-        &[],
-    );
+    if !oxide_image(
+        &out_dir,
+        "tq2_0_imma",
+        "TRITIUM_IMMA_OXIDE_PTX",
+        "9aa6713822c1fa4b752e2294cb2b568e3f4a17663a73b2308d0da7a3eb0eb2bb",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/tq2_0_imma.cu"),
+            &out_dir.join("tq2_0_imma.ptx"),
+            IMMA_MIN_ARCH,
+            &[],
+        );
+    }
 
     // The device-resident M=1 decode kernels (v0.3.1). `--fmad=false` forbids the
     // compiler from fusing `a*b+c` into one rounded `fma`, so these reproduce the
@@ -160,7 +174,8 @@ fn main() {
             "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
-            "9ab8ce8ebb14812af97c949e0e59d38da285b961c7973f5c25b8c7775eec378a" => {
+            "9ab8ce8ebb14812af97c949e0e59d38da285b961c7973f5c25b8c7775eec378a"
+            | "3efaac42bab7736044dc283a7b0cdb9eed2a2aeeebfbe9389f6e0014e4eb9748" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
             }
             _ => panic!("unrecognized GEMV pilot PTX"),
@@ -211,13 +226,22 @@ fn main() {
         } else {
             &["--fmad=false"]
         };
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/salt_v2.cu"),
-        &out_dir.join("salt_v2.ptx"),
-        add_min_arch,
-        salt_v2_flags,
-    );
+    if std::env::var_os("CARGO_FEATURE_DEVICE_LOSS_QUALIFICATION").is_some()
+        || !oxide_image(
+            &out_dir,
+            "salt_v2",
+            "TRITIUM_SALT_OXIDE_PTX",
+            "eecae669d9ff836ca5c50df0f8234168fd5b6d0d69bc51317c9ef5ca46af18db",
+        )
+    {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/salt_v2.cu"),
+            &out_dir.join("salt_v2.ptx"),
+            add_min_arch,
+            salt_v2_flags,
+        );
+    }
 
     // The Gated DeltaNet recurrent step, for the same reason: every scalar that
     // needs a transcendental is computed host-side and passed in, so what runs
@@ -251,13 +275,20 @@ fn main() {
     // The tensor-core SALT V2 GEMM uses `mma.m16n8k16` with f32 accumulation and
     // `cp.async`, both sm_80+: it shares the IMMA kernel's compute_80 floor. Fast
     // tier (see the file header), so FMA contraction is allowed.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/salt_v2_mma.cu"),
-        &out_dir.join("salt_v2_mma.ptx"),
-        IMMA_MIN_ARCH,
-        &[],
-    );
+    if !oxide_image(
+        &out_dir,
+        "salt_v2_mma",
+        "TRITIUM_SALT_MMA_OXIDE_PTX",
+        "1b14e00a2cbb3a8238e4cf0298d5cbf0383f8de6007e1874b65a78b1d2ec49c5",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/salt_v2_mma.cu"),
+            &out_dir.join("salt_v2_mma.ptx"),
+            IMMA_MIN_ARCH,
+            &[],
+        );
+    }
 
     // The DFlash drafter: its numerics never reach the output (the target accepts
     // only tokens it would choose itself), so it is free to use int8 weights and
@@ -270,21 +301,19 @@ fn main() {
         &[],
     );
 
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/semantic_additive.cu"),
-        &out_dir.join("semantic_additive.ptx"),
-        add_min_arch,
-        &["--fmad=false"],
-    );
-    // The decoder primitives and basis transforms share an optional module.
-    if oxide_image(
+    if !oxide_image(
         &out_dir,
-        "semantic_ops",
+        "semantic_additive",
         "TRITIUM_SEMANTIC_OXIDE_PTX",
-        "b45245096e5ed53e52d90a5a3b42a3ea1a87cad22829f93dec6b7cbdaf233808",
+        "2b04e08cdab60378ce45a5bc49b8b5d90d9a0110e861837e7577b36065e799f7",
     ) {
-        println!("cargo:rustc-cfg=oxide_semantic");
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/semantic_additive.cu"),
+            &out_dir.join("semantic_additive.ptx"),
+            add_min_arch,
+            &["--fmad=false"],
+        );
     }
     if !oxide_image(
         &out_dir,
@@ -397,22 +426,4 @@ fn find_nvcc() -> Option<PathBuf> {
     }
 
     None
-}
-
-// Opt-in whole-module replacement. Validate the exact bytes before embedding.
-fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
-    println!("cargo:rerun-if-env-changed={key}");
-    let Some(path) = std::env::var_os(key) else {
-        return false;
-    };
-    let path = Path::new(&path);
-    println!("cargo:rerun-if-changed={}", path.display());
-    let bytes = std::fs::read(path).expect("read Oxide image");
-    assert_eq!(
-        blake3::hash(&bytes).to_hex().as_str(),
-        digest,
-        "unrecognized {name} ABI"
-    );
-    std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
-    true
 }
