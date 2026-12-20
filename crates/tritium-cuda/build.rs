@@ -371,7 +371,7 @@ fn main() {
         &out_dir,
         "qwen4_resident",
         "TRITIUM_QWEN4_OXIDE_PTX",
-        "bec8155fc98b78bd0e962962547b71986659fff5c958909bd807831eda33a9b5",
+        "10fab9003c3d85c240f523daf59af1bbfd693ab1b43b7e1c0bf03e8c24a115fb",
     ) {
         compile_ptx(
             &nvcc,

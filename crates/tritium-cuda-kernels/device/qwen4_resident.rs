@@ -1579,10 +1579,13 @@ pub unsafe fn q4r_qsa_topk_rows(
         let mut taken = 0;
         while base < n {
             let j = base + tx();
-            let v = if j < n { key(*src.add(j)) } else { 0 };
-            let tie = j < n && v == prefix;
+            // Keep warp collectives converged even on the partial tile.
+            // A conditional load lets LLVM duplicate a full-mask ballot
+            // into divergent branches. The row has at least one block.
+            let v = key(*src.add(j.min(n - 1)));
+            let tie = (j < n) & (v == prefix);
             let (before, count) = block_rank(tie, rank);
-            let take = j < n && (v > prefix || (tie && ties + before < need));
+            let take = (j < n) & ((v > prefix) | (tie & (ties + before < need)));
             ties += count;
             let (offset, num) = block_rank(take, rank.add(32));
             if take {
