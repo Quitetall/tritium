@@ -363,7 +363,14 @@ impl RawGraphKernels {
             kernels.packed5 = Some(get(module, "packed5_gemv")?);
             kernels.greedy_argmax = Some([
                 get(module, KERNEL_NAME_ARGMAX_PARTIAL)?,
-                get(module, KERNEL_NAME_ARGMAX_COMBINE)?,
+                get(
+                    module,
+                    if FEEDBACK {
+                        "greedy_feedback"
+                    } else {
+                        KERNEL_NAME_ARGMAX_COMBINE
+                    },
+                )?,
             ]);
             kernels.head_filter = Some([
                 get(module, "head_bounds")?,

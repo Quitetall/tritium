@@ -9083,3 +9083,75 @@ fn rust_argmax_preserves_ties_and_ignores_nan() {
         );
     }
 }
+
+#[cfg(gemv_pilot)]
+#[test]
+fn feedback_honors_boundaries_eos_and_cursor() {
+    if !FEEDBACK {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    let feedback = module.load_function("greedy_feedback").unwrap();
+    let v = stream.clone_htod(&[1f32; 16]).unwrap();
+    let ids = stream.clone_htod(&(0..16i32).collect::<Vec<_>>()).unwrap();
+    let mut out = stream.alloc_zeros::<i32>(1).unwrap();
+    for pos in [62, 63, 125, 126, 253, 254, 4095] {
+        for (cursor, eos, halt) in [
+            (0, -1, 0),
+            (63, -1, 0),
+            (1, 15, 0),
+            (2, 15, 1),
+            (-1, -1, 0),
+            (64, -1, 0),
+        ] {
+            let mut want = [-2i32; CTRL_WORDS];
+            want[..CHAIN_START]
+                .copy_from_slice(&[3, pos, pos, 64, cursor, eos, halt, 32, 64, 128, 0]);
+            let mut ctrl = stream.clone_htod(&want).unwrap();
+            // SAFETY: one warp, 16 candidates, one output and the complete control allocation.
+            #[allow(unsafe_code)]
+            unsafe {
+                stream
+                    .launch_builder(&feedback)
+                    .arg(&v)
+                    .arg(&ids)
+                    .arg(&mut out)
+                    .arg(&mut ctrl)
+                    .launch(LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            if (0..64).contains(&cursor) {
+                want[4] += 1;
+                want[CHAIN_START + cursor as usize] = if halt == 1 { -1 } else { 15 };
+                if halt == 0 && eos == 15 {
+                    want[6] = 1;
+                }
+                if halt == 0 && eos != 15 {
+                    let config = decode_tune::Config {
+                        stripes: [32, 64, 128, 0],
+                        ..Default::default()
+                    };
+                    want[..4].copy_from_slice(&[
+                        15,
+                        pos + 1,
+                        pos + 1,
+                        config.columns(pos as usize + 2),
+                    ]);
+                }
+            }
+            assert_eq!(stream.clone_dtoh(&ctrl).unwrap(), want);
+            assert_eq!(stream.clone_dtoh(&out).unwrap(), [15]);
+        }
+    }
+}

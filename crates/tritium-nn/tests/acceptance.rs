@@ -1841,7 +1841,25 @@ fn cuda_draft_chain_matches_per_step() {
 
     // Back-to-back chains of varied k, both runners kept in lockstep.
     let mut pos = prompt.len();
-    for &k in &[1usize, 4, 7, 16] {
+    // Cancel after submitting work and retry from the very same prefix.
+    // The retry must overwrite all speculative rows and reset the cursor.
+    let polls = std::cell::Cell::new(0);
+    assert!(
+        r_chain
+            .decode_greedy_chain_cancellable(tok, pos, 8, never_eos, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() == 4
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        r_chain
+            .decode_greedy_chain(tok, pos, 65, never_eos)
+            .is_err()
+    );
+    // Cross the 64, 128 and 256 stripe transitions inside a chain.
+    for &k in &[1usize, 4, 7, 16, 64, 64, 64, 64] {
         let mut per_step = Vec::with_capacity(k);
         let mut t = tok;
         for i in 0..k {

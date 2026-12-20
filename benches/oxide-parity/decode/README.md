@@ -38,6 +38,24 @@ blut/data/drafter-8L768-s3.gguf. Check the log for skips.
 TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct cuda_truncate_kv_matches_fresh_prefill
 ```
 
+## Device-resident greedy generation
+
+With the current Rust image and screened target, the existing
+`decode_greedy_chain` and cancellable variant feed each selected ID
+directly into the next graph replay. The host queues one replay per
+step, uploads one control header and reads one ID array per chain.
+The last kernel writes the selected ID, updates the position and switches
+attention widths at bucket boundaries. EOS is included once. Remaining
+replays freeze the input and return sentinel IDs. Cancellation drains
+outstanding work without publishing a new KV watermark. The full-logit
+path, older images and the drafter retain the previous chain implementation.
+
+For the benchmark, set `TRITIUM_GENERATE_CHUNK=64` for up to 64 tokens per
+transfer. Use 1 (default) for per-token greedy steps. The fixed-length
+benchmark disables EOS termination and includes the final readback in
+elapsed time. Use the per-token path for the exhaustive head audit.
+The serving generator keeps its existing streaming chunk limits.
+
 ## Native decode tuning
 
 Build the current decode image, select the Rust graph and set
@@ -50,12 +68,16 @@ The cold sweep uses an empty KV arena and a synthetic token before graph
 capture for serving. It replays the 30 transformer layers at several prefix
 lengths. The vocabulary head does not depend on the configuration and is
 excluded from tuning. Candidate hidden vectors must match the untuned
-graph bit for bit. CUDA events measure the median of five batches of four
-replays. A coordinate search selects warp counts for each packed projection,
-prefetch budgets for QKV, down, attention weights and KV, then stripe widths
+graph bit for bit. CUDA events measure the median of three batches of
+three replays. The search starts with complete projection schedules, then
+crosses the attention weight and KV prefetch budgets, then explores packed
+GEMV warp counts and pairs of QKV and down budgets. Every plan is measured
+with adaptive, 32-, 64- and 128-column attention. It keeps one graph-wide
+projection schedule and selects the fastest width within that schedule
 for lengths 1–64, 65–127, 128–255 and 256 or more. The last bucket uses a
 384-token probe when capacity permits. This is a short-context heuristic.
-The combined settings are checked again before saving. Cache entries in
+The finalists, including the original and previous Ada schedules, run in
+both orders and must match the same reference before saving. Cache entries in
 `$XDG_CACHE_HOME/tritium` (default `~/.cache/tritium`) are keyed by GPU UUID,
 driver, image digest, capacity and graph options. A malformed entry is a miss.
 Tuning is skipped on nonempty caches or capacities below 256.

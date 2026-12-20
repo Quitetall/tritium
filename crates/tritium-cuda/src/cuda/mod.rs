@@ -69,6 +69,19 @@ use crate::autotune::{
 use crate::codegen::{JIT_KERNEL_NAME, compile_imma};
 
 mod consts;
+// The feedback graph extends the four input words with a cursor, EOS,
+// halt, four stripe widths, and a bounded output buffer (one chain).
+#[cfg(gemv_pilot)]
+const FEEDBACK: bool = matches!(env!("TRITIUM_FEEDBACK").as_bytes(), b"1");
+#[cfg(not(gemv_pilot))]
+const FEEDBACK: bool = false;
+const CHAIN_START: usize = 11;
+const CTRL_WORDS: usize = if FEEDBACK {
+    CHAIN_START + DRAFT_CHAIN_MAX
+} else {
+    4
+};
+const _: () = assert!(DRAFT_CHAIN_MAX == 64);
 #[cfg(gemv_pilot)]
 mod decode_tune;
 pub use consts::KV_PAGE_TOKENS;
@@ -2080,6 +2093,11 @@ impl CudaDecodeModel {
         pos: usize,
         _greedy: bool,
     ) -> Result<(), BackendError> {
+        self.prepare_replay(token, pos)?;
+        self.launch_first(token, pos, _greedy, None)
+    }
+
+    fn prepare_replay(&mut self, token: u32, pos: usize) -> Result<(), BackendError> {
         // A cache-advancing op invalidates any uncommitted tree.
         self.pending_tree = None;
         if self.cache_len >= self.max_ctx {
@@ -2113,15 +2131,34 @@ impl CudaDecodeModel {
             .synchronize()
             .map_err(|e| driver_err("decode pre-graph default sync", &e))?;
 
+        Ok(())
+    }
+
+    fn launch_first(
+        &mut self,
+        token: u32,
+        pos: usize,
+        _greedy: bool,
+        _eos: Option<u32>,
+    ) -> Result<(), BackendError> {
         // Rewrite the control block, then replay. Both are on `cap_stream`, so the H2D
         // is ordered before the graph reads `d_ctrl`.
         #[cfg(gemv_pilot)]
         let columns = self.decode_config.columns(self.cache_len + 1);
         #[cfg(not(gemv_pilot))]
         let columns = 0;
-        let ctrl = [token as i32, pos as i32, self.cache_len as i32, columns];
+        let mut ctrl = [0i32; CHAIN_START];
+        ctrl[..4].copy_from_slice(&[token as i32, pos as i32, self.cache_len as i32, columns]);
+        ctrl[4] = -1;
+        #[cfg(gemv_pilot)]
+        if let Some(eos) = _eos {
+            ctrl[4] = 0;
+            ctrl[5] = eos as i32;
+            ctrl[7..].copy_from_slice(&self.decode_config.stripes);
+        }
+        let header = if FEEDBACK { &ctrl[..] } else { &ctrl[..4] };
         self.cap_stream
-            .memcpy_htod(&ctrl, &mut self.d_ctrl)
+            .memcpy_htod(header, &mut self.d_ctrl)
             .map_err(|e| driver_err("decode ctrl htod", &e))?;
         let graph = self.graph.as_ref();
         #[cfg(gemv_pilot)]
@@ -2140,7 +2177,7 @@ impl CudaDecodeModel {
     /// L1' chained k-step greedy draft (ADR 0032): replay the captured M=1
     /// decode graph `k` times back-to-back on `cap_stream`, feeding each
     /// step's device argmax into the next step's control block ON DEVICE
-    /// (`draft_chain_advance`) — one host round-trip (a single trailing sync
+    /// (fused greedy feedback or `draft_chain_advance`) — one host round-trip (a single trailing sync
     /// plus a `k`-int readback) per CHAIN instead of one per token. The
     /// measured per-token host round-trip (~1.2 ms of two syncs, ctrl H2D and
     /// readback) was the dominant drafter-step term; this collapses it to ~1/k.
@@ -2193,9 +2230,48 @@ impl CudaDecodeModel {
                 self.cache_len, self.max_ctx
             )));
         }
-        // Guards + capture + pre-graph drain + ctrl H2D + replay 0 (consumes
-        // `token` at `pos`). Includes the pos == cache_len invariant.
-        self.step_graph_replay(token, pos, false)?;
+        // Validate the watermark and settle eager work before either replay path.
+        self.prepare_replay(token, pos)?;
+        #[cfg(gemv_pilot)]
+        if FEEDBACK
+            && self.greedy_graph.is_some()
+            && !self.head_filter.as_ref().is_some_and(|f| f.audit)
+        {
+            self.launch_first(token, pos, true, Some(eos))?;
+            for _ in 1..k {
+                if is_cancelled() {
+                    self.settle_cancelled_draft()?;
+                    return Ok(None);
+                }
+                self.greedy_graph
+                    .as_ref()
+                    .expect("captured")
+                    .launch()
+                    .map_err(|e| driver_err("greedy feedback replay", &e))?;
+            }
+            self.cap_stream
+                .synchronize()
+                .map_err(|e| driver_err("feedback sync", &e))?;
+            let view = self
+                .d_ctrl
+                .try_slice(CHAIN_START..CHAIN_START + k)
+                .ok_or_else(|| BackendError::Backend("feedback slice".into()))?;
+            let ids = self
+                .cap_stream
+                .clone_dtoh(&view)
+                .map_err(|e| driver_err("feedback ids", &e))?;
+            if is_cancelled() {
+                return Ok(None);
+            }
+            let out: Vec<u32> = ids
+                .into_iter()
+                .take_while(|&id| id >= 0)
+                .map(|id| id as u32)
+                .collect();
+            self.cache_len += out.len();
+            return Ok(Some(out));
+        }
+        self.launch_first(token, pos, false, None)?;
         macro_rules! checkpoint {
             () => {
                 if is_cancelled() {
@@ -4124,6 +4200,16 @@ impl CudaDecodeModel {
                     stream,
                     &mut [pp(&p.d_logits), pp(&vocab), pp(&rows), pp(&vals), pp(&ids)],
                 )?;
+                if FEEDBACK {
+                    return raw_launch(
+                        combine,
+                        (1, 1, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        &mut [pp(&vals), pp(&ids), pp(&out), pp(&p.d_ctrl)],
+                    );
+                }
                 return raw_launch(
                     combine,
                     (1, 1, 1),

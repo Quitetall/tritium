@@ -38,6 +38,8 @@ fn main() {
     let smoke = std::env::var_os("TRITIUM_DECODE_SMOKE").is_some();
     let repeats = if smoke { 0 } else { 6 };
     let steps = if smoke { 2 } else { expected.len() - 1 };
+    let chain = std::env::var("TRITIUM_GENERATE_CHUNK").map_or(1, |s| s.parse::<usize>().unwrap());
+    assert!((1..=64).contains(&chain));
     for rep in 0..=repeats {
         runner.reset();
         let start = Instant::now();
@@ -52,17 +54,28 @@ fn main() {
         let mut generated = Vec::with_capacity(expected.len());
         generated.push(token);
         let begin = Instant::now();
-        for i in 0..steps {
-            token = runner
-                .decode_greedy_step(token, prompt.len() + i)
-                .unwrap()
-                .expect("CUDA graph");
-            generated.push(token);
+        for i in (0..steps).step_by(chain) {
+            if chain == 1 {
+                token = runner
+                    .decode_greedy_step(token, prompt.len() + i)
+                    .unwrap()
+                    .expect("CUDA graph");
+                generated.push(token);
+            } else {
+                let k = chain.min(steps - i);
+                let ids = runner
+                    .decode_greedy_chain(token, prompt.len() + i, k, u32::MAX)
+                    .unwrap()
+                    .expect("CUDA chain");
+                assert_eq!(ids.len(), k);
+                token = ids[k - 1];
+                generated.extend(ids);
+            }
         }
         let elapsed = begin.elapsed();
         println!(
             "{}",
-            serde_json::json!({"rep":rep,"prompt":prompt.len(),"tokens":generated,"first_divergence":generated.iter().zip(&expected).position(|(a,b)|a!=b),"prefill_us":prefill.as_micros(),"decode_us":elapsed.as_micros(),"decode_tps":steps as f64/elapsed.as_secs_f64()})
+            serde_json::json!({"chain":chain,"rep":rep,"prompt":prompt.len(),"tokens":generated,"first_divergence":generated.iter().zip(&expected).position(|(a,b)|a!=b),"prefill_us":prefill.as_micros(),"decode_us":elapsed.as_micros(),"decode_tps":steps as f64/elapsed.as_secs_f64()})
         );
     }
 }
