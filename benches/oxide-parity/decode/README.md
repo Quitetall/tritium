@@ -49,8 +49,8 @@ The captured grid reserves one 256-thread block per 32-column stripe.
 The live KV length selects 32 columns per active block through token 64,
 64 columns at lengths 65–127 and a full head from length 128. Unused blocks
 return before the first barrier. Each output warp writes a different
-32-column stripe. From length 64 it preloads up to 96 values per lane,
-clamping unused loads to the final valid row and masking their weights. All dot products, the denominator
+32-column stripe and can load the first 128 values
+per lane before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.

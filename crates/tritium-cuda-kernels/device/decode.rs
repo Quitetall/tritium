@@ -145,15 +145,15 @@ pub unsafe fn attention_exact(
             j += 256;
         }
         let stride = nkv as usize * dim as usize;
-        let mut first = [0.0f32; 96];
+        let mut first = [0.0f32; 128];
         let col = block % stripes * columns + (t & (columns - 1));
-        if t >= 256 - columns && count >= 64 {
+        if t >= 256 - columns && count >= 128 {
             let column = v.add(kv * dim as usize + col);
             let mut i = 0;
             #[unroll]
-            while i < 96 {
+            while i < 128 {
                 let val: f32;
-                let ptr = column.add(i.min(count - 1) * stride);
+                let ptr = column.add(i * stride);
                 ptx_asm!("ld.global.f32 %0, [%1];",out("=f") val,in("l") ptr);
                 first[i] = val;
                 i += 1;
@@ -228,11 +228,11 @@ pub unsafe fn attention_exact(
         let mut acc = 0.0;
         let column = v.add(kv * dim as usize + col);
         j = 0;
-        if count >= 64 {
+        if count >= 128 {
             let mut i = 0;
             #[unroll]
-            while i < 96 {
-                let weight = if i < count { *sc.add(i) * inv } else { 0.0 };
+            while i < 128 {
+                let weight = *sc.add(i) * inv;
                 acc += if weight != 0.0 {
                     weight * first[i]
                 } else {
@@ -240,7 +240,7 @@ pub unsafe fn attention_exact(
                 };
                 i += 1;
             }
-            j = 96;
+            j = 128;
         }
         while j + 32 <= count {
             let mut i = 0;
