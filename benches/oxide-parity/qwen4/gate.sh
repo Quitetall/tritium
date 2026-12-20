@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run in a build slot. Never put evidence into the checkout.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+root=$(git rev-parse --show-toplevel)
+src=$(realpath "${1:?cuda-rust checkout}")
+out=$(realpath "${2:?empty external output directory}")
+[[ "$out/" != "$root/"* && -d "$out" ]]
+test -z "$(git -C "$src" status --porcelain)"
+test -z "$(ls -A "$out")"
+export CUDA_COMPUTE_CAP=89 PYTHONDONTWRITEBYTECODE=1
+unset TRITIUM_QWEN4_SCREEN TRITIUM_QWEN4_OXIDE_PTX
+# Leave the host crate on its workspace Rust compiler.
+bash "$here/build.sh" "$src" "$out"
+bash "$here/build_tile.sh" "$src" "$out"
+pilot() {
+    cargo build --release --locked -p tritium-ai --features cuda --example qwen4_pilot \
+        --message-format=json-render-diagnostics | python3 -c '
+import json,sys,shutil
+from pathlib import Path
+out, name = Path(sys.argv[1]), sys.argv[2]
+messages = [json.loads(line) for line in sys.stdin]
+exe, = [m["executable"] for m in messages if m["reason"]=="compiler-artifact"
+        and m["target"]["name"]=="qwen4_pilot" and m["executable"]]
+shutil.copy2(exe, out/name)
+if name == "oxide":
+    module, = [Path(m["out_dir"]) for m in messages if m["reason"]=="build-script-executed"
+               and "oxide_qwen4" in m["cfgs"]]
+    for stem in ("qwen4_resident","qwen4_oxide","qwen35_decode","qwen35_deltanet","qwen4_moe","salt_v2"):
+        shutil.copy2(module/(stem+".ptx"),out)
+' "$out" "$1"
+}
+pilot baseline
+export TRITIUM_QWEN4_OXIDE_PTX="$out/ptx/qwen4.ptx"
+pilot oxide
+cmp "$TRITIUM_QWEN4_OXIDE_PTX" "$out/qwen4_oxide.ptx"
+python3 "$here/check_abi.py" "$out"
+python3 -m unittest discover -s scripts/tests -p test_qwen4_oxide.py
+for check in memcheck synccheck; do
+    timeout 180 compute-sanitizer --error-exitcode 42 --tool "$check" \
+        python3 "$here/device_checks.py" "$out" --tile "$out/tile.cubin" 2>&1 | tee "$out/$check.log"
+done
+TRITIUM_QWEN4_VERIFY=1 cargo test --locked --release -p tritium-nn --features cuda,tokenizer \
+    --test qwen4_resident -- --include-ignored --test-threads=1 \
+    verify_chain_preserves_continuation_on_every_reject resident_matches_the_host_reference \
+    batched_prefill_is_bit_identical_to_token_by_token 2>&1 | tee "$out/resident.log"
+grep -Eq '^test result: ok\. [1-9][0-9]+ passed;' "$out/resident.log"
+sha256sum "$out"/{baseline,oxide,*.ptx,tile.cubin} | tee "$out/SHA256SUMS"

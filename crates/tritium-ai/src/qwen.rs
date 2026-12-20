@@ -119,6 +119,7 @@ impl Prefix {
 struct Decoder {
     prefix: Option<Prefix>,
     mtp: Option<Dispatch>,
+    trace_mtp: bool,
     model: Qwen4TernaryResident,
     pub context: usize,
     pub vocab: usize,
@@ -172,6 +173,12 @@ impl Decoder {
             .as_ref()
             .and_then(|d| if req.max_new > 256 { d.long } else { d.short })
             .filter(|p| p.eligible(reuse, req.max_new, req.stop_eos, &self.end));
+        // Opt-in benchmark diagnostics: count actual rounds, including
+        // serial fallbacks. No request content or per-token I/O.
+        let mut rounds = [0usize; 4];
+        let mut proposed = 0;
+        let mut accepted = 0;
+        let mut token_hash = self.trace_mtp.then(blake3::Hasher::new);
         let token = if policy.is_some() {
             self.model.prefill_mtp(&req.prompt_tokens)
         } else {
@@ -205,6 +212,11 @@ impl Decoder {
             } else {
                 None
             };
+            if let Some(hash) = &mut token_hash {
+                for token in &batch {
+                    hash.update(&token.to_le_bytes());
+                }
+            }
             if !emit(Reply::new(&batch, finish)?) || cancelled() {
                 break;
             }
@@ -218,13 +230,23 @@ impl Decoder {
                 break;
             }
             if let Some(policy) = &mut policy {
-                batch = policy
+                let step = policy
                     .advance(&mut self.model, &batch, req.max_new - emitted)
-                    .map_err(err)?
-                    .tokens;
+                    .map_err(err)?;
+                rounds[step.depth] += 1;
+                proposed += step.proposed;
+                accepted += step.tokens.len() - 1;
+                batch = step.tokens;
             } else {
+                rounds[0] += 1;
                 batch[0] = self.model.step(last).map_err(err)?;
             }
+        }
+        if let Some(hash) = token_hash {
+            eprintln!(
+                "Qwen4 rounds={rounds:?} proposed={proposed} accepted={accepted} tokens={}",
+                hash.finalize().to_hex()
+            );
         }
         Ok(())
     }
@@ -324,6 +346,8 @@ impl Qwen {
                         Decoder {
                             model,
                             mtp,
+                            trace_mtp: std::env::var_os("TRITIUM_QWEN4_TRACE_MTP").as_deref()
+                                == Some(std::ffi::OsStr::new("1")),
                             prefix: None,
                             context,
                             vocab,
