@@ -4112,9 +4112,33 @@ impl CudaDecodeModel {
 
         // pre-norm attention. q/k/v are FUSED into one GEMM over `d_normed`; q/k/v are then
         // offset slices of the `[q_width + 2·kv_width]` output `d_qkv` (f32 → 4 bytes/elt).
-        // Fused rmsnorm+quant (v0.7.0): eliminates intermediate d_normed + 1 launch.
-        self.g_rmsnorm_quant(p.d_x, l.attn_norm, n_embd, p.d_qact, p.d_act_scale, &l.qkv)?;
-        self.g_matmul(&l.qkv, p.d_qact, p.d_act_scale, p.d_qkv)?;
+        #[cfg(gemv_pilot)]
+        let fused = self.raw().norm_qkv.filter(|_| !self.five_rows.is_empty());
+        #[cfg(not(gemv_pilot))]
+        let fused: Option<sys::CUfunction> = None;
+        if let Some(func) = fused {
+            // The packed target has exactly 3840 rows of 512 bytes. Each
+            // CTA owns 32 rows and reads x without overwriting it.
+            raw_launch(
+                func,
+                (120, 1, 1),
+                (256, 1, 1),
+                0,
+                self.cap_stream.cu_stream(),
+                &mut [
+                    pp(&p.d_x),
+                    pp(&l.attn_norm),
+                    pp(&self.rms_eps),
+                    pp(&l.qkv.w),
+                    pp(&l.qkv.sc),
+                    pp(&p.d_qkv),
+                ],
+            )?;
+        } else {
+            // Fused rmsnorm+quant (v0.7.0): eliminates intermediate d_normed + 1 launch.
+            self.g_rmsnorm_quant(p.d_x, l.attn_norm, n_embd, p.d_qact, p.d_act_scale, &l.qkv)?;
+            self.g_matmul(&l.qkv, p.d_qact, p.d_act_scale, p.d_qkv)?;
+        }
         let q_ptr = p.d_qkv;
         let knew_ptr = p.d_qkv + (q_width * 4) as sys::CUdeviceptr;
         let vnew_ptr = p.d_qkv + ((q_width + kv_width) * 4) as sys::CUdeviceptr;
@@ -4618,7 +4642,8 @@ impl CudaDecodeModel {
             return raw_launch(
                 self.raw().attn_reduce_g,
                 (
-                    self.n_head as u32 + if self.five_rows.is_empty() { 0 } else { 64 },
+                    (self.n_head * self.head_dim / 32) as u32
+                        + if self.five_rows.is_empty() { 0 } else { 64 },
                     1,
                     1,
                 ),

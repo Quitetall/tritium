@@ -1587,24 +1587,6 @@ impl CudaBackend {
                 "/semantic_additive.ptx"
             ))))
             .map_err(|e| driver_err("load semantic additive ptx", &e))?;
-        let func_semantic_additive_matmul = semantic_module
-            .load_function("semantic_additive_matmul")
-            .map_err(|e| driver_err("resolve semantic additive matmul", &e))?;
-        let func_semantic_additive_matmul_ordered_warp = semantic_module
-            .load_function("semantic_additive_matmul_ordered_warp")
-            .map_err(|e| driver_err("resolve ordered packed matmul", &e))?;
-        let func_semantic_additive_matmul_b3_rows_32 = semantic_module
-            .load_function("semantic_additive_matmul_b3_rows_32")
-            .map_err(|e| driver_err("resolve cross-row packed matmul", &e))?;
-        let func_semantic_additive_matmul_b3_groups = semantic_module
-            .load_function("semantic_additive_matmul_b3_groups")
-            .map_err(|e| driver_err("resolve ordered-group packed matmul", &e))?;
-        let func_semantic_additive_gather = semantic_module
-            .load_function("semantic_additive_gather")
-            .map_err(|e| driver_err("resolve semantic additive gather", &e))?;
-        let func_semantic_additive_validate_finite = semantic_module
-            .load_function("semantic_additive_validate_finite")
-            .map_err(|e| driver_err("resolve semantic additive finite validation", &e))?;
         #[cfg(oxide_semantic)]
         let primitives = ctx
             .load_module(Ptx::from_src(include_str!(concat!(
@@ -1614,6 +1596,24 @@ impl CudaBackend {
             .map_err(|e| driver_err("load Oxide semantic primitives", &e))?;
         #[cfg(not(oxide_semantic))]
         let primitives = &semantic_module;
+        let func_semantic_additive_matmul = primitives
+            .load_function("semantic_additive_matmul")
+            .map_err(|e| driver_err("resolve semantic additive matmul", &e))?;
+        let func_semantic_additive_matmul_ordered_warp = primitives
+            .load_function("semantic_additive_matmul_ordered_warp")
+            .map_err(|e| driver_err("resolve ordered packed matmul", &e))?;
+        let func_semantic_additive_matmul_b3_rows_32 = primitives
+            .load_function("semantic_additive_matmul_b3_rows_32")
+            .map_err(|e| driver_err("resolve cross-row packed matmul", &e))?;
+        let func_semantic_additive_matmul_b3_groups = primitives
+            .load_function("semantic_additive_matmul_b3_groups")
+            .map_err(|e| driver_err("resolve ordered-group packed matmul", &e))?;
+        let func_semantic_additive_gather = primitives
+            .load_function("semantic_additive_gather")
+            .map_err(|e| driver_err("resolve semantic additive gather", &e))?;
+        let func_semantic_additive_validate_finite = primitives
+            .load_function("semantic_additive_validate_finite")
+            .map_err(|e| driver_err("resolve semantic additive finite validation", &e))?;
         let func_semantic_basis_sign = primitives
             .load_function("semantic_basis_sign")
             .map_err(|e| driver_err("resolve semantic basis signs", &e))?;
@@ -1626,7 +1626,7 @@ impl CudaBackend {
         let func_semantic_swiglu = semantic_module
             .load_function("semantic_swiglu")
             .map_err(|e| driver_err("resolve semantic SwiGLU", &e))?;
-        let func_semantic_activation_check_finite = semantic_module
+        let func_semantic_activation_check_finite = primitives
             .load_function("semantic_activation_check_finite")
             .map_err(|e| driver_err("resolve semantic activation finite check", &e))?;
         let func_semantic_attention = semantic_module

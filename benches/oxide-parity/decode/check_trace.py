@@ -3,6 +3,7 @@
 Symbols can be shared by NVCC and Oxide. Check dispatch and digest separately.
 """
 import csv
+import os
 import re
 import sys
 from pathlib import Path
@@ -21,6 +22,11 @@ with report.open(newline="") as stream:
 if not {"packed5_gemv", "packed5_add", "attention_exact", "head_bounds", "head_threshold", "head_refine"} <= entries:
     raise SystemExit("expected a five-trit BitNet target bundle")
 entries -= {"gemv", "gemv_add"}
+if os.environ.get("TRITIUM_FUSE_QKV") == "1":
+    if "packed5_norm_qkv" not in entries:
+        raise SystemExit("missing fused QKV kernel")
+else:
+    entries.discard("packed5_norm_qkv")
 if names != entries:
     raise SystemExit(f"missing {sorted(entries - names)}, unexpected {sorted(names - entries)}")
 print(f"All {len(entries)} target entry names observed, no extra kernel names")

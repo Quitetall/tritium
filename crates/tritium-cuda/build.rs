@@ -160,7 +160,7 @@ fn main() {
             "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
-            "a6588dfc5b6cbf2d9ea17c64fb66ce50cb8b60c415be6f92f00f5e9d099891c1" => {
+            "9ab8ce8ebb14812af97c949e0e59d38da285b961c7973f5c25b8c7775eec378a" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
             }
             _ => panic!("unrecognized GEMV pilot PTX"),
@@ -282,7 +282,7 @@ fn main() {
         &out_dir,
         "semantic_ops",
         "TRITIUM_SEMANTIC_OXIDE_PTX",
-        "b65fb64b28fccde993df45670d7dacd2d73c70994e46219ea39fe33d1244151e",
+        "b45245096e5ed53e52d90a5a3b42a3ea1a87cad22829f93dec6b7cbdaf233808",
     ) {
         println!("cargo:rustc-cfg=oxide_semantic");
     }

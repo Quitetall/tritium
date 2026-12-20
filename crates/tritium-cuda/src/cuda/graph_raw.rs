@@ -168,6 +168,8 @@ pub(super) struct RawGraphKernels {
     #[cfg(gemv_pilot)]
     pub(super) packed5: Option<sys::CUfunction>,
     #[cfg(gemv_pilot)]
+    pub(super) norm_qkv: Option<sys::CUfunction>,
+    #[cfg(gemv_pilot)]
     pub(super) packed5_add: Option<sys::CUfunction>,
     #[cfg(gemv_pilot)]
     pub(super) gate_norm: Option<sys::CUfunction>,
@@ -260,6 +262,8 @@ impl RawGraphKernels {
             #[cfg(gemv_pilot)]
             packed5_add: None,
             #[cfg(gemv_pilot)]
+            norm_qkv: None,
+            #[cfg(gemv_pilot)]
             oxide,
             #[cfg(gemv_pilot)]
             gate_norm: if matches!(mode.as_str(), "fusion" | "both") {
@@ -348,6 +352,9 @@ impl RawGraphKernels {
                 .handles
                 .last()
                 .expect("loaded Oxide module");
+            if std::env::var("TRITIUM_FUSE_QKV").as_deref() == Ok("1") {
+                kernels.norm_qkv = Some(get(module, "packed5_norm_qkv")?);
+            }
             kernels.packed5_add = Some(get(module, "packed5_add")?);
             kernels.packed5 = Some(get(module, "packed5_gemv")?);
             kernels.head_filter = Some([

@@ -56,7 +56,7 @@ int main(int argc, char **argv) {
                           nullptr));
       CUDA(cuLaunchKernel(reduce, nh, 1, 1, 128, 1, 1, cap * 4, nullptr, r,
                           nullptr));
-      CUDA(cuLaunchKernel(fused, nh + (dim == 128 ? 64 : 0), 1, 1, 256, 1, 1,
+      CUDA(cuLaunchKernel(fused, nh * (dim / 32) + (dim == 128 ? 64 : 0), 1, 1, 256, 1, 1,
                           cap * 4, nullptr, f, nullptr));
       std::vector<unsigned> a(nh * dim), b(nh * dim);
       CUDA(cuMemcpyDtoH(a.data(), ref, a.size() * 4));
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
         CUDA(cuEventCreate(&end, 0));
         CUDA(cuEventRecord(start, nullptr));
         for (int rep = 0; rep < 512; ++rep)
-          CUDA(cuLaunchKernel(fused, nh + 64, 1, 1, 256, 1, 1, cap * 4, nullptr,
+          CUDA(cuLaunchKernel(fused, nh * (dim / 32) + 64, 1, 1, 256, 1, 1, cap * 4, nullptr,
                               f, nullptr));
         CUDA(cuEventRecord(end, nullptr));
         CUDA(cuEventSynchronize(end));
