@@ -1,0 +1,59 @@
+name: Qwen4 Ada Oxide qualification
+on:
+  workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Run the local frozen 4090 comparison after correctness checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen4-ada-device
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    # Trusted, provisioned runner only. No PR or fork triggers.
+    if: github.ref == 'refs/heads/yellow'
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 85
+    env:
+      CUDA_RUST: ${{ vars.CUDA_RUST }}
+      CUDA_OXIDE_BACKEND: ${{ vars.CUDA_OXIDE_BACKEND }}
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select isolated runner directory
+        run: echo "OUT=$RUNNER_TEMP/qwen4-oxide-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - name: Assemble and check Ada device code and resident path
+        run: |
+          mkdir -m 700 "$OUT"
+          timeout 1200 priority-build just qwen4-oxide "$CUDA_RUST" "$OUT"
+      - name: Frozen pilot ABBA
+        if: inputs.benchmark
+        env:
+          CHECKPOINT: ${{ vars.QWEN4_CHECKPOINT }}
+          PREPACK: ${{ vars.QWEN4_PREPACK }}
+          PROFILE: ${{ vars.QWEN4_PROFILE }}
+          REQUESTS: ${{ vars.QWEN4_REQUESTS }}
+          REFERENCE: ${{ vars.QWEN4_REFERENCE }}
+        run: |
+          timeout 3600 heavy python3 -B benches/oxide-parity/qwen4/paired.py \
+            --baseline "$OUT/baseline" --oxide "$OUT/oxide" --output "$OUT/paired" \
+            --checkpoint "$CHECKPOINT" --prepack "$PREPACK" --profile "$PROFILE" \
+            --requests "$REQUESTS" --reference "$REFERENCE"
+      - name: Save summaries only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qwen4-oxide-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.OUT }}/*.log
+            ${{ env.OUT }}/SHA256SUMS
+            ${{ env.OUT }}/paired/inputs.json
+            ${{ env.OUT }}/paired/results.json

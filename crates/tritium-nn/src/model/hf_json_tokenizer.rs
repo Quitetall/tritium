@@ -252,6 +252,13 @@ impl HfJsonTokenizer {
 }
 
 impl Tokenizer for HfJsonTokenizer {
+    fn independent_byte_pieces(&self) -> bool {
+        matches!(
+            self.inner.get_decoder(),
+            Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))
+        )
+    }
+
     fn render_chat_prompt_with_options(
         &self,
         messages: &[(&str, &str)],
@@ -311,6 +318,34 @@ mod tests {
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires the pinned Qwen4 tokenizer-compat directory"]
+    fn qwen4_eight_turn_render() {
+        let _serial = super::super::chat_renderer::TEST_SERIAL.lock().unwrap();
+        let root = std::env::var_os("TRITIUM_QWEN4_TOKENIZER").unwrap();
+        let tok = HfJsonTokenizer::from_chat_files(std::path::Path::new(&root), 248320).unwrap();
+        let mut messages = vec![];
+        for _ in 0..7 {
+            messages.extend([("user", "x"), ("assistant", "a")]);
+        }
+        messages.push(("user", "x"));
+        let text = tok
+            .render_chat_prompt_with_options(
+                &messages,
+                ChatRenderOptions::default().with_thinking(false),
+                1 << 20,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(text.matches("<|im_start|>user\nx<|im_end|>").count(), 8);
+        assert_eq!(
+            text.matches("<|im_start|>assistant\n<think></think>a<|im_end|>")
+                .count(),
+            7
+        );
+        assert!(text.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
 
     #[test]
     fn public_options_bind_source_booleans_and_refuse_missing_template() {

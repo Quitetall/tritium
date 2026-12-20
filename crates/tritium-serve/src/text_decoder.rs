@@ -42,10 +42,20 @@ impl TextDecoder {
         };
         let suffix = stable
             .strip_prefix(&self.emitted)
-            .ok_or_else(|| NnError::Tokenizer("decoder revised emitted text".into()))?
-            .to_owned();
-        self.emitted.push_str(&suffix);
-        Ok(suffix)
+            .ok_or_else(|| NnError::Tokenizer("decoder revised emitted text".into()))?;
+        if self.tokenizer.independent_byte_pieces() && stable.len() == text.len() {
+            // The last piece ends at a complete codepoint. A trailing U+FFFD
+            // is ambiguous: keep *all* pieces since the last safe boundary
+            // until the next token resolves it, or EOS flushes it.
+            self.ids.clear();
+            if self.emitted.is_empty() {
+                return Ok(text);
+            }
+            self.emitted.clear();
+        } else {
+            self.emitted.push_str(suffix);
+        }
+        Ok(suffix.to_owned())
     }
 }
 
@@ -54,6 +64,9 @@ mod tests {
     use super::*;
     struct Bytes;
     impl Tokenizer for Bytes {
+        fn independent_byte_pieces(&self) -> bool {
+            true
+        }
         fn bos(&self) -> u32 {
             256
         }
@@ -67,6 +80,22 @@ mod tests {
             let bytes: Vec<_> = ids.iter().map(|&id| id as u8).collect();
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
+    }
+
+    #[test]
+    fn byte_stream_releases_complete_prefix_but_keeps_split_utf8() {
+        let mut decoder = TextDecoder::new(Arc::new(Bytes));
+        for _ in 0..4096 {
+            assert_eq!(decoder.push(65, false).unwrap(), "A");
+            assert!(decoder.ids.is_empty());
+        }
+        for &byte in &[0xef, 0xbf, 0xbd, 0xcf] {
+            assert_eq!(decoder.push(byte, false).unwrap(), "");
+        }
+        assert_eq!(decoder.push(0x80, false).unwrap(), "�π");
+        assert!(decoder.ids.is_empty());
+        assert_eq!(decoder.push(0xcf, false).unwrap(), "");
+        assert_eq!(decoder.push(Bytes.eos(), true).unwrap(), "�");
     }
 
     #[test]

@@ -28,6 +28,12 @@ if __name__ == "__main__":
     ]:
         expected = entries(reference / (source + ".ptx"))
         actual = entries(images / name / "ptx" / (name + ".ptx"))
+        if name == "qwen4_resident":
+            # MTP lives in a separate draft module or the Ada serving overlay.
+            draft = {"q4m_norm", "q4m_add", "q4m_experts"}
+            if not draft <= expected:
+                raise SystemExit(f"incomplete NVCC draft reference: {draft - expected}")
+            expected -= draft
         if name == "imma":
             expected.update(
                 f"imma_m{m}_n{n}"

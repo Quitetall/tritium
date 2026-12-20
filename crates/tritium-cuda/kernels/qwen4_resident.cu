@@ -1717,3 +1717,5 @@ extern "C" __global__ void q4r_qsa_attention_rows(const float* __restrict__ quer
                      selected + t * select_stride, ctrl[4 * t], blockIdx.x, n_head, n_kv,
                      head_dim, scale, ratio, block_budget, scores, scratch);
 }
+
+#include "qwen4_mtp.cuh"

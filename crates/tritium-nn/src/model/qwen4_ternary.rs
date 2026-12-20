@@ -9,9 +9,9 @@
 //! `.weight`: `mlp.experts.gate_up_proj.trits_d2 [P, E, 2I, H]`); see
 //! [`tritium_format::multiplane_d2`] for the code and the dequantization
 //! (`w = sum_p scale_p * trit_p`, f32 in plane order). Every other tensor is bf16
-//! under its Hugging Face name. The PLE n-gram table is not in the checkpoint: it
-//! is read from the bf16 source checkpoint the manifest names
-//! (`ngram_embedding.shard_*.weight`), together with `config.json`.
+//! under its Hugging Face name. By default the PLE table comes from the bf16
+//! source shards. With `ple-t2-v1` (ADR 0195), the checkpoint supplies packed
+//! rows instead. Both use the source config and hashing constants.
 //!
 //! **Q8_0 extension** (`"extensions": ["q8_0-linears"]`, written by
 //! `scripts/qwen4-q8-mixers.py`). The linears the manifest lists in
@@ -106,8 +106,16 @@ pub const QWEN4_DISTILLED_DENSE_EXTENSION: &str = "distilled-dense";
 /// Columns per Q8_0 scale.
 const Q8_BLOCK: usize = 32;
 
+#[cfg(feature = "cuda")]
+mod adaptive;
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub use adaptive::Qwen4MtpPolicy;
 mod lowrank;
+mod ple_t2;
+mod prepack;
 pub use lowrank::{QWEN4_LOWRANK_EXTENSION, QWEN4_LOWRANK_MAX_RANK, Qwen4LowRankCorrection};
+pub use ple_t2::{QWEN4_PLE_T2_B3_EXTENSION, QWEN4_PLE_T2_EXTENSION};
 
 /// Fills `buf` from `file` at `offset` without moving a shared cursor.
 #[cfg(unix)]
@@ -156,6 +164,7 @@ struct Entry {
 struct SafetensorsFile {
     path: PathBuf,
     file: File,
+    data_start: u64,
     entries: HashMap<String, Entry>,
 }
 
@@ -187,7 +196,11 @@ impl SafetensorsFile {
                 .as_array()
                 .ok_or_else(bad)?
                 .iter()
-                .map(|dim| dim.as_u64().map(|dim| dim as usize).ok_or_else(bad))
+                .map(|dim| {
+                    dim.as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(bad)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let offsets = value["data_offsets"].as_array().ok_or_else(bad)?;
             let (begin, end) = match offsets.as_slice() {
@@ -205,7 +218,7 @@ impl SafetensorsFile {
                 Entry {
                     dtype,
                     shape,
-                    start: data_start + begin,
+                    start: data_start.checked_add(begin).ok_or_else(bad)?,
                     len: end - begin,
                 },
             );
@@ -213,6 +226,7 @@ impl SafetensorsFile {
         Ok(Self {
             path: path.to_owned(),
             file,
+            data_start,
             entries,
         })
     }
@@ -522,6 +536,7 @@ pub struct Qwen4TernaryCheckpoint {
     rotations: Vec<HashMap<String, Qwen4InputRotation>>,
     /// The manifest declares [`QWEN4_LOWRANK_EXTENSION`].
     lowrank: bool,
+    ple_t2: Option<ple_t2::Codec>,
 }
 
 impl Qwen4TernaryCheckpoint {
@@ -545,11 +560,19 @@ impl Qwen4TernaryCheckpoint {
             )));
         }
         let mut lowrank = false;
+        let mut ple_t2 = None;
         if let Some(extensions) = manifest.get("extensions") {
             let known = extensions.as_array().is_some_and(|list| {
                 list.iter().all(|extension| {
                     let name = extension.as_str();
                     lowrank |= name == Some(QWEN4_LOWRANK_EXTENSION);
+                    if let Some(codec) = match name {
+                        Some(QWEN4_PLE_T2_EXTENSION) => Some(ple_t2::Codec::D2),
+                        Some(QWEN4_PLE_T2_B3_EXTENSION) => Some(ple_t2::Codec::B3),
+                        _ => None,
+                    } {
+                        return ple_t2.replace(codec).is_none();
+                    }
                     matches!(
                         name,
                         Some(
@@ -600,6 +623,23 @@ impl Qwen4TernaryCheckpoint {
                 .map_err(|error| io_error(&config_path, error))?,
         )?;
         let layer_count = config.text.layer_types.len();
+        let t2_file = dir.join(ple_t2::FILE);
+        if ple_t2.is_some() != t2_file.try_exists().map_err(|e| io_error(&t2_file, e))? {
+            return Err(NnError::MissingConfig(
+                "one T2 codec declaration and ple-t2.safetensors must occur together".into(),
+            ));
+        }
+        if ple_t2.is_some()
+            && !config
+                .text
+                .ple
+                .as_ref()
+                .is_some_and(|p| p.layer_ids == [2] && p.head_dim() == 128)
+        {
+            return Err(NnError::MissingConfig(
+                "T2 requires a single G128 PLE at layer 1".into(),
+            ));
+        }
         let planes_by_layer = match (uniform, manifest["planes_by_layer"].as_array()) {
             (_, Some(by_layer)) => by_layer
                 .iter()
@@ -643,6 +683,7 @@ impl Qwen4TernaryCheckpoint {
             preserved,
             rotations,
             lowrank,
+            ple_t2,
         })
     }
 
@@ -1072,7 +1113,7 @@ impl Qwen4TernaryCheckpoint {
     }
 
     /// The PLE n-gram table of PLE module `ple_index` (decoder layer `layer`),
-    /// read exactly from the bf16 source shards.
+    /// from the declared packed rows or, by default, the bf16 source shards.
     ///
     /// # Errors
     /// Missing shards or a table that disagrees with the hasher's row count.
@@ -1084,6 +1125,12 @@ impl Qwen4TernaryCheckpoint {
             .as_ref()
             .ok_or_else(|| NnError::MissingConfig("config has no PLE".into()))?;
         let hasher = Qwen4PleNgramHasher::new(ple, self.config.text.vocab_size, ple_index)?;
+        if let Some(codec) = self.ple_t2 {
+            if layer != 1 || ple_index != 0 {
+                return Err(NnError::MissingConfig("incorrect PLE index for T2".into()));
+            }
+            return Qwen4PleShardTable::open_t2(&self.dir, hasher.padded_rows(), codec);
+        }
         Qwen4PleShardTable::open(
             &self.source,
             &format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding"),
@@ -1093,14 +1140,21 @@ impl Qwen4TernaryCheckpoint {
     }
 }
 
-/// The PLE table read row by row from bf16 safetensors shards
-/// (`<prefix>.shard_<i>.weight`, equal row counts, concatenated by index).
+/// File-backed PLE rows, from the source BF16 shards or a packed T2 checkpoint.
 #[derive(Debug)]
 pub struct Qwen4PleShardTable {
-    shards: Vec<(Arc<SafetensorsFile>, Entry)>,
-    rows_per_shard: u64,
+    storage: PleStorage,
     rows: u64,
     row_dim: usize,
+}
+
+#[derive(Debug)]
+enum PleStorage {
+    Bf16 {
+        shards: Vec<(Arc<SafetensorsFile>, Entry)>,
+        rows_per_shard: u64,
+    },
+    T2(ple_t2::PackedRows),
 }
 
 impl Qwen4PleShardTable {
@@ -1158,8 +1212,10 @@ impl Qwen4PleShardTable {
             });
         }
         Ok(Self {
-            shards,
-            rows_per_shard,
+            storage: PleStorage::Bf16 {
+                shards,
+                rows_per_shard,
+            },
             rows,
             row_dim,
         })
@@ -1178,12 +1234,19 @@ impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
     fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), NnError> {
         use rayon::prelude::*;
         let dim = self.row_dim;
-        if out.len() != rows.len() * dim {
+        if out.len() != rows.len().saturating_mul(dim) {
             return Err(NnError::Shape {
-                expected: rows.len() * dim,
+                expected: rows.len().saturating_mul(dim),
                 got: out.len(),
             });
         }
+        let (shards, rows_per_shard) = match &self.storage {
+            PleStorage::Bf16 {
+                shards,
+                rows_per_shard,
+            } => (shards, *rows_per_shard),
+            PleStorage::T2(table) => return table.gather(rows, out, self.rows),
+        };
         // Rows sit far apart on disk; read them concurrently.
         out.par_chunks_mut(dim)
             .zip(rows.par_iter())
@@ -1194,8 +1257,8 @@ impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
                         got: row as usize,
                     });
                 }
-                let (file, entry) = &self.shards[(row / self.rows_per_shard) as usize];
-                let local = row % self.rows_per_shard;
+                let (file, entry) = &shards[(row / rows_per_shard) as usize];
+                let local = row % rows_per_shard;
                 let bytes = file.read_range(entry, local * dim as u64 * 2, dim * 2)?;
                 for (value, pair) in slot.iter_mut().zip(bytes.as_chunks::<2>().0) {
                     *value = bf16::from_bits(u16::from_le_bytes(*pair)).to_f32();
@@ -1671,25 +1734,7 @@ mod resident {
             let (scale_here, scale_tail) = scale_rest.split_at_mut(shape.b3_scales_len(shape.rows));
             payload_rest = payload_tail;
             scale_rest = scale_tail;
-            let chunk_rows = 256usize;
-            payload_here
-                .par_chunks_mut(shape.b3_payload_len(chunk_rows))
-                .zip(scale_here.par_chunks_mut(shape.b3_scales_len(chunk_rows)))
-                .enumerate()
-                .try_for_each(|(chunk, (payload, scales))| {
-                    let first_row = chunk * chunk_rows;
-                    let rows = chunk_rows.min(shape.rows - first_row);
-                    pack_d2_planes_b3_into(
-                        shape,
-                        &part.trits_d2,
-                        &part.scales,
-                        first_row,
-                        rows,
-                        payload,
-                        scales,
-                    )
-                })
-                .map_err(backend_error)?;
+            prepack::pack(part, payload_here, scale_here)?;
         }
         let tensor = cuda
             .upload_salt_v2_b3_uniform(rows, first.cols, first.planes, &payload, &scales)
@@ -2050,6 +2095,7 @@ mod resident {
                 })
             };
 
+            let prepacked = prepack::Reader::selected(checkpoint, layer_count)?;
             let mut layers = Vec::with_capacity(layer_count);
             let mut layer_rotations = Vec::with_capacity(layer_count);
             for index in 0..layer_count {
@@ -2118,30 +2164,34 @@ mod resident {
                     checkpoint.linear(index, "mlp.shared_expert.up_proj.weight", inter, h)?;
                 let shared_down =
                     checkpoint.linear(index, "mlp.shared_expert.down_proj.weight", h, inter)?;
-                let routed_gate_up = checkpoint.ternary(
-                    index,
-                    "mlp.experts.gate_up_proj",
-                    experts * 2 * inter,
-                    h,
-                )?;
-                let routed_down =
-                    checkpoint.ternary(index, "mlp.experts.down_proj", experts * h, inter)?;
-                // Experts with extra planes (the `expert-extra-planes` extension)
-                // make the stack ragged; every other layer uploads it uniform.
                 let extra = checkpoint.expert_extra_planes(index)?;
-                let stack = |stem: &str,
-                             routed: &Qwen4TernaryTensor,
+                let stack = |slot: usize,
+                             rows: usize,
+                             cols: usize,
                              tail: &[&Qwen4TernaryTensor]|
                  -> Result<Arc<SaltV2ResidentTensor>, NnError> {
+                    if let Some(image) = &prepacked {
+                        let shape = prepack::shape(slot);
+                        if !tail.is_empty() || (rows, cols) != (shape.rows, shape.cols) {
+                            return Err(backend_error("incompatible prepacked expert geometry"));
+                        }
+                        let (payload, scales) = image.tensor(index, slot)?;
+                        let tensor = cuda
+                            .upload_salt_v2_b3_uniform(rows, cols, shape.planes, &payload, &scales)
+                            .map_err(backend_error)?;
+                        return Ok(Arc::new(tensor));
+                    }
+                    let stem = EXPERT_STEMS[slot];
+                    let routed = checkpoint.ternary(index, stem, rows, cols)?;
                     match extra
                         .as_ref()
                         .and_then(|extra| extra.projection(stem).map(|planes| (extra, planes)))
                     {
                         Some((extra, planes)) => {
-                            upload_expert_stack(cuda, routed, extra, planes, tail)
+                            upload_expert_stack(cuda, &routed, extra, planes, tail)
                         }
                         None => {
-                            let mut parts = vec![routed];
+                            let mut parts = vec![&routed];
                             parts.extend_from_slice(tail);
                             upload_stacked(cuda, &parts)
                         }
@@ -2153,13 +2203,13 @@ mod resident {
                         Qwen4Linear::Ternary(up),
                         Qwen4Linear::Ternary(shared_down),
                     ) => (
-                        stack("mlp.experts.gate_up_proj", &routed_gate_up, &[gate, up])?,
-                        stack("mlp.experts.down_proj", &routed_down, &[shared_down])?,
+                        stack(0, experts * 2 * inter, h, &[gate, up])?,
+                        stack(1, experts * h, inter, &[shared_down])?,
                         None,
                     ),
                     (Qwen4Linear::Q8(gate), Qwen4Linear::Q8(up), Qwen4Linear::Q8(shared_down)) => (
-                        stack("mlp.experts.gate_up_proj", &routed_gate_up, &[])?,
-                        stack("mlp.experts.down_proj", &routed_down, &[])?,
+                        stack(0, experts * 2 * inter, h, &[])?,
+                        stack(1, experts * h, inter, &[])?,
                         Some(Qwen4ResidentSharedExpert {
                             gate_up: upload_q8(cuda, &[gate, up])?,
                             down: upload_q8(cuda, &[shared_down])?,
@@ -2491,19 +2541,15 @@ mod resident {
             Ok(())
         }
 
-        fn ple_input(&self) -> Option<&[f32]> {
-            self.ple.as_ref().map(|_| self.ple_scratch.as_slice())
-        }
-
         /// Consume `token` without computing logits.
         ///
         /// # Errors
         /// An out-of-vocabulary token, a full context, a table or device error.
         pub fn feed(&mut self, token: u32) -> Result<(), NnError> {
             self.gather(token)?;
-            let ple = self.ple.as_ref().map(|_| self.ple_scratch.clone());
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .feed(&self.scratch, ple.as_deref())
+                .feed(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2513,10 +2559,9 @@ mod resident {
         /// As [`Self::feed`].
         pub fn step(&mut self, token: u32) -> Result<u32, NnError> {
             self.gather(token)?;
-            let (embedding, ple) = (&self.scratch, self.ple_input());
-            let ple = ple.map(<[f32]>::to_vec);
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .step(embedding, ple.as_deref())
+                .step(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2526,9 +2571,9 @@ mod resident {
         /// As [`Self::feed`].
         pub fn step_logits(&mut self, token: u32) -> Result<Vec<f32>, NnError> {
             self.gather(token)?;
-            let ple = self.ple_input().map(<[f32]>::to_vec);
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .step_logits(&self.scratch, ple.as_deref())
+                .step_logits(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2541,9 +2586,9 @@ mod resident {
             token: u32,
         ) -> Result<tritium_cuda::Qwen4ResidentProfile, NnError> {
             self.gather(token)?;
-            let ple = self.ple_input().map(<[f32]>::to_vec);
+            let ple = self.ple.as_ref().map(|_| self.ple_scratch.as_slice());
             self.executor
-                .profile_step(&self.scratch, ple.as_deref())
+                .profile_step(&self.scratch, ple)
                 .map_err(backend_error)
         }
 
@@ -2593,15 +2638,180 @@ mod resident {
             let h = self.embedding.hidden;
             let ple_dim = self.ple_scratch.len();
             let mut embeddings = Vec::with_capacity(tokens.len() * h);
-            let mut ple_rows = Vec::with_capacity(tokens.len() * ple_dim);
             for &token in tokens {
-                self.gather(token)?;
-                embeddings.extend_from_slice(&self.scratch);
-                if self.ple.is_some() {
-                    ple_rows.extend_from_slice(&self.ple_scratch);
+                if token >= self.vocab {
+                    return Err(NnError::Shape {
+                        expected: self.vocab as usize,
+                        got: token as usize,
+                    });
                 }
+                let start = token as usize * h;
+                embeddings.extend(
+                    self.embedding.bits[start..start + h]
+                        .iter()
+                        .map(|&b| bf16::from_bits(b).to_f32()),
+                );
+            }
+            let mut ple_rows = vec![0.; tokens.len() * ple_dim];
+            if let Some(ple) = &mut self.ple
+                && !tokens.is_empty()
+            {
+                let ids = tokens.iter().copied().map(i64::from).collect::<Vec<_>>();
+                let mut rows = vec![0; tokens.len() * ple.rows.len()];
+                ple.hasher.hash_tokens(&ple.context, &ids, &mut rows)?;
+                ple.table.gather_rows(&rows, &mut ple_rows)?;
+                let n = ple.context.len().min(tokens.len());
+                ple.context.rotate_left(n);
+                let start = ple.context.len() - n;
+                ple.context[start..].copy_from_slice(&ids[ids.len() - n..]);
             }
             Ok((embeddings, ple_rows))
+        }
+
+        /// Experimental greedy block, for short-context MTP verification.
+        /// Only rows preceding the first mismatch plus the pending input
+        /// become permanent. On any error discard the request and reset.
+        #[doc(hidden)]
+        pub fn verify_chain(
+            &mut self,
+            tokens: &[u32],
+            speculative: bool,
+        ) -> Result<(Vec<u32>, Vec<f32>), NnError> {
+            self.verify_impl(tokens, speculative, true)
+        }
+
+        /// Benchmark-only native MTP for greedy, dense-equivalent Qwen4.
+        #[doc(hidden)]
+        pub fn attach_mtp(
+            &mut self,
+            backend: &CudaBackend,
+            path: &Path,
+            compact: Option<&Path>,
+        ) -> Result<(), NnError> {
+            let draft = SafetensorsFile::open(path)?;
+            let child = compact.map(SafetensorsFile::open).transpose()?;
+            self.executor
+                .attach_mtp(
+                    backend,
+                    &self.embedding.bits,
+                    child.is_some(),
+                    |key, ty, shape| {
+                        let data = if ty == "BF16" {
+                            draft.bytes(&format!("mtp.{key}"), ty, shape)
+                        } else {
+                            child
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    tritium_spec::BackendError::InvalidInput("missing P2".into())
+                                })?
+                                .bytes(key, ty, shape)
+                        };
+                        data.map_err(|e| tritium_spec::BackendError::InvalidInput(e.to_string()))
+                    },
+                )
+                .map_err(backend_error)
+        }
+
+        /// Prime target and draft with shifted prefix pairs. The final
+        /// prompt row stays on device for the first proposal.
+        #[doc(hidden)]
+        pub fn prefill_mtp(&mut self, prompt: &[u32]) -> Result<u32, NnError> {
+            let (&last, body) = prompt
+                .split_last()
+                .ok_or_else(|| backend_error("empty MTP prompt"))?;
+            if self.position() != 0 || prompt.len() >= self.executor.max_context() {
+                return Err(backend_error("invalid MTP prompt position or length"));
+            }
+            for (chunk, shifted) in body.chunks(256).zip(prompt[1..].chunks(256)) {
+                let (e, ple) = self.gather_rows(chunk)?;
+                self.executor
+                    .mtp_prefix(&e, &ple, shifted)
+                    .map_err(backend_error)?;
+            }
+            Ok(self.verify_mtp(&[last])?[0])
+        }
+
+        /// Commit the pending input and just the matching draft prefix.
+        #[doc(hidden)]
+        pub fn verify_mtp(&mut self, tokens: &[u32]) -> Result<Vec<u32>, NnError> {
+            self.verify_impl(tokens, tokens.len() > 1, false)
+                .map(|(ids, _)| ids)
+        }
+
+        fn verify_impl(
+            &mut self,
+            tokens: &[u32],
+            speculative: bool,
+            readback: bool,
+        ) -> Result<(Vec<u32>, Vec<f32>), NnError> {
+            if !(1..=4).contains(&tokens.len()) || tokens.iter().any(|&t| t >= self.vocab) {
+                return Err(NnError::Backend("invalid Qwen4 verification tokens".into()));
+            }
+            let saved = self
+                .ple
+                .as_ref()
+                .filter(|_| speculative)
+                .map(|p| p.context.clone());
+            if speculative {
+                self.executor.save_verify_state().map_err(backend_error)?;
+            }
+            let attempt = (|| {
+                let (e, ple) = self.gather_rows(tokens)?;
+                if readback {
+                    self.executor.verify_rows(&e, &ple).map_err(backend_error)
+                } else {
+                    self.executor
+                        .verify_device_rows(&e, &ple)
+                        .map(|ids| (ids, Vec::new()))
+                        .map_err(backend_error)
+                }
+            })();
+            if !speculative {
+                return attempt;
+            }
+            let keep = attempt.as_ref().map_or(0, |(ids, _)| {
+                1 + tokens[1..]
+                    .iter()
+                    .zip(ids)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            let commit = keep == tokens.len();
+            if !commit && keep != 0 && !readback {
+                self.executor
+                    .repair_verify_prefix(keep)
+                    .map_err(backend_error)?;
+            } else {
+                self.executor
+                    .finish_verify_state(commit)
+                    .map_err(backend_error)?;
+            }
+            if !commit {
+                if let (Some(ple), Some(ctx)) = (&mut self.ple, saved) {
+                    ple.context = ctx;
+                }
+                if keep != 0 {
+                    if readback {
+                        self.feed_batch(&tokens[..keep])?;
+                    } else {
+                        // Restore only the raw n-gram history. No table reads.
+                        if let Some(ple) = &mut self.ple
+                            && !ple.context.is_empty()
+                        {
+                            for &id in &tokens[..keep] {
+                                ple.context.rotate_left(1);
+                                if let Some(last) = ple.context.last_mut() {
+                                    *last = i64::from(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (mut ids, mut states) = attempt?;
+            ids.truncate(keep);
+            states.truncate(keep * (states.len() / tokens.len()));
+            Ok((ids, states))
         }
 
         /// Consume a prompt and return the greedy token after it.
@@ -2739,6 +2949,132 @@ mod q8_checkpoint_tests {
         )
         .unwrap();
         (codes, scales)
+    }
+
+    #[test]
+    fn ple_t2_file_gathers_in_requested_order_and_refuses_corrupt_records() {
+        let dir = std::env::temp_dir().join(format!("qwen4-ple-t2-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(ple_t2::FILE);
+        let mut record = vec![0x55; 68]; // zero trits on both planes
+        record[64..].copy_from_slice(&[0, 0x40, 0, 0x38]); // 2, 0.5
+        let mut data = record.clone();
+        record[0] = 0b01_10_01_00;
+        record[32] = 0b10_00_01_10;
+        record[63] = 0b00_01_01_01;
+        data.extend(&record);
+        let write_data = |bytes: &[u8]| {
+            safetensors(&path, &[("ple_t2_rows", "U8", vec![2, 68], bytes.to_vec())]);
+        };
+        write_data(&data);
+        let table = Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).unwrap();
+        let mut out = [f32::NAN; 384];
+        table.gather_rows(&[1, 0, 1], &mut out).unwrap();
+        assert_eq!(&out[..4], &[-1.5, 0., 1.5, 0.5]);
+        assert_eq!(out[127], -0.5);
+        assert_eq!(&out[..128], &out[256..]);
+        assert_eq!(&out[128..256], &[0.; 128]);
+        assert!(table.gather_rows(&[2], &mut out[..128]).is_err());
+        assert!(table.gather_rows(&[1], &mut out[..127]).is_err());
+        assert!(Qwen4PleShardTable::open_t2(&dir, 1, ple_t2::Codec::D2).is_err());
+        drop(table);
+        for (index, bad) in [(0, 0xff), (63, 0x57), (65, 0x7c), (67, 0x7e)] {
+            let mut broken = data.clone();
+            broken[index] = bad;
+            write_data(&broken);
+            let table = Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).unwrap();
+            assert!(table.gather_rows(&[0], &mut out[..128]).is_err());
+        }
+        write_data(&data[..135]);
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
+        write_data(&data);
+        let len = path.metadata().unwrap().len();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ple_t2_b3_gathers_canonical_salt_and_refuses_aliases() {
+        use tritium_format::salt_v2::{pack_b3, unpack_d2};
+        let dir = std::env::temp_dir().join(format!("qwen4-b3-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(ple_t2::FILE);
+        let mut bytes = vec![];
+        for v in [0x24, 0x55, 0xaa, 0x00] {
+            bytes.extend(pack_b3(&unpack_d2(&[v; 32], 128).unwrap()).unwrap());
+            if bytes.len() == 52 || bytes.len() == 108 {
+                bytes.extend([0, 60, 0, 56]);
+            }
+        }
+        let write = |data: &[u8]| {
+            safetensors(
+                &path,
+                &[("ple_t2_b3_rows", "U8", vec![2, 56], data.to_vec())],
+            )
+        };
+        write(&bytes);
+        let open = || Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::B3);
+        assert!(Qwen4PleShardTable::open_t2(&dir, 2, ple_t2::Codec::D2).is_err());
+        let mut out = [0f32; 384];
+        let table = open().unwrap();
+        table.gather_rows(&[1, 0, 1], &mut out).unwrap();
+        assert_eq!(&out[..128], &[0.5; 128]);
+        assert_eq!(&out[128..132], &[-1., 0., 1., -1.]);
+        assert_eq!(&out[..128], &out[256..]);
+        // A prompt may repeat a row across chunks, and the serving path
+        // must never return an earlier cached value after truncation.
+        let ids: Vec<_> = (0..8193).map(|i| i % 2).collect();
+        let mut repeated = vec![0.; ids.len() * 128];
+        table.gather_rows(&ids, &mut repeated).unwrap();
+        for (i, actual) in repeated.as_chunks::<128>().0.iter().enumerate() {
+            assert_eq!(
+                actual,
+                if i % 2 == 0 {
+                    &out[128..256]
+                } else {
+                    &out[..128]
+                }
+            );
+        }
+        write(&bytes[..111]);
+        assert!(table.gather_rows(&[0], &mut out[..128]).is_err());
+        drop(table);
+        for (i, v) in [
+            (0, 243),
+            (26, 255),
+            (25, 0),
+            (51, 242),
+            (53, 0x7c),
+            (55, 0xfc),
+        ] {
+            let mut bad = bytes.clone();
+            bad[i] = v;
+            write(&bad);
+            assert!(open().unwrap().gather_rows(&[0], &mut out[..128]).is_err());
+        }
+        write(&bytes[..111]);
+        assert!(open().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ple_t2_requires_an_explicit_matching_extension() {
+        let dir = std::env::temp_dir().join(format!("qwen4-t2-ext-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        write(&dir, json!([QWEN4_Q8_EXTENSION, QWEN4_PLE_T2_EXTENSION]));
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        safetensors(&dir.join(ple_t2::FILE), &[]);
+        // This fixture has no PLE layer, even with a table present.
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        write(&dir, json!([QWEN4_Q8_EXTENSION]));
+        assert!(Qwen4TernaryCheckpoint::open(&dir, None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,242 @@
+"""Small real-device ABI checks. Python only launches pre-built device code."""
+
+import argparse
+from ctypes import CDLL, byref, c_uint32, c_uint64, c_void_p, cast
+from pathlib import Path
+
+import numpy as np
+
+
+class Driver:
+    def __init__(self):
+        self.lib = CDLL("libcuda.so.1")
+        self.context = c_void_p()
+        self.call("cuInit", 0)
+        self.call("cuDevicePrimaryCtxRetain", byref(self.context), 0)
+        self.call("cuCtxSetCurrent", self.context)
+        self.buffers = []
+        self.modules = {}
+
+    def call(self, name, *args):
+        rc = getattr(self.lib, name)(*args)
+        if rc:
+            raise RuntimeError(f"{name}: CUDA status {rc}")
+
+    def upload(self, a):
+        if not a.flags.c_contiguous or not a.nbytes:
+            raise ValueError("expected contiguous storage")
+        p = c_uint64()
+        self.call("cuMemAlloc_v2", byref(p), c_uint64(a.nbytes))
+        self.buffers.append(p)
+        self.call("cuMemcpyHtoD_v2", p, c_void_p(a.ctypes.data), c_uint64(a.nbytes))
+        return p
+
+    def clear(self):
+        for p in self.buffers:
+            self.call("cuMemFree_v2", p)
+        self.buffers.clear()
+
+    def function(self, module, name):
+        if module not in self.modules:
+            m = c_void_p()
+            self.call("cuModuleLoad", byref(m), bytes(module))
+            self.modules[module] = m
+        f = c_void_p()
+        self.call("cuModuleGetFunction", byref(f), self.modules[module], name.encode())
+        return f
+
+    def launch(self, module, name, grid, block, args, shared=0, *, capture=None):
+        values = [c_uint32(x) if isinstance(x, int) else x for x in args]
+        ptrs = (c_void_p * len(values))(*(cast(byref(x), c_void_p) for x in values))
+        self.call(
+            "cuLaunchKernel",
+            self.function(module, name),
+            *grid,
+            block,
+            1,
+            1,
+            shared,
+            capture,
+            ptrs,
+            None,
+        )
+        if capture is None:
+            self.call("cuCtxSynchronize")
+
+    def output(self, count):
+        return self.upload(np.full(count + 8, 0x7FC00000, np.uint32))
+
+    def read(self, ptr, count):
+        a = np.empty(count + 8, np.uint32)
+        self.call("cuMemcpyDtoH_v2", c_void_p(a.ctypes.data), ptr, c_uint64(a.nbytes))
+        if (a[count:] != 0x7FC00000).any() or not np.isfinite(
+            a[:count].view(np.float32)
+        ).all():
+            raise ValueError("invalid output or guard")
+        return a[:count]
+
+
+def compare(name, outputs):
+    for trial in outputs[1:]:
+        if not np.array_equal(outputs[0], trial):
+            diff = np.flatnonzero(outputs[0] != trial)
+            raise ValueError(f"{name}: {len(diff)} different words, first {diff[0]}")
+    print(name, len(outputs[0]), "words exact", flush=True)
+
+
+def salt_experts(d, rng, out, rust):
+    # P2 B3, group size 128: cross rank boundaries and exercise tail warps.
+    for k, rows, stride, group in (
+        (2048, 1024, 0, 1),
+        (512, 2048, 512, 1),
+        (2048, 37, 2048, 4),
+    ):
+        slots, experts = 8, 4
+        tiles = experts * rows * (k // 256)
+        data = rng.integers(0, 243, (tiles * 2, 52), dtype=np.uint8)
+        data[:, 51] = 120 + data[:, 51] % 3
+        weights = d.upload(data)
+        scales = d.upload(rng.uniform(0.0, 1.0, size=tiles * 4).astype(np.float16))
+        ranks = np.arange(256, tiles, 256, dtype=np.uint32) * 2
+        meta = d.upload(
+            np.concatenate((np.full(tiles // 4, 0x55, np.uint8), ranks.view(np.uint8)))
+        )
+        desc = d.upload(
+            np.array(
+                [
+                    weights.value,
+                    scales.value,
+                    meta.value,
+                    0,
+                    experts * rows | tiles << 32,
+                    2 * tiles | (tiles // 4) << 32,
+                    ranks.size,
+                    0,
+                ],
+                np.uint64,
+            )
+        )
+        ids = d.upload(np.array([2, 0, 3, 2, 0, 3, 2, 0], np.uint32))
+        items = d.upload(np.array([[0, 0, 3], [2, 3, 3], [3, 6, 2]], np.uint32))
+        count = d.upload(np.array([3], np.uint32))
+        order = d.upload(np.array([1, 4, 7, 0, 3, 6, 2, 5], np.uint32))
+        x = d.upload(rng.normal(size=k * slots).astype(np.float32))
+        table = ((k // 256 * 3 + 3) // 4) * 4
+        tail = [rows, experts, group, stride, k, table]
+        results = []
+        for module in (out / "salt_v2.ptx", rust):
+            y = d.output(slots * rows)
+            d.launch(
+                module,
+                "salt_v2_stream_f32_experts",
+                ((rows * slots + 7) // 8, 1, 1),
+                256,
+                [x, desc, ids, y, slots, *tail],
+                512 + 8 * table,
+            )
+            results.append(d.read(y, slots * rows))
+            y = d.output(slots * rows)
+            d.launch(
+                module,
+                "salt_v2_stream_rows_experts",
+                ((rows + 7) // 8, 4, 1),
+                256,
+                [x, desc, items, count, order, y, *tail],
+                512 + 8 * table,
+            )
+            results.append(d.read(y, slots * rows))
+        compare(f"P2 B3 routed + batched k={k} group={group}", results)
+        d.clear()
+
+
+def verify(out, tile):
+    d = Driver()
+    ref, rust = out / "qwen4_resident.ptx", out / "qwen4_oxide.ptx"
+    rng = np.random.default_rng(42)
+    for n in (1, 9, 257, 2048):
+        k = 2048
+        w = d.upload(rng.integers(-128, 128, (n, k), dtype=np.int8))
+        s = d.upload(rng.uniform(0.0001, 1.0, (n, k // 32)).astype(np.float16))
+        x = d.upload(rng.normal(size=k).astype(np.float32))
+        results = []
+        for module in (ref, rust):
+            y = d.output(n)
+            d.launch(
+                module,
+                "q4r_gemv_q8_warp",
+                ((n + 7) // 8, 1, 1),
+                256,
+                [w, s, x, y, n, k],
+            )
+            results.append(d.read(y, n))
+        compare(f"q8 n={n}", results)
+        if tile:
+            y = d.output(n)
+            d.launch(tile, "q8_2048_entry", (n, 1, 1), 128, [w, s, x, y])
+            compare(f"cuTile n={n}", [results[0], d.read(y, n)])
+        d.clear()
+
+    for k, rows, stride in [(2048, 1024, 0), (512, 2048, 512)]:
+        slots = 8
+        ids = d.upload(np.array([2, 0, 1, 2, 0, 1, 2, 0], np.uint32))
+        x = d.upload(rng.normal(size=k * slots).astype(np.float32))
+        bf = d.upload(
+            (
+                rng.normal(size=3 * rows * k).astype(np.float32).view(np.uint32) >> 16
+            ).astype(np.uint16)
+        )
+        # Emit only {-1,0,+1} digits, including independent high halves.
+        trits = rng.integers(0, 3, (4, 3 * 2 * rows * k // 4), dtype=np.uint8)
+        codes = d.upload(trits[0] | trits[1] << 2 | trits[2] << 4 | trits[3] << 6)
+        scales = d.upload(
+            rng.uniform(0.0, 1.0, size=3 * 2 * rows * k // 128).astype(np.float16)
+        )
+        for packed in (0, 1):
+            results = []
+            for module in (ref, rust):
+                y = d.output(slots * rows)
+                d.launch(
+                    module,
+                    "q4m_experts",
+                    (rows // 8, slots, 1),
+                    256,
+                    [bf, codes, scales, ids, x, y, rows, k, stride, packed],
+                )
+                results.append(d.read(y, slots * rows))
+            compare(f"mtp experts k={k} packed={packed}", results)
+        d.clear()
+
+    for m in (1, 2, 3, 4, 127):
+        ctrl = d.upload(np.arange(m * 4, dtype=np.int32))
+        hc = d.upload(rng.normal(size=m * 8192).astype(np.float32))
+        table = d.upload(
+            (
+                rng.normal(size=m * 4 * 2048).astype(np.float32).view(np.uint32) >> 16
+            ).astype(np.uint16)
+        )
+        hn = d.upload(rng.normal(size=8192).astype(np.float32))
+        en = d.upload(rng.normal(size=2048).astype(np.float32))
+        results = []
+        for module in (ref, rust):
+            hx, ex = d.output(m * 8192), d.output(m * 2048)
+            d.launch(
+                module, "q4m_norm", (m, 2, 1), 256, [hc, table, ctrl, hn, en, hx, ex]
+            )
+            before = d.read(hx, m * 8192)
+            d.launch(module, "q4m_add", (m * 32, 1, 1), 256, [hx, ex])
+            results.append(
+                np.concatenate((before, d.read(ex, m * 2048), d.read(hx, m * 8192)))
+            )
+        compare(f"mtp norm/add m={m}", results)
+        d.clear()
+    salt_experts(d, rng, out, rust)
+    for module in d.modules.values():
+        d.call("cuModuleUnload", module)
+    d.call("cuDevicePrimaryCtxRelease_v2", 0)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--tile", type=Path)
+    verify(**vars(parser.parse_args()))

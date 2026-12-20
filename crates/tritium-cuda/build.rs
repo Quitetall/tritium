@@ -35,6 +35,12 @@ const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(oxide_imma)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_qwen4)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_resident)");
+    println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_SERVING_PTX");
+    println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_OXIDE_PTX");
+    println!("cargo:rerun-if-changed=kernels/oxide/qwen4.rs");
+    println!("cargo:rerun-if-changed=kernels/oxide/qwen4_screen.rs");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -70,6 +76,7 @@ fn main() {
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
+    println!("cargo:rerun-if-changed=kernels/qwen4_mtp.cuh");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -87,6 +94,11 @@ fn main() {
     // at runtime. This is what lets a hosted CI runner clippy the cuda feature
     // (see the gpu-feature-check lane) — never ship artifacts from this mode.
     if check_only() {
+        assert!(
+            std::env::var_os("TRITIUM_QWEN4_OXIDE_PTX").is_none()
+                && std::env::var_os("TRITIUM_QWEN4_SERVING_PTX").is_none(),
+            "Qwen4 Oxide requires a real CUDA build, not check-only PTX"
+        );
         let out_dir = PathBuf::from(
             std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
         );
@@ -123,6 +135,14 @@ fn main() {
         std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
     );
 
+    if oxide_image(
+        &out_dir,
+        "qwen4_oxide",
+        "TRITIUM_QWEN4_SERVING_PTX",
+        "d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
+    ) {
+        println!("cargo:rustc-cfg=oxide_qwen4");
+    }
     // The add-only kernel: PTX for the lowest supported virtual arch; the driver
     // JITs it up to the device's actual SM at load time (one PTX covers sm_75..90).
     let add_min_arch = SUPPORTED_SM_ARCHS
@@ -367,12 +387,25 @@ fn main() {
     // Qwen4 resident decode kernels (hyper-connections, bf16 GEMVs, PLE): fast
     // tier, gated on relative error and greedy agreement, so FMA contraction is
     // allowed.
-    if !oxide_image(
+    if oxide_image(
         &out_dir,
         "qwen4_resident",
         "TRITIUM_QWEN4_OXIDE_PTX",
         "10fab9003c3d85c240f523daf59af1bbfd693ab1b43b7e1c0bf03e8c24a115fb",
     ) {
+        println!("cargo:rustc-cfg=oxide_resident");
+        // The resident Rust image predates the optional MTP draft kernels.
+        // The serving overlay supplies them directly when enabled.
+        if std::env::var_os("TRITIUM_QWEN4_SERVING_PTX").is_none() {
+            compile_ptx(
+                &nvcc,
+                Path::new("kernels/qwen4_resident.cu"),
+                &out_dir.join("qwen4_draft.ptx"),
+                add_min_arch,
+                &[],
+            );
+        }
+    } else {
         compile_ptx(
             &nvcc,
             Path::new("kernels/qwen4_resident.cu"),

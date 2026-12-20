@@ -60,6 +60,10 @@ gate:
 green-gate:
     bash tools/green_gate.sh
 
+# Build and verify both Ada Qwen4 variants in an empty external directory.
+qwen4-oxide cuda_rust out:
+    bash benches/oxide-parity/qwen4/gate.sh "$1" "$2"
+
 # The explicit local gate tiers: `just verify precommit|prepush|ci|release`.
 verify tier:
     ./scripts/verify-gates.sh "$1"

@@ -1,5 +1,9 @@
 # CUDA Oxide parity harness
 
+For the opt-in Qwen4 resident, adaptive MTP and cuTile tests, see
+[Ada Qwen4 qualification](qwen4/README.md). The residual experiment below
+is independent of that backend.
+
 This isolated Linux experiment compares Tritium's in-place residual addition
 with a Rust kernel compiled by NVIDIA CUDA Oxide. Both modules run through
 the same CUDA Driver API launcher. Production builds and dispatch are unchanged.

@@ -62,3 +62,11 @@ them. The cache key includes the PTX digest, architecture, driver and
 shape bucket. A hit skips building the reference. No NVRTC compilation
 is needed for this path. This tunes batched integer matrix multiplication,
 independently of the single-token BitNet graph.
+
+The [Ada serving experiment](../../benches/oxide-parity/qwen4/README.md)
+uses a separate 49-entry overlay selected by TRITIUM_QWEN4_SERVING_PTX.
+The 33-entry TRITIUM_QWEN4_OXIDE_PTX remains the resident base. With both
+set, the overlay handles the shared hot kernels and draft operations, and
+the base supplies QSA and low-rank kernels. Without the overlay the Rust
+base uses the NVCC draft module only when attaching MTP. Leave both unset
+for the NVCC baseline. The two images have separate digest checks.
