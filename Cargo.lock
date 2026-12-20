@@ -4989,6 +4989,7 @@ dependencies = [
  "tritium-build-info",
  "tritium-core",
  "tritium-cpu",
+ "tritium-cuda-kernels",
  "tritium-evidence",
  "tritium-format",
  "tritium-runtime",
@@ -4996,6 +4997,13 @@ dependencies = [
  "tritium-spec",
  "tritium-testkit",
  "tritium-train",
+]
+
+[[package]]
+name = "tritium-cuda-kernels"
+version = "1.1.0-rc.2"
+dependencies = [
+ "blake3",
 ]
 
 [[package]]

@@ -1587,53 +1587,44 @@ impl CudaBackend {
                 "/semantic_additive.ptx"
             ))))
             .map_err(|e| driver_err("load semantic additive ptx", &e))?;
-        #[cfg(oxide_semantic)]
-        let primitives = ctx
-            .load_module(Ptx::from_src(include_str!(concat!(
-                env!("OUT_DIR"),
-                "/semantic_ops.ptx"
-            ))))
-            .map_err(|e| driver_err("load Oxide semantic primitives", &e))?;
-        #[cfg(not(oxide_semantic))]
-        let primitives = &semantic_module;
-        let func_semantic_additive_matmul = primitives
+        let func_semantic_additive_matmul = semantic_module
             .load_function("semantic_additive_matmul")
             .map_err(|e| driver_err("resolve semantic additive matmul", &e))?;
-        let func_semantic_additive_matmul_ordered_warp = primitives
+        let func_semantic_additive_matmul_ordered_warp = semantic_module
             .load_function("semantic_additive_matmul_ordered_warp")
             .map_err(|e| driver_err("resolve ordered packed matmul", &e))?;
-        let func_semantic_additive_matmul_b3_rows_32 = primitives
+        let func_semantic_additive_matmul_b3_rows_32 = semantic_module
             .load_function("semantic_additive_matmul_b3_rows_32")
             .map_err(|e| driver_err("resolve cross-row packed matmul", &e))?;
-        let func_semantic_additive_matmul_b3_groups = primitives
+        let func_semantic_additive_matmul_b3_groups = semantic_module
             .load_function("semantic_additive_matmul_b3_groups")
             .map_err(|e| driver_err("resolve ordered-group packed matmul", &e))?;
-        let func_semantic_additive_gather = primitives
+        let func_semantic_additive_gather = semantic_module
             .load_function("semantic_additive_gather")
             .map_err(|e| driver_err("resolve semantic additive gather", &e))?;
-        let func_semantic_additive_validate_finite = primitives
+        let func_semantic_additive_validate_finite = semantic_module
             .load_function("semantic_additive_validate_finite")
             .map_err(|e| driver_err("resolve semantic additive finite validation", &e))?;
-        let func_semantic_basis_sign = primitives
+        let func_semantic_basis_sign = semantic_module
             .load_function("semantic_basis_sign")
             .map_err(|e| driver_err("resolve semantic basis signs", &e))?;
-        let func_semantic_basis_butterfly = primitives
+        let func_semantic_basis_butterfly = semantic_module
             .load_function("semantic_basis_butterfly")
             .map_err(|e| driver_err("resolve semantic basis butterfly", &e))?;
-        let func_semantic_basis_finish = primitives
+        let func_semantic_basis_finish = semantic_module
             .load_function("semantic_basis_finish")
             .map_err(|e| driver_err("resolve semantic basis normalization", &e))?;
         let func_semantic_swiglu = semantic_module
             .load_function("semantic_swiglu")
             .map_err(|e| driver_err("resolve semantic SwiGLU", &e))?;
-        let func_semantic_activation_check_finite = primitives
+        let func_semantic_activation_check_finite = semantic_module
             .load_function("semantic_activation_check_finite")
             .map_err(|e| driver_err("resolve semantic activation finite check", &e))?;
         let func_semantic_attention = semantic_module
             .load_function("semantic_causal_attention")
             .map_err(|e| driver_err("resolve semantic causal attention", &e))?;
         let decoder_function = |name| {
-            primitives
+            semantic_module
                 .load_function(name)
                 .map_err(|e| driver_err("resolve resident decoder function", &e))
         };
@@ -1644,11 +1635,6 @@ impl CudaBackend {
         let func_decoder_relu2 = decoder_function("semantic_decoder_relu2")?;
         let func_decoder_rope = decoder_function("semantic_decoder_rope")?;
         let func_qwen_query_gate = decoder_function("semantic_qwen_query_gate")?;
-        let decoder_function = |name| {
-            semantic_module
-                .load_function(name)
-                .map_err(|e| driver_err("resolve resident mixer function", &e))
-        };
         let func_qwen_attention_gate = decoder_function("semantic_qwen_attention_gate")?;
         let func_delta_convolution = decoder_function("semantic_delta_convolution")?;
         let func_delta_mixer = decoder_function("semantic_delta_mixer")?;

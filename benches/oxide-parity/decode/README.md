@@ -49,8 +49,8 @@ The captured grid reserves one 256-thread block per 32-column stripe.
 The live KV length selects 32 columns per active block through token 64,
 64 columns at lengths 65–127 and a full head from length 128. Unused blocks
 return before the first barrier. Each output warp writes a different
-32-column stripe and can load the first 128 values
-per lane before the denominator is ready. All dot products, the denominator
+32-column stripe. From length 64 it preloads up to 96 values per lane,
+clamping unused loads to the final valid row and masking their weights. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
@@ -290,10 +290,10 @@ and the three signed Hadamard operations. The same image supplies packed
 gather, finite checks for weights and activations, scalar and ordered-warp
 matmul, two base-three row tiles and grouped matmul. The ordered path
 keeps the original column order even for skipped compact tiles.
-The mixer, convolution, attention, attention gate and SwiGLU still
-load from the NVCC module. The driver test compares raw output bits against
-that module over five widths, including partial rotary dimensions, both
-normalization conventions and multiple butterfly stages.
+The image also provides the mixer, convolution, causal attention, attention
+gate and SwiGLU. The driver harness checks the original primitives bitwise
+and compares the five operations using device transcendental functions
+against NVCC with a 1e-5 absolute bound, including recurrent state.
 
 ```sh
 mkdir "$OUT/semantic"

@@ -132,13 +132,10 @@ fn b3_rows_function(backend: &CudaBackend, tile_rows: usize) -> cudarc::driver::
     let module = backend
         .stream
         .context()
-        .load_module(cudarc::nvrtc::Ptx::from_src({
-            #[cfg(oxide_semantic)]
-            let image = include_str!(concat!(env!("OUT_DIR"), "/semantic_ops.ptx"));
-            #[cfg(not(oxide_semantic))]
-            let image = include_str!(concat!(env!("OUT_DIR"), "/semantic_additive.ptx"));
-            image
-        }))
+        .load_module(cudarc::nvrtc::Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/semantic_additive.ptx"
+        ))))
         .unwrap();
     module
         .load_function(&format!("semantic_additive_matmul_b3_rows_{tile_rows}"))

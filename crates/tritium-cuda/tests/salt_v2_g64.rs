@@ -81,7 +81,9 @@ fn g64_g128_g256_semantic_and_seek_uploads_match_cpu_without_dense_shadow() {
             for (got, want) in fast.output.iter().zip(&expected.output) {
                 assert!((got - want).abs() / expected_peak <= 1e-5);
             }
-            if columns.is_multiple_of(256) {
+            if codec == SaltV2Codec::B3 && group_size == 128 && columns.is_multiple_of(256) {
+                assert_eq!(fast.receipt.mode(), SaltV2ForwardMode::FastRowStream);
+            } else if columns.is_multiple_of(256) {
                 assert_eq!(fast.receipt.mode(), SaltV2ForwardMode::FastWarpReduce);
             } else {
                 assert_eq!(fast.receipt.mode(), SaltV2ForwardMode::FastAliasesExact);

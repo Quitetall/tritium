@@ -15,6 +15,7 @@ members = [
     "crates/tritium-testkit",  # reference vectors + conformance harness
     "crates/tritium-runtime",  # registry, dispatch (linkme self-registration)
     "crates/tritium-cpu",      # AVX2 + scalar ternary mpGEMM
+    "crates/tritium-cuda-kernels",
     "crates/tritium-cuda",     # cudarc host + add-only .cu kernel (feature-gated)
     "crates/tritium-cli",      # `tritium` binary: inspect, list-backends, generate
     "crates/tritium-py",       # PyO3 + maturin Python bindings (cdylib wheel)
@@ -75,6 +76,7 @@ tritium-runtime = { path = "crates/tritium-runtime", version = "1.1.0-rc.2" }
 tritium-testkit = { path = "crates/tritium-testkit", version = "1.1.0-rc.2" }
 tritium-cpu = { path = "crates/tritium-cpu", version = "1.1.0-rc.2" }
 tritium-cuda = { path = "crates/tritium-cuda", version = "1.1.0-rc.2" }
+tritium-cuda-kernels = { path = "crates/tritium-cuda-kernels", version = "1.1.0-rc.2" }
 # Non-NVIDIA GPU backends. Declared here so `tritium-cli` / `tritium-benches` can link
 # them behind their own optional features — without that linkage their `linkme`
 # self-registration never reaches a shipped binary and no AMD/Vulkan box can produce a

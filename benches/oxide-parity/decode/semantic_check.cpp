@@ -91,6 +91,75 @@ int main(int argc, char **argv) {
     for (auto ptr : {src, w, idx, x, y})
       CUDA(cuMemFree(ptr));
   }
+  // Compare recurrent state as well as output. These kernels evaluate
+  // transcendental functions in device f32, so report their absolute error.
+  for (unsigned steps : {1u, 7u, 31u}) {
+    unsigned heads = 4, kv = 2, dim = (steps == 7 ? 64u : 32u), group = 2,
+             width = 256, taps = 4, offset = 2;
+    unsigned count = steps * heads * dim;
+    float eps = 1e-5f, scale = 0.125f;
+    std::vector<float> data(32768);
+    for (auto &x : data)
+      x = float(int(rng() % 2049) - 1024) / 2048;
+    CUdeviceptr input, weights, state, out, invalid;
+    for (auto ptr : {&input, &weights, &state, &out, &invalid})
+      CUDA(cuMemAlloc(ptr, data.size() * 4));
+    CUDA(cuMemcpyHtoD(input, data.data(), data.size() * 4));
+    CUDA(cuMemcpyHtoD(weights, data.data(), data.size() * 4));
+    auto run = [&](const char *name, std::vector<void *> args, unsigned blocks,
+                   unsigned shared, unsigned len, unsigned state_len,
+                   bool inplace) {
+      std::vector<float> result[2];
+      for (int j = 0; j < 2; ++j) {
+        CUfunction f;
+        CUDA(cuModuleGetFunction(&f, modules[j], name));
+        CUDA(cuMemsetD32(invalid, 0, 1));
+        CUDA(cuMemcpyHtoD(state, data.data(), data.size() * 4));
+        if (inplace) {
+          CUDA(cuMemcpyHtoD(out, data.data(), len * 4));
+        } else {
+          CUDA(cuMemsetD32(out, 0x7fc00000 + j, len));
+        }
+        CUDA(cuLaunchKernel(f, blocks, 1, 1, 256, 1, 1, shared, nullptr,
+                            args.data(), nullptr));
+        result[j].resize(len + state_len);
+        CUDA(cuMemcpyDtoH(result[j].data(), out, len * 4));
+        if (state_len)
+          CUDA(cuMemcpyDtoH(result[j].data() + len, state, state_len * 4));
+        unsigned flag;
+        CUDA(cuMemcpyDtoH(&flag, invalid, 4));
+        if (flag)
+          std::exit(1);
+      }
+      float worst = 0;
+      for (unsigned i = 0; i < len + state_len; ++i) {
+        float err = std::abs(result[0][i] - result[1][i]);
+        if (!std::isfinite(err) || err > 1e-5f) {
+          std::fprintf(stderr, "%s steps=%u i=%u %g vs %g\n", name, steps, i,
+                       result[0][i], result[1][i]);
+          std::exit(1);
+        }
+        worst = std::max(worst, err);
+      }
+      std::printf("%s steps=%u max_abs=%g PASS\n", name, steps, worst);
+    };
+    run("semantic_qwen_attention_gate", {&out, &input, &count},
+        (count + 255) / 256, 0, count, 0, true);
+    run("semantic_swiglu", {&out, &input, &invalid, &count},
+        (count + 255) / 256, 0, count, 0, true);
+    run("semantic_delta_convolution",
+        {&input, &weights, &state, &out, &width, &taps, &steps}, 1, 0,
+        steps * width, width * taps, false);
+    run("semantic_causal_attention",
+        {&input, &weights, &weights, &out, &heads, &kv, &dim, &offset, &scale},
+        steps * heads, 259 * 4, count, 0, false);
+    run("semantic_delta_mixer",
+        {&input, &weights, &weights, &weights, &weights, &weights, &weights,
+         &state, &out, &heads, &dim, &dim, &group, &steps, &scale, &eps},
+        heads, (3 * dim + 3) * 4, count, heads * dim * dim, false);
+    for (auto ptr : {input, weights, state, out, invalid})
+      CUDA(cuMemFree(ptr));
+  }
   for (auto m : modules)
     CUDA(cuModuleUnload(m));
   CUDA(cuDevicePrimaryCtxRelease(dev));

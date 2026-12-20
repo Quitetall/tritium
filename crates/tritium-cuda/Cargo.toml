@@ -110,6 +110,7 @@ half = { workspace = true }
 # parity + QAT tests reach it through that, and it is the grad kernels' real consumer (0013).
 
 [build-dependencies]
+tritium-cuda-kernels.workspace = true
 blake3 = { workspace = true }
 tritium-build-info = { workspace = true }
 
