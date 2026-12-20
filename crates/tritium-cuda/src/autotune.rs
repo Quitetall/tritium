@@ -6,7 +6,7 @@
 //! dtype, shape bucket) is searched once and cached on disk so later runs reuse
 //! it. This module fixes the **cache key** and the **config type** now (both pure
 //! Rust, testable on cpu-only lanes); WF-B adds the nvrtc codegen
-//! ([`super::codegen`]), the tile search, and serde-backed persistence under the
+//! (`super::codegen`), the tile search, and serde-backed persistence under the
 //! [`cache_dir`].
 //!
 //! Autotuning must never change numerics: every candidate tile is held to the
@@ -155,6 +155,34 @@ impl TileConfig {
 /// would fail to launch — prune it before it reaches the device.
 const SHARED_BUDGET_BYTES: u32 = 48 * 1024;
 
+/// Each warp owns one 16 x 8 tile. There is no runtime compiler on
+/// this dispatch route. The first entry is the deterministic fallback.
+pub(crate) fn native_tiles() -> impl Iterator<Item = (TileConfig, &'static str)> {
+    [
+        (1, 1, "tq2_0_imma_mpgemm"),
+        (1, 2, "imma_m16_n16"),
+        (2, 1, "imma_m32_n8"),
+        (2, 2, "imma_m32_n16"),
+        (4, 2, "imma_m64_n16"),
+        (2, 4, "imma_m32_n32"),
+        (1, 4, "imma_m16_n32"),
+        (4, 1, "imma_m64_n8"),
+    ]
+    .into_iter()
+    .map(|(wm, wn, name)| {
+        (
+            TileConfig {
+                tile_m: wm * 16,
+                tile_n: wn * 8,
+                tile_k: 32,
+                warps: (wm * wn) as u8,
+                stages: 2,
+            },
+            name,
+        )
+    })
+}
+
 /// The candidate tile configs the search considers, in a **stable** order (the
 /// search is a deterministic sweep so the same hardware + shape always evaluates the
 /// same set; ties break toward the earlier, smaller tile). Pruned to those that are
@@ -165,6 +193,9 @@ const SHARED_BUDGET_BYTES: u32 = 48 * 1024;
 /// plus a handful of wider M/N tiles and deeper K steps that the int8 tensor cores
 /// reward on prefill-shaped problems.
 pub(crate) fn candidate_tiles() -> Vec<TileConfig> {
+    if cfg!(oxide_imma) {
+        return native_tiles().map(|(tile, _)| tile).collect();
+    }
     const RAW: &[TileConfig] = &[
         // The guaranteed-correct anchor (== AOT kernel).
         TileConfig::AOT_EQUIVALENT,
@@ -496,7 +527,10 @@ pub(crate) fn load_cached(dir: &Path, key: &CacheKey) -> Option<TileConfig> {
     let path = cache_file(dir, key);
     let bytes = std::fs::read(&path).ok()?;
     let entry: TunedEntry = serde_json::from_slice(&bytes).ok()?;
-    if entry.matches(key) && entry.tile.is_valid() {
+    if entry.matches(key)
+        && entry.tile.is_valid()
+        && (!key.dtype.starts_with("oxide-") || native_tiles().any(|(t, _)| t == entry.tile))
+    {
         Some(entry.tile)
     } else {
         None
@@ -590,7 +624,7 @@ pub(crate) fn tune_or_load(
     let mut best: Option<(TileConfig, f64)> = None;
     for cand in candidate_tiles() {
         let r = evaluate(cand);
-        if !r.correct {
+        if !r.correct || !r.seconds.is_finite() || r.seconds < 0.0 {
             continue;
         }
         // Strictly-less keeps the earlier candidate on ties (deterministic).
@@ -771,6 +805,12 @@ mod tests {
         };
         store_cached(&dir, &key, tile).expect("store cached tile");
 
+        // A valid NVRTC tile may have no symbol in the Rust image.
+        let mut native = key.clone();
+        native.dtype = "oxide-test";
+        store_cached(&dir, &native, tile).unwrap();
+        assert_eq!(load_cached(&dir, &native), None);
+
         // Warm: the same key reads back the exact tile.
         assert_eq!(load_cached(&dir, &key), Some(tile));
 
@@ -826,6 +866,11 @@ mod tests {
                     CandidateResult {
                         correct: false,
                         seconds: 0.0,
+                    }
+                } else if c == cands[1] {
+                    CandidateResult {
+                        correct: true,
+                        seconds: f64::NAN,
                     }
                 } else if c == fast {
                     CandidateResult {

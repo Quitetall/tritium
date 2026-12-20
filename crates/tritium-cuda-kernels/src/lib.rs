@@ -33,7 +33,20 @@ mod tests {
         for (name, source, count) in [
             ("semantic", include_str!("../device/semantic.rs"), 23),
             ("tq", include_str!("../device/tq.rs"), 13),
-            ("imma", include_str!("../device/imma.rs"), 2),
+            ("imma", include_str!("../device/imma.rs"), 9),
+            ("deltanet", include_str!("../device/deltanet.rs"), 2),
+            ("qwen4_moe", include_str!("../device/qwen4_moe.rs"), 3),
+            (
+                "qwen35_decode",
+                include_str!("../device/qwen35_decode.rs"),
+                17,
+            ),
+            (
+                "qwen4_resident",
+                include_str!("../device/qwen4_resident.rs"),
+                33,
+            ),
+            ("dflash", include_str!("../device/dflash.rs"), 13),
             ("salt", include_str!("../device/salt.rs"), 13),
             ("salt_mma", include_str!("../device/salt_mma.rs"), 8),
         ] {

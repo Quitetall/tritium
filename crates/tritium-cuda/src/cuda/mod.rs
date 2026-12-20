@@ -65,6 +65,7 @@ use tritium_spec::{
 use crate::autotune::{
     CacheKey, CandidateResult, ShapeBucket, TileConfig, cache_dir, tune_or_load,
 };
+#[cfg(any(not(oxide_imma), test))]
 use crate::codegen::{JIT_KERNEL_NAME, compile_imma};
 
 mod consts;
@@ -4313,7 +4314,14 @@ impl CudaDecodeModel {
             let blocks = if self.five_rows.is_empty() {
                 0
             } else {
-                (_next.n * _next.rb / 32768).min(if n == 6912 { 96 } else { 48 }) as u32
+                // Attention already requests all output and gate/up weights.
+                // Only prefetch QKV and down here, in whole 32 KiB blocks.
+                let budget = match (n, _next.n) {
+                    (2560, 3840) => 60,
+                    (6912, 2560) => 96,
+                    _ => 0,
+                };
+                (_next.n * _next.rb / 32768).min(budget) as u32
             };
             return raw_launch(
                 func,
@@ -4515,6 +4523,12 @@ impl CudaDecodeModel {
             ((2u32, 1, 1), (2 * self.kv_width * 4) as u32)
         } else {
             ((total.div_ceil(256), 1, 1), 0u32)
+        };
+        #[cfg(gemv_pilot)]
+        let grid = if self.raw().rust_decode && self.head_dim == 128 {
+            (30, 1, 1)
+        } else {
+            grid
         };
         let mut params = vec![
             pp(&q),

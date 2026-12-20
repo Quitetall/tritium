@@ -34,6 +34,13 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_imma)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_qwen4)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_resident)");
+    println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_SERVING_PTX");
+    println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_OXIDE_PTX");
+    println!("cargo:rerun-if-changed=kernels/oxide/qwen4.rs");
+    println!("cargo:rerun-if-changed=kernels/oxide/qwen4_screen.rs");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -69,6 +76,7 @@ fn main() {
     // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
     println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
+    println!("cargo:rerun-if-changed=kernels/qwen4_mtp.cuh");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -86,6 +94,11 @@ fn main() {
     // at runtime. This is what lets a hosted CI runner clippy the cuda feature
     // (see the gpu-feature-check lane) — never ship artifacts from this mode.
     if check_only() {
+        assert!(
+            std::env::var_os("TRITIUM_QWEN4_OXIDE_PTX").is_none()
+                && std::env::var_os("TRITIUM_QWEN4_SERVING_PTX").is_none(),
+            "Qwen4 Oxide requires a real CUDA build, not check-only PTX"
+        );
         let out_dir = PathBuf::from(
             std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
         );
@@ -122,6 +135,14 @@ fn main() {
         std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
     );
 
+    if oxide_image(
+        &out_dir,
+        "qwen4_oxide",
+        "TRITIUM_QWEN4_SERVING_PTX",
+        "d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
+    ) {
+        println!("cargo:rustc-cfg=oxide_qwen4");
+    }
     // The add-only kernel: PTX for the lowest supported virtual arch; the driver
     // JITs it up to the device's actual SM at load time (one PTX covers sm_75..90).
     let add_min_arch = SUPPORTED_SM_ARCHS
@@ -131,7 +152,7 @@ fn main() {
         &out_dir,
         "tq2_0_add",
         "TRITIUM_TQ_OXIDE_PTX",
-        "a17d06f51d3843cdbb646a413ac7aa6db1a5f04f738e06f753bb112649c6619d",
+        "935fb2d3a48c9c9ffca8928d237e43ae837db58439e7364bd780bff4699a7f70",
     ) {
         compile_ptx(
             &nvcc,
@@ -145,12 +166,16 @@ fn main() {
     // The IMMA prefill kernel: its `mma.m16n8k32` int8 shape needs sm_80+, so it
     // gets a SECOND PTX target at compute_80 (the sm_75 floor cannot assemble it).
     // PTX is forward-compatible, so this image still JITs up to Ada/Hopper/etc.
-    if !oxide_image(
+    let imma_digest = "544e102f16a8d89d74869251bcd304d2ee2f4c7f1aafea856366535d293f3931";
+    if oxide_image(
         &out_dir,
         "tq2_0_imma",
         "TRITIUM_IMMA_OXIDE_PTX",
-        "9aa6713822c1fa4b752e2294cb2b568e3f4a17663a73b2308d0da7a3eb0eb2bb",
+        imma_digest,
     ) {
+        println!("cargo:rustc-cfg=oxide_imma");
+        println!("cargo:rustc-env=TRITIUM_IMMA_IMAGE={imma_digest}");
+    } else {
         compile_ptx(
             &nvcc,
             Path::new("kernels/tq2_0_imma.cu"),
@@ -175,7 +200,7 @@ fn main() {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
             "9ab8ce8ebb14812af97c949e0e59d38da285b961c7973f5c25b8c7775eec378a"
-            | "3efaac42bab7736044dc283a7b0cdb9eed2a2aeeebfbe9389f6e0014e4eb9748" => {
+            | "e63fa990796e1bd9a3d411934a0e69186c9534b7aed96966ecbfd78a8125e7c6" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1")
             }
             _ => panic!("unrecognized GEMV pilot PTX"),
@@ -231,7 +256,7 @@ fn main() {
             &out_dir,
             "salt_v2",
             "TRITIUM_SALT_OXIDE_PTX",
-            "eecae669d9ff836ca5c50df0f8234168fd5b6d0d69bc51317c9ef5ca46af18db",
+            "bc11597097ba7b0ec8d2d74dcdd30e098d9ad27fa155a4a3aa4a43bb8a97c791",
         )
     {
         compile_ptx(
@@ -264,13 +289,20 @@ fn main() {
     // The Qwen resident decode kernels are fast-tier by design: gated on relative
     // error and greedy-token identity against the host path, so FMA contraction
     // is allowed.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qwen35_decode.cu"),
-        &out_dir.join("qwen35_decode.ptx"),
-        add_min_arch,
-        &[],
-    );
+    if !oxide_image(
+        &out_dir,
+        "qwen35_decode",
+        "TRITIUM_QWEN35_OXIDE_PTX",
+        "0c157de4037e0923216b976bf86ab9e9c612bb0208646f9351f6c02959587b47",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qwen35_decode.cu"),
+            &out_dir.join("qwen35_decode.ptx"),
+            add_min_arch,
+            &[],
+        );
+    }
 
     // The tensor-core SALT V2 GEMM uses `mma.m16n8k16` with f32 accumulation and
     // `cp.async`, both sm_80+: it shares the IMMA kernel's compute_80 floor. Fast
@@ -279,7 +311,7 @@ fn main() {
         &out_dir,
         "salt_v2_mma",
         "TRITIUM_SALT_MMA_OXIDE_PTX",
-        "1b14e00a2cbb3a8238e4cf0298d5cbf0383f8de6007e1874b65a78b1d2ec49c5",
+        "6550c733f5b3b6499d6e2d4f43089bd7d6d2dbf1a6461c88b53b36300882ba4f",
     ) {
         compile_ptx(
             &nvcc,
@@ -293,19 +325,26 @@ fn main() {
     // The DFlash drafter: its numerics never reach the output (the target accepts
     // only tokens it would choose itself), so it is free to use int8 weights and
     // f16 tensor cores. compute_80 for `mma.m16n8k16`.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/dflash.cu"),
-        &out_dir.join("dflash.ptx"),
-        IMMA_MIN_ARCH,
-        &[],
-    );
+    if !oxide_image(
+        &out_dir,
+        "dflash",
+        "TRITIUM_DFLASH_OXIDE_PTX",
+        "c98e2d9423a4951204d9f9be2f29f3aaf11806374f3fffbe9a401a9023534d3d",
+    ) {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/dflash.cu"),
+            &out_dir.join("dflash.ptx"),
+            IMMA_MIN_ARCH,
+            &[],
+        );
+    }
 
     if !oxide_image(
         &out_dir,
         "semantic_additive",
         "TRITIUM_SEMANTIC_OXIDE_PTX",
-        "2b04e08cdab60378ce45a5bc49b8b5d90d9a0110e861837e7577b36065e799f7",
+        "0db74d4612220ac1e567c79df2a654306a8b4056f7360b0b61fb7d7b4d5576a7",
     ) {
         compile_ptx(
             &nvcc,
@@ -348,13 +387,33 @@ fn main() {
     // Qwen4 resident decode kernels (hyper-connections, bf16 GEMVs, PLE): fast
     // tier, gated on relative error and greedy agreement, so FMA contraction is
     // allowed.
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/qwen4_resident.cu"),
-        &out_dir.join("qwen4_resident.ptx"),
-        add_min_arch,
-        &[],
-    );
+    if oxide_image(
+        &out_dir,
+        "qwen4_resident",
+        "TRITIUM_QWEN4_OXIDE_PTX",
+        "10fab9003c3d85c240f523daf59af1bbfd693ab1b43b7e1c0bf03e8c24a115fb",
+    ) {
+        println!("cargo:rustc-cfg=oxide_resident");
+        // The resident Rust image predates the optional MTP draft kernels.
+        // The serving overlay supplies them directly when enabled.
+        if std::env::var_os("TRITIUM_QWEN4_SERVING_PTX").is_none() {
+            compile_ptx(
+                &nvcc,
+                Path::new("kernels/qwen4_resident.cu"),
+                &out_dir.join("qwen4_draft.ptx"),
+                add_min_arch,
+                &[],
+            );
+        }
+    } else {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/qwen4_resident.cu"),
+            &out_dir.join("qwen4_resident.ptx"),
+            add_min_arch,
+            &[],
+        );
+    }
 }
 
 /// Compile a single `.cu` source to virtual PTX (no SASS) for `arch`, emitting it

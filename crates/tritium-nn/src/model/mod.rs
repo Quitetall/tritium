@@ -105,8 +105,9 @@ pub use qwen4_ternary::{
     Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4PleShardTable, Qwen4Q8Tensor,
     Qwen4TernaryCheckpoint, Qwen4TernaryTensor,
 };
+pub use qwen4_ternary::{QWEN4_PLE_T2_B3_EXTENSION, QWEN4_PLE_T2_EXTENSION};
 #[cfg(feature = "cuda")]
-pub use qwen4_ternary::{Qwen4ResidentLoadOptions, Qwen4TernaryResident};
+pub use qwen4_ternary::{Qwen4MtpPolicy, Qwen4ResidentLoadOptions, Qwen4TernaryResident};
 pub use qwen35::{
     Qwen35TextCache, Qwen35TextLayerWeights, Qwen35TextMixerWeights, Qwen35TextOutput,
     Qwen35TextRunner, Qwen35TextWeights,

@@ -1,0 +1,92 @@
+# Qwen4 Ada qualification (experimental)
+
+This is a developer comparison of two builds of the **same** Qwen4 serving
+path. It does not change the public inference API, installed launcher or
+release gates. The baseline uses NVCC; the candidate embeds a pinned Oxide
+module. There is no runtime compilation of Rust source by the serving process.
+
+## Build and verify
+
+Linux, RTX 4090, CUDA 13.5 with `ptxas`, `tileiras`, Compute Sanitizer,
+Python 3.11+ and NumPy. Put LLVM's `opt`, `llc` and `llvm-link` on PATH.
+Use a clean [CUDA Rust checkout](../README.md) at
+`6450374d9b346a46c0de11f283ebd4d8db036622` and a trusted backend built
+from that checkout. The device compiler uses 1.99.1 with rustc-dev; the
+cuTile compiler uses Rust 1.98.0. Never export bootstrap to the host build.
+
+```bash
+# Set CUDA_RUST and WORK to absolute external source and build directories.
+export CUDA_HOME=/opt/cuda CUDA_PATH=/opt/cuda
+export CUDA_OXIDE_BACKEND="$WORK/compiler/x86_64-unknown-linux-gnu/debug/librustc_codegen_cuda.so"
+timeout 540 priority-build env RUSTUP_TOOLCHAIN=1.99.1 RUSTC_BOOTSTRAP=1 \
+  CARGO_TARGET_DIR="$WORK/compiler" cargo build --locked --target x86_64-unknown-linux-gnu \
+  --manifest-path "$CUDA_RUST/cuda-oxide/crates/rustc-codegen-cuda/Cargo.toml"
+# OUT must be a new empty directory outside the checkout.
+mkdir -m 700 "$OUT"
+timeout 580 priority-build just qwen4-oxide "$CUDA_RUST" "$OUT"
+```
+
+The gate builds baseline and candidate, locates the actual Cargo build
+outputs, compares PTX argument layouts, runs memcheck and synccheck on
+small resident-shape fixtures, checks graph replay, and exercises tiny
+resident checkpoints including every rejection position. This is **not**
+a whole-model sanitizer or speed test. The manual GitHub workflow runs
+only from yellow on a provisioned GPU runner with offline caches, the two
+compiler path variables and, for the optional model run, the five
+`QWEN4_*` variables listed there. Never upload prompts or weights to CI.
+
+For other developer binaries, set `TRITIUM_QWEN4_SERVING_PTX=$OUT/qwen4_oxide.ptx`
+**at build time**. Only the reviewed byte digest is accepted; a changed
+digest requires an explicit rebuild, comparison and pin change. Check-only
+PTX and non-Ada execution are rejected. Unset the variable and rebuild to
+restore NVCC. Do not set other experimental image overrides.
+
+## Measurement
+
+Use the same trusted 40-layer P2 + Q8 + T2/B3 checkpoint, NVMe prepack,
+[adaptive P2 profile](../../../docs/research/qwen4-native-mtp-2026-12-19.md),
+34-request JSONL and serial response oracle. The two JSONL hashes are
+pinned in paired.py. Use absolute paths. Reserve the GPU first. Do not evict
+other users. For long runs use a supervised job with a timeout.
+
+```bash
+B=benches/oxide-parity/qwen4
+timeout 120 priority-build python3 -B "$B/screen.py" "$OUT/qwen4_oxide.ptx" \
+  "$OUT/qwen4_resident.ptx" "$CHECKPOINT"
+timeout 180 priority-build python3 -B "$B/q8_timing.py" "$OUT"
+timeout 3600 heavy python3 -B "$B/paired.py" --baseline "$OUT/baseline" \
+  --oxide "$OUT/oxide" --profile "$PROFILE" --prepack "$PREPACK" \
+  --checkpoint "$CHECKPOINT" --requests "$REQUESTS" --reference "$REFERENCE" \
+  --output "$OUT/paired"
+```
+
+- Q8 timing is a resident, repeated 2048-square **microbenchmark**. CUDA
+  events enclose one 128-node graph per implementation; discard two warmups,
+  alternate order for 60 samples. Weights can hit L2. `--check` skips timing.
+  Do not select cuTile in serving from a projection result alone.
+- Each ABBA block starts four fresh processes. Each runs the 34 requests
+  twice, recording first-use separately from warm throughput. No page-cache
+  flush. Times include rendering, prefill, generation, streaming and
+  detokenization. Admission requires 22,000 MiB free, no competing compute
+  and host headroom. Sampled contention, wrong model, nonmatching outputs,
+  altered token IDs or a serial-only run invalidate the comparison.
+- `--blocks 1` is a smoke test. The full five blocks test both warm mixed
+  and chat for >2.5% improvement and a positive lower paired 95% t bound.
+  First-use and subgroup results, loading and sampled peak VRAM remain in
+  the report. A failed threshold retains the raw evidence. These are
+  development checks, not approval to change the production backend.
+- Test `--screen` in a separate directory. It adds a rowwise int8 copy of
+  the BF16 head and a conservative error estimate, using the greatest
+  lower bound as the cutoff and recomputing survivors in BF16. Greedy
+  target and draft heads only. Full logits and multi-row verification
+  remain exhaustive. The standalone check uses real weights and synthetic
+  activations; it cannot prove a universal numerical bound.
+
+## Retirement boundary
+
+Short-context uniform B3, Q8, HC, PLE, attention, recurrent, routed expert,
+draft and verifier launches are candidates. Nonuniform SALT, low-rank
+corrections and QSA still need NVCC. Keep the reference and default paths
+until independent hardware evidence covers each replacement, including
+rollback, the full target and supported shapes. Do not infer a chat win
+from counting throughput, device-only parity, or an earlier MTP baseline.

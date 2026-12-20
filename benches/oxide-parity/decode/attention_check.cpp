@@ -46,8 +46,8 @@ int main(int argc, char **argv) {
     CUDA(cuMemAlloc(&gate, 13824 * 512));
     void *f[] = {&q, &k, &v, &result, &ctrl, &nkv, &dim, &scale, &proj, &gate};
     for (int n :
-         {1,   7,   8,   9,   31,  32,  33,  39,  40,  63,   64,   65,
-          127, 128, 129, 255, 256, 257, 511, 512, 513, 1025, 4095, 4096}) {
+         {1,  7,   8,   9,   31,  32,  33,  39,  40,  63,  64,   65,   95,  96,
+          97, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1025, 4095, 4096}) {
       int control[] = {0, n - 1, n - 1, 0};
       CUDA(cuMemcpyHtoD(ctrl, control, sizeof(control)));
       CUDA(cuMemsetD32(ref, 0x7fc00000, nh * dim));
@@ -56,8 +56,8 @@ int main(int argc, char **argv) {
                           nullptr));
       CUDA(cuLaunchKernel(reduce, nh, 1, 1, 128, 1, 1, cap * 4, nullptr, r,
                           nullptr));
-      CUDA(cuLaunchKernel(fused, nh * (dim / 32) + (dim == 128 ? 64 : 0), 1, 1, 256, 1, 1,
-                          cap * 4, nullptr, f, nullptr));
+      CUDA(cuLaunchKernel(fused, nh * (dim / 32) + (dim == 128 ? 64 : 0), 1, 1,
+                          256, 1, 1, cap * 4, nullptr, f, nullptr));
       std::vector<unsigned> a(nh * dim), b(nh * dim);
       CUDA(cuMemcpyDtoH(a.data(), ref, a.size() * 4));
       CUDA(cuMemcpyDtoH(b.data(), result, b.size() * 4));
@@ -73,8 +73,8 @@ int main(int argc, char **argv) {
         CUDA(cuEventCreate(&end, 0));
         CUDA(cuEventRecord(start, nullptr));
         for (int rep = 0; rep < 512; ++rep)
-          CUDA(cuLaunchKernel(fused, nh * (dim / 32) + 64, 1, 1, 256, 1, 1, cap * 4, nullptr,
-                              f, nullptr));
+          CUDA(cuLaunchKernel(fused, nh * (dim / 32) + 64, 1, 1, 256, 1, 1,
+                              cap * 4, nullptr, f, nullptr));
         CUDA(cuEventRecord(end, nullptr));
         CUDA(cuEventSynchronize(end));
         float ms;

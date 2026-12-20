@@ -1077,7 +1077,7 @@ pub struct CudaBackend {
     /// invalidation axis — a driver bump can change the JIT'd SASS, so a stale tuned
     /// entry keyed under the old version is ignored.
     pub(super) cuda_version: u32,
-    /// Process-lifetime cache of JIT-compiled IMMA functions, keyed by the exact
+    /// Process-lifetime cache of resolved IMMA functions, keyed by the exact
     /// [`TileConfig`] they were rendered for. Compiling a kernel via nvrtc is
     /// expensive, so each distinct tile is compiled at most once per process; the
     /// owning [`CudaModule`] is held alongside so the [`CudaFunction`] stays valid.
@@ -7682,7 +7682,7 @@ impl CudaBackend {
                             .unwrap_or(TileConfig::AOT_EQUIVALENT),
                             ImmaTunePolicy::Off => unreachable!(),
                         };
-                        // Review N5: a JIT failure for a cached non-AOT tile
+                        // Review N5: a resolution failure for a cached non-AOT tile
                         // degrades to the embedded AOT cubin (correct, slower)
                         // instead of aborting the whole model build. The TILE
                         // must fall back WITH the function — the launch derives
@@ -7693,7 +7693,7 @@ impl CudaBackend {
                             Ok(f) => (tile, f),
                             Err(e) => {
                                 eprintln!(
-                                    "tritium-cuda: IMMA tile {tile:?} JIT failed ({e}); \
+                                    "tritium-cuda: IMMA tile {tile:?} resolution failed ({e}); \
                                      falling back to the AOT tile for ({n},{k},m2^{m_log2})"
                                 );
                                 (
@@ -8939,10 +8939,8 @@ impl CudaBackend {
         }
 
         // --- Step 2: IMMA int8 contraction, folding both scales into `out`. ---
-        // Resolve the tuned tile for this shape (on-disk autotune cache → JIT), and
-        // launch its kernel with the tile's geometry. The AOT-equivalent tile uses
-        // the embedded AOT cubin; every other tile is JIT-compiled (and cached). All
-        // tiles are numerically identical (exact int32 accumulate + one scale fold).
+        // Rust images resolve precompiled tile symbols. The default backend
+        // compiles non-anchor tiles with NVRTC. Both use the same launch ABI.
         let tile = self.resolve_imma_tile(shape);
         let func = self.imma_function_for_tile(tile)?;
         self.launch_imma_tile(
@@ -9098,7 +9096,14 @@ impl CudaBackend {
         // uploads) is built ONCE per shape — review M2: recomputing the O(m·n·k)
         // host reference per candidate made a cold 2B4T tune ~17× more expensive
         // (~12 min release / hours in a dev-profile test binary).
-        if crate::autotune::load_cached(&dir, &key).is_none() {
+        if let Some(tile) = crate::autotune::load_cached(&dir, &key) {
+            self.tuned_tiles
+                .lock()
+                .expect("tuned_tiles poisoned")
+                .insert(key, tile);
+            return tile;
+        }
+        {
             eprintln!(
                 "tritium-cuda: autotune sweep for {}x{}xk{} (m-bucket {}) — one-time, \
                  winners persist in {}",
@@ -9116,7 +9121,7 @@ impl CudaBackend {
                 return TileConfig::AOT_EQUIVALENT;
             }
         };
-        // The device-side evaluation half: JIT + launch each candidate on this shape,
+        // The device-side evaluation half: resolve and launch each candidate on this shape,
         // validate it against the (pre-computed) host reference, and time it.
         let tile = tune_or_load(
             &dir,
@@ -9132,7 +9137,7 @@ impl CudaBackend {
     }
 
     /// Evaluate one candidate `tile` against a pre-built [`ImmaProbe`]:
-    /// JIT-compile it, launch once for correctness against the probe's host
+    /// Resolve it, launch once for correctness against the probe's host
     /// reference, and time it. A compile/launch failure or a bit-mismatch
     /// marks the candidate incorrect (rejected), never aborting the search.
     fn evaluate_candidate(&self, tile: TileConfig, probe: &ImmaProbe) -> CandidateResult {
@@ -9321,13 +9326,10 @@ impl CudaBackend {
 
     /// Resolve the IMMA kernel [`CudaFunction`] for `tile`.
     ///
-    /// The [`TileConfig::AOT_EQUIVALENT`] tile is served by the **embedded AOT cubin**
-    /// (`func_imma`, built by `build.rs`) — the common-shape fast path that needs no
-    /// nvrtc at all. Every other tile is JIT-compiled via nvrtc on first use and
-    /// cached for the process lifetime. This is the cold-cache (JIT) == warm-cache
-    /// (AOT) contract made concrete: the AOT-equivalent tile's two realisations (the
-    /// embedded cubin here, and a fresh JIT compile via [`imma_jit_function`]) are
-    /// bit-identical, which the determinism test asserts explicitly.
+    /// The anchor is always embedded. Oxide builds look up the other
+    /// precompiled Rust specializations in the same module. The default
+    /// backend compiles those tiles with NVRTC on first use. Both cache
+    /// the resolved function for the lifetime of this backend.
     ///
     /// The returned [`CudaFunction`] is `Arc`-backed and holds its owning
     /// [`CudaModule`] alive internally, so it stays valid after the cache lock is
@@ -9347,6 +9349,20 @@ impl CudaBackend {
         if let Some((_, f)) = self.imma_jit.lock().expect("imma_jit poisoned").get(&tile) {
             return Ok(f.clone());
         }
+        #[cfg(oxide_imma)]
+        let (module, func) = {
+            let (_, name) = crate::autotune::native_tiles()
+                .find(|(t, _)| *t == tile)
+                .ok_or_else(|| {
+                    BackendError::InvalidInput(format!("unsupported Oxide IMMA tile {tile:?}"))
+                })?;
+            let func = self
+                ._imma_module
+                .load_function(name)
+                .map_err(|e| driver_err("resolve specialized Oxide IMMA", &e))?;
+            (Arc::clone(&self._imma_module), func)
+        };
+        #[cfg(not(oxide_imma))]
         let (module, func) = self.imma_jit_function(tile)?;
         let mut guard = self.imma_jit.lock().expect("imma_jit poisoned");
         // Another thread may have raced us between the unlock above and here; keep
@@ -9363,6 +9379,7 @@ impl CudaBackend {
     /// # Errors
     /// [`BackendError::InvalidInput`] / [`BackendError::Backend`] as
     /// [`compile_imma`] / module load report.
+    #[cfg(any(not(oxide_imma), test))]
     pub(super) fn imma_jit_function(
         &self,
         tile: TileConfig,
@@ -9383,13 +9400,17 @@ impl CudaBackend {
 /// The weight-dtype tag the IMMA path keys its autotune cache under (the I2sInt8
 /// packing). Distinct from the add-only `tq2_0` path so the two never share a tuned
 /// tile (they have different kernels entirely).
+#[cfg(not(oxide_imma))]
 const IMMA_DTYPE_TAG: &str = "i2sint8";
+#[cfg(oxide_imma)]
+const IMMA_DTYPE_TAG: &str = concat!("oxide-", env!("TRITIUM_IMMA_IMAGE"));
 
 /// The virtual arch the JIT path renders for: `compute_80`, matching the AOT IMMA
 /// PTX target (`build.rs`'s `IMMA_MIN_ARCH`). nvrtc emits forward-compatible PTX
 /// that the driver JITs to the present device, exactly as the AOT PTX is loaded —
 /// so a JIT'd tile and the AOT cubin for the *same* tile go through the identical
 /// driver back-end and produce bit-identical SASS/output (the cold==warm gate).
+#[cfg(any(not(oxide_imma), test))]
 const IMMA_JIT_ARCH: &str = "compute_80";
 const CUDARC_BINDING_CUDA_MAJOR: u32 = 13;
 

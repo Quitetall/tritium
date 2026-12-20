@@ -130,6 +130,7 @@ pub use cuda::{
 mod autotune;
 
 #[cfg(feature = "cuda")]
+#[cfg(any(not(oxide_imma), test))]
 mod codegen;
 
 // v0.60 / plan 0013: the GPU QAT training step + tiny-model pretrain smoke — the first real

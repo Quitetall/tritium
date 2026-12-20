@@ -33,6 +33,17 @@ pub unsafe fn rope_kv_fused_g(
     let end = nq + nkv as usize * half;
     unsafe {
         let row = *ctrl.add(2) as usize * width as usize;
+        // Hint only for committed rows, never the in-flight K/V writes.
+        if i >= 2304 && dim == 128 {
+            let line = i - 2304;
+            if line * 32 < row {
+                let ptr = keys.add(line * 32);
+                let val = values.add(line * 32);
+                ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+                ptx_asm!("prefetch.global.L2 [%0];",in("l") val);
+            }
+            return;
+        }
         if i < end {
             let j = if i < nq { i } else { i - nq };
             let at = j / half * 2 * half + j % half;
@@ -92,7 +103,7 @@ pub unsafe fn attention_exact(
     let count = unsafe { *ctrl.add(2) as usize + 1 };
     let columns = if count <= 64 {
         32
-    } else if count < 128 {
+    } else if count < 256 {
         64
     } else {
         dim as usize
