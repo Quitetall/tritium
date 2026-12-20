@@ -678,7 +678,10 @@ impl Draft {
         }
         // Shared target vocabulary projection and exact resident argmax.
         // Skip its two HC launches; draft has its own final mixer.
-        ops.extend(target.head.iter().skip(2).cloned());
+        let head = &target.head;
+        #[cfg(oxide_qwen4)]
+        let head = target.screen.as_ref().map_or(head, |s| &s.ops);
+        ops.extend(head.iter().skip(2).cloned());
         Ok(ops)
     }
 }

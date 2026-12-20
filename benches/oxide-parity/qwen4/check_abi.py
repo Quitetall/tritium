@@ -29,8 +29,15 @@ def verify(out):
             if name.startswith(prefixes) and not name.startswith(("q4r_qsa_", "q4r_lowrank_")):
                 wanted[name] = args
     candidate = out / "qwen4_oxide.ptx"
+    # New greedy screen kernels, not part of the NVCC reference.
+    wanted.update({
+        "q4s_pack": ("u64",)*3 + ("u32",),
+        "q4s_bounds": ("u64",)*5 + ("u32",),
+        "q4s_cutoff": ("u64","u32","u64"),
+        "q4s_refine": ("u64",)*4 + ("u32",),
+    })
     actual = entries(candidate)
-    if ".target sm_89" not in candidate.read_text() or len(wanted) != 45 or actual != wanted:
+    if ".target sm_89" not in candidate.read_text() or len(wanted) != 49 or actual != wanted:
         diff = {n: (wanted.get(n), actual.get(n)) for n in sorted(wanted.keys() | actual.keys())
                 if wanted.get(n) != actual.get(n)}
         raise ValueError(f"wrong target or ABI ({len(wanted)} expected): {diff}")

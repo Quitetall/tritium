@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(oxide_qwen4)");
     println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_OXIDE_PTX");
     println!("cargo:rerun-if-changed=kernels/oxide/qwen4.rs");
+    println!("cargo:rerun-if-changed=kernels/oxide/qwen4_screen.rs");
     println!("cargo:rustc-check-cfg=cfg(oxide_semantic)");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
@@ -134,7 +135,7 @@ fn main() {
         &out_dir,
         "qwen4_oxide",
         "TRITIUM_QWEN4_OXIDE_PTX",
-        "8cd3f502e9b03b7b6b3332fa990cef93e0772e4903c01d49279fdabfd434e576",
+        "d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
     ) {
         println!("cargo:rustc-cfg=oxide_qwen4");
     }

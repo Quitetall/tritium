@@ -19,6 +19,8 @@ with (out/"qwen4.rs").open("x") as bundle:
     for part in ("deltanet", "qwen4_moe"):
         source=(root/f"benches/oxide-parity/decode/{part}.rs").read_text()
         bundle.write("\n"+source[source.index("#[kernel]"):])
+    source=(root/"crates/tritium-cuda/kernels/oxide/qwen4_screen.rs").read_text()
+    bundle.write("\n"+source[source.index("#[kernel]"):])
 PY
 bash "$root/benches/oxide-parity/device.sh" "$1" "$out" qwen4 "$out/qwen4.rs"
 test -s "$out/ptx/qwen4.ptx"

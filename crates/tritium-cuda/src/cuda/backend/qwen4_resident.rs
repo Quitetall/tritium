@@ -58,6 +58,8 @@ pub use lowrank::{
 };
 mod mtp;
 mod qsa_probe;
+#[cfg(oxide_qwen4)]
+mod screen;
 mod verify;
 
 /// Largest context the executor allocates KV for: the checkpoint's QSA indexer
@@ -808,6 +810,8 @@ pub struct Qwen4Resident {
     resettable: Vec<(sys::CUdeviceptr, usize)>,
     body: Vec<Op>,
     head: Vec<Op>,
+    #[cfg(oxide_qwen4)]
+    screen: Option<screen::Screen>,
     /// The batched prefill; `None` when the model needs token-by-token prefill.
     prefill: Option<Prefill>,
     // Optional short verification graphs; ordinary decode never allocates
@@ -3717,6 +3721,23 @@ impl CudaBackend {
             Qwen4ResidentPhase::Argmax,
         );
         let head = std::mem::take(&mut planner.ops);
+        #[cfg(oxide_qwen4)]
+        let screen = if std::env::var_os("TRITIUM_QWEN4_SCREEN").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            if h != 2048 || spec.vocab != 248320 {
+                return Err(invalid("screen requires Qwen4-35B-A3B head"));
+            }
+            Some(screen::Screen::new(
+                stream,
+                &mut kernels,
+                &head,
+                &lm_head,
+                &buffers,
+            )?)
+        } else {
+            None
+        };
         let verification = if let Some(rb) = &rows_buffers
             && qsa.is_none()
             && std::env::var_os("TRITIUM_QWEN4_VERIFY").as_deref()
@@ -3798,6 +3819,8 @@ impl CudaBackend {
             verification,
             body,
             head,
+            #[cfg(oxide_qwen4)]
+            screen,
             prefill: rows_buffers.map(|buffers| Prefill {
                 buffers,
                 ops: rows_ops,
@@ -4167,6 +4190,29 @@ impl Qwen4Resident {
     pub fn step(&mut self, embedding: &[f32], ple: Option<&[f32]>) -> Result<u32, BackendError> {
         self.upload_inputs(embedding, ple)?;
         self.run_body()?;
+        #[cfg(oxide_qwen4)]
+        if let Some(screen) = &self.screen {
+            if self.use_graph && screen.graph.is_none() {
+                let graph = self.capture_graph(&screen.ops)?;
+                self.screen.as_mut().unwrap().graph = Some(graph);
+            }
+            let screen = self.screen.as_ref().unwrap();
+            if self.use_graph {
+                screen
+                    .graph
+                    .as_ref()
+                    .unwrap()
+                    .launch()
+                    .map_err(|e| driver_err("screened Qwen4 head", &e))?;
+            } else {
+                for op in &screen.ops {
+                    op.run(self.stream.cu_stream())?;
+                }
+            }
+        } else {
+            self.run_head()?;
+        }
+        #[cfg(not(oxide_qwen4))]
         self.run_head()?;
         self.position += 1;
         let mut token = [0u32; 1];
