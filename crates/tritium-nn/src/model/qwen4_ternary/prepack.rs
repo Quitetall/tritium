@@ -484,6 +484,8 @@ impl Qwen4TernaryCheckpoint {
     /// Unsupported geometry, changed inputs, corrupt tensors or storage failure.
     pub fn prepack_experts(&self, root: &Path) -> Result<PathBuf> {
         use std::time::SystemTime;
+        // Only the Unix block below mutates the builder (owner-only mode).
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
