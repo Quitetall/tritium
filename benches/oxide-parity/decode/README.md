@@ -4,7 +4,7 @@ This opt-in benchmark covers all kernels executed by the captured M=1
 BitNet 2B4T forward graph, the two greedy argmax launches and prompt prefill.
 Rust prefill uses the batched dp4a kernel for every prompt length and the
 ordered, warp-per-head attention route. The host still builds and initializes
-NVCC modules. Rust mode skips IMMA shadows and tuning automatically. Concurrent
+NVCC modules. Rust mode skips IMMA shadows and IMMA tuning. Concurrent
 sequences, speculative verification, other KV formats, training and other
 model families remain separate. No change to the default backend.
 
@@ -38,6 +38,28 @@ blut/data/drafter-8L768-s3.gguf. Check the log for skips.
 TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct cuda_truncate_kv_matches_fresh_prefill
 ```
 
+## Native decode tuning
+
+Build the current decode image, select the Rust graph and set
+`TRITIUM_DECODE_TUNE=on` to tune once on an idle Ada GPU. Use `load`
+for a cache-only lookup, `refresh` for a new sweep or `off` (default)
+for the original geometry. This setting is independent of IMMA tuning.
+The drafter and older pinned images keep their existing geometry.
+
+The cold sweep uses an empty KV arena and a synthetic token before graph
+capture for serving. It replays the 30 transformer layers at several prefix
+lengths. The vocabulary head does not depend on the configuration and is
+excluded from tuning. Candidate hidden vectors must match the untuned
+graph bit for bit. CUDA events measure the median of five batches of four
+replays. A coordinate search selects warp counts for each packed projection,
+prefetch budgets for QKV, down, attention weights and KV, then stripe widths
+for lengths 1–64, 65–127, 128–255 and 256 or more. The last bucket uses a
+384-token probe when capacity permits. This is a short-context heuristic.
+The combined settings are checked again before saving. Cache entries in
+`$XDG_CACHE_HOME/tritium` (default `~/.cache/tritium`) are keyed by GPU UUID,
+driver, image digest, capacity and graph options. A malformed entry is a miss.
+Tuning is skipped on nonempty caches or capacities below 256.
+
 ## Launch contracts
 
 Rust mode refuses incompatible geometry before capture. The target uses 30
@@ -46,17 +68,17 @@ context up to 4096, a 2560-wide hidden state, a 6912-wide FFN and 128256
 vocabulary rows. The eight-layer drafter uses 12 query heads, three KV
 heads, 64 dimensions per head, hidden width 768 and FFN width 2048.
 The captured grid reserves one 256-thread block per 32-column stripe.
-The live KV length selects 32 columns per active block through token 64,
+By default the live KV length selects 32 columns per active block through token 64,
 64 columns at lengths 65–255 and a full head from length 256. Unused blocks
 return before the first barrier. Each output warp writes a different
 32-column stripe and can load the first 128 values
 per lane before the denominator is ready. All dot products, the denominator
 and the value accumulation retain their original order. On the packed target,
-64 extra blocks issue L2 prefetch hints for the output and gate/up weights
+Up to 64 extra blocks issue L2 prefetch hints for the output and gate/up weights
 during attention. Each of their 256 threads requests four 128-byte lines.
-Normalization skips these two projections. It requests all 60 blocks
+Normalization skips these two projections. By default it requests all 60 blocks
 of QKV weights and the first 96 blocks of down weights (32 KiB per block).
-The target also reserves 21 additional 256-thread blocks during RoPE.
+The target defaults to 21 additional 256-thread blocks during RoPE.
 Each thread requests one 128-byte line from each committed K and V prefix
 (up to 5,376 lines each). The current token is excluded. These are cache
 hints only. The drafter does not use these prefetch blocks.
@@ -65,7 +87,9 @@ Before capture, Rust mode packs the target's QKV, gate/up, output and
 down projections on the CPU. Each byte holds five trits 128 columns
 apart. Four 128-byte groups cover width 2560. Eleven groups cover 6912,
 with the final 128 padded columns excluded from activation reads.
-Each warp decodes bytes with integer multiplies and uses signed dp4a.
+Each warp extracts the trits using powers of three and byte permutations,
+accumulates four independent signed dp4a sums and reduces them with integer
+redux. The screened greedy graph also captures both argmax launches.
 The residual epilogue supports aliased input and output. The original
 TQ2 buffers stay available for prefill and other paths. The extra target
 buffers require 30 × (20224 × 512 + 2560 × 1408) bytes, or 399.375 MiB,
@@ -77,7 +101,7 @@ uses the canonical 256-slot reduction. For the 2560-wide target decode
 each thread owns ten elements and retains them through quantization.
 The 6912-wide fused FFN gate uses 27 elements per thread in the same
 256-thread layout.
-The final warp finishes the sum in the original tree order. Warp maxima
+The first warp finishes the sum in the original tree order. Warp maxima
 use disjoint scratch so the sum remains readable. ReLU squared, gating, normalization
 and quantization share a kernel for the FFN. The host supplies dynamic shared
 memory for the full row or attention context. The head reads f16 weights

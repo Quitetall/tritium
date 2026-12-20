@@ -195,7 +195,13 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         // The graph launcher assumes the precise pointer ABI of this tested kernel.
         let bytes = std::fs::read(path).expect("read benchmark PTX");
-        match blake3::hash(&bytes).to_hex().as_str() {
+        let digest = blake3::hash(&bytes).to_hex();
+        println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
+        match digest.as_str() {
+            "401322cdcf19a8a688943d63edaf6259f84971517484c0d63c63e863cc56064c" => {
+                println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1");
+                println!("cargo:rustc-env=TRITIUM_DECODE_TUNABLE=1");
+            }
             "3e7f5207817d32e4404c4ae092dad82f3cc00e3a4b02ce92bf4223b8b322cb0e" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=0")
             }
