@@ -83,12 +83,14 @@ pub unsafe fn attention_exact(
     if block >= max_blocks {
         // One line per thread per iteration. Limit extra CTAs so
         // attention can occupy the SM while the fetches are pending.
-        let lane = (block - max_blocks) * 256 + thread::threadIdx_x() as usize;
+        // Four adjacent spans per CTA so reduced grids retain the
+        // entire output projection before shrinking gate/up coverage.
+        let lane = (block - max_blocks) * 1024 + thread::threadIdx_x() as usize;
         unsafe {
-            let mut j = 0usize;
+            let mut j = 0;
             #[unroll]
             while j < 4 {
-                let i = lane + j * 16384;
+                let i = lane + j * 256;
                 let ptr = if i < 10240 {
                     proj.add(i * 128)
                 } else {
@@ -101,7 +103,12 @@ pub unsafe fn attention_exact(
         return;
     }
     let count = unsafe { *ctrl.add(2) as usize + 1 };
-    let columns = if count <= 64 {
+    // ctrl[3] is zero for the original adaptive policy. The host may
+    // choose a stripe width per context bucket without recapturing.
+    let requested = unsafe { *ctrl.add(3) };
+    let columns = if dim == 128 && matches!(requested, 32 | 64 | 128) {
+        requested as usize
+    } else if count <= 64 {
         32
     } else if count < 256 {
         64
@@ -203,7 +210,7 @@ pub unsafe fn attention_exact(
             j += 256;
         }
         thread::sync_threads();
-        if t == 0 {
+        if t >= 256 - columns {
             let mut sum = 0.0f32;
             j = 0;
             // Unroll shared loads without changing the ordered denominator.
@@ -229,66 +236,62 @@ pub unsafe fn attention_exact(
                 sum += *sc.add(j);
                 j += 1;
             }
-            *red = 1.0 / sum;
-        }
-        thread::sync_threads();
-        let inv = *red;
-        if t < 256 - columns {
-            return;
-        }
-        let mut acc = 0.0;
-        let column = v.add(kv * dim as usize + col);
-        j = 0;
-        if count >= 128 {
-            let mut i = 0;
-            #[unroll]
-            while i < 128 {
-                let weight = *sc.add(i) * inv;
-                acc += if weight != 0.0 {
-                    weight * first[i]
-                } else {
-                    0.0
-                };
-                i += 1;
-            }
-            j = 128;
-        }
-        while j + 32 <= count {
-            let mut i = 0;
-            #[unroll]
-            while i < 32 {
-                let weight = *sc.add(j + i) * inv;
-                let value = *column.add((j + i) * stride);
-                acc += if weight != 0.0 { weight * value } else { 0.0 };
-                i += 1;
-            }
-            j += 32;
-        }
-        while j + 8 <= count {
-            let mut i = 0;
-            #[unroll]
-            while i < 8 {
-                let weight = *sc.add(j + i) * inv;
-                let value = *column.add((j + i) * stride);
-                acc += if weight != 0.0 { weight * value } else { 0.0 };
-                i += 1;
-            }
-            j += 8;
-        }
-        if j < count {
-            let mut i = 0;
-            #[unroll]
-            while i < 8 {
-                let r = (j + i).min(count - 1);
-                let weight = *sc.add(r) * inv;
-                let value = *column.add(r * stride);
-                if j + i < count && weight != 0.0 {
-                    acc += weight * value;
+            let inv = 1.0 / sum;
+
+            let mut acc = 0.0;
+            let column = v.add(kv * dim as usize + col);
+            j = 0;
+            if count >= 128 {
+                let mut i = 0;
+                #[unroll]
+                while i < 128 {
+                    let weight = *sc.add(i) * inv;
+                    acc += if weight != 0.0 {
+                        weight * first[i]
+                    } else {
+                        0.0
+                    };
+                    i += 1;
                 }
-                i += 1;
+                j = 128;
             }
+            while j + 32 <= count {
+                let mut i = 0;
+                #[unroll]
+                while i < 32 {
+                    let weight = *sc.add(j + i) * inv;
+                    let value = *column.add((j + i) * stride);
+                    acc += if weight != 0.0 { weight * value } else { 0.0 };
+                    i += 1;
+                }
+                j += 32;
+            }
+            while j + 8 <= count {
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    let weight = *sc.add(j + i) * inv;
+                    let value = *column.add((j + i) * stride);
+                    acc += if weight != 0.0 { weight * value } else { 0.0 };
+                    i += 1;
+                }
+                j += 8;
+            }
+            if j < count {
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    let r = (j + i).min(count - 1);
+                    let weight = *sc.add(r) * inv;
+                    let value = *column.add(r * stride);
+                    if j + i < count && weight != 0.0 {
+                        acc += weight * value;
+                    }
+                    i += 1;
+                }
+            }
+            *out.add(h * dim as usize + col) = acc;
         }
-        *out.add(h * dim as usize + col) = acc;
     }
 }
 
@@ -353,18 +356,14 @@ pub unsafe fn lm_head_warp_f16(
 unsafe fn rms_inverse(t: usize, scratch: *mut f32, n: usize, eps: f32) -> f32 {
     unsafe {
         thread::sync_threads();
-        // Preserve the exact 128,64,32,...,1 tree. The final warp can
-        // finish in registers without five more block-wide barriers.
-        if t < 128 {
-            *scratch.add(t) += *scratch.add(t + 128);
-        }
-        thread::sync_threads();
-        if t < 64 {
-            *scratch.add(t) += *scratch.add(t + 64);
-        }
-        thread::sync_threads();
+        // Gather all eight slots per lane in the first warp. Preserve
+        // the 128,64,32 tree without intermediate shared-memory writes.
         if t < 32 {
-            let mut sum = *scratch.add(t) + *scratch.add(t + 32);
+            let a = *scratch.add(t) + *scratch.add(t + 128);
+            let b = *scratch.add(t + 64) + *scratch.add(t + 192);
+            let c = *scratch.add(t + 32) + *scratch.add(t + 160);
+            let d = *scratch.add(t + 96) + *scratch.add(t + 224);
+            let mut sum = (a + b) + (c + d);
             let mut level = 0u32;
             #[unroll]
             while level < 5 {
@@ -742,14 +741,20 @@ pub unsafe fn head_bounds(
         #[unroll]
         while i < 5 {
             let ptr = bytes.cast::<u16>().add(row * 800 + i * 160 + lane);
+            let mut words = [0u32; 5];
             let mut j = 0;
+            #[unroll]
+            while j < 5 {
+                words[j] = *ptr.add(j * 32) as u32;
+                j += 1;
+            }
+            j = 0;
             #[unroll]
             while j < 16 {
                 let bit = j * 5;
-                let p = ptr.add(bit / 16 * 32);
-                let mut word = (*p as u32) >> (bit % 16);
+                let mut word = words[bit / 16] >> (bit % 16);
                 if bit % 16 > 11 {
-                    word |= (*p.add(32) as u32) << (16 - bit % 16);
+                    word |= words[bit / 16 + 1] << (16 - bit % 16);
                 }
                 let q = (word & 31) as i32 - 15;
                 let x = *h.add(i * 512 + j * 32 + lane);
