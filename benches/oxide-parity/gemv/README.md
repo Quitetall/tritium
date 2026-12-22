@@ -10,23 +10,19 @@ matrix is written. Inline PTX implements signed dp4a and warp reduction.
 
 ## Running
 
-Follow the [Oxide toolchain setup](../README.md) through backend installation.
-Set OUT to a fresh empty directory outside the checkout for every build.
-The backend's PTX side output can be stale on incremental rebuilds.
-From the checkout root in a build slot, run
+Follow the [common build instructions](../README.md) in a build slot.
+Compare the production TQ2 module with the standalone packed GEMV kernel
+and an independent Rust streaming-read control. Both image families target
+sm_89. Each timed read has one checksum per warp. The driver checks the
+complete final checksum against host XORs and repeats the read during
+sanitizer runs.
 
 ```sh
-bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT" gemv "$PWD/benches/oxide-parity/gemv/gemv.rs"
-bash benches/oxide-parity/gemv/build.sh "$OUT"
 bash benches/oxide-parity/gemv/run.sh "$OUT" 8 4 1
-(cd "$OUT" && compute-sanitizer --tool memcheck --error-exitcode 42 ./parity 0 8)
 ```
 
-The last arguments of run.sh are warps per block for both kernels.
-Eight matches Tritium's dispatch. Save warp*.csv and warp*.log before
-repeating a configuration. The C++ baseline uses Tritium's compute_75
-PTX build and the Rust candidate targets sm_89. Differences include
-implementation, target and compiler choices.
+The last arguments select warps per block for both kernels.
+Save the CSV and logs before repeating a configuration.
 
 ## Measurement
 
@@ -40,7 +36,7 @@ The read control streams the same allocation in 16-byte loads and writes
 one XOR checksum per warp. Its throughput counts input bytes only.
 
 After three warm-ups, 60 CUDA event triples rotate through all six orderings.
-Positive paired time change means Oxide took longer. Intervals invert a
+Positive paired time change means the standalone candidate took longer. Intervals invert a
 two-sided sign test assuming independent observations. Repeated runs on
 a shared GPU can be correlated. Bandwidth is packed bytes per matrix
 divided by median time, normalized to the measured read control. It
@@ -51,39 +47,13 @@ These trials exclude activation quantization, model loading, host transfers,
 sampling and framework dispatch. The implementation is experimental and
 does not change the production inference path.
 
-## BitNet 2B4T graph pilot
+## BitNet 2B4T graph
 
-Build the above Oxide kernel in a fresh directory. The optional Tritium build
-checks the PTX digest before embedding the nine-argument kernel. Use the
-normal repository toolchain for the host. Set MODEL to the BitNet I2_S GGUF,
-RUN to an empty scratch directory and CARGO_TARGET_DIR outside the checkout.
-
-```sh
-TRITIUM_GEMV_PILOT_PTX="$OUT/ptx/gemv.ptx" cargo build --locked --release \
-  -p tritium-benches --example gemv_decode --features cuda
-bash benches/oxide-parity/gemv/decode.sh \
-  "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" "$RUN"
-python3 benches/oxide-parity/gemv/decode_report.py "$RUN"
-```
-
-This build adds four experimental CUDA graph modes. Normal builds omit
-the pilot. Dispatch uses the dense Oxide kernel for 3840 by 2560 QKV
-(eight warps) and 13824 by 2560 gate/up (four warps), including zero
-blocks that the sparse-aware baseline can skip. Other shapes and TQ1 keep
-their existing paths. Fusion performs ReLU squared times up while staging
-the input to the existing 6912-wide RMSNorm and int8 quantizer. It preserves
-the reduction order. Both enables the two changes together. Base uses the
-original launches. Only single-token graph decode changes.
-
-The driver runs these modes in forward and reverse order. Each process
-does an untimed teacher-forced logit comparison and seven fixed-length
-greedy generations from the six-token reference prompt. The first generation
-warms up. Prefill includes host argmax. Decode covers 255 device-argmax graph
-steps, including host round trips. Timing excludes load and tokenization.
-The driver retains the baseline logit file for inspection. The report
-requires identical greedy tokens across modes and matching logit digests.
-Exit 3 means that the common sequence differs from bitnet_accept.json.
-An internal match alone cannot establish external quality parity.
+Use the [full graph harness](../decode/README.md) with the complete image
+bundle. Measure prefill and 255 decode steps separately. Preserve
+teacher-forced logit digests and the greedy sequence against both the
+untuned configuration and the Transformers reference. Report the first
+divergence independently of any agreement between device variants.
 
 For the CPU comparison, build Microsoft's BitNet at
 `0b341e582afbf9e1011f24744b554c96a3477eb5` with its pinned llama.cpp
