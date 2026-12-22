@@ -123,3 +123,29 @@ corrections and QSA still need NVCC. Keep the reference and default paths
 until independent hardware evidence covers each replacement, including
 rollback, the full target and supported shapes. Do not infer a chat win
 from counting throughput, device-only parity, or an earlier MTP baseline.
+
+## Independent CPU projection checks
+
+Build `host_reference.rs` with the host compiler and run its tests and
+a separate scalar matrix check inside a build slot.
+
+```bash
+rustc --edition 2024 --test -Dwarnings benches/oxide-parity/qwen4/host_reference.rs -o "$OUT/test-reference"
+"$OUT/test-reference"
+rustc --edition 2024 -O -C target-cpu=native -Dwarnings benches/oxide-parity/qwen4/host_reference.rs -o "$OUT/host-reference"
+python3 -B benches/oxide-parity/qwen4/check_reference.py "$OUT/host-reference"
+```
+
+The Rust process reads little-endian arrays on stdin and returns one f32
+per output. It decodes FP16 scales, BF16 weights, Q8 blocks, two D2 draft
+planes, and B3 tiles with one, two or three planes. CPU tests cover every
+B3 code, scale subnormals, split-scale boundaries and exact integer dots.
+The Python fixture check uses independently constructed, exactly representable
+matrices and repeated expert IDs. No CUDA driver is opened by either check.
+
+The device checks require `--oracle "$OUT/host-reference"` and compare
+every projection result bitwise to this process, in addition to the
+second device implementation. The gate supplies this automatically.
+Hyperconnection and draft normalization are separate device comparisons.
+For a deterministic host calculation use a CPU with native f32 FMA.
+These checks do not qualify real-model throughput or calibration quality.
