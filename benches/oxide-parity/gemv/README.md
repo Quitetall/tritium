@@ -85,13 +85,39 @@ requires identical greedy tokens across modes and matching logit digests.
 Exit 3 means that the common sequence differs from bitnet_accept.json.
 An internal match alone cannot establish external quality parity.
 
-For the CPU comparison, build Microsoft's BitNet at
-`0b341e582afbf9e1011f24744b554c96a3477eb5` with its pinned llama.cpp
-submodule, clang, GGML_NATIVE and the llama-bench target. Compile bitnet.cpp
-as C++17 against the submodule's include and ggml/include directories.
-Link libllama, libggml and libggml-base from the build's bin directory.
-Run with the same MODEL as its only argument and feed the six prompt IDs
-then the 256 greedy IDs from tools/reference/bitnet_accept.json as
-whitespace-separated integers on stdin. It uses 14 CPU threads and prints
-the number of equal positions per generation. Divergence limits comparisons
-between runtimes even on the same file.
+## CPU comparison and identical histories
+
+Use a separate, pinned [Microsoft BitNet](https://github.com/microsoft/BitNet/tree/0b341e582afbf9e1011f24744b554c96a3477eb5)
+checkout including the llama.cpp submodule. Build the external CPU engine
+with clang, GGML_NATIVE, I2_S, TL2 off and the llama-bench target.
+The optional Rust client generates the C bindings from the same pinned
+checkout using libclang. It does not change the Tritium dependency graph.
+Set MS to the external checkout, BUILD to its CMake build directory, OUT
+to a fresh external directory, and MODEL to the same I2_S GGUF used by
+Tritium. Run these commands from the Tritium root in a build slot.
+
+```sh
+tools=benches/oxide-parity/gemv
+bash "$tools/build_bitnet.sh" "$MS" "$BUILD" "$OUT"
+python3 -B -c 'import json; x=json.load(open("tools/reference/bitnet_accept.json")); print(*x["token_ids"], *x["greedy_ids"])' > "$OUT/input"
+"$OUT/bitnet" "$MODEL" < "$OUT/input" > "$OUT/timing.jsonl"
+"$OUT/bitnet" "$MODEL" --conditional < "$OUT/input" > "$OUT/ms.jsonl"
+cargo build --locked --release -p tritium-benches --example bitnet_conditional
+"$CARGO_TARGET_DIR/release/examples/bitnet_conditional" cpu "$MODEL" > "$OUT/cpu.jsonl"
+python3 -B "$tools/conditional.py" "$OUT/ms.jsonl" "$OUT/cpu.jsonl"
+```
+
+The external timing client takes 14 threads, one warmup and three warm
+generations. The input IDs bypass tokenization. The diagnostic compares
+free greedy generation, forced continuation after the full prompt and
+the token-by-token perplexity path. Use `--features cuda` at build time
+and the `cuda` backend in the Rust diagnostic to check the regular CUDA
+forward separately from graph timing. Each output must have 773 rows,
+including the prompt transitions in the last pass. A mismatch in a
+generated sequence can change every subsequent prediction. The forced
+comparison measures next-token agreement on identical histories.
+Only the token-by-token pass has the same perplexity denominator as
+the acceptance test.
+
+See the [conditional comparison](../../../docs/research/bitnet-conditional-2026-12-22.md)
+for the activation mismatch found at the pinned external revision.
