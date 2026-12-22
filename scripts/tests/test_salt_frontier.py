@@ -27,10 +27,74 @@ if torch is not None:
             module.__path__ = [str(directory)]
             sys.modules[key] = module
         import salt_frontier as probe
+        import salt_moe_output as moe
 
 
 @unittest.skipIf(torch is None, "requires torch and safetensors")
 class Frontier(unittest.TestCase):
+    def test_complete_mixture_objective_includes_cross_terms(self):
+        ids = torch.tensor([[0, 1], [1, 2], [2, 0], [1, 0]])
+        generator = torch.Generator().manual_seed(692)
+        delta = torch.randn(4, 2, 7, generator=generator, dtype=torch.float64)
+        error = torch.randn(4, 7, generator=generator, dtype=torch.float64)
+        gain, gram = moe.interactions(error, delta, ids, 3)
+        order = moe.greedy(gain, gram)
+        current = error.clone()
+        remaining = list(range(3))
+        for choice in order:
+            loss = {i: moe.energy(current - (delta * (ids == i)[..., None]).sum(1))
+                    for i in remaining}
+            self.assertEqual(choice, min(remaining, key=loss.get))
+            current -= (delta * (ids == choice)[..., None]).sum(1)
+            remaining.remove(choice)
+        self.assertEqual(moe.greedy(torch.zeros(3), torch.zeros(3, 3)), [0, 1, 2])
+        with self.assertRaises(ValueError):
+            moe.greedy(gain, torch.full((3, 3), float("nan")))
+
+    def test_full_moe_ranking_independent_of_evaluation(self):
+        ids = torch.tensor([[0, 2], [1, 2], [1, 0], [0, 1]])
+        generator = torch.Generator().manual_seed(939)
+        buf = dict(reference=torch.randn(4, 9, generator=generator), base=torch.zeros(4, 9),
+                   changes=torch.randn(4, 2, 9, generator=generator))
+        rows = [dict(calibration=dict(count=3, route_energy=2-i, p2_loss=i, p3_loss=0.),
+                     evaluation=dict(count=i, p2_loss=i)) for i in range(3)]
+        before = moe.policies(rows, buf, ids)
+        for row in rows:
+            del row["evaluation"]
+        self.assertEqual(before, moe.policies(rows, buf, ids))
+        self.assertEqual(before["hits"], [0, 1, 2])
+        self.assertEqual(before["gain"], [2, 1, 0])
+
+    def test_mixed_slot_bytes_and_reuse(self):
+        ids = torch.tensor([[1, 2]] * 8)
+        for chosen in ([], [0], [1], [0, 1, 2]):
+            sizes = moe.storage(ids, chosen, 3)
+            for codec, scale in (("b3", 56), ("d2", 68)):
+                size = sizes[codec]
+                per_plane = moe.WEIGHTS // 256 * scale
+                expected = per_plane * (6 + len(chosen)) + (12 if len(chosen) == 1 else 0)
+                self.assertEqual(size["bytes"], expected)
+                self.assertEqual(size["per_token"], (4 + (1 in chosen) + (2 in chosen))*per_plane)
+                self.assertEqual(size["per_token"], 8*size["reuse8"])
+        with self.assertRaises(ValueError):
+            moe.storage(ids, [1, 1], 3)
+        with self.assertRaises(ValueError):
+            moe.storage(ids[:7], [], 3)
+
+    def test_zero_sample_expert_and_nonlinear_attribution(self):
+        torch.manual_seed(993)
+        w, x = torch.randn(32, 256), torch.randn(0, 256)
+        t, s = moe.fit_extra(w, torch.zeros_like(w), x)
+        self.assertEqual(tuple(t.shape), (1, 32, 256))
+        self.assertTrue(torch.isfinite(s).all())
+        x = torch.randn(6, 256)
+        down = torch.randn(256, 16)
+        actual, mid = moe.output(x, w, down)
+        a, b = w.chunk(2, dim=0)
+        expect = torch.nn.functional.silu(x @ a.T) * (x @ b.T)
+        torch.testing.assert_close(mid, expect)
+        torch.testing.assert_close(actual, expect @ down.T)
+
     def test_canonical_b3_tiles_and_dense_payload(self):
         values = torch.tensor([1, 0, -1, 1] * 128, dtype=torch.int8)
         data = probe.b3_tile_bytes(values)
