@@ -177,39 +177,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
-    // Rebuild triggers regardless of feature state: cheap, and correct when the
-    // feature is later toggled on.
-    println!("cargo:rerun-if-changed=kernels/tq2_0_add.cu");
-    // WF-A (v0.30): the IMMA prefill kernel. Its `mma.m16n8k32` int8 shape needs
-    // sm_80+, so WF-A emits a SECOND PTX target (compute_80) for it here — it is
-    // NOT compiled yet (the placeholder .cu only declares the entry point). The
-    // rerun trigger is wired now so toggling it on later rebuilds correctly.
-    println!("cargo:rerun-if-changed=kernels/tq2_0_imma.cu");
-    // v0.3.1 (ADR 0013): the device-resident M=1 decode kernels (rmsnorm, rope,
-    // attention, …) — compiled with `--fmad=false` so they bit-match the host f32
-    // ops (multiply-then-add, not a fused `fma`).
-    println!("cargo:rerun-if-changed=kernels/decode.cu");
-    // v0.50 (ADR 0007): f32 training backward kernels (gA/gW/gs for the ternary
-    // matmul). Same `--fmad=false` host-bit-match discipline as the decode kernels.
-    println!("cargo:rerun-if-changed=kernels/train_grad.cu");
-    // plan 0043 Stage 6: direct D2/B3/S34 SALT V2 scalar reference kernel.
-    println!("cargo:rerun-if-changed=kernels/salt_v2.cu");
-    // The Gated DeltaNet recurrent step. Same `--fmad=false` host-bit-match
-    // discipline as the decode kernels: the host reduction is the reference.
-    println!("cargo:rerun-if-changed=kernels/qwen35_deltanet.cu");
-    // Qwen3.5/3.6 resident decode kernels (fast tier; see the file header).
-    println!("cargo:rerun-if-changed=kernels/qwen35_decode.cu");
-    // SALT V2 B3 x f32 GEMM on the f16 tensor cores (prefill, verification).
-    println!("cargo:rerun-if-changed=kernels/salt_v2_mma.cu");
-    // The DFlash speculative drafter (int8 weights, f16 tensor cores).
-    println!("cargo:rerun-if-changed=kernels/dflash.cu");
-    println!("cargo:rerun-if-changed=kernels/semantic_additive.cu");
-    println!("cargo:rerun-if-changed=kernels/qtea.cu");
-
-    // Qwen4 MoE routing, expert SwiGLU and combine (fast tier).
-    println!("cargo:rerun-if-changed=kernels/qwen4_moe.cu");
-    println!("cargo:rerun-if-changed=kernels/qwen4_resident.cu");
-    println!("cargo:rerun-if-changed=kernels/qwen4_mtp.cuh");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -286,13 +253,10 @@ fn main() {
         embed_image(out, name, &path, pin);
         true
     };
-    // Never probe the compiler in a no-NVCC build. All fallback calls
-    // pass through compile_ptx, including device-loss qualification.
-    let nvcc = if mode.is_none() && bundle.is_none() {
-        Some(find_nvcc().expect("CUDA build requires nvcc or TRITIUM_NVCC_FREE"))
-    } else {
-        None
-    };
+    // Even a complete explicit list without a gate flag must work on
+    // machines without nvcc or the reference sources. Resolve the compiler
+    // lazily on the first reference fallback, never in strict modes.
+    let nvcc = (mode.is_none() && bundle.is_none()).then(std::sync::OnceLock::new);
 
     let out_dir = PathBuf::from(
         std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
@@ -422,6 +386,7 @@ fn main() {
             pilot.is_some() && mode.is_some(),
             "compatibility PTX requires the NVCC-free pilot build"
         );
+        println!("cargo:rerun-if-changed=kernels/decode.cu");
         assert_eq!(
             blake3::hash(&std::fs::read("kernels/decode.cu").expect("read decode source"))
                 .to_hex()
@@ -669,10 +634,24 @@ fn main() {
 /// Compile a single `.cu` source to virtual PTX (no SASS) for `arch`, emitting it
 /// at `ptx_path`. Panics with an actionable message if nvcc is missing the source,
 /// fails, or silently produces nothing.
-fn compile_ptx(nvcc: &Option<PathBuf>, src: &Path, ptx_path: &Path, arch: &str, extra: &[&str]) {
+fn compile_ptx(
+    nvcc: &Option<std::sync::OnceLock<PathBuf>>,
+    src: &Path,
+    ptx_path: &Path,
+    arch: &str,
+    extra: &[&str],
+) {
     let nvcc = nvcc
         .as_ref()
-        .unwrap_or_else(|| panic!("NVCC-free gate blocked by {}", src.display()));
+        .unwrap_or_else(|| panic!("NVCC-free gate blocked by {}", src.display()))
+        .get_or_init(|| {
+            find_nvcc()
+                .expect("CUDA reference fallback requires nvcc or a complete Rust image bundle")
+        });
+    println!("cargo:rerun-if-changed={}", src.display());
+    if src == Path::new("kernels/qwen4_resident.cu") {
+        println!("cargo:rerun-if-changed=kernels/qwen4_mtp.cuh");
+    }
     let mut cmd = Command::new(nvcc);
     cmd.arg("-ptx")
         .arg(src)
