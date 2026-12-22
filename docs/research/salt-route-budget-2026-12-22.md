@@ -129,3 +129,32 @@ and policy pairs per reserve, and per-sequence overruns using actual
 per-sequence routing. Report the cost in recovery and any reversals.
 Keep the two panels separate. A reduction in mean traffic cannot
 establish a per-request guarantee.
+
+### Reserve results
+
+The [new trial log](../experiments/salt/route-reserve-20261222/reserve.jsonl)
+at `fe12a2387dde275c80b7f81b12eda566bbe14422` includes the frequency
+of every expert in each sequence. All six zero-reserve assignments and
+their calibration results reproduced exactly. reserveAudit1 independently
+recomputed the frequency sums, caps, bytes, errors and
+[panel summary](../experiments/salt/route-reserve-20261222/summary.csv).
+The preceding command with `--reserve` took 781.48 seconds on the shared
+CPU and reached 3,889,016 KiB RSS. CPU pressure was high during the run.
+
+| Additional payload reserved | Panel overruns | Sequence overruns | Recovery at 32 | Recovery at 64 | Recovery at 128 |
+|---|---:|---:|---:|---:|---:|
+| 0% | 12/12 | 124/192 | 39.27% | 61.57% | 85.53% |
+| 10% | 0/12 | 72/192 | 36.07% | 58.31% | 81.38% |
+| 20% | 0/12 | 17/192 | 32.69% | 54.20% | 77.21% |
+
+Recovery averages the two check panels and both accounting modes at each
+budget. Each of the 32 distinct sequences is counted six times, once for
+each budget and mode. These are repeated observations, not independent
+replications. The smallest tested reserve that met all aggregate caps
+was 10%. Its worst individual sequence used 126.95% of its **extra**
+allowance. Even 20% left one sequence at 109.64%. Increasing the reserve
+decreased recovery in every panel, mode and budget. A static assignment
+can control the aggregate here. For a hard cap on each request the
+selection must account for the request's own routes or use a tighter
+worst-case bound. Silently dropping planes from a fitted model at
+inference would change its output.
