@@ -46,12 +46,12 @@ impl OutputScale {
         self.square += prediction.iter().map(|&v| v * v).sum::<i64>();
         self.cross += prediction[label] * 256;
     }
-    fn choose(&mut self, current: i64) -> i64 {
+    fn choose(&mut self, current: i64, floor: i64) -> i64 {
         // Drop the target-only term and compare (sum(y²)-2*d*sum(y*t))/d².
         let numerator =
             |d: i64| i128::from(self.square) - 2 * i128::from(self.cross) * i128::from(d);
         let mut best = current;
-        for d in [(current - 1).max(12), (current + 1).min(48)] {
+        for d in [(current - 1).max(floor), (current + 1).min(48)] {
             if numerator(d) * i128::from(best * best) < numerator(best) * i128::from(d * d) {
                 best = d;
             }
@@ -66,6 +66,7 @@ pub(super) struct Signal {
     pub(super) activation: Activation,
     pub(super) denom: i64,
     pub(super) margin: i64,
+    floor: i64,
     error_limit: i64,
     scale: Option<Box<OutputScale>>,
     changed_hidden: u64,
@@ -102,7 +103,38 @@ pub(super) fn threshold(amount: i64, old: i8, margin: i64) -> i8 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Scale {
+    Fixed(i64),
+    Adaptive(i64),
+}
+
+impl Scale {
+    pub(super) fn parse(tag: &str) -> Result<Self, String> {
+        match tag {
+            "6" | "9" | "12" | "18" | "24" => Ok(Self::Fixed(tag.parse().unwrap())),
+            "adaptive" => Ok(Self::Adaptive(12)),
+            "wide" => Ok(Self::Adaptive(6)),
+            _ => Err("unknown scale setting".into()),
+        }
+    }
+}
+
 impl Signal {
+    pub(super) fn set_scale(&mut self, scale: Scale) {
+        match scale {
+            Scale::Fixed(d) => {
+                self.denom = d;
+                self.scale = None;
+            }
+            Scale::Adaptive(floor) => {
+                self.denom = 24;
+                self.floor = floor;
+                self.scale = Some(Box::default());
+            }
+        }
+    }
+
     pub(super) fn new(arm: &str) -> Self {
         let activation = match arm {
             "salt/a8" | "salt/a8e8" | "salt/scale8" | "salt/hyst8" => Activation::Eight,
@@ -118,6 +150,7 @@ impl Signal {
             activation,
             error_limit,
             denom: 24,
+            floor: 12,
             margin: if matches!(arm, "salt/hyst" | "salt/hyst8") {
                 64
             } else {
@@ -163,7 +196,7 @@ impl Signal {
         if (step + 1).is_multiple_of(256)
             && let Some(scale) = &mut self.scale
         {
-            let next = scale.choose(self.denom);
+            let next = scale.choose(self.denom, self.floor);
             self.scale_steps += u64::from(next != self.denom);
             self.denom = next;
         }
@@ -236,12 +269,27 @@ mod tests {
         assert_eq!(q.denom, 25);
         assert_eq!(q.extra(), 24);
         assert_eq!(q.scale.as_ref().unwrap().square, 0);
-        assert_eq!(q.scale.as_mut().unwrap().choose(25), 25);
+        assert_eq!(q.scale.as_mut().unwrap().choose(25, 12), 25);
         for _ in 0..256 {
             q.observe(&[0], &[0], &[256 * 20, 0], 0);
         }
         q.finish(511);
         assert_eq!(q.denom, 24);
+    }
+
+    #[test]
+    fn matched_scale_options_are_bounded() {
+        assert!(Scale::parse("0").is_err());
+        assert!(Scale::parse("unbounded").is_err());
+        for (tag, expected) in [("adaptive", 12), ("wide", 6), ("18", 18)] {
+            let mut q = Signal::new("salt/cost");
+            q.set_scale(Scale::parse(tag).unwrap());
+            for step in 0..10240 {
+                q.observe(&[0], &[0], &[256, 0], 0);
+                q.finish(step);
+            }
+            assert_eq!(q.denom, expected);
+        }
     }
 
     #[test]

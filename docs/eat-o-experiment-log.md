@@ -403,3 +403,10 @@ Hold all use of the evaluation records outside training.
 large gain from reducing the output denominator. Each learned denominator
 ended at the lower limit. The original STE comparisons used fixed scale,
 so a matched scale test is needed before drawing an optimizer conclusion.
+
+## 2026-12-22 · Matched output scale
+
+[Protocol](experiments/eat-o/scale-20261222/protocol.md) for equal
+learning-rate and scale searches under finite credit, same-bank STE
+and FP32-master STE. Select both the rate and scale before reporting
+paired validation results.

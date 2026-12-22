@@ -97,8 +97,16 @@ fn main() -> Result<(), String> {
         _ => return Err("inconsistent split and seed".into()),
     };
     let mut m = Model::new(784, 128, 10, &mut Rng(seed));
+    let (base, scale) = if let Some((base, tag)) = arm.split_once('@') {
+        if !matches!(base, "salt/cost" | "salt/master" | "salt/ste16") {
+            return Err("scale sweeps require a matched P2 arm".into());
+        }
+        (base, Some(signal::Scale::parse(tag)?))
+    } else {
+        (arm.as_str(), None)
+    };
     if matches!(
-        arm.as_str(),
+        base,
         "salt/one"
             | "salt/two"
             | "salt/grow"
@@ -131,20 +139,17 @@ fn main() -> Result<(), String> {
             let begin = Instant::now();
             let teacher = (arm == "salt/hints").then(|| controls::teacher(&m, train, seed, 20_000));
             let setup = begin.elapsed().as_micros();
-            let mut r = run_planes(
-                planes::Planes::new(m, arm, param, steps),
-                teacher,
-                train,
-                eval,
-                seed,
-                steps,
-            );
+            let mut network = planes::Planes::new(m, base, param, steps);
+            if let Some(scale) = scale {
+                network.set_scale(scale);
+            }
+            let mut r = run_planes(network, teacher, train, eval, seed, steps);
             if arm == "salt/hints" {
                 r["teacher_bytes"] = json!(weights * 4);
                 r["teacher_train_us"] = json!(setup);
                 r["teacher_steps"] = json!(20_000);
             }
-            r["signal"] = json!(match arm.as_str() {
+            r["signal"] = json!(match base {
                 "salt/master" | "salt/master-output" => "STE float master",
                 "salt/ste16" => "STE integer carry",
                 "salt/hints" => "integer edges with teacher logits",
