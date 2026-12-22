@@ -157,6 +157,34 @@ impl Planes {
         value
     }
 
+    // Snapshot the independent, uncompressed oracle. Check both the
+    // explicit trits and the deployed numerator before encoding an edge.
+    pub(super) fn write_pairs(&self, dst: &mut [u32]) -> Result<(), String> {
+        let [a, b] = self.layers.as_slice() else {
+            return Err("expected two planes".into());
+        };
+        if [a.evidence.len(), b.evidence.len(), self.net.trits.len()] != [dst.len(); 3] {
+            return Err("incompatible evidence lengths".into());
+        }
+        for (i, pair) in dst.iter_mut().enumerate() {
+            let x = a.evidence[i];
+            let y = b.evidence[i];
+            if super::state::trit(i64::from(x), 512) != a.trits[i]
+                || super::state::trit(i64::from(y), 512) != b.trits[i]
+                || 3 * a.trits[i] + b.trits[i] != self.net.trits[i]
+            {
+                return Err(format!("evidence cannot recover edge {i}"));
+            }
+            *pair = u32::from(x as u16) | (u32::from(y as u16) << 16);
+        }
+        Ok(())
+    }
+    pub(super) fn pairs(&self) -> Result<Vec<u32>, String> {
+        let mut pairs = vec![0; self.net.trits.len()];
+        self.write_pairs(&mut pairs)?;
+        Ok(pairs)
+    }
+
     pub(super) fn set_scale(&mut self, scale: super::signal::Scale) {
         assert_eq!(self.net.version, 0);
         self.signal.set_scale(scale);
