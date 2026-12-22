@@ -40,3 +40,11 @@ any acceptance gate. Revisit at v1.1 release.
 Begin [Qwen4 development benchmarks](../plans/0060-qwen4-benchmarks.md) in
 parallel with remaining acceptance. Conversion, training and adapter work
 remain on the roadmap. Formal scoring still requires ADR 0192 evidence.
+
+## Amendment proposed 2026-12-22
+
+[ADR 0200](0200-lamu-engine-contract-v1.md) proposes the dated amendment for
+engine contract v1: `--identify`, `--source`, probe schema v2, `/health`,
+OpenAI request tolerance, sampling on every format (Qwen4 stays greedy by
+default), tool calls and long context. It takes effect only on the owner's
+acceptance of ADR 0200; until then this freeze applies unchanged.
