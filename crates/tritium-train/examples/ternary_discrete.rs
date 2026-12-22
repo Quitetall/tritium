@@ -10,6 +10,8 @@ mod model;
 mod numeric;
 #[path = "ternary_discrete/state.rs"]
 mod state;
+#[path = "ternary_discrete/stream.rs"]
+mod stream;
 
 use credit::Credit;
 use model::{Example, Model};
@@ -55,7 +57,11 @@ fn main() -> Result<(), String> {
     let mut m = Model::new(784, 128, 10, &mut Rng(seed));
     let (signal, mut optimizer) = Optimizer::new(arm, param, &mut m, seed)?;
     let mut stats = Stats::new(m.trits.len());
-    let mut g = vec![0; m.trits.len()];
+    let mut g = if matches!(optimizer, Optimizer::Stream(_)) {
+        Vec::new()
+    } else {
+        vec![0; m.trits.len()]
+    };
     let mut curve = vec![json!({"at":0,"eval":evaluate(&m, eval)})];
     let mut begin = Instant::now();
     let mut elapsed = std::time::Duration::ZERO;
@@ -64,8 +70,12 @@ fn main() -> Result<(), String> {
             .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .max(1));
         let i = sampler.below(train.len() as u64) as usize;
-        signal.fill(&m, &train[i], &mut g);
-        optimizer.update(&mut m, &g, &mut stats);
+        if let Optimizer::Stream(s) = &mut optimizer {
+            s.step(&mut m, &train[i], &mut stats);
+        } else {
+            signal.fill(&m, &train[i], &mut g);
+            optimizer.update(&mut m, &g, &mut stats);
+        }
         if (step + 1) % 5000 == 0 {
             elapsed += begin.elapsed();
             m.validate()?;
@@ -76,10 +86,16 @@ fn main() -> Result<(), String> {
             begin = Instant::now();
         }
     }
+    let (pixels, adjustments) = if let Optimizer::Stream(s) = &optimizer {
+        (s.scratch_bytes(), s.adjustments)
+    } else {
+        (0, 0)
+    };
     println!(
         "{}",
         json!({"arm":arm, "param":param,"seed":seed,"stage":stage,"steps":steps,
         "weights":m.trits.len(), "state_bytes":optimizer.bytes(), "signal":format!("{signal:?}"),
+        "pixels_bytes":pixels,"adjustments":adjustments,"lost_tail":stats.lost_tail,
         "scratch_credit_bytes":std::mem::size_of_val(g.as_slice()),
         "instrumentation_bytes":stats.last.len(), "curve":curve, "train_us":elapsed.as_micros(),
         "nonzero":stats.nonzero,"underflow":stats.underflow,"saturated":stats.saturated,

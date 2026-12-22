@@ -1,12 +1,13 @@
 //! Experimental state encodings. One frozen credit vector, then a simultaneous update.
 use super::{Credit, Model, Rng};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
     pub(super) last: Vec<i8>,
     pub(super) changes: u64,
     pub(super) reversals: u64,
     pub(super) jumps: u64,
+    pub(super) lost_tail: u64,
     pub(super) nonzero: u64,
     pub(super) underflow: u64,
     pub(super) saturated: u64,
@@ -20,7 +21,7 @@ impl Stats {
         }
     }
 
-    fn change(&mut self, i: usize, old: &mut i8, next: i8) {
+    pub(super) fn change(&mut self, i: usize, old: &mut i8, next: i8) {
         if next != *old {
             let dir = (next - *old).signum();
             self.changes += 1;
@@ -34,6 +35,7 @@ impl Stats {
 
 #[derive(Debug)]
 pub(super) enum Optimizer {
+    Stream(super::stream::Stream),
     Carry {
         bank: Vec<i32>,
         shift: u32,
@@ -65,7 +67,7 @@ fn unpack(code: u16) -> (i8, i64) {
     (t, i64::from((code as i16) >> 2))
 }
 
-fn trit(v: i64, s: i64) -> i8 {
+pub(super) fn trit(v: i64, s: i64) -> i8 {
     i8::from(v >= s / 2) - i8::from(v <= -s / 2)
 }
 
@@ -94,6 +96,11 @@ impl Optimizer {
             "raw-edge" => Credit::RawEdge,
             _ => return Err(format!("unknown signal {name}")),
         };
+        if signal == Credit::RawEdge
+            && let Some(s) = super::stream::Stream::new(kind, param, m)
+        {
+            return Ok((signal, Self::Stream(s)));
+        }
         let opt = match kind {
             "carry" | "half" => Self::Carry {
                 bank: m.trits.iter().map(|&w| i32::from(w) << 16).collect(),
@@ -124,6 +131,7 @@ impl Optimizer {
     }
     pub(super) fn bytes(&self) -> usize {
         match self {
+            Self::Stream(s) => s.bytes(),
             Self::Carry { bank, .. } => bank.len() * 4,
             Self::Packed { bank, .. } => bank.len() * 2,
             Self::Binary { ema, .. } => ema.len() * 4,
@@ -138,6 +146,7 @@ impl Optimizer {
             }
             stats.nonzero += u64::from(grad != 0);
             let next = match self {
+                Self::Stream(_) => unreachable!(),
                 Self::Carry { bank, shift, half } => {
                     let step = grad >> *shift;
                     stats.underflow += u64::from(step == 0);

@@ -358,3 +358,14 @@ physically packed state and paired controls. Training research only.
 include 10 independently regenerated carry controls. Adjacent legal loss
 differences on integer pre-division logits came close to the FP32 master
 control on MNIST. A two-byte representation saturated and lost accuracy.
+
+## 2026-12-22 · Evidence range and streamed updates
+
+The [range protocol](experiments/eat-o/range-20261222/protocol.md) freezes
+a follow-up to the saturation seen with packed state. It also tests exact
+sparse accumulation, mandatory zero crossings and adaptive rate limits.
+
+[All 78 trials and outcomes](experiments/eat-o/range-20261222/results.md)
+include an exact streamed identity check. Two-byte range choices recovered
+the earlier accuracy on this split. The adaptive and mandatory-zero arms
+lost accuracy. No production default changed.
