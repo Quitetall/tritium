@@ -1,7 +1,6 @@
 # ADR 0200 — tritium-serve as LAMU's engine: engine contract v1
 
-Status: **PROPOSED** (2026-12-22). Becomes accepted only on the owner's
-explicit approval.
+Status: **ACCEPTED** by the owner, 2026-12-22 ("yes, accept"). Proposed the same day.
 
 - **Deciders:** Brian Lam
 - **Supersedes:** [ADR 0045](0045-tritium-serve-engine-contract.md). This ADR
@@ -163,8 +162,7 @@ neither side depends on unpublished behaviour.
 
 ## Amendment to ADR 0193 (dated 2026-12-22)
 
-This amendment takes effect only once the owner accepts this ADR. It unfreezes
-exactly the following:
+Accepted with this ADR on 2026-12-22. It unfreezes exactly the following:
 
 - **Engine surface:**
   - the `tritium-serve` flags `--identify`, `--source` and `--probe` schema v2;
