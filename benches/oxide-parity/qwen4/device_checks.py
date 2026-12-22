@@ -176,6 +176,27 @@ def verify(out, tile):
             compare(f"cuTile n={n}", [results[0], d.read(y, n)])
         d.clear()
 
+    # Check activation and weight tile tails as well as the scalar fallback
+    # for non-2048 columns. CUDA C++ vector loads require aligned strides.
+    for k, stride in [(2048, 2052), (512, 516)]:
+        n, m = 35, 11
+        w = d.upload(rng.integers(-128, 128, (n, k), dtype=np.int8))
+        s = d.upload(rng.uniform(0.0001, 1.0, (n, k // 32)).astype(np.float16))
+        x = d.upload(rng.normal(size=(m, stride)).astype(np.float32))
+        results = []
+        for module in (ref, rust):
+            y = d.output(m * n)
+            d.launch(
+                module,
+                "q4r_gemv_q8_warp_rows",
+                ((m + 7) // 8, (n + 31) // 32, 1),
+                256,
+                [w, s, x, stride, y, n, n, k, m],
+            )
+            results.append(d.read(y, m * n))
+        compare(f"q8 rows k={k}", results)
+        d.clear()
+
     for k, rows, stride in [(2048, 1024, 0), (512, 2048, 512)]:
         slots = 8
         ids = d.upload(np.array([2, 0, 1, 2, 0, 1, 2, 0], np.uint32))

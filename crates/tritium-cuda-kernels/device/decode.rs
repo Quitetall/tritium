@@ -1204,9 +1204,13 @@ pub unsafe fn head_bounds4(
         let mut norm = 0.0f32;
         let mut magnitude = 0.0f32;
         let mut i = 0;
+        let mut packed = 0u32;
         #[unroll]
         while i < 40 {
-            let q = *bytes.add(row * 1280 + i * 32 + lane) as u8;
+            if i % 4 == 0 {
+                packed = *bytes.cast::<u32>().add(row * 320 + i / 4 * 32 + lane);
+            }
+            let q = (packed >> (8 * (i % 4))) as u8;
             let limits = *meta.add(row * 40 + i);
             let (lo, hi): (f32, f32);
             ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") lo,in("h") limits as u16,options(register_only));

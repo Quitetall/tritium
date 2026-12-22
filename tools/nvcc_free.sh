@@ -3,7 +3,7 @@
 set -euo pipefail
 case "${1:-rust}" in
   rust) unset TRITIUM_DECODE_COMPAT_PTX ;;
-  compat) : "${TRITIUM_DECODE_COMPAT_PTX:?compat needs pinned legacy decode PTX}" ;;
+  compat) unset TRITIUM_GENERAL_OXIDE_PTX; : "${TRITIUM_DECODE_COMPAT_PTX:?compat needs pinned legacy decode PTX}" ;;
   *) echo "expected rust or compat" >&2; exit 2 ;;
 esac
 export TRITIUM_NVCC_FREE=${1:-rust}

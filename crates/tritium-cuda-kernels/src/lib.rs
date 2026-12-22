@@ -31,6 +31,7 @@ mod tests {
     #[test]
     fn production_entry_inventories() {
         for (name, source, count) in [
+            ("general", include_str!("../device/general.rs"), 110),
             ("eat", include_str!("../device/eat.rs"), 2),
             ("train", include_str!("../device/train.rs"), 89),
             ("qtea", include_str!("../device/qtea.rs"), 3),

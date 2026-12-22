@@ -6,7 +6,7 @@ or Rust compiler internals. Device crates are compiled out of tree because
 the Oxide backend requires a specific compiler. Existing parity harnesses
 link to these sources.
 
-## Build all fourteen images
+## Build all fifteen images
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at
 6450374d9b346a46c0de11f283ebd4d8db036622 and Rust 1.99.1 with rustc-dev,
@@ -23,7 +23,7 @@ cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test
 ```
 
 The build helper emits sm_89 PTX with implicit FMA disabled and publishes
-the fourteen environment settings only after all builds succeed. The consumer
+the fifteen environment settings only after all builds succeed. The consumer
 checks every selected digest against its ABI pin. Unset variables retain
 NVCC defaults. Other backend modules still need the CUDA toolkit. The
 device-loss qualification feature deliberately uses the special NVCC
@@ -33,6 +33,7 @@ of IMMA tuning.
 
 | Source | Opt-in variable | Coverage |
 |---|---|---|
+| general.rs | TRITIUM_GENERAL_OXIDE_PTX | Eager, batch, paged and tree decode, KV codecs, split attention, logits and sampling |
 | eat.rs | TRITIUM_EAT_OXIDE_PTX | Resident EAT-O validation and residual update |
 | train.rs | TRITIUM_TRAIN_OXIDE_PTX | Resident training operations |
 | qtea.rs | TRITIUM_QTEA_OXIDE_PTX | QTEA projections |
@@ -77,13 +78,30 @@ for the NVCC baseline. The two images have separate digest checks.
 ## NVCC-free migration gate
 
 Run in a build slot from the workspace root on Linux with strace and
-the generated env.sh above. Also select the separately pinned Ada
-serving overlay described above. The gate traces the real release build,
-forces the CUDA build script to rerun and rejects NVCC execution and
-check-only stubs. Run `just nvcc-free` for the Rust-only target. It
-intentionally fails while any required module still calls compile_ptx.
-The first remaining blocker is the eager, batch, paged and tree decode
-module. The existence of a Rust single-token graph does not cover it.
+the generated env.sh above. Set TRITIUM_QWEN4_SERVING_PTX to the
+separately pinned Ada serving overlay described above. The gate traces
+the real release build, forces the CUDA build script to rerun and rejects NVCC execution and
+check-only stubs. Run `just nvcc-free` for the Rust-only target. The general image
+covers the decode.cu ABI with TRITIUM_GEMV_PILOT enabled. Select the
+separate Ada serving image to cover the Qwen4 MTP draft entries. Missing
+modules fail the build before any fallback can launch. To run binaries
+outside the gate, unset TRITIUM_DECODE_COMPAT_PTX and export
+TRITIUM_NVCC_FREE=rust before compiling. Select TRITIUM_GEMV_PILOT=rust
+at runtime only for the optimized F32 KV graph. The default base graph
+uses the general Rust image in this build, including for FP16 KV.
+
+For differential testing, pass the matching reference and candidate to
+the checker on a free GPU inside a build slot. It compares entry names,
+parameter widths and mutable buffer contents. The fixtures include page
+crossings, pad slots and empty splits. The ternary KV fixture uses exact
+dyadic inputs because the legacy atomic sum can vary with execution order.
+The Rust path uses an ordered group sum. Prefill v2 and v3 retain the
+launch interface and arithmetic but use simpler row scheduling. Performance
+equivalence across these paths has not been established.
+
+```bash
+python3 -B benches/oxide-parity/decode/general_check.py "$OUT/decode-compat.ptx" "$TRITIUM_GENERAL_OXIDE_PTX"
+```
 
 `just nvcc-free compat` accepts one external legacy decode PTX. It is
 a compiler-free consumer build and still depends on C++ kernel code.
@@ -94,6 +112,7 @@ checked. Keep artifacts outside the repository.
 ```bash
 nvcc -ptx crates/tritium-cuda/kernels/decode.cu -o "$OUT/decode-compat.ptx" \
   -gencode arch=compute_75,code=compute_75 -O3 --fmad=false -DTRITIUM_GEMV_PILOT
+unset TRITIUM_GENERAL_OXIDE_PTX
 export TRITIUM_DECODE_COMPAT_PTX="$OUT/decode-compat.ptx"
 export TRITIUM_QWEN4_SERVING_PTX="$SERVING/qwen4_oxide.ptx"
 just nvcc-free compat
