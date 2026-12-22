@@ -56,6 +56,45 @@ benchmark disables EOS termination and includes the final readback in
 elapsed time. Use the per-token path for the exhaustive head audit.
 The serving generator keeps its existing streaming chunk limits.
 
+## Packed target experiments
+
+Use the current pinned Rust image and set `TRITIUM_DECODE_EXPERIMENTS` to
+one or more of `fuse,keys,head4` separated by commas. Unset it for the
+baseline. These options apply to the 2560-wide target. Each combination
+has a separate tuning cache. Use `TRITIUM_DECODE_TUNE=off` for fixed
+launch geometry when comparing the options.
+
+* `fuse` uses one cooperative launch for each of QKV and gate/up. Block
+  zero computes the canonical activation normalization and quantization.
+  Other blocks prefetch packed rows. All 120 blocks cross a grid barrier
+  before consuming the shared result from the existing device scratch.
+  This saves two launches per layer and retains the global activation
+  scratch. The driver must support cooperative launches and the grid
+  must fit. Do not combine with the older `TRITIUM_FUSE_QKV=1` pilot.
+* `keys` mirrors keys as [tile, KV head, component, lane] with 32 tokens
+  per tile. Warp lanes read adjacent keys at the same component. Values
+  already have contiguous output columns and stay in the canonical arena.
+  RoPE writes both key layouts. After prefill or other canonical writes
+  the next graph step refreshes missing rows. The mirror costs 300 MiB
+  for 30 layers at capacity 4096. Rollback truncates its valid prefix.
+* `head4` uses 40 groups of 64 FP16 weights per row. Each group has an
+  FP32 scale s = max(abs(w))/7 and two signed offset codes per byte.
+  Screening reads 1440 logical bytes per row including scales. The
+  radius is 0.505 times the sum of s times the group activation L1 norms,
+  plus 1e-25. Each coordinate rounds to within 0.50002 scale. The
+  87-rounding bound below also covers the shorter grouped estimate
+  reduction and its weighted norm. With magnitudes at most 7 scale,
+  the remaining margin covers the FP32 dot, norm and endpoint errors.
+  Nonfinite rows and unsafe norms force full evaluation. Every surviving
+  row is rescored from FP16. Use the head audit to measure total logical
+  reads, since extra survivors can erase the screening savings.
+  Do not combine with `TRITIUM_FULL_HEAD=1`.
+
+Run the existing attention checker with the extra argument `tiled` to
+check incremental mirror construction and all target stripe widths.
+Run the QKV checker with the extra argument `coop` for both cooperative
+projection sizes. The standard commands below still exercise the baseline.
+
 ## Native decode tuning
 
 Build the current decode image, select the Rust graph and set

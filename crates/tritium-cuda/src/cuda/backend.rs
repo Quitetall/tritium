@@ -7337,12 +7337,23 @@ impl CudaBackend {
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
         #[cfg(gemv_pilot)]
+        let experiments =
+            if n_embd == 2560 && std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust") {
+                Experiments::read()?
+            } else {
+                Experiments::default()
+            };
+        #[cfg(gemv_pilot)]
         let head_filter = if std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust")
             && n_embd == 2560
             && vocab == 128256
             && std::env::var_os("TRITIUM_FULL_HEAD").is_none()
         {
-            let (bytes, scale) = pack_head(&embd_f16);
+            let (bytes, scale) = if experiments.head {
+                pack_head4(&embd_f16)
+            } else {
+                pack_head(&embd_f16)
+            };
             Some(HeadFilter {
                 audit: std::env::var_os("TRITIUM_AUDIT_HEAD").is_some(),
                 bytes: s
@@ -7919,6 +7930,12 @@ impl CudaBackend {
             raw: None,
             #[cfg(gemv_pilot)]
             five_rows: Vec::new(),
+            #[cfg(gemv_pilot)]
+            experiments,
+            #[cfg(gemv_pilot)]
+            tiled_keys: Vec::new(),
+            #[cfg(gemv_pilot)]
+            mirrored: 0,
             #[cfg(gemv_pilot)]
             decode_config: decode_tune::Config::default(),
             batch_raw: None,

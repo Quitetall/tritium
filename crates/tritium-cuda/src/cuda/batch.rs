@@ -229,6 +229,11 @@ impl CudaDecodeModel {
                 batch.positions[row]
             )));
         }
+        // Invalidate before the first copy, including partial failure.
+        #[cfg(gemv_pilot)]
+        {
+            self.mirrored = 0;
+        }
         let src_off = row * batch.max_ctx * self.kv_width;
         let count = len * self.kv_width;
         let s = &self.stream;

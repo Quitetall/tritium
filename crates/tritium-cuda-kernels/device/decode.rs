@@ -27,6 +27,64 @@ pub unsafe fn rope_kv_fused_g(
     dim: i32,
     width: i32,
 ) {
+    unsafe {
+        rope_kv_fused_g_body::<false>(
+            q,
+            k,
+            v,
+            keys,
+            values,
+            cos,
+            sin,
+            ctrl,
+            nh,
+            nkv,
+            dim,
+            width,
+            0 as *mut f32,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn rope_tiled(
+    q: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    keys: *mut f32,
+    values: *mut f32,
+    cos: *const f32,
+    sin: *const f32,
+    ctrl: *const i32,
+    nh: i32,
+    nkv: i32,
+    dim: i32,
+    width: i32,
+    mirror: *mut f32,
+) {
+    unsafe {
+        rope_kv_fused_g_body::<true>(
+            q, k, v, keys, values, cos, sin, ctrl, nh, nkv, dim, width, mirror,
+        );
+    }
+}
+
+#[device]
+unsafe fn rope_kv_fused_g_body<const TILED: bool>(
+    q: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    keys: *mut f32,
+    values: *mut f32,
+    cos: *const f32,
+    sin: *const f32,
+    ctrl: *const i32,
+    nh: i32,
+    nkv: i32,
+    dim: i32,
+    width: i32,
+    mirror: *mut f32,
+) {
     let i = thread::index_1d().get();
     let half = dim as usize / 2;
     let nq = nh as usize * half;
@@ -37,7 +95,11 @@ pub unsafe fn rope_kv_fused_g(
         if i >= 2304 && dim == 128 {
             let line = i - 2304;
             if line * 32 < row {
-                let ptr = keys.add(line * 32);
+                let ptr = if TILED {
+                    mirror.add(line * 32) as *const f32
+                } else {
+                    keys.add(line * 32)
+                };
                 let val = values.add(line * 32);
                 ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
                 ptx_asm!("prefetch.global.L2 [%0];",in("l") val);
@@ -54,8 +116,15 @@ pub unsafe fn rope_kv_fused_g(
             let dst = if i < nq { q } else { keys.add(row) };
             let a = *src.add(at);
             let b = *src.add(at + half);
-            *dst.add(at) = a * c - b * s;
-            *dst.add(at + half) = b * c + a * s;
+            let left = a * c - b * s;
+            let right = b * c + a * s;
+            *dst.add(at) = left;
+            *dst.add(at + half) = right;
+            if TILED && i >= nq {
+                let pos = *ctrl.add(2) as usize;
+                *mirror.add(key_index(pos, at)) = left;
+                *mirror.add(key_index(pos, at + half)) = right;
+            }
         } else if i < end + width as usize {
             *values.add(row + i - end) = *v.add(i - end);
         }
@@ -76,6 +145,56 @@ pub unsafe fn attention_exact(
     scale: f32,
     proj: *const u8,
     gate: *const u8,
+) {
+    unsafe {
+        attention_exact_body::<false>(
+            q,
+            k,
+            v,
+            out,
+            ctrl,
+            nkv,
+            dim,
+            scale,
+            proj,
+            gate,
+            0 as *mut f32,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn attention_tiled(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    ctrl: *const i32,
+    nkv: i32,
+    dim: i32,
+    scale: f32,
+    proj: *const u8,
+    gate: *const u8,
+    mirror: *mut f32,
+) {
+    unsafe {
+        attention_exact_body::<true>(q, k, v, out, ctrl, nkv, dim, scale, proj, gate, mirror);
+    }
+}
+
+#[device]
+unsafe fn attention_exact_body<const TILED: bool>(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    ctrl: *const i32,
+    nkv: i32,
+    dim: i32,
+    scale: f32,
+    proj: *const u8,
+    gate: *const u8,
+    mirror: *mut f32,
 ) {
     let block = thread::blockIdx_x() as usize;
     let heads = nkv as usize * 4;
@@ -130,7 +249,18 @@ pub unsafe fn attention_exact(
         let mut j = t;
         while j < count {
             let mut dot = 0.0f32;
-            if dim == 128 {
+            if TILED {
+                // A warp spans adjacent tokens for every component, preserving
+                // the exact sequential dot order within each lane.
+                let key = mirror.add(key_index(j, kv * 128));
+                let query = q.add(h * 128);
+                let mut i = 0;
+                #[unroll]
+                while i < 128 {
+                    dot += *query.add(i) * *key.add(i * 32);
+                    i += 1;
+                }
+            } else if dim == 128 {
                 let key = k.add((j * nkv as usize + kv) * 128);
                 let query = q.add(h * 128);
 
@@ -985,6 +1115,131 @@ pub unsafe fn packed5_norm_qkv(
                 *out.add(row) = sum as f32 * *scales.add(row) * *scale;
             }
             i += 1;
+        }
+    }
+}
+
+// Target-only shadow layout [token tile, KV head, component, token lane].
+// The original cache remains authoritative for all other execution paths.
+#[inline(always)]
+fn key_index(pos: usize, component: usize) -> usize {
+    (pos / 32 * 640 + component) * 32 + pos % 32
+}
+
+#[kernel]
+pub unsafe fn refresh_keys(src: *const f32, mirror: *mut f32, start: u32, end: u32) {
+    let i = thread::index_1d().get();
+    let pos = start as usize + i / 640;
+    if pos < end as usize {
+        let col = i % 640;
+        unsafe {
+            *mirror.add(key_index(pos, col)) = *src.add(pos * 640 + col);
+        }
+    }
+}
+
+// Cooperative launch only: block zero performs the canonical normalization
+// exactly once. The rest of the grid issues weight requests during reduction.
+#[kernel]
+pub unsafe fn cooperative_projection(
+    x: *const f32,
+    gain: *const f32,
+    eps: f32,
+    w: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    a: *mut i8,
+    scale: *mut f32,
+    rows: u32,
+) {
+    static mut S: SharedArray<f32, 512> = SharedArray::UNINIT;
+    let t = thread::threadIdx_x() as usize;
+    let block = thread::blockIdx_x() as usize;
+    let blocks = thread::gridDim_x() as usize;
+    unsafe {
+        if block == 0 {
+            norm_registers::<10>(
+                false,
+                x,
+                gain,
+                eps,
+                a,
+                scale,
+                SharedArray::as_raw_mut_ptr(&raw mut S),
+            );
+        } else {
+            let mut line = (block - 1) * 256 + t;
+            while line < rows as usize * 4 {
+                let ptr = w.add(line * 128);
+                ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+                line += (blocks - 1) * 256;
+            }
+        }
+        cuda_device::grid::sync();
+        let mut row = block * 8 + t / 32;
+        while row < rows as usize {
+            let sum = five_dot::<4, 20>(a, w.add(row * 512), (t % 32) as u32);
+            if t % 32 == 0 {
+                *out.add(row) = sum as f32 * *scales.add(row) * *scale;
+            }
+            row += blocks * 8;
+        }
+    }
+}
+#[kernel]
+pub unsafe fn head_bounds4(
+    h: *const f32,
+    bytes: *const i8,
+    meta: *const f32,
+    estimates: *mut f32,
+    upper: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    let row = thread::blockIdx_x() as usize * 8 + t / 32;
+    let lane = t % 32;
+    unsafe {
+        // Two columns per lane and one scale per group of 64. Accumulate
+        // the weighted L1 bound without a second pass over the hidden row.
+        let mut sum = 0.0f32;
+        let mut norm = 0.0f32;
+        let mut magnitude = 0.0f32;
+        let mut i = 0;
+        #[unroll]
+        while i < 40 {
+            let q = *bytes.add(row * 1280 + i * 32 + lane) as u8;
+            let s = *meta.add(row * 40 + i);
+            let x = *h.add(i * 64 + lane);
+            let y = *h.add(i * 64 + lane + 32);
+            sum += (x * ((q & 15) as i32 - 7) as f32 + y * ((q >> 4) as i32 - 7) as f32) * s;
+            let l1 = x.abs() + y.abs();
+            norm += l1 * s;
+            magnitude += l1;
+            i += 1;
+        }
+        let mut level = 0;
+        #[unroll]
+        while level < 5 {
+            let off = 16u32 >> level;
+            let (dot, other): (f32, f32);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") dot,in("f") sum,in("r") off);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") norm,in("r") off);
+            let mag: f32;
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") mag,in("f") magnitude,in("r") off);
+            magnitude += mag;
+            sum += dot;
+            norm += other;
+            level += 1;
+        }
+        if lane == 0 {
+            let center = sum;
+            let radius = norm * 0.505 + 1.0e-25;
+            let valid = magnitude < 1.0e28 && norm.is_finite() && center.is_finite();
+            *estimates.add(row) = if valid { center } else { f32::NEG_INFINITY };
+            *upper.add(row) = if valid {
+                center + radius
+            } else {
+                f32::INFINITY
+            };
         }
     }
 }

@@ -1882,6 +1882,31 @@ fn cuda_draft_chain_matches_per_step() {
         tok = *per_step.last().expect("k >= 1");
     }
 
+    // Replace a partial key tile by prefill after rewinding a graph-built
+    // prefix. The next graph replay must see the replacement, not stale keys.
+    let cut = pos - 9;
+    r_chain.truncate_kv(cut).unwrap();
+    let replacement = [9, 11, 13, 15];
+    let offsets = [cut, cut + 1, cut + 2, cut + 3];
+    r_chain.forward(&replacement, &offsets).unwrap();
+    let next = cut + replacement.len();
+    let a = r_chain
+        .decode_greedy_chain(17, next, 3, never_eos)
+        .unwrap()
+        .unwrap();
+    r_step.reset();
+    let mut token = argmax(&l0) as u32;
+    r_step.forward(&prompt, &positions).unwrap();
+    for position in prompt.len()..cut {
+        token = r_step.decode_greedy_step(token, position).unwrap().unwrap();
+    }
+    r_step.forward(&replacement, &offsets).unwrap();
+    for (i, &expected) in a.iter().enumerate() {
+        let input = if i == 0 { 17 } else { a[i - 1] };
+        let logits = r_step.forward(&[input], &[next + i]).unwrap();
+        assert_eq!(argmax(&logits) as u32, expected);
+    }
+
     // Phase two starts from the prompt again. Free both completed KV caches
     // before allocating the independent EOS and reference runners.
     drop(r_step);

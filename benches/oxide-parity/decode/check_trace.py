@@ -30,6 +30,18 @@ if os.environ.get("TRITIUM_FUSE_QKV") == "1":
         raise SystemExit("missing fused QKV kernel")
 else:
     entries.discard("packed5_norm_qkv")
+experiments = set(os.getenv("TRITIUM_DECODE_EXPERIMENTS", "").split(","))
+for option, regular, replacement in [
+    ("keys", {"rope_kv_fused_g", "attention_exact"}, {"rope_tiled", "attention_tiled", "refresh_keys"}),
+    ("fuse", {"packed5_gemv"}, {"cooperative_projection"}),
+    ("head4", {"head_bounds"}, {"head_bounds4"}),
+]:
+    if option in experiments:
+        if not replacement <= entries:
+            raise SystemExit(f"missing kernels for {option}")
+        entries -= regular
+    else:
+        entries -= replacement
 if names != entries:
     raise SystemExit(f"missing {sorted(entries - names)}, unexpected {sorted(names - entries)}")
 print(f"All {len(entries)} target entry names observed, no extra kernel names")

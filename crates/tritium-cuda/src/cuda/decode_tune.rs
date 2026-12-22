@@ -190,6 +190,11 @@ impl CudaDecodeModel {
             self.raw().norm_qkv.is_some(),
             self.head_filter.is_some()
         );
+        let key = if self.experiments == Experiments::default() {
+            key
+        } else {
+            format!("{key}-{}", self.experiments.bits())
+        };
         let path = cache_dir().join(format!("{key}.json"));
         if !refresh && let Some(c) = cached(&path, &key) {
             self.decode_config = c;

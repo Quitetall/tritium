@@ -7410,6 +7410,19 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
 #[cfg(gemv_pilot)]
 #[test]
 fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
+    check_head_screen(false);
+}
+
+#[cfg(gemv_pilot)]
+#[test]
+fn grouped_head_matches_fp16_on_ties_outliers_and_fallbacks() {
+    if TRIO {
+        check_head_screen(true);
+    }
+}
+
+#[cfg(gemv_pilot)]
+fn check_head_screen(grouped: bool) {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
     if env!("TRITIUM_DECODE_BUNDLE") != "1" {
@@ -7423,7 +7436,13 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
             "/pilot.ptx"
         ))))
         .unwrap();
-    let bounds = module.load_function("head_bounds").unwrap();
+    let bounds = module
+        .load_function(if grouped {
+            "head_bounds4"
+        } else {
+            "head_bounds"
+        })
+        .unwrap();
     let threshold = module.load_function("head_threshold").unwrap();
     let refine = module.load_function("head_refine").unwrap();
     let full = module.load_function("lm_head_warp_f16").unwrap();
@@ -7442,7 +7461,11 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
     for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
         *x = f16::from_f32(((i * 61) % 101) as f32 / 128.0 - 0.4).to_bits();
     }
-    let (bytes, scale) = pack_head(&table);
+    let (bytes, scale) = if grouped {
+        pack_head4(&table)
+    } else {
+        pack_head(&table)
+    };
     let weights = stream.clone_htod(&table).unwrap();
     let bytes = stream.clone_htod(&bytes).unwrap();
     let scale = stream.clone_htod(&scale).unwrap();
@@ -7529,7 +7552,9 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
             }
         }
         if case == 0 {
-            assert!(estimate[12] > estimate[0]);
+            if !grouped {
+                assert!(estimate[12] > estimate[0]);
+            }
             assert_eq!(got[0], 1.25);
             assert_eq!(got[31], 1.25);
             assert_eq!(got[30], f32::NEG_INFINITY);

@@ -197,9 +197,13 @@ fn main() {
         let bytes = std::fs::read(path).expect("read benchmark PTX");
         let digest = blake3::hash(&bytes).to_hex();
         println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
-        // Only the pinned feedback image accepts the extended control block.
-        let feedback =
-            digest.as_str() == "3c3fdf813ecdbb3d0c9a2b0454e6b531bcb9f94a52d3f13d4db7459a1d803cf5";
+        // Only pinned feedback images accept the extended control block.
+        let trio =
+            digest.as_str() == "5093e354871004011c750bd6b92b899d2d59a347d943d91dc529092c5a2e25cb";
+        println!("cargo:rustc-env=TRITIUM_TRIO={}", u8::from(trio));
+        let feedback = trio
+            || digest.as_str()
+                == "3c3fdf813ecdbb3d0c9a2b0454e6b531bcb9f94a52d3f13d4db7459a1d803cf5";
         println!("cargo:rustc-env=TRITIUM_FEEDBACK={}", u8::from(feedback));
         match digest.as_str() {
             _ if feedback => {

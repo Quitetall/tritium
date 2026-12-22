@@ -26,7 +26,9 @@ rows = [count for _, count, _ in samples]
 # cache effects, transactions and the extra exhaustive audit launch.
 full = 128256 * 2560 * 2
 # The threshold launch also scores one FP16 row per warp.
-screen = 128256 * (1600 + 4) + (16 + statistics.mean(rows)) * 2560 * 2
+grouped = any(line.startswith("Rust decode experiments ") and "head: true" in line for line in lines)
+row_bytes = 1280 + 40 * 4 if grouped else 1600 + 4
+screen = 128256 * row_bytes + (16 + statistics.mean(rows)) * 2560 * 2
 print("decisions", len(rows), "refined rows min/median/mean/max",
       min(rows), statistics.median(rows), statistics.mean(rows), max(rows))
 print("logical head bytes/step", screen, "vs", full, "reduction %", (1 - screen / full) * 100)
