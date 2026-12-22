@@ -3,7 +3,8 @@
 // Compare fused attention against the previous split Oxide bundle.
 // Include both model geometries, value load tails, and multiple CTA strides.
 int main(int argc, char **argv) {
-  const bool tiled = argc == 4 && std::string(argv[3]) == "tiled";
+  const bool sweep = argc == 4 && std::string(argv[3]) == "long";
+  const bool tiled = sweep || (argc == 4 && std::string(argv[3]) == "tiled");
   if (!tiled && argc != 3 && (argc != 4 || std::string(argv[3]) != "time"))
     return 2;
   CUDA(cuInit(0));
@@ -64,9 +65,9 @@ int main(int argc, char **argv) {
     }
     void *f[] = {&q,   &k,     &v,    &result, &ctrl,  &nkv,
                  &dim, &scale, &proj, &gate,   &mirror};
-    for (int n :
-         {1,  7,   8,   9,   31,  32,  33,  39,  40,  63,  64,   65,   95,  96,
-          97, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1025, 4095, 4096}) {
+    for (int n : {1,   7,   8,   9,   31,   32,   33,   39,   40,  63,
+                  64,  65,  95,  96,  97,   127,  128,  129,  255, 256,
+                  257, 511, 512, 513, 1024, 1025, 2048, 4095, 4096}) {
       for (int columns : {0, 32, 64, 128}) {
         if (dim == 64 && columns != 0)
           continue;
@@ -90,6 +91,32 @@ int main(int argc, char **argv) {
           std::fprintf(stderr, "dim=%d n=%d at %td: %08x vs %08x\n", dim, n, i,
                        a[i], b[i]);
           return 1;
+        }
+        if (sweep && dim == 128 && n >= 512 && (n & (n - 1)) == 0) {
+          CUevent start, end;
+          CUDA(cuEventCreate(&start, 0));
+          CUDA(cuEventCreate(&end, 0));
+          for (int round = 0; round < 6; ++round) {
+            for (int turn = 0; turn < 2; ++turn) {
+              bool tile = (round + turn) % 2;
+              CUDA(cuEventRecord(start, nullptr));
+              for (int rep = 0; rep < 128; ++rep)
+                CUDA(cuLaunchKernel(tile ? transposed : fused, nh * 4 + 64, 1,
+                                    1, 256, 1, 1, cap * 4, nullptr, f,
+                                    nullptr));
+              CUDA(cuEventRecord(end, nullptr));
+              CUDA(cuEventSynchronize(end));
+              float ms;
+              CUDA(cuEventElapsedTime(&ms, start, end));
+              CUDA(cuMemcpyDtoH(b.data(), result, b.size() * 4));
+              if (a != b)
+                return 1;
+              std::printf("long %d %d %d %d %.5f\n", n, columns, round,
+                          int(tile), ms * 1000 / 128);
+            }
+          }
+          CUDA(cuEventDestroy(start));
+          CUDA(cuEventDestroy(end));
         }
         if (!tiled && columns == 0 && argc == 4 && dim == 128 && n <= 257) {
           CUevent start, end;

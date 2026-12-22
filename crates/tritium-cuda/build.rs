@@ -198,8 +198,12 @@ fn main() {
         let digest = blake3::hash(&bytes).to_hex();
         println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
         // Only pinned feedback images accept the extended control block.
-        let trio =
-            digest.as_str() == "5093e354871004011c750bd6b92b899d2d59a347d943d91dc529092c5a2e25cb";
+        let affine =
+            digest.as_str() == "4135dc9b665b9d3855092f27a5f71662b59f568e3dcec3adc75808303ac5234c";
+        println!("cargo:rustc-env=TRITIUM_AFFINE={}", u8::from(affine));
+        let trio = affine
+            || digest.as_str()
+                == "5093e354871004011c750bd6b92b899d2d59a347d943d91dc529092c5a2e25cb";
         println!("cargo:rustc-env=TRITIUM_TRIO={}", u8::from(trio));
         let feedback = trio
             || digest.as_str()

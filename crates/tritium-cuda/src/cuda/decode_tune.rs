@@ -12,6 +12,8 @@ pub(super) struct Config {
     pub qkv: usize,
     pub down: usize,
     pub proj: u32,
+    // 32 KiB gate/up chunks deferred to the immediately preceding norm.
+    pub late: usize,
     pub kv: u32,
     pub(super) stripes: [i32; 4],
 }
@@ -23,6 +25,7 @@ impl Default for Config {
             qkv: 60,
             down: 96,
             proj: 64,
+            late: 0,
             kv: 21,
             stripes: [0; 4],
         }
@@ -43,6 +46,20 @@ impl Config {
         self.stripes[bucket(len)]
     }
 
+    // The first ten 128 KiB CTAs service the output projection.
+    pub(super) fn early_gate(self) -> usize {
+        self.proj.saturating_sub(10) as usize * 4
+    }
+
+    fn split(proj: u32) -> Self {
+        let mut plan = Self {
+            proj,
+            ..Self::default()
+        };
+        plan.late = 216 - plan.early_gate();
+        plan
+    }
+
     fn valid(self) -> bool {
         self.warps.into_iter().all(|w| matches!(w, 2 | 4 | 8 | 16))
             && self
@@ -52,6 +69,8 @@ impl Config {
             && self.qkv <= 60
             && self.down <= 110
             && self.proj <= 64
+            && self.late <= 216
+            && self.early_gate() + self.late <= 216
             && self.kv <= 32
     }
 }
@@ -106,8 +125,8 @@ fn schedules(anchor: Config, stage: usize) -> Vec<Config> {
         ..anchor
     };
     let mut plans = vec![anchor];
-    let mut add = |c| {
-        if !plans.contains(&c) {
+    let mut add = |c: Config| {
+        if c.valid() && !plans.contains(&c) {
             plans.push(c);
         }
     };
@@ -135,9 +154,22 @@ fn schedules(anchor: Config, stage: usize) -> Vec<Config> {
         }
         1 => {
             // Attention CTAs compete with projection prefetch for SMs and L2.
+            for proj in [10, 32, 40, 48, 56] {
+                let late = Config::split(proj).late;
+                add(Config {
+                    proj,
+                    late,
+                    ..anchor
+                });
+            }
             for proj in [0, 32, 48, 56, 64] {
                 for kv in [0, 12, 16, 21, 24, 32] {
-                    add(Config { proj, kv, ..anchor });
+                    add(Config {
+                        proj,
+                        kv,
+                        late: 0,
+                        ..anchor
+                    });
                 }
             }
         }
@@ -167,12 +199,16 @@ impl CudaDecodeModel {
     pub(super) fn configure_decode(&mut self) -> Result<(), BackendError> {
         let mode = std::env::var("TRITIUM_DECODE_TUNE").unwrap_or_default();
         let refresh = match mode.as_str() {
+            "split" => {
+                self.decode_config = Config::split(48);
+                return Ok(());
+            }
             "" | "off" => return Ok(()),
             "load" | "on" => false,
             "refresh" => true,
             _ => {
                 return Err(BackendError::InvalidInput(
-                    "TRITIUM_DECODE_TUNE expects off, load, on or refresh".into(),
+                    "TRITIUM_DECODE_TUNE expects off, split, load, on or refresh".into(),
                 ));
             }
         };
@@ -183,7 +219,7 @@ impl CudaDecodeModel {
             .map_err(|e| driver_err("decode GPU UUID", &e))?;
         let id = u128::from_ne_bytes(uuid.bytes.map(|b| b as u8));
         let key = format!(
-            "bitnet-joint-v2-{id:032x}-{}-{}-{}-{}-{}",
+            "bitnet-joint-v3-{id:032x}-{}-{}-{}-{}-{}",
             backend::query_driver_version(),
             env!("TRITIUM_DECODE_IMAGE"),
             self.max_ctx,
@@ -244,6 +280,7 @@ impl CudaDecodeModel {
                 qkv: 48,
                 down: 64,
                 proj: 56,
+                late: 0,
                 kv: 16,
                 stripes: [32, 0, 64, 64],
             },
@@ -413,6 +450,15 @@ mod tests {
     }
 
     #[test]
+    fn split_covers_gate_once() {
+        for proj in 10..=64 {
+            let c = Config::split(proj);
+            assert!(c.valid());
+            assert_eq!(c.early_gate() + c.late, 13824 * 512 / 32768);
+        }
+    }
+
+    #[test]
     fn stripe_boundaries() {
         let c = Config {
             stripes: [32, 64, 128, 0],
@@ -445,6 +491,11 @@ mod tests {
                 ..c
             },
             Config { proj: 65, ..c },
+            Config { late: 1, ..c },
+            Config {
+                late: usize::MAX,
+                ..c
+            },
             Config {
                 stripes: [96; 4],
                 ..c

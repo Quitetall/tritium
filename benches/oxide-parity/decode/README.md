@@ -77,18 +77,34 @@ launch geometry when comparing the options.
   RoPE writes both key layouts. After prefill or other canonical writes
   the next graph step refreshes missing rows. The mirror costs 300 MiB
   for 30 layers at capacity 4096. Rollback truncates its valid prefix.
-* `head4` uses 40 groups of 64 FP16 weights per row. Each group has an
-  FP32 scale s = max(abs(w))/7 and two signed offset codes per byte.
-  Screening reads 1440 logical bytes per row including scales. The
-  radius is 0.505 times the sum of s times the group activation L1 norms,
-  plus 1e-25. Each coordinate rounds to within 0.50002 scale. The
-  87-rounding bound below also covers the shorter grouped estimate
-  reduction and its weighted norm. With magnitudes at most 7 scale,
-  the remaining margin covers the FP32 dot, norm and endpoint errors.
+* `head4` uses 40 groups of 64 FP16 weights per row. The current
+  image stores the FP16 minimum and maximum in each metadata word,
+  with two unsigned codes per byte. The previous pinned image retains
+  its symmetric scale and offset codes. Both read 1440 bytes per row.
+  For the new image let s = (max - min)/15 and M = max(abs(min), abs(max)).
+  The radius is the sum of (0.501 s + 0.00005 M) times each group
+  activation L1 norm, plus 1e-25. Nearest rounding costs half a step.
+  The magnitude term covers endpoint arithmetic, the estimate and the
+  exact dot even for constant groups. Each dot has fewer than 100 FP32
+  roundings on a path (relative error below 0.000006 when normal).
+  Subtraction and reconstruction cost less than 0.000002 M, leaving
+  slack for norm and final endpoint rounding. As with the five-bit
+  screen, the absolute term covers underflow.
   Nonfinite rows and unsafe norms force full evaluation. Every surviving
   row is rescored from FP16. Use the head audit to measure total logical
   reads, since extra survivors can erase the screening savings.
   Do not combine with `TRITIUM_FULL_HEAD=1`.
+
+For long contexts, append `long` to the attention checker invocation.
+It checks both layouts against split attention and alternates their
+order in six rounds of 128 launches. Each line gives context, stripe
+width (0 means adaptive), round, tiled flag and microseconds per launch.
+These repeated reads use warm caches. Exclude round zero.
+For full-model measurements set `TRITIUM_LONG_DECODE=1` on gemv_decode
+with the GGUF as its only argument. Compare unset experiments against
+`keys`. Each process grows one prefix, then replays the final 64 tokens
+of each supported window through 4096 seven times. Exclude repetition
+zero and verify the JSONL tokens including the intervening chains.
 
 Run the existing attention checker with the extra argument `tiled` to
 check incremental mirror construction and all target stripe widths.
@@ -100,7 +116,13 @@ projection sizes. The standard commands below still exercise the baseline.
 Build the current decode image, select the Rust graph and set
 `TRITIUM_DECODE_TUNE=on` to tune once on an idle Ada GPU. Use `load`
 for a cache-only lookup, `refresh` for a new sweep or `off` (default)
-for the original geometry. This setting is independent of IMMA tuning.
+for the original geometry. Use `split` for a fixed split prefetch
+schedule. Attention issues ten 128 KiB output requests followed by
+38 gate/up requests. The following FFN normalization requests the
+remaining 64 chunks of 32 KiB, starting at the first untouched byte.
+The tuner also compares other partitions with early-only plans.
+Its v3 cache rejects overlapping or out-of-range requests.
+This setting is independent of IMMA tuning.
 The drafter and older pinned images keep their existing geometry.
 
 The cold sweep uses an empty KV arena and a synthetic token before graph

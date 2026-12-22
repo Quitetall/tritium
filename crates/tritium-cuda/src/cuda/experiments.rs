@@ -1,6 +1,7 @@
 //! Independent opt-ins for the packed 2B4T graph. No change to canonical KV.
 use super::*;
 
+pub(super) const AFFINE: bool = matches!(env!("TRITIUM_AFFINE").as_bytes(), b"1");
 pub(super) const TRIO: bool = matches!(env!("TRITIUM_TRIO").as_bytes(), b"1");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +51,8 @@ pub(super) struct ExtraKernels {
     pub(super) bounds: sys::CUfunction,
 }
 
-// One scale per 64 weights, two nibbles per lane. Nonfinite groups
+// Keep the previous scale ABI for older pinned images. New metadata is
+// two raw FP16 endpoints in one 32-bit slot. Nonfinite groups
 // force an exhaustive FP16 read by making their radius nonfinite.
 pub(super) fn pack_head4(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
     let mut bytes = vec![0i8; table.len() / 2];
@@ -61,20 +63,34 @@ pub(super) fn pack_head4(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
         .iter()
         .zip(bytes.as_chunks_mut::<32>().0)
     {
-        let mut peak = 0f32;
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for &v in group {
             let x = half::f16::from_bits(v).to_f32();
             if !x.is_finite() {
-                peak = f32::INFINITY;
+                lo = f32::NEG_INFINITY;
+                hi = f32::INFINITY;
                 break;
             }
-            peak = peak.max(x.abs());
+            lo = lo.min(x);
+            hi = hi.max(x);
         }
-        let scale = peak / 7.;
-        scales.push(scale);
-        if scale > 0. && scale.is_finite() {
+        let step = if AFFINE {
+            let bits = |v| u32::from(half::f16::from_f32(v).to_bits());
+            scales.push(f32::from_bits(bits(lo) | (bits(hi) << 16)));
+            (hi - lo) / 15.
+        } else {
+            let scale = hi.max(-lo) / 7.;
+            scales.push(scale);
+            scale
+        };
+        if step > 0. && step.is_finite() {
             let code = |i: usize| {
-                ((half::f16::from_bits(group[i]).to_f32() / scale).round() as i32 + 7) as u8
+                let x = half::f16::from_bits(group[i]).to_f32();
+                if AFFINE {
+                    ((x - lo) / step).round().clamp(0., 15.) as u8
+                } else {
+                    ((x / step).round() as i32 + 7) as u8
+                }
             };
             for (lane, b) in dst.iter_mut().enumerate() {
                 *b = (code(lane) | (code(lane + 32) << 4)) as i8;

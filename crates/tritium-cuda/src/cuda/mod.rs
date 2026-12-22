@@ -4509,6 +4509,24 @@ impl CudaDecodeModel {
         };
         #[cfg(gemv_pilot)]
         if self.raw().rust_decode {
+            let mut weights = _next.w;
+            let blocks = if self.five_rows.is_empty() {
+                0
+            } else {
+                let config = self.decode_config;
+                let total = _next.n * _next.rb / 32768;
+                let (skip, budget) = match (n, _next.n) {
+                    (2560, 3840) => (0, config.qkv),
+                    (6912, 2560) => (0, config.down),
+                    (2560, 13824) if config.late > 0 => (config.early_gate(), config.late),
+                    _ => (0, 0),
+                };
+                let count = total.saturating_sub(skip).min(budget);
+                if count != 0 {
+                    weights += (skip * 32768) as sys::CUdeviceptr;
+                }
+                count as u32
+            };
             let mut args = [
                 pp(&x),
                 pp(&w),
@@ -4516,20 +4534,8 @@ impl CudaDecodeModel {
                 pp(&n_i),
                 pp(&d_qact),
                 pp(&d_act_scale),
-                pp(&_next.w),
+                pp(&weights),
             ];
-            let blocks = if self.five_rows.is_empty() {
-                0
-            } else {
-                // Attention already requests all output and gate/up weights.
-                // Only prefetch QKV and down here, in whole 32 KiB blocks.
-                let budget = match (n, _next.n) {
-                    (2560, 3840) => self.decode_config.qkv,
-                    (6912, 2560) => self.decode_config.down,
-                    _ => 0,
-                };
-                (_next.n * _next.rb / 32768).min(budget) as u32
-            };
             return raw_launch(
                 func,
                 (blocks + 1, 1, 1),

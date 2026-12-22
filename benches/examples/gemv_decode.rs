@@ -18,6 +18,57 @@ fn main() {
     let prompt = ids("token_ids");
     let expected = ids("greedy_ids");
     let positions: Vec<_> = (0..prompt.len()).collect();
+    if std::env::var_os("TRITIUM_LONG_DECODE").is_some() {
+        let logits = runner.forward(&prompt, &positions).unwrap();
+        let mut token = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        let mut pos = prompt.len();
+        // Retain the entire prefix. Replay each final window from the same
+        // cursor so every timed call includes the same 64 positions.
+        for end in [512usize, 1024, 2048, 4096] {
+            if end > runner.config.n_ctx as usize {
+                break;
+            }
+            let start = end - 64;
+            while pos < start {
+                let k = (start - pos).min(64);
+                let ids = runner
+                    .decode_greedy_chain(token, pos, k, u32::MAX)
+                    .unwrap()
+                    .expect("CUDA chain");
+                assert_eq!(ids.len(), k);
+                println!("{}", serde_json::json!({"position":pos, "tokens":ids}));
+                token = ids[k - 1];
+                pos += k;
+            }
+            let mut last = token;
+            for rep in 0..7 {
+                if rep > 0 {
+                    runner.truncate_kv(start).unwrap();
+                }
+                let begin = Instant::now();
+                let ids = runner
+                    .decode_greedy_chain(token, start, 64, u32::MAX)
+                    .unwrap()
+                    .expect("CUDA chain");
+                let elapsed = begin.elapsed();
+                assert_eq!(ids.len(), 64);
+                last = ids[63];
+                println!(
+                    "{}",
+                    serde_json::json!({"position":start, "end":end, "rep":rep, "tokens":ids, "decode_tps":64.0/elapsed.as_secs_f64()})
+                );
+            }
+            token = last;
+            pos = end;
+        }
+        assert!(pos >= 512);
+        return;
+    }
     // Untimed teacher forcing gives the same input even after an argmax divergence.
     if let Some(dest) = std::env::args().nth(2) {
         use std::io::Write;

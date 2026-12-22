@@ -7458,6 +7458,11 @@ fn check_head_screen(grouped: bool) {
     table[12 * width + 1] = f16::from_f32(21.0).to_bits();
     table[width] = f16::NAN.to_bits();
     table[2 * width] = 1;
+    // Constant and narrow, large-offset groups exercise the absolute
+    // magnitude term even when the quantizer step is zero.
+    table[13 * width..14 * width].fill(f16::from_f32(-2048.).to_bits());
+    table[14 * width..15 * width].fill(f16::from_f32(-1024.).to_bits());
+    table[14 * width + 1] = f16::from_f32(-1025.).to_bits();
     for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
         *x = f16::from_f32(((i * 61) % 101) as f32 / 128.0 - 0.4).to_bits();
     }

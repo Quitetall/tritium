@@ -1190,7 +1190,7 @@ pub unsafe fn cooperative_projection(
 pub unsafe fn head_bounds4(
     h: *const f32,
     bytes: *const i8,
-    meta: *const f32,
+    meta: *const u32,
     estimates: *mut f32,
     upper: *mut f32,
 ) {
@@ -1198,7 +1198,7 @@ pub unsafe fn head_bounds4(
     let row = thread::blockIdx_x() as usize * 8 + t / 32;
     let lane = t % 32;
     unsafe {
-        // Two columns per lane and one scale per group of 64. Accumulate
+        // Two columns per lane and two FP16 endpoints per group. Accumulate
         // the weighted L1 bound without a second pass over the hidden row.
         let mut sum = 0.0f32;
         let mut norm = 0.0f32;
@@ -1207,12 +1207,18 @@ pub unsafe fn head_bounds4(
         #[unroll]
         while i < 40 {
             let q = *bytes.add(row * 1280 + i * 32 + lane) as u8;
-            let s = *meta.add(row * 40 + i);
+            let limits = *meta.add(row * 40 + i);
+            let (lo, hi): (f32, f32);
+            ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") lo,in("h") limits as u16,options(register_only));
+            ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") hi,in("h") (limits >> 16) as u16,options(register_only));
+            let s = (hi - lo) / 15.0;
             let x = *h.add(i * 64 + lane);
             let y = *h.add(i * 64 + lane + 32);
-            sum += (x * ((q & 15) as i32 - 7) as f32 + y * ((q >> 4) as i32 - 7) as f32) * s;
+            sum += x * (lo + (q & 15) as f32 * s) + y * (lo + (q >> 4) as f32 * s);
             let l1 = x.abs() + y.abs();
-            norm += l1 * s;
+            // Even constant groups need rounding slack relative to
+            // their absolute magnitude, independent of the interval width.
+            norm += l1 * (0.501 * s + 0.00005 * lo.abs().max(hi.abs()));
             magnitude += l1;
             i += 1;
         }
@@ -1232,7 +1238,7 @@ pub unsafe fn head_bounds4(
         }
         if lane == 0 {
             let center = sum;
-            let radius = norm * 0.505 + 1.0e-25;
+            let radius = norm + 1.0e-25;
             let valid = magnitude < 1.0e28 && norm.is_finite() && center.is_finite();
             *estimates.add(row) = if valid { center } else { f32::NEG_INFINITY };
             *upper.add(row) = if valid {
