@@ -1,0 +1,196 @@
+{
+  "arms": {
+    "salt/cost@12": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/cost@18": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/cost@24": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/cost@6": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/cost@9": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/cost@adaptive": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/cost@wide": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@12": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@18": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@24": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@6": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@9": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@adaptive": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/master@wide": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@12": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@18": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@24": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@6": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@9": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@adaptive": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "salt/ste16@wide": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "ste/carry": [
+      4
+    ]
+  },
+  "binary": "5aefb87a9f703b3c58b2cbb4b6ff8fc65d736fda0d0d2bb5539557ed23bc0357",
+  "commit": "961e799030ab5eeb4be015204ad2e85c94211274",
+  "cpu": "\t: Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "machine": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "paired_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+  "script": "16047efbf9647e27157d83947c7523fedcb827fa328e3f4a8e3ee905da6f580c",
+  "selection": "min(loss_sum, param)",
+  "status": "",
+  "tune_seed": 101,
+  "workers": 4
+}

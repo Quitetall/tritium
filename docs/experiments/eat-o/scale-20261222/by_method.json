@@ -1,0 +1,5 @@
+{
+  "cost": "salt/cost@6",
+  "master": "salt/master@12",
+  "ste16": "salt/ste16@wide"
+}
