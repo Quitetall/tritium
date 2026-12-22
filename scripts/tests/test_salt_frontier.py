@@ -28,10 +28,62 @@ if torch is not None:
             sys.modules[key] = module
         import salt_frontier as probe
         import salt_moe_output as moe
+        import salt_route_budget as route
 
 
 @unittest.skipIf(torch is None, "requires torch and safetensors")
 class Frontier(unittest.TestCase):
+    def test_allocation_bounds_against_full_enumeration(self):
+        from itertools import product
+        import numpy as np
+
+        rng = np.random.default_rng(7251)
+        for _ in range(10):
+            gain = rng.integers(-3, 9, size=(5, 4))
+            gain[:, 0] = 0
+            hits = rng.integers(0, 6, size=5)
+            for whole in (False, True):
+                options = (0, 3) if whole else range(4)
+                for space, limit in [(0, 0), (3, 0), (5, 13), (6, 99), (15, 99)]:
+                    best = max(sum(gain[i, x] for i, x in enumerate(p))
+                               for p in product(options, repeat=5)
+                               if sum(p) <= space and hits @ p <= limit)
+                    row = route.solve(gain, hits, space, limit, whole=whole)
+                    plan = row["plan"]
+                    self.assertTrue(all(x in options for x in plan))
+                    self.assertLessEqual(sum(plan), space)
+                    self.assertLessEqual(hits @ plan, limit)
+                    self.assertEqual(row["gain"], sum(gain[i, x] for i, x in enumerate(plan)))
+                    self.assertLessEqual(row["gain"], best)
+                    self.assertGreaterEqual(row["upper"]+1e-8, best)
+                    if limit == 99:
+                        self.assertEqual(row["gain"], best)
+        for bad in [np.zeros((5, 3)), np.ones((5, 4)), np.full((5, 4), np.nan)]:
+            with self.assertRaises(ValueError):
+                route.solve(bad, hits, 2, 99)
+
+    def test_matrix_cost_and_selective_composition(self):
+        ids = torch.tensor([[1, 0], [2, 3]]*4)
+        frequency = route.frequencies(ids, 4)
+        self.assertEqual(frequency["serial"].tolist(), [4]*4)
+        self.assertEqual(frequency["reuse8"].tolist(), [1]*4)
+        for plan, maps in [([0]*4, 0), ([3]*4, 0), ([3, 0, 0, 3], 1), ([0, 1, 2, 3], 2)]:
+            sizes = route.cost(plan, frequency)
+            for key, block in (("b3", 56), ("d2", 68)):
+                size = sizes[key]
+                table = sum(6+x for x in plan)*block*4096
+                self.assertEqual(size["bytes"], table+maps*16)
+                self.assertEqual(size["serial"], 4*table)
+                self.assertEqual(size["reuse8"], table)
+        buf = dict(base=torch.zeros(8, 2))
+        for i, name in enumerate(("down_delta", "gate_delta", "changes")):
+            buf[name] = torch.full((8, 2, 2), 2.**i)
+        pred = route.compose(buf, ids, [0, 1, 2, 3])
+        self.assertEqual(pred.tolist(), [[1., 1.], [6., 6.]]*4)
+        for bad in [ids[:7], torch.zeros_like(ids), ids+1, ids-1]:
+            with self.assertRaises(ValueError):
+                route.frequencies(bad, 4)
+
     def test_complete_mixture_objective_includes_cross_terms(self):
         ids = torch.tensor([[0, 1], [1, 2], [2, 0], [1, 0]])
         generator = torch.Generator().manual_seed(692)

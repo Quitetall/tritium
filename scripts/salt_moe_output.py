@@ -133,7 +133,7 @@ def energy(x):
     return x.double().square().sum().item()
 
 
-def accumulate(data, layer, package):
+def accumulate(data, layer, package, *, matrix_changes=False):
     """Collect complete errors and per-slot changes, always in routing order."""
     buffers = {}
     for split, (x, ids, weights) in data.items():
@@ -142,6 +142,9 @@ def accumulate(data, layer, package):
                               gate=q8.clone(), down=q8.clone(), q8_bytes=size,
                               changes=torch.empty(*ids.shape, HIDDEN),
                               visited=torch.zeros_like(ids, dtype=torch.bool))
+        if matrix_changes:
+            for name in ("gate_delta", "down_delta"):
+                buffers[split][name] = torch.empty_like(buffers[split]["changes"])
     train = data["calibration"]
     expert_records = []
     for i in range(EXPERTS):
@@ -161,14 +164,21 @@ def accumulate(data, layer, package):
             ref, _ = output(rows, w1, w2)
             p2, h2 = output(rows, a, b)
             p3, h3 = output(rows, u, v)
-            for name, values in (("reference", ref), ("base", p2), ("gate", F.linear(h3, b)),
-                                 ("down", F.linear(h2, v))):
+            gate = F.linear(h3, b)
+            down = F.linear(h2, v)
+            for name, values in (("reference", ref), ("base", p2), ("gate", gate), ("down", down)):
                 buf[name].index_add_(0, pos, route * values)
+            if matrix_changes:
+                buf["gate_delta"][pos, slot] = route * (gate-p2)
+                buf["down_delta"][pos, slot] = route * (down-p2)
             buf["changes"][pos, slot] = route * (p3-p2)
             buf["visited"][pos, slot] = True
             record[split] = dict(count=len(pos), route_energy=energy(route),
                                  ref_energy=energy(route*ref), p2_loss=energy(route*(ref-p2)),
                                  p3_loss=energy(route*(ref-p3)))
+            if matrix_changes:
+                record[split].update(gate_loss=energy(route*(ref-gate)),
+                                     down_loss=energy(route*(ref-down)))
         record["seconds"] = time.monotonic() - start
         expert_records.append(record)
         if (i+1) % 16 == 0:
