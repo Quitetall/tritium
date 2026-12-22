@@ -146,6 +146,8 @@ def exercise(driver, modules, name, fields, rng):
 
 
 def main(ref, rust):
+    if ref.read_bytes() == rust.read_bytes():
+        raise ValueError("identical differential inputs")
     abi = entries(ref)
     funcs = signatures()
     if len(abi) != 110 or entries(rust) != abi or set(funcs) != set(abi):

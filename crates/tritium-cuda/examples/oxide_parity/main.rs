@@ -7,6 +7,7 @@ use cudarc::{
 };
 use std::{path::Path, sync::Arc};
 
+mod checks;
 mod eat;
 mod gemv;
 mod residual;
@@ -130,6 +131,11 @@ fn paired(
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [command, tail @ ..] = args.as_slice()
+        && command == "check"
+    {
+        return checks::run(tail);
+    }
     let [mode, reference, candidate, pairs, rest @ ..] = args.as_slice() else {
         anyhow::bail!("expected residual|eat|gemv REF.ptx CANDIDATE.ptx PAIRS [WARPS READ.ptx]");
     };
