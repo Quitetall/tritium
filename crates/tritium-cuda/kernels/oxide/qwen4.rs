@@ -195,6 +195,40 @@ unsafe fn dense(w: *const u16, x: *const f32, k: usize) -> f32 {
 }
 #[device]
 unsafe fn q8(w: *const i8, s: *const u16, x: *const f32, k: usize) -> f32 {
+    // Specialize the 2048-wide mixer. Independent chunks may issue
+    // together but both ordered FMA chains retain the reference order.
+    if k == 2048 && (x as usize | w as usize) & 15 == 0 {
+        let mut acc = 0.;
+        let mut chunk = 0;
+        #[unroll]
+        while chunk < 4 {
+            let base = lane() * 16 + chunk * 512;
+            let mut dot = 0.;
+            unsafe {
+                let (a, b, c, d): (u32, u32, u32, u32);
+                let ptr = w.add(base);
+                ptx_asm!("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];",out("=r") a,out("=r") b,out("=r") c,out("=r") d,in("l") ptr);
+                let words = [a, b, c, d];
+                let mut i = 0;
+                #[unroll]
+                while i < 4 {
+                    let (u, v, y, z): (f32, f32, f32, f32);
+                    let src = x.add(base + 4 * i);
+                    ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") u,out("=f") v,out("=f") y,out("=f") z,in("l") src);
+                    let word = words[i];
+                    dot = fm(word as i8 as f32, u, dot);
+                    dot = fm((word >> 8) as i8 as f32, v, dot);
+                    dot = fm((word >> 16) as i8 as f32, y, dot);
+                    dot = fm((word >> 24) as i8 as f32, z, dot);
+                    i += 1;
+                }
+                acc = fm(half(*s.add(base / 32)), dot, acc);
+            }
+            chunk += 1;
+        }
+        return reduce::<false>(acc);
+    }
+
     let mut base = lane() * 16;
     let mut acc = 0.;
     while base < k {

@@ -97,6 +97,16 @@ pub(super) fn pack_head4(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
             }
         }
     }
+    // One word per lane for four neighboring groups. No row crosses
+    // the 128-byte tile boundary, including all-zero groups.
+    if matches!(env!("TRITIUM_VECTOR_HEAD").as_bytes(), b"1") {
+        for tile in bytes.as_chunks_mut::<128>().0 {
+            let original = *tile;
+            for (i, byte) in tile.iter_mut().enumerate() {
+                *byte = original[(i % 4) * 32 + i / 4];
+            }
+        }
+    }
     (bytes, scales)
 }
 

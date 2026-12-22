@@ -79,8 +79,11 @@ launch geometry when comparing the options.
   for 30 layers at capacity 4096. Rollback truncates its valid prefix.
 * `head4` uses 40 groups of 64 FP16 weights per row. The current
   image stores the FP16 minimum and maximum in each metadata word,
-  with two unsigned codes per byte. The previous pinned image retains
-  its symmetric scale and offset codes. Both read 1440 bytes per row.
+  with two unsigned codes per byte. The vector image packs four
+  consecutive groups into one u32 per lane. The host selects this
+  layout by the image digest and retains byte loads for older images.
+  The oldest grouped image uses symmetric scale and offset codes.
+  All grouped versions read 1440 bytes per row.
   For the new image let s = (max - min)/15 and M = max(abs(min), abs(max)).
   The radius is the sum of (0.501 s + 0.00005 M) times each group
   activation L1 norm, plus 1e-25. Nearest rounding costs half a step.

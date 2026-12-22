@@ -39,7 +39,12 @@ For other developer binaries, set `TRITIUM_QWEN4_SERVING_PTX=$OUT/qwen4_oxide.pt
 **at build time**. Only the reviewed byte digest is accepted; a changed
 digest requires an explicit rebuild, comparison and pin change. Check-only
 PTX and non-Ada execution are rejected. Unset the variable and rebuild to
-restore NVCC. Do not set other experimental image overrides.
+restore NVCC. Keep the overlay-only comparison separate from the
+all-Rust build in the kernel crate. For an isolated Q8 comparison,
+append `--prior /absolute/path/to/previous.ptx` to q8_timing.py.
+The 2048-column specialization uses aligned 16-byte weight and activation
+loads. Other widths and unaligned rows retain the scalar loop. Exercise
+both single and batched entry points with device_checks.py.
 
 ## Measurement
 

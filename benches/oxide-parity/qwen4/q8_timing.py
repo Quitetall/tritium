@@ -41,7 +41,7 @@ def capture(d, stream, module, n, inputs, y, tile, nodes):
     return executable
 
 
-def timing(out, check):
+def timing(out, check, prior):
     if not check:
         admit()
     d = Driver()
@@ -57,11 +57,14 @@ def timing(out, check):
         d.upload(rng.normal(size=k).astype(np.float32)),
     ]
     graphs, outputs = {}, []
-    for key, module in (
+    modules = [
         ("nvcc", "qwen4_resident.ptx"),
         ("oxide", "qwen4_oxide.ptx"),
         ("tile", "tile.cubin"),
-    ):
+    ]
+    if prior:
+        modules.append(("prior", prior.resolve()))
+    for key, module in modules:
         y = d.output(n)
         graphs[key] = capture(
             d, stream, out / module, n, inputs, y, key == "tile", 2 if check else NODES
@@ -113,6 +116,7 @@ def timing(out, check):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path)
+    p.add_argument("--prior", type=Path, help="additional reference Q8 PTX")
     p.add_argument("--check", action="store_true", help="correctness only; do not time")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     timing(**vars(p.parse_args()))

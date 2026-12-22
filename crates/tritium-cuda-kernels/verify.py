@@ -17,6 +17,7 @@ if __name__ == "__main__":
     if entries(images / "eat/ptx/eat.ptx") != {"eat_validate", "eat_step"}:
         raise SystemExit("EAT kernel inventory mismatch")
     for name, source in [
+        ("general", "decode"),
         ("train", "train_grad"),
         ("qtea", "qtea"),
         ("semantic", "semantic_additive"),

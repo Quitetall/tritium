@@ -39,6 +39,7 @@ fn main() {
     for name in [
         "TRITIUM_NVCC_FREE",
         "TRITIUM_NVCC_GATE_RUN",
+        "TRITIUM_GENERAL_OXIDE_PTX",
         "TRITIUM_EAT_OXIDE_PTX",
         "TRITIUM_DECODE_COMPAT_PTX",
     ] {
@@ -165,7 +166,7 @@ fn main() {
         &out_dir,
         "qwen4_oxide",
         "TRITIUM_QWEN4_SERVING_PTX",
-        "d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
+        "02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
     ) {
         println!("cargo:rustc-cfg=oxide_qwen4");
     }
@@ -224,8 +225,12 @@ fn main() {
         let digest = blake3::hash(&bytes).to_hex();
         println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
         // Only pinned feedback images accept the extended control block.
-        let affine =
-            digest.as_str() == "42ba4c11e2e24de908d296b801714e70ae18490fd62115e79b3fe7b58ade214d";
+        let vector =
+            digest.as_str() == "2850b4860953260a1075532f3e1b55750bb9a75de9a51b872fce633e0ee08738";
+        println!("cargo:rustc-env=TRITIUM_VECTOR_HEAD={}", u8::from(vector));
+        let affine = vector
+            || digest.as_str()
+                == "42ba4c11e2e24de908d296b801714e70ae18490fd62115e79b3fe7b58ade214d";
         println!("cargo:rustc-env=TRITIUM_AFFINE={}", u8::from(affine));
         let trio = affine
             || digest.as_str()
@@ -256,7 +261,18 @@ fn main() {
         std::fs::write(out_dir.join("pilot.ptx"), bytes).expect("write benchmark PTX");
         println!("cargo:rustc-cfg=gemv_pilot");
     }
-    if std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_some() {
+    if std::env::var_os("TRITIUM_GENERAL_OXIDE_PTX").is_some() {
+        assert!(
+            std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_none(),
+            "conflicting general decode images"
+        );
+        assert!(oxide_image(
+            &out_dir,
+            "decode",
+            "TRITIUM_GENERAL_OXIDE_PTX",
+            "9e6614b4306dddbd7289f2d9a6bbfd00770aa9c576dacfc33d7a3705cda6d286"
+        ));
+    } else if std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_some() {
         assert!(
             !strict,
             "Rust-only gate rejects the C++ decode compatibility image"
