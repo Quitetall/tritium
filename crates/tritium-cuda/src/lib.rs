@@ -5,6 +5,8 @@
 //! compiled from `kernels/tq2_0_add.cu` to PTX by `build.rs` (via `nvcc`) and
 //! loaded at runtime with [`include_str!`].
 //!
+//! See tritium-cuda-kernels/README.md for pinned images and the NVCC-free build gate.
+//!
 //! ## Feature gating — `--features cuda`
 //!
 //! **All GPU code in this crate is behind the `cuda` cargo feature.** The default
@@ -12,7 +14,7 @@
 //! `cudarc`, runs no `nvcc`, and registers no backend. This is what cpu-only CI
 //! lanes (and developer machines without a GPU) build.
 //!
-//! Building with `--features cuda` **requires a full CUDA toolkit** (so `build.rs`
+//! By default, building with `--features cuda` requires a full CUDA toolkit (so `build.rs`
 //! can find `nvcc` to emit PTX) and a working **NVIDIA GPU + driver** at runtime
 //! (so the backend's `init` can open device 0). Neither is present on cpu-only
 //! lanes, so the feature is validated on a **separate GPU CI lane (Wave D)**, never

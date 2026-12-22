@@ -32,3 +32,16 @@ pub unsafe fn eat_step(w: *mut f32, g: *const f32, r: *mut i32, n: i32, units: f
         *w.add(i) = trit as f32;
     }
 }
+
+/// # Safety
+/// The gradient covers n elements and invalid points at a zeroed device u32.
+/// Run all validation launches before any parameter mutation.
+#[kernel]
+pub unsafe fn eat_validate(g: *const f32, n: i32, invalid: *mut u32) {
+    let i = thread::index_1d().get();
+    unsafe {
+        if i < n as usize && !(*g.add(i)).is_finite() {
+            ptx_asm!("atom.global.or.b32 _, [%0], 1;", in("l") invalid, clobber("memory"));
+        }
+    }
+}

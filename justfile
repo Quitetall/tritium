@@ -60,6 +60,10 @@ gate:
 green-gate:
     bash tools/green_gate.sh
 
+# Build real CUDA without nvcc. Default rust mode rejects the compatibility PTX.
+nvcc-free mode="rust":
+    bash tools/nvcc_free.sh "$1"
+
 # Build and verify both Ada Qwen4 variants in an empty external directory.
 qwen4-oxide cuda_rust out:
     bash benches/oxide-parity/qwen4/gate.sh "$1" "$2"

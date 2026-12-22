@@ -35,6 +35,32 @@ const IMMA_MIN_ARCH: &str = "80";
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(oxide_imma)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_eat)");
+    for name in [
+        "TRITIUM_NVCC_FREE",
+        "TRITIUM_NVCC_GATE_RUN",
+        "TRITIUM_EAT_OXIDE_PTX",
+        "TRITIUM_DECODE_COMPAT_PTX",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let mode = std::env::var_os("TRITIUM_NVCC_FREE");
+    let strict = match mode.as_deref().map(std::ffi::OsStr::to_str) {
+        None | Some(Some("compat")) => false,
+        Some(Some("rust")) => true,
+        _ => panic!("TRITIUM_NVCC_FREE expects compat or rust"),
+    };
+    if mode.is_some() {
+        assert!(
+            std::env::var_os("CARGO_FEATURE_CUDA").is_some() && !check_only(),
+            "NVCC-free gate requires real CUDA, no check-only builds"
+        );
+        assert!(
+            std::env::var_os("TRITIUM_EAT_OXIDE_PTX").is_some()
+                && std::env::var_os("TRITIUM_GEMV_PILOT_PTX").is_some(),
+            "NVCC-free gate requires EAT and decode images"
+        );
+    }
     println!("cargo:rustc-check-cfg=cfg(oxide_qwen4)");
     println!("cargo:rustc-check-cfg=cfg(oxide_resident)");
     println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_SERVING_PTX");
@@ -123,13 +149,13 @@ fn main() {
         return;
     }
 
-    let nvcc = find_nvcc().unwrap_or_else(|| {
-        panic!(
-            "tritium-cuda: the `cuda` feature is enabled but `nvcc` was not found. \
-             Install the CUDA toolkit and set CUDA_PATH or CUDA_HOME (or put nvcc on PATH). \
-             Looked at $CUDA_PATH/bin, $CUDA_HOME/bin, /usr/local/cuda/bin, and PATH."
-        )
-    });
+    // Never probe the compiler in a no-NVCC build. All fallback calls
+    // pass through compile_ptx, including device-loss qualification.
+    let nvcc = if mode.is_none() {
+        Some(find_nvcc().expect("CUDA build requires nvcc or TRITIUM_NVCC_FREE"))
+    } else {
+        None
+    };
 
     let out_dir = PathBuf::from(
         std::env::var_os("OUT_DIR").expect("OUT_DIR is always set by cargo for build scripts"),
@@ -230,23 +256,57 @@ fn main() {
         std::fs::write(out_dir.join("pilot.ptx"), bytes).expect("write benchmark PTX");
         println!("cargo:rustc-cfg=gemv_pilot");
     }
-    compile_ptx(
-        &nvcc,
-        Path::new("kernels/decode.cu"),
-        &out_dir.join("decode.ptx"),
-        add_min_arch,
-        if pilot.is_some() {
-            &["--fmad=false", "-DTRITIUM_GEMV_PILOT"]
-        } else {
-            &["--fmad=false"]
-        },
-    );
+    if std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_some() {
+        assert!(
+            !strict,
+            "Rust-only gate rejects the C++ decode compatibility image"
+        );
+        assert!(
+            pilot.is_some() && mode.is_some(),
+            "compatibility PTX requires the NVCC-free pilot build"
+        );
+        assert_eq!(
+            blake3::hash(&std::fs::read("kernels/decode.cu").expect("read decode source"))
+                .to_hex()
+                .as_str(),
+            "4bebf1944fa2a340d6c73aa4d6af8c377ea67554a81a99a945b29fac7e7b3fc0",
+            "compatibility image stale for decode.cu"
+        );
+        // A previously compiled NVCC image, deliberately separate from
+        // Oxide pins. It must never count as Rust kernel coverage.
+        assert!(oxide_image(
+            &out_dir,
+            "decode",
+            "TRITIUM_DECODE_COMPAT_PTX",
+            "933f8e69045c1beedc5d4238d23d07ddd1cf31def0c74b7fb4691129f612b228"
+        ));
+    } else {
+        compile_ptx(
+            &nvcc,
+            Path::new("kernels/decode.cu"),
+            &out_dir.join("decode.ptx"),
+            add_min_arch,
+            if pilot.is_some() {
+                &["--fmad=false", "-DTRITIUM_GEMV_PILOT"]
+            } else {
+                &["--fmad=false"]
+            },
+        );
+    }
+    if oxide_image(
+        &out_dir,
+        "eat",
+        "TRITIUM_EAT_OXIDE_PTX",
+        "0f5d6eebb743f815cf8be08704c15ab0460910ad848fad0ffeff94eb56aa1204",
+    ) {
+        println!("cargo:rustc-cfg=oxide_eat");
+    }
 
     if oxide_image(
         &out_dir,
         "train_grad",
         "TRITIUM_TRAIN_OXIDE_PTX",
-        "889fd4c05a81d7757dd9844e719b77fbc6fe2ab1f14574ca97188d5e099dff55",
+        "889fd4c05a81d7757dd9844e719b77fbc6fe2ab1f14574ca97188d5e099dff55|4cc7940de114c132ca6fdd6419bf2f503aa0b2020f6f88fd456672122fc9241f",
     ) {
         assert_eq!(
             std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
@@ -380,7 +440,7 @@ fn main() {
         &out_dir,
         "qtea",
         "TRITIUM_QTEA_OXIDE_PTX",
-        "05974708eb0c56d6174902ff864f5405153944ee21f1e24e7312550eac41e33e",
+        "05974708eb0c56d6174902ff864f5405153944ee21f1e24e7312550eac41e33e|4c4ebd4727437ce03d011fc45eefa764b71e6a3f697ce272ccbc4739a97dda40",
     ) {
         compile_ptx(
             &nvcc,
@@ -441,7 +501,10 @@ fn main() {
 /// Compile a single `.cu` source to virtual PTX (no SASS) for `arch`, emitting it
 /// at `ptx_path`. Panics with an actionable message if nvcc is missing the source,
 /// fails, or silently produces nothing.
-fn compile_ptx(nvcc: &Path, src: &Path, ptx_path: &Path, arch: &str, extra: &[&str]) {
+fn compile_ptx(nvcc: &Option<PathBuf>, src: &Path, ptx_path: &Path, arch: &str, extra: &[&str]) {
+    let nvcc = nvcc
+        .as_ref()
+        .unwrap_or_else(|| panic!("NVCC-free gate blocked by {}", src.display()));
     let mut cmd = Command::new(nvcc);
     cmd.arg("-ptx")
         .arg(src)
