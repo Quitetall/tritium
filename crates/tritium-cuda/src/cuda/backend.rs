@@ -7353,7 +7353,9 @@ impl CudaBackend {
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
         #[cfg(gemv_pilot)]
-        let experiments = if n_embd == 2560 && graph_mode == "rust" {
+        let graph_mode_is_packed = graph_mode == "rust";
+        #[cfg(gemv_pilot)]
+        let experiments = if n_embd == 2560 && graph_mode_is_packed {
             Experiments::read()?
         } else {
             Experiments::default()
@@ -7955,6 +7957,12 @@ impl CudaBackend {
             mirrored: 0,
             #[cfg(gemv_pilot)]
             decode_config: decode_tune::Config::default(),
+            #[cfg(gemv_pilot)]
+            decode_weights: (n_embd == 2560
+                && vocab == 128256
+                && graph_mode_is_packed
+                && decode_tune::needs_identity())
+            .then(|| decode_tune::weights(spec)),
             batch_raw: None,
             imma_funcs,
             imma_min_m,

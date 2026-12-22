@@ -1,8 +1,101 @@
-//! Opt-in tuning for the packed BitNet target. All probes run before the
+//! Cached tuning for the packed BitNet target. All probes run before the
 //! first prefill on an empty cache. No request tokens enter the cache file.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
+
+const CACHE: &str = "bitnet-joint-v4";
+
+/// No large hashing pass on a cold default or disabled run.
+pub(super) fn needs_identity() -> bool {
+    match std::env::var("TRITIUM_DECODE_TUNE")
+        .as_deref()
+        .unwrap_or("")
+    {
+        "on" | "refresh" => true,
+        "" | "load" => cache_dir().join(CACHE).is_dir(),
+        _ => false,
+    }
+}
+
+/// Hash model inputs on the host. Projection payloads are folded in while
+/// packing five-trit rows, without any additional device transfers.
+pub(super) fn weights(spec: &DecodeModelSpec<'_>) -> Box<blake3::Hasher> {
+    let mut h = Box::new(blake3::Hasher::new());
+    let mut feed = |v: &[f32]| {
+        h.update(&(v.len() as u64).to_le_bytes());
+        h.update(bytemuck::cast_slice(v));
+    };
+    feed(&[spec.rms_eps, spec.rope_theta]);
+    feed(spec.token_embd);
+    feed(spec.output_norm);
+    for l in &spec.layers {
+        for v in [
+            l.attn_norm,
+            l.attn_sub_norm,
+            l.ffn_norm,
+            l.ffn_sub_norm,
+            l.q.scales,
+            l.k.scales,
+            l.v.scales,
+            l.o.scales,
+            l.gate.scales,
+            l.up.scales,
+            l.down.scales,
+        ] {
+            feed(v);
+        }
+    }
+    h
+}
+
+/// A missing bucket never inherits a short-context geometry. Limit the
+/// longest cases to the finalists to bound cold-start calibration cost.
+fn probes(capacity: usize, finals: bool) -> Vec<usize> {
+    let mut positions = vec![31, 95, 159, 223, 383];
+    if finals {
+        positions.extend([63, 126, 127, 254, 255, 1023, 2047, 4095]);
+        if capacity > 256 {
+            positions.push(capacity - 1);
+        }
+    }
+    positions.retain(|&p| p < capacity);
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+fn ctrl_at(pos: usize, columns: i32) -> [i32; CHAIN_START] {
+    let mut ctrl = [0; CHAIN_START];
+    ctrl[..5].copy_from_slice(&[1, pos as i32, pos as i32, columns, -1]);
+    ctrl
+}
+
+/// A retained logit must have exactly the exhaustive FP16 dot bits.
+/// Drop no ties at the maximum. Nonfinite references cannot calibrate.
+fn matches_head(reference: &[f32], logits: &[f32], winner: Option<i32>, screened: bool) -> bool {
+    if reference.is_empty() || reference.len() != logits.len() {
+        return false;
+    }
+    let mut best = f32::NEG_INFINITY;
+    let mut id = -1i32;
+    let mut dropped = f32::NEG_INFINITY;
+    for (i, (&expected, &got)) in reference.iter().zip(logits).enumerate() {
+        if !expected.is_finite() {
+            return false;
+        }
+        if expected >= best {
+            best = expected;
+            id = i as i32;
+        }
+        if screened && got == f32::NEG_INFINITY {
+            dropped = dropped.max(expected);
+        } else if expected.to_bits() != got.to_bits() {
+            return false;
+        }
+    }
+    dropped < best && winner.is_none_or(|v| v == id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +109,7 @@ pub(super) struct Config {
     pub late: usize,
     pub kv: u32,
     pub(super) stripes: [i32; 4],
+    pub(super) exhaustive: bool,
 }
 
 impl Default for Config {
@@ -28,6 +122,7 @@ impl Default for Config {
             late: 0,
             kv: 21,
             stripes: [0; 4],
+            exhaustive: false,
         }
     }
 }
@@ -76,14 +171,29 @@ impl Config {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     key: String,
     config: Config,
+    checksum: String,
+}
+
+fn checksum(key: &str, config: Config) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(key.as_bytes());
+    hasher.update(&serde_json::to_vec(&config).expect("numeric config"));
+    hasher.finalize().to_hex().to_string()
 }
 
 fn cached(path: &Path, key: &str) -> Option<Config> {
-    let e: Entry = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    (e.key == key && e.config.valid()).then_some(e.config)
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let e: Entry = serde_json::from_slice(&bytes).ok()?;
+    (e.key == key && e.config.valid() && e.checksum == checksum(key, e.config)).then_some(e.config)
 }
 fn save(path: &Path, key: String, config: Config) -> std::io::Result<()> {
     use std::io::Write;
@@ -95,7 +205,11 @@ fn save(path: &Path, key: String, config: Config) -> std::io::Result<()> {
     ));
     let mut file = fs::File::create_new(&tmp)?;
     let result = (|| {
-        file.write_all(&serde_json::to_vec(&Entry { key, config })?)?;
+        file.write_all(&serde_json::to_vec(&Entry {
+            checksum: checksum(&key, config),
+            key,
+            config,
+        })?)?;
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -107,7 +221,17 @@ fn save(path: &Path, key: String, config: Config) -> std::io::Result<()> {
 // Keep graph-wide choices together. A stripe selected for one projection
 // plan cannot be combined with the measured time of a different plan.
 fn select(mut c: Config, trials: &[(i32, [f32; 4])]) -> Option<(Config, f32)> {
-    if trials.is_empty() {
+    if trials.is_empty()
+        || trials.iter().any(|(width, times)| {
+            !matches!(*width, 0 | 32 | 64 | 128)
+                || times.iter().any(|t| !t.is_finite() || *t < 0.0)
+                || times.iter().all(|t| *t == 0.0)
+                || times
+                    .iter()
+                    .zip(trials[0].1)
+                    .any(|(&a, b)| (a == 0.) != (b == 0.))
+        })
+    {
         return None;
     }
     let mut total = 0.0;
@@ -116,7 +240,7 @@ fn select(mut c: Config, trials: &[(i32, [f32; 4])]) -> Option<(Config, f32)> {
         c.stripes[i] = if times[i] == 0.0 { 0 } else { *width };
         total += times[i];
     }
-    Some((c, total))
+    (total.is_finite() && c.valid()).then_some((c, total))
 }
 
 fn schedules(anchor: Config, stage: usize) -> Vec<Config> {
@@ -203,8 +327,8 @@ impl CudaDecodeModel {
                 self.decode_config = Config::split(48);
                 return Ok(());
             }
-            "" | "off" => return Ok(()),
-            "load" | "on" => false,
+            "off" => return Ok(()),
+            "" | "load" | "on" => false,
             "refresh" => true,
             _ => {
                 return Err(BackendError::InvalidInput(
@@ -212,39 +336,59 @@ impl CudaDecodeModel {
                 ));
             }
         };
-        let uuid = self
-            .cap_stream
-            .context()
-            .uuid()
-            .map_err(|e| driver_err("decode GPU UUID", &e))?;
-        let id = u128::from_ne_bytes(uuid.bytes.map(|b| b as u8));
-        let key = format!(
-            "bitnet-joint-v3-{id:032x}-{}-{}-{}-{}-{}",
-            backend::query_driver_version(),
-            env!("TRITIUM_DECODE_IMAGE"),
-            self.max_ctx,
-            self.raw().norm_qkv.is_some(),
-            self.head_filter.is_some()
-        );
-        let key = if self.experiments == Experiments::default() {
-            key
-        } else {
-            format!("{key}-{}", self.experiments.bits())
+        let Some(weights) = self.decode_weights.as_ref() else {
+            return Ok(());
         };
-        let path = cache_dir().join(format!("{key}.json"));
+        let ctx = self.cap_stream.context();
+        let driver = backend::query_driver_version();
+        let (Ok(uuid), Ok((major, minor))) = (ctx.uuid(), ctx.compute_capability()) else {
+            // Tuning is optional. Never share a cache across unidentified devices.
+            return Ok(());
+        };
+        if driver == 0 {
+            return Ok(());
+        }
+        let id = u128::from_ne_bytes(uuid.bytes.map(|b| b as u8));
+        let geometry = [
+            self.layers.len(),
+            self.n_embd,
+            self.n_ff,
+            self.vocab,
+            self.n_head,
+            self.n_head_kv,
+            self.head_dim,
+            self.q_width,
+            self.kv_width,
+            self.max_ctx,
+        ];
+        let identity = format!(
+            "joint-v4-{id:032x}-{major}.{minor}-{driver}-{}-{}-{}-{geometry:?}-{:?}-{}-{}-{}",
+            env!("TRITIUM_SOURCE_ID"),
+            env!("TRITIUM_DECODE_IMAGE"),
+            weights.finalize(),
+            self.kernel_tier,
+            self.raw().norm_qkv.is_some(),
+            self.head_filter.is_some(),
+            self.experiments.bits()
+        );
+        let key = blake3::hash(identity.as_bytes()).to_hex().to_string();
+        let path = cache_dir().join(CACHE).join(format!("{key}.json"));
         if !refresh && let Some(c) = cached(&path, &key) {
             self.decode_config = c;
             eprintln!("decode cache hit {c:?}");
             return Ok(());
         }
         // In particular, never overwrite a prefix from an interleaved eager call.
-        if mode == "load" || self.cache_len != 0 || self.max_ctx < 256 {
+        if matches!(mode.as_str(), "" | "load") || self.cache_len != 0 || self.max_ctx < 256 {
             return Ok(());
         }
         self.decode_config = Config::default();
         let result = self.sweep();
         self.decode_config = Config::default();
-        let best = result?;
+        let Some(best) = result? else {
+            eprintln!("no verified decode winner, retaining the fixed schedule");
+            return Ok(());
+        };
         eprintln!("decode winner {best:?}");
         self.decode_config = best;
         if let Err(e) = save(&path, key, best) {
@@ -253,14 +397,11 @@ impl CudaDecodeModel {
         Ok(())
     }
 
-    fn sweep(&mut self) -> Result<Config, BackendError> {
+    fn sweep(&mut self) -> Result<Option<Config>, BackendError> {
         // Probe the real weights with a synthetic token. KV arenas are zero
         // initialized and every probe overwrites only uncommitted rows.
         let mut best = Config::default();
-        let mut positions = vec![31, 95, 159, 223];
-        if self.max_ctx > 383 {
-            positions.push(383);
-        }
+        let positions = probes(self.max_ctx, false);
         let graph = self.record_forward(false, true)?;
         // Establish the same committed-looking prefix before every comparison.
         for &pos in &positions {
@@ -270,7 +411,7 @@ impl CudaDecodeModel {
             .iter()
             .map(|&pos| self.probe(&graph, pos))
             .collect::<Result<_, _>>()?;
-        drop(graph);
+        let baseline = graph;
         // Each candidate captures the projection geometry and budgets
         // once. Replay it with all stripe widths and rank the resulting
         // *joint* schedule, including interactions across the layers.
@@ -283,6 +424,7 @@ impl CudaDecodeModel {
                 late: 0,
                 kv: 16,
                 stripes: [32, 0, 64, 64],
+                exhaustive: false,
             },
             best,
         ];
@@ -299,6 +441,13 @@ impl CudaDecodeModel {
                     let mut correct = true;
                     for (&pos, expected) in positions.iter().zip(&reference) {
                         if self.probe(&graph, pos)? != *expected {
+                            // A bad launch could have left a wrong KV row.
+                            let prior = self.decode_config;
+                            self.decode_config = Config::default();
+                            for &at in &positions {
+                                self.probe(&baseline, at)?;
+                            }
+                            self.decode_config = prior;
                             correct = false;
                             break;
                         }
@@ -324,21 +473,82 @@ impl CudaDecodeModel {
                 }
             }
             if !fastest.is_finite() {
-                return Err(BackendError::Backend("no valid decode schedule".into()));
+                return Ok(None);
             }
             if !finalists.contains(&best) {
                 finalists.push(best);
             }
         }
-        // Short independent measurements can overfit noise. Retest complete
-        // plans in both orders, including the original and prior Ada plans.
+        self.finals(finalists)
+    }
+
+    fn finals(&mut self, mut finalists: Vec<Config>) -> Result<Option<Config>, BackendError> {
+        // Include every launch through argmax in the production screened path.
+        // The exhaustive alternative shares its partial/combine launches.
+        let greedy = self.head_filter.is_some();
+        if greedy {
+            self.ensure_am_scratch()?;
+            for i in 0..finalists.len() {
+                finalists.push(Config {
+                    exhaustive: true,
+                    ..finalists[i]
+                });
+            }
+        }
+        self.decode_config = Config::default();
+        let positions = probes(self.max_ctx, true);
+        let baseline = self.record_graph(false)?;
+        // Warm all sampled KV positions before collecting comparisons.
+        for &pos in &positions {
+            self.probe(&baseline, pos)?;
+        }
+        let mut reference = Vec::with_capacity(positions.len());
+        for &pos in &positions {
+            let hidden = self.probe(&baseline, pos)?;
+            let logits = self.probe_logits()?;
+            if logits.iter().any(|v| !v.is_finite()) {
+                return Ok(None);
+            }
+            reference.push((hidden, logits));
+        }
         let mut scores = vec![0.0f32; finalists.len()];
         for index in (0..finalists.len()).chain((0..finalists.len()).rev()) {
+            if !scores[index].is_finite() {
+                continue;
+            }
             self.decode_config = finalists[index];
-            let graph = self.record_forward(false, true)?;
-            for (&pos, expected) in positions.iter().zip(&reference) {
-                if self.probe(&graph, pos)? != *expected {
+            let graph = self.record_graph(greedy)?;
+            for (&pos, (hidden, expected)) in positions.iter().zip(&reference) {
+                let observed = self.probe(&graph, pos)?;
+                let logits = self.probe_logits()?;
+                let winner = if greedy {
+                    let (_, _, out) = self.am_scratch.as_ref().expect("allocated above");
+                    let mut id = [-1];
+                    self.cap_stream
+                        .memcpy_dtoh(out, &mut id)
+                        .map_err(|e| driver_err("decode winner read", &e))?;
+                    self.cap_stream
+                        .synchronize()
+                        .map_err(|e| driver_err("decode winner sync", &e))?;
+                    Some(id[0])
+                } else {
+                    None
+                };
+                if observed != *hidden
+                    || !matches_head(
+                        expected,
+                        &logits,
+                        winner,
+                        greedy && !self.decode_config.exhaustive,
+                    )
+                {
+                    eprintln!("decode finalist rejected for parity at {pos}");
                     scores[index] = f32::INFINITY;
+                    // Restore the prefix after any incorrect KV writes.
+                    self.decode_config = Config::default();
+                    for &p in &positions {
+                        self.probe(&baseline, p)?;
+                    }
                     break;
                 }
                 let ms = self.time_graph(&graph)?;
@@ -349,31 +559,35 @@ impl CudaDecodeModel {
                 scores[index] += ms;
             }
         }
+        let mut winner = None;
         let mut fastest = f32::INFINITY;
         for (candidate, score) in finalists.into_iter().zip(scores) {
             eprintln!("decode finalist {candidate:?} total_ms={score}");
-            if score < fastest {
-                best = candidate;
+            if score > 0.0 && score < fastest {
+                winner = Some(candidate);
                 fastest = score;
             }
         }
-        if !fastest.is_finite() {
-            return Err(BackendError::Backend(
-                "combined decode plan failed parity".into(),
-            ));
-        }
-        Ok(best)
+        Ok(winner)
+    }
+
+    fn probe_logits(&self) -> Result<Vec<f32>, BackendError> {
+        let logits = self
+            .cap_stream
+            .clone_dtoh(&self.d_logits)
+            .map_err(|e| driver_err("decode probe logits", &e))?;
+        self.cap_stream
+            .synchronize()
+            .map_err(|e| driver_err("decode logits sync", &e))?;
+        Ok(logits)
     }
 
     fn probe(&mut self, graph: &CudaGraph, pos: usize) -> Result<Vec<u32>, BackendError> {
-        let ctrl = [
-            1,
-            pos as i32,
-            pos as i32,
-            self.decode_config.columns(pos + 1),
-        ];
+        // The feedback kernel must NOT advance KV while timing repeated launches.
+        let raw = ctrl_at(pos, self.decode_config.columns(pos + 1));
+        let ctrl = &raw[..CHAIN_START.min(self.d_ctrl.len())];
         self.cap_stream
-            .memcpy_htod(&ctrl, &mut self.d_ctrl)
+            .memcpy_htod(ctrl, &mut self.d_ctrl)
             .map_err(|e| driver_err("decode probe ctrl", &e))?;
         graph.launch().map_err(|e| driver_err("decode probe", &e))?;
         let hidden = self
@@ -404,6 +618,9 @@ impl CudaDecodeModel {
                 .elapsed_ms(&event()?)
                 .map_err(|e| driver_err("decode elapsed", &e))?
                 / 3.0;
+        }
+        if samples.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+            return Ok(f32::INFINITY);
         }
         samples.sort_by(f32::total_cmp);
         Ok(samples[1])
@@ -450,6 +667,85 @@ mod tests {
     }
 
     #[test]
+    fn trials_reject_bad_or_incomplete_timings() {
+        let base = Config::default();
+        for bad in [f32::NAN, f32::INFINITY, -0.1, 0.] {
+            let trials = [(32, [1.; 4]), (64, [bad, 2., 3., 4.])];
+            assert_eq!(select(base, &trials), None);
+        }
+        assert_eq!(select(base, &[(32, [0.; 4])]), None);
+        assert_eq!(select(base, &[(32, [f32::MAX; 4])]), None);
+        assert_eq!(select(base, &[(96, [1.; 4])]), None);
+    }
+
+    #[test]
+    fn finals_cover_boundaries_without_permitting_feedback() {
+        for capacity in [256, 257, 383, 384, 512, 1024, 2048, 4096] {
+            let positions = probes(capacity, true);
+            assert!(positions.windows(2).all(|p| p[0] < p[1]));
+            assert_eq!(positions.last(), Some(&(capacity - 1)));
+            for boundary in [63, 126, 127, 254, 255] {
+                assert!(positions.contains(&boundary));
+            }
+            let mut seen = [false; 4];
+            for pos in positions {
+                seen[bucket(pos + 1)] = true;
+                let header = ctrl_at(pos, 64);
+                assert_eq!(&header[..5], &[1, pos as i32, pos as i32, 64, -1]);
+                assert!(header[5..].iter().all(|&v| v == 0));
+            }
+            assert!(seen.into_iter().all(|ok| ok));
+        }
+    }
+
+    #[test]
+    fn screening_requires_exact_scores_and_greatest_tied_id() {
+        let gold = [-3., 1., 0., 1.];
+        let drop = f32::NEG_INFINITY;
+        let kept = [drop, 1., drop, 1.];
+        assert!(matches_head(&gold, &kept, Some(3), true));
+        assert!(matches_head(&gold, &gold, None, false));
+        assert!(!matches_head(&gold, &kept, Some(1), true));
+        assert!(!matches_head(&gold, &kept, Some(3), false));
+        assert!(!matches_head(&gold, &[drop, drop, 0., 1.], Some(3), true));
+        assert!(!matches_head(&gold, &[-3., 1., -0., 1.], Some(3), true));
+        assert!(!matches_head(
+            &gold,
+            &[drop, 1., 0., 1.0000001],
+            Some(3),
+            true
+        ));
+        assert!(!matches_head(&[f32::NAN], &[drop], Some(0), true));
+        assert!(!matches_head(&gold, &[], None, false));
+    }
+
+    #[test]
+    fn fingerprint_changes_with_model_and_normalization() {
+        let mk = |embedding, eps| DecodeModelSpec {
+            token_embd: embedding,
+            output_norm: &[1.],
+            layers: Vec::new(),
+            n_embd: 1,
+            n_head: 1,
+            n_head_kv: 1,
+            head_dim: 1,
+            n_ff: 1,
+            vocab: 2,
+            max_ctx: 512,
+            rope_theta: 10000.,
+            rms_eps: eps,
+        };
+        let mut a = weights(&mk(&[1., 2.], 1e-5));
+        let mut b = weights(&mk(&[1., 2.], 1e-5));
+        assert_eq!(a.finalize(), b.finalize());
+        assert_ne!(a.finalize(), weights(&mk(&[1., 2.], 1e-6)).finalize());
+        assert_ne!(a.finalize(), weights(&mk(&[2., 1.], 1e-5)).finalize());
+        a.update(&[1, 2, 3]);
+        b.update(&[1, 2, 4]);
+        assert_ne!(a.finalize(), b.finalize());
+    }
+
+    #[test]
     fn split_covers_gate_once() {
         for proj in 10..=64 {
             let c = Config::split(proj);
@@ -485,6 +781,13 @@ mod tests {
         save(&path, "gpu".into(), c).unwrap();
         assert_eq!(cached(&path, "gpu"), Some(c));
         assert_eq!(cached(&path, "other"), None);
+        let mut changed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        changed["config"]["exhaustive"] = true.into();
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(cached(&path, "gpu"), None);
+        fs::write(&path, vec![b' '; 4097]).unwrap();
+        assert_eq!(cached(&path, "gpu"), None);
         for bad in [
             Config {
                 warps: [8, 0, 8, 8],
