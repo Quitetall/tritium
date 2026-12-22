@@ -346,3 +346,10 @@ Read-only audit of all 20 frozen factorial checkpoints, plus source-derived timi
 - 2026-10-02T22:12:41.526266+00:00 — `controller-audit-20261002` **VERIFIED**: 20 checkpoint hashes and gate counts checked. Shared noise vetoed 95.82% of positive dual-evidence mature input candidates and 98.37% of output candidates in reference snapshots. This is not a historical rejection rate or a causal quality finding. Nominal fast/slow memory shortens by 24.81× at dense coverage.
 
 [Audit and next test](experiments/eat-o/controller-audit-20261002/results.md). No training-policy change; next proposed step is decision-time instrumentation, followed by a normalization-only ablation.
+
+## 2026-12-22 · Full-coverage finite differences
+
+The [protocol](experiments/eat-o/discrete-20261222/protocol.md) tests all
+coordinates against the same frozen integer model. It separates legal endpoint
+and adjacent-transition loss signals, final output rounding, residual retention,
+physically packed state and paired controls. Training research only.
