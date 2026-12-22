@@ -100,7 +100,12 @@ base uses the NVCC draft module only when attaching MTP. Force the NVCC backend 
 Run `just nvcc-free` inside a build slot from the workspace root
 on Linux with strace. It uses the installed bundle or a complete explicit
 list, forces build-script execution, traces the release build and rejects
-compiler fallbacks or check-only stubs. For the default packed graph
+compiler fallbacks or check-only stubs. The Rust gate also rejects opens
+of CUDA C++ sources or headers under kernels/. Complete explicit image lists
+resolve without probing nvcc. Only reference fallbacks track the corresponding
+CUDA sources, and compatibility mode still checks the original decode source.
+
+For the default packed graph
 Tritium checks the actual Ada context, supported BitNet target or drafter
 shape, TQ2 storage, FP32 KV, FP16 head and context capacity at load.
 Other shapes use general Rust kernels. `TRITIUM_GEMV_PILOT=base` selects
