@@ -445,6 +445,11 @@ serving:
                             the fast tier's executor, up to its cap)
   --probe                   print this build's capabilities as JSON and exit; with
                             --bundle <dir>, also the bundle's profiles and sizes
+  --source <path>           with --probe: also print <path>'s --identify object
+                            (only with --probe in this build)
+  --identify <path>         print what <path> is and whether this build serves it
+                            as JSON (tritium-identify/1) and exit; reads headers
+                            only, never weights or devices
 
 network:
   --host <ip>               public bind address (default 127.0.0.1; non-loopback
@@ -559,8 +564,13 @@ fn warm_up(generator: &mut dyn tritium_serve::Generator) -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// `--probe` output, schema `tritium-serve-probe/1`. Stable keys: additions only.
-fn probe_json(bundle: Option<&str>) -> Result<serde_json::Value, String> {
+/// `--probe` output, schema `tritium-serve-probe/2`: every `tritium-serve-probe/1`
+/// key plus `contract_version` and, with `--source`, the `identify` object
+/// (ADR 0200 §2). Stable keys: additions only.
+fn probe_json(
+    bundle: Option<&str>,
+    source: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let backends: Vec<&str> = tritium_runtime::BACKENDS
         .iter()
         .map(|entry| entry.name)
@@ -574,7 +584,8 @@ fn probe_json(bundle: Option<&str>) -> Result<serde_json::Value, String> {
     #[cfg(not(feature = "cuda"))]
     let fast_max_context = serde_json::Value::Null;
     let mut probe = serde_json::json!({
-        "schema": "tritium-serve-probe/1",
+        "schema": "tritium-serve-probe/2",
+        "contract_version": tritium_serve::identify::CONTRACT_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "version_line": version_line(),
         "backends": backends,
@@ -585,75 +596,14 @@ fn probe_json(bundle: Option<&str>) -> Result<serde_json::Value, String> {
             "/v1/tree/session", "/v1/tree/verify"
         ],
     });
-    let Some(dir) = bundle else {
-        return Ok(probe);
-    };
-    let dir = std::path::Path::new(dir);
-    let read = |name: &str| -> Result<serde_json::Value, String> {
-        let path = dir.join(name);
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let manifest = read("tritium.json")?;
-    let config = read("config.json")?;
-    let text = config.get("text_config").unwrap_or(&config);
-    let number = |key: &str| {
-        text.get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
-    let layer_count = |kind: &str| {
-        text.get("layer_types")
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, |types| {
-                types.iter().filter(|t| t.as_str() == Some(kind)).count() as u64
-            })
-    };
-    // The fast tier's per-token KV (f32 keys + values on full-attention layers)
-    // and its fixed recurrent + convolution state on DeltaNet layers.
-    let kv_bytes_per_token =
-        layer_count("full_attention") * number("num_key_value_heads") * number("head_dim") * 2 * 4;
-    let value_heads = number("linear_num_value_heads");
-    let conv_channels = number("linear_num_key_heads") * number("linear_key_head_dim") * 2
-        + value_heads * number("linear_value_head_dim");
-    let state_bytes = layer_count("linear_attention")
-        * (value_heads * number("linear_key_head_dim") * number("linear_value_head_dim")
-            + conv_channels * number("linear_conv_kernel_dim"))
-        * 4;
-    let profiles: Vec<serde_json::Value> = manifest
-        .get("profiles")
-        .and_then(serde_json::Value::as_object)
-        .map(|profiles| {
-            profiles
-                .iter()
-                .map(|(name, entry)| {
-                    let file = entry.get("file").and_then(serde_json::Value::as_str);
-                    serde_json::json!({
-                        "name": name,
-                        "file": file,
-                        "present": file.is_some_and(|file| dir.join(file).is_file()),
-                        "package_id": entry.get("package_id"),
-                        "resident_bytes": entry.get("resident_bytes"),
-                        "serialized_bytes": entry.get("serialized_bytes"),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    probe["bundle"] = serde_json::json!({
-        "path": dir.display().to_string(),
-        "artifact_kind": manifest.get("artifact_kind"),
-        "admission_id": manifest.get("admission_id"),
-        "source_revision": manifest.get("source_revision"),
-        "schema_version": manifest.get("schema_version"),
-        "complete_model": manifest.get("complete_model"),
-        "needs_allow_incomplete_bundle": manifest.get("complete_model") != Some(&serde_json::Value::Bool(true)),
-        "default_profile": "compact-v1",
-        "profiles": profiles,
-        "max_position_embeddings": text.get("max_position_embeddings"),
-        "fast_kv_bytes_per_token": kv_bytes_per_token,
-        "fast_state_bytes": state_bytes,
-    });
+    if let Some(dir) = bundle {
+        probe["bundle"] = tritium_serve::identify::bundle_summary(std::path::Path::new(dir))?;
+    }
+    if let Some(path) = source {
+        let identity = tritium_serve::identify::identify(std::path::Path::new(path))
+            .map_err(|error| format!("--source {path}: {error}"))?;
+        probe["identify"] = identity.to_json();
+    }
     Ok(probe)
 }
 
@@ -710,15 +660,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", version_line());
         return Ok(());
     }
+    let flag_value = |flag: &str| -> Result<Option<String>, String> {
+        match raw_args.iter().position(|a| a == flag) {
+            None => Ok(None),
+            Some(index) => raw_args
+                .get(index + 1)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("{flag} needs a path")),
+        }
+    };
+    // Model identification for engine managers (ADR 0200 §1): manifests and
+    // headers only, no weights, no device. Exit 0 whenever the path is
+    // readable, including when it is not a servable model.
+    if let Some(path) = flag_value("--identify")? {
+        let identity = tritium_serve::identify::identify(std::path::Path::new(&path))
+            .map_err(|error| format!("--identify {path}: {error}"))?;
+        println!("{}", serde_json::to_string_pretty(&identity.to_json())?);
+        return Ok(());
+    }
     // Capability probe for engine managers (LAMU): what this build links and,
-    // for `--bundle <dir>`, what the bundle offers -- without loading a model.
+    // for `--bundle <dir>`, what the bundle offers and for `--source <path>`
+    // its identity -- without loading a model.
     if raw_args.iter().any(|a| a == "--probe") {
         let bundle = raw_args
             .iter()
             .position(|a| a == "--bundle")
             .and_then(|index| raw_args.get(index + 1).cloned())
             .or_else(|| std::env::var("TRITIUM_BUNDLE").ok());
-        let probe = probe_json(bundle.as_deref())?;
+        let source = flag_value("--source")?;
+        let probe = probe_json(bundle.as_deref(), source.as_deref())?;
         println!("{}", serde_json::to_string_pretty(&probe)?);
         return Ok(());
     }
@@ -828,6 +799,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--ctx" => ctx = Some(val::<usize>(args.next(), "--ctx")?),
             // -h/--help/-V/--version answered in the pre-scan (they must
             // work even under a broken env/config).
+            "--source" => {
+                return Err(
+                    "--source is accepted only with --probe in this build; use --bundle, \
+                     --model, --converted, --typed or --qtea to serve"
+                        .into(),
+                );
+            }
             other => {
                 return Err(format!("unknown argument {other:?} (try --help)").into());
             }

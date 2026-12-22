@@ -1,0 +1,37 @@
+{
+  "architecture": null,
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": false,
+    "sampling": [],
+    "thinking": false,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [],
+    "trained_max": null
+  },
+  "contract_version": 1,
+  "devices": [],
+  "family": null,
+  "format": "salt-v2-package",
+  "launch": {},
+  "level": null,
+  "memory": {
+    "index_bytes_per_token": null,
+    "kv_bytes_per_token": null,
+    "state_bytes": null,
+    "weights_bytes": null
+  },
+  "params_b": null,
+  "path": "<fixtures>/salt-v2.tsalt2",
+  "quant": null,
+  "reason": "standalone SALT V2 package: not yet served by this binary",
+  "requires": {
+    "features": [],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": false
+}

@@ -1,0 +1,67 @@
+{
+  "architecture": "qwen3.6-language-mtp-salt-v2-hf-bundle",
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": true,
+    "sampling": [
+      "greedy",
+      "top_p",
+      "seed"
+    ],
+    "thinking": true,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [
+      {
+        "host_bytes": null,
+        "max_ctx": 4096,
+        "name": "cpu",
+        "vram_bytes": 0
+      },
+      {
+        "host_bytes": null,
+        "max_ctx": 4096,
+        "name": "gpu",
+        "vram_bytes": 1058816
+      }
+    ],
+    "trained_max": 4096
+  },
+  "contract_version": 1,
+  "devices": [
+    "cpu",
+    "cuda"
+  ],
+  "family": "qwen3_5",
+  "format": "salt-bundle-v3",
+  "launch": {
+    "cpu": [
+      "--bundle",
+      "<fixtures>/bundle",
+      "--backend",
+      "cpu",
+      "--ctx",
+      "4096",
+      "--allow-incomplete-bundle"
+    ]
+  },
+  "level": "experimental",
+  "memory": {
+    "index_bytes_per_token": 0,
+    "kv_bytes_per_token": 256,
+    "state_bytes": 6144,
+    "weights_bytes": 4096
+  },
+  "params_b": null,
+  "path": "<fixtures>/bundle",
+  "quant": "SALT V2 b3",
+  "reason": null,
+  "requires": {
+    "features": [],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": true
+}

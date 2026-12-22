@@ -3,7 +3,8 @@
 What an engine manager (LAMU, systemd, a container runtime) may rely on when it
 launches `tritium-serve` as an OpenAI-compatible inference engine, the way it
 would launch `llama-server` or `vllm serve`. Additions keep the existing
-keys, flags and codes; removing or changing one is a contract change (ADR 0045).
+keys, flags and codes; removing or changing one is a contract change
+([ADR 0200](../adr/0200-lamu-engine-contract-v1.md), which supersedes ADR 0045).
 
 ## Binaries
 
@@ -12,22 +13,116 @@ only; `--features cuda` adds `cuda`. Do not assume a backend: ask the binary
 (`--probe`, below). Two builds may coexist on one machine under different names
 (for example `tritium-serve` CPU-only and `tritium-serve-cuda`).
 
-## Probe
+## Contract version
 
-    tritium-serve --probe [--bundle <dir>]
+This is **engine contract v1** ([ADR 0200](../adr/0200-lamu-engine-contract-v1.md)).
+`--probe` and `--identify` report `contract_version: 1`. Additive changes keep
+the number; a removal or a change in meaning increments it, with an ADR. Golden
+`--identify` and `--probe` outputs for small synthetic fixtures are checked in
+under [`contract-v1/`](contract-v1/) (paths normalised to `<fixtures>`, version
+fields to `<version>`); `crates/tritium-serve/tests/identify_contract.rs`
+regenerates and compares them.
 
-Prints one JSON object (schema `tritium-serve-probe/1`) on stdout and exits 0,
-without loading a model or touching a device. Keys are only ever added.
+## Identify
+
+    tritium-serve --identify <path>
+
+Prints one JSON object (schema `tritium-identify/1`) on stdout and exits 0,
+including when the path is not a model. It reads manifests, configs and
+container headers only: it loads no weights and touches no device. It exits 1
+only when the path cannot be read. Keys are only ever added; every key below is
+always present, with `null` where the value is unknown or does not apply.
 
 | Key | Meaning |
 |---|---|
-| `schema` | `"tritium-serve-probe/1"` |
+| `schema`, `contract_version` | `"tritium-identify/1"`, `1` |
+| `path` | the path as given |
+| `supported` | whether **this binary** can serve the path (a CPU build cannot serve a CUDA-only format) |
+| `reason` | when unsupported, why, as one line; `null` when supported |
+| `format` | one of `salt-bundle-v3`, `bitnet-gguf`, `salt-q2_0-gguf`, `qwen35-gguf`, `qwen4exp-gguf`, `converted`, `typed-trit`, `qtea`, `qwen4-ternary`, `salt-v2-package`; `null` when not recognised |
+| `family`, `architecture`, `quant` | what the model is |
+| `params_b` | parameters in billions, counted from tensor metadata; `null` where the format does not record it cheaply |
+| `level` | `production`, `compatibility` or `experimental` |
+| `devices` | backends that can run the format, e.g. `["cpu", "cuda"]` |
+| `requires` | `features` (cargo features of `tritium-serve`, e.g. `["cuda"]`) and `min_cuda_arch` (`null` until recorded) |
+| `capabilities` | `sampling` (honoured controls), `tools`, `logprobs`, `thinking`, `vision`, `embeddings` |
+| `memory` | `weights_bytes`, `state_bytes`, `kv_bytes_per_token`, `index_bytes_per_token` |
+| `context` | `trained_max`, and `tiers[]` of `{name, max_ctx, vram_bytes, host_bytes}` |
+| `launch` | per tier this binary can launch, the exact `tritium-serve` arguments; `{}` when unsupported |
+
+What is detected today:
+
+| `format` | Detected by | `supported` in this release |
+|---|---|---|
+| `qwen4-ternary` | directory with `tritium-ternary.json`; the layer and preserved safetensors headers and the source `config.json` are opened | no: `tritium serve` (tritium-cli, CUDA build) serves it; `tritium-serve` gains it in a later contract PR |
+| `bitnet-gguf` | `GGUF` magic, `general.architecture` `bitnet` or `bitnet-b1.58`, I2_S, TQ1_0, TQ2_0 or Q2_0 tensors | yes, `--model` |
+| `salt-bundle-v3` | directory with `tritium.json` `schema_version: 3` (the same reading as `--probe --bundle`) | yes, `--bundle`, if the `compact-v1` profile file is present |
+| `converted`, `typed-trit`, `qtea` | `model.tslb`; `.trit` manifest with `levels` + `architecture`; `.trit` manifest profile `tritium.qtea-*` | no: not yet described by `--identify`; they still load through `--converted`, `--typed` and `--qtea` |
+| `qwen35-gguf`, `qwen4exp-gguf`, `salt-q2_0-gguf`, `salt-v2-package` | GGUF architecture `qwen35` / `qwen4exp`; a non-BitNet GGUF with Q2_0 tensors or a SALT export key; `TSLT2PKG` magic | no: not yet served by this binary |
+
+Anything else is refused with a reason, `format: null`: `.trit` caches and
+other typed payloads ("calibration cache (tritium.calibration-cache.v1), not a
+model"), GGUFs of other architectures, unrecognised files, and directories with
+no model manifest.
+
+`level` comes from the repository's own statements: `bitnet-gguf` is
+`compatibility` (`--model` is "compatibility serving" in `--help`); a bundle is
+`production` ("production path") unless `complete_model` is `false`, which makes
+it a measured research bundle and `experimental`; `qwen4-ternary` is
+`experimental` while the flagship's release gates are open (README).
+
+`capabilities.sampling` lists the request controls that change the output.
+The shared route honours `greedy` and nucleus sampling when `top_p` is present
+(which then also applies `temperature` and `seed`); `temperature` alone does
+not sample yet and is therefore not listed. The Qwen4 route is greedy only and
+refuses `logprobs`. No format serves `tools`, `vision` or `embeddings` yet.
+
+`memory` and `context`:
+
+- `weights_bytes` is weights as stored: the GGUF tensor-data section; the
+  bundle's `compact-v1` `resident_bytes`; for Qwen4 the checkpoint files plus
+  the PLE table it reads (B3 56 or T2 68 bytes per row, else the source's
+  bf16 rows).
+- `kv_bytes_per_token` is the K/V cache as the executor allocates it: f32 keys
+  and values on every full-attention layer (BitNet: the CPU `KvCache` and the
+  CUDA default `TRITIUM_KV=f32`; bundle: the fast tier; Qwen4: the resident
+  executor's dense caches).
+- `state_bytes` is fixed per-sequence state: DeltaNet convolution and recurrent
+  state, the Qwen4 PLE convolution history and its MTP drafter's fixed
+  2,048-position K/V. `index_bytes_per_token` is 0 while no format serves the
+  QSA index.
+- Tiers: `gpu` (everything resident on the device), `cpu` (host only; an
+  addition to ADR 0200's `gpu`/`offload`, for formats a CPU build serves), and
+  `offload` (not reported yet). `vram_bytes`/`host_bytes` are
+  `weights_bytes + state_bytes + max_ctx * kv_bytes_per_token` on the side that
+  holds the model, excluding the backend's context, scratch and allocator
+  slack (a few hundred MB on CUDA). Qwen4's `gpu` tier reports the loader's
+  free-memory floor (18 GiB), which is what a launch needs. `null` marks a
+  footprint not modelled yet (for example host memory of a CUDA tier).
+
+## Probe
+
+    tritium-serve --probe [--bundle <dir>] [--source <path>]
+
+Prints one JSON object (schema `tritium-serve-probe/2`) on stdout and exits 0,
+without loading a model or touching a device. It keeps every
+`tritium-serve-probe/1` key. Keys are only ever added.
+
+| Key | Meaning |
+|---|---|
+| `schema` | `"tritium-serve-probe/2"` |
+| `contract_version` | `1` |
 | `version`, `version_line` | crate version; the `--version` line with source identity |
 | `backends` | backends linked into this binary, e.g. `["cpu", "cuda"]` |
 | `numerics` | tiers this binary can serve: `"exact"`, plus `"fast"` on CUDA builds |
 | `fast_max_context` | the fast tier's largest context in tokens, or `null` |
 | `endpoints` | HTTP routes served |
 | `bundle` | present with `--bundle`: see below |
+| `identify` | present with `--source <path>`: the `--identify` object for that path |
+
+`--source` is accepted only together with `--probe` in this release; serving
+from `--source` is a later contract PR. A `--source` path that cannot be read
+exits 1.
 
 `bundle` (read from the bundle's `tritium.json` and `config.json`):
 
@@ -89,7 +184,7 @@ timeout, and read the exit status and stderr if the process exits first.
 
 | Code | Class (`fatal[<class>]`) | Meaning |
 |---|---|---|
-| 0 | | clean exit (`--help`, `--version`, `--probe`, or drained shutdown) |
+| 0 | | clean exit (`--help`, `--version`, `--probe`, `--identify` of a readable path, or drained shutdown) |
 | 1 | | any other error, including invalid arguments or configuration |
 | 3 | `backend_unavailable` | the requested `--backend` is not linked into this binary |
 | 4 | `backend_init` | the backend is linked but failed to initialize (no device, driver) |

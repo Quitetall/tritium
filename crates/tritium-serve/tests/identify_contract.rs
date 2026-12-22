@@ -1,0 +1,422 @@
+//! Engine contract v1 goldens (ADR 0200 §1, §2, §6): `--identify` and
+//! `--probe` outputs for tiny synthetic fixtures, compared with the checked-in
+//! files under `docs/serving/contract-v1/`.
+//!
+//! Fixtures are built here from manifests and minimal container headers (a few
+//! KB in all); no model weights are involved. Paths are normalised to
+//! `<fixtures>`. Regenerate the goldens with
+//! `TRITIUM_BLESS_CONTRACT=1 cargo test -p tritium-serve --features serve --test identify_contract`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use tritium_format::{GgufValue, TensorOut, write_gguf};
+use tritium_serve::identify::{Binary, identify_for};
+
+const FIXTURE_TOKEN: &str = "<fixtures>";
+
+fn goldens() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/serving/contract-v1")
+}
+
+struct Fixtures(PathBuf);
+
+impl Drop for Fixtures {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Fixtures {
+    fn build(label: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("tritium-identify-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fixtures = Self(root);
+        fixtures.qwen4();
+        fixtures.bundle();
+        fixtures.ggufs();
+        fixtures.trits();
+        fixtures.others();
+        fixtures
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn json(&self, name: &str, value: &serde_json::Value) {
+        self.write(name, &serde_json::to_vec_pretty(value).unwrap());
+    }
+
+    /// A header-only Qwen4-35B-A3B checkpoint: the real source `config.json`
+    /// (`tritium-nn`'s fixture) and empty safetensors headers.
+    fn qwen4(&self) {
+        let config = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tritium-nn/tests/fixtures/qwen4-35b-a3b-config.json"),
+        )
+        .unwrap();
+        self.write("qwen4-source/config.json", &config);
+        self.json(
+            "qwen4-source/generation_config.json",
+            &serde_json::json!({"eos_token_id": [248046, 248044]}),
+        );
+        self.write("qwen4-source/tokenizer-compat/tokenizer.json", b"{}");
+        let manifest = serde_json::json!({
+            "format": "tritium.qwen4-ternary-ptq-safetensors-v2",
+            "source": self.path("qwen4-source"),
+            "group_size": 128,
+            "scale_dtype": "float16",
+            "planes": 2,
+            "layers_written": 40,
+        });
+        // An empty safetensors file: an 8-byte header length and `{}`.
+        let mut empty = 2u64.to_le_bytes().to_vec();
+        empty.extend_from_slice(b"{}");
+        for dir in ["qwen4", "qwen4-incomplete"] {
+            self.json(&format!("{dir}/tritium-ternary.json"), &manifest);
+        }
+        for index in 0..40 {
+            self.write(&format!("qwen4/layer-{index:02}.safetensors"), &empty);
+        }
+        self.write("qwen4/preserved.safetensors", &empty);
+    }
+
+    /// A schema-v3 bundle manifest over a small hybrid config.
+    fn bundle(&self) {
+        self.json(
+            "bundle/tritium.json",
+            &serde_json::json!({
+                "schema_version": 3,
+                "artifact_kind": "qwen3.6-language-mtp-salt-v2-hf-bundle",
+                "complete_model": false,
+                "packing": "b3",
+                "admission_id": "tsc1_fixture",
+                "source_revision": "fixture",
+                "profiles": {
+                    "compact-v1": {
+                        "file": "compact.tsalt2",
+                        "package_id": "trp1_fixture_compact",
+                        "resident_bytes": 4096,
+                        "serialized_bytes": 4000
+                    },
+                    "near-lossless-v1": {
+                        "file": "near-lossless.tsalt2",
+                        "package_id": "trp1_fixture_near",
+                        "resident_bytes": 8192,
+                        "serialized_bytes": 8000
+                    }
+                }
+            }),
+        );
+        self.json(
+            "bundle/config.json",
+            &serde_json::json!({
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "model_type": "qwen3_5_text",
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "linear_num_key_heads": 2,
+                    "linear_num_value_heads": 4,
+                    "linear_key_head_dim": 8,
+                    "linear_value_head_dim": 8,
+                    "linear_conv_kernel_dim": 4,
+                    "max_position_embeddings": 4096
+                }
+            }),
+        );
+        let mut package = b"TSLT2PKG".to_vec();
+        package.resize(64, 0);
+        self.write("bundle/compact.tsalt2", &package);
+        self.write("bundle/chat_template.jinja", b"{{ messages }}");
+    }
+
+    fn ggufs(&self) {
+        let mut bitnet = BTreeMap::new();
+        let text = |s: &str| GgufValue::String(s.to_owned());
+        bitnet.insert("general.architecture".to_owned(), text("bitnet-b1.58"));
+        for (key, value) in [
+            ("block_count", 2u32),
+            ("embedding_length", 128),
+            ("attention.head_count", 4),
+            ("attention.head_count_kv", 2),
+            ("feed_forward_length", 256),
+            ("context_length", 4096),
+        ] {
+            bitnet.insert(format!("bitnet-b1.58.{key}"), GgufValue::U32(value));
+        }
+        bitnet.insert(
+            "bitnet-b1.58.rope.freq_base".to_owned(),
+            GgufValue::F32(500_000.0),
+        );
+        bitnet.insert(
+            "bitnet-b1.58.attention.layer_norm_rms_epsilon".to_owned(),
+            GgufValue::F32(1e-5),
+        );
+        // One 256-weight I2_S tensor: 64 packed bytes + an f32 scale.
+        let i2s = [0u8; 68];
+        let embedding = [0u8; 128 * 2 * 4];
+        let tensors = [
+            TensorOut {
+                name: "token_embd.weight".to_owned(),
+                dims: vec![128, 2],
+                ggml_type: 0,
+                data: &embedding,
+            },
+            TensorOut {
+                name: "blk.0.attn_q.weight".to_owned(),
+                dims: vec![256, 1],
+                ggml_type: tritium_format::GGML_TYPE_I2_S,
+                data: &i2s,
+            },
+        ];
+        self.write("bitnet.gguf", &write_gguf(3, &bitnet, &tensors).unwrap());
+        let only_f32 = &tensors[..1];
+        let mut llama = BTreeMap::new();
+        llama.insert("general.architecture".to_owned(), text("llama"));
+        self.write("llama.gguf", &write_gguf(3, &llama, only_f32).unwrap());
+        let mut qwen35 = BTreeMap::new();
+        qwen35.insert("general.architecture".to_owned(), text("qwen35"));
+        self.write("qwen35.gguf", &write_gguf(3, &qwen35, only_f32).unwrap());
+    }
+
+    fn trits(&self) {
+        let package = |manifest: ciborium::Value| {
+            let mut cbor = Vec::new();
+            ciborium::ser::into_writer(&manifest, &mut cbor).unwrap();
+            tritium_format::write_trit_package(&cbor, &[]).unwrap()
+        };
+        let text = |s: &str| ciborium::Value::Text(s.to_owned());
+        self.write(
+            "calibration-cache.trit",
+            &package(ciborium::Value::Array(vec![
+                text("tritium.calibration-cache.v1"),
+                ciborium::Value::Map(Vec::new()),
+            ])),
+        );
+        self.write(
+            "typed.trit",
+            &package(ciborium::Value::Map(vec![
+                (text("levels"), ciborium::Value::Array(Vec::new())),
+                (
+                    text("schema"),
+                    ciborium::Value::Map(vec![
+                        (text("major"), ciborium::Value::Integer(1.into())),
+                        (text("minor"), ciborium::Value::Integer(0.into())),
+                    ]),
+                ),
+                (text("architecture"), text("fixture")),
+            ])),
+        );
+    }
+
+    fn others(&self) {
+        self.write("random.bin", b"not a model, just some bytes\n");
+        let mut package = b"TSLT2PKG".to_vec();
+        package.resize(64, 0);
+        self.write("salt-v2.tsalt2", &package);
+        self.write("converted/model.tslb", b"TSLB");
+        self.write("converted/config.json", b"{}");
+    }
+}
+
+fn normalise(text: &str, root: &Path) -> String {
+    text.replace(&root.display().to_string(), FIXTURE_TOKEN)
+}
+
+fn check(name: &str, actual: &str) {
+    let path = goldens().join(name);
+    if std::env::var_os("TRITIUM_BLESS_CONTRACT").is_some() {
+        std::fs::create_dir_all(goldens()).unwrap();
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e} (bless with TRITIUM_BLESS_CONTRACT=1)",
+            path.display()
+        )
+    });
+    assert_eq!(
+        expected, actual,
+        "{name} drifted from the contract-v1 golden (bless with TRITIUM_BLESS_CONTRACT=1 after an ADR-allowed change)"
+    );
+}
+
+const IDENTIFY_CASES: &[(&str, &str)] = &[
+    ("qwen4", "identify-qwen4-ternary.json"),
+    ("qwen4-incomplete", "identify-refuse-qwen4-incomplete.json"),
+    ("bitnet.gguf", "identify-bitnet-gguf.json"),
+    ("bundle", "identify-salt-bundle-v3.json"),
+    ("qwen35.gguf", "identify-qwen35-gguf.json"),
+    ("typed.trit", "identify-typed-trit.json"),
+    ("converted", "identify-converted.json"),
+    ("salt-v2.tsalt2", "identify-salt-v2-package.json"),
+    (
+        "calibration-cache.trit",
+        "identify-refuse-calibration-cache.json",
+    ),
+    ("random.bin", "identify-refuse-random-file.json"),
+    ("llama.gguf", "identify-refuse-gguf-arch.json"),
+];
+
+/// Goldens are for a CPU-only build, whatever features this test runs with.
+#[test]
+fn identify_goldens() {
+    let fixtures = Fixtures::build("identify");
+    for (input, golden) in IDENTIFY_CASES {
+        let identity = identify_for(&fixtures.path(input), Binary { cuda: false })
+            .unwrap_or_else(|e| panic!("{input}: {e}"));
+        let json = serde_json::to_string_pretty(&identity.to_json()).unwrap() + "\n";
+        check(golden, &normalise(&json, &fixtures.0));
+    }
+}
+
+#[test]
+fn identify_reports_the_contract_shape() {
+    let fixtures = Fixtures::build("shape");
+    for (input, _) in IDENTIFY_CASES {
+        let json = identify_for(&fixtures.path(input), Binary { cuda: false })
+            .unwrap()
+            .to_json();
+        assert_eq!(json["schema"], "tritium-identify/1");
+        assert_eq!(json["contract_version"], 1);
+        for key in [
+            "path",
+            "supported",
+            "reason",
+            "format",
+            "family",
+            "architecture",
+            "quant",
+            "params_b",
+            "level",
+            "devices",
+            "requires",
+            "capabilities",
+            "memory",
+            "context",
+            "launch",
+        ] {
+            assert!(json.get(key).is_some(), "{input}: missing {key}");
+        }
+        // An unsupported identity always says why and offers no launch.
+        if json["supported"] == false {
+            assert!(json["reason"].is_string(), "{input}: no reason");
+            assert_eq!(json["launch"], serde_json::json!({}), "{input}");
+        } else {
+            assert!(json["reason"].is_null(), "{input}");
+        }
+    }
+}
+
+#[test]
+fn cuda_binaries_also_launch_the_gpu_tier() {
+    let fixtures = Fixtures::build("cuda");
+    let json = identify_for(&fixtures.path("bitnet.gguf"), Binary { cuda: true })
+        .unwrap()
+        .to_json();
+    assert_eq!(
+        json["launch"]["gpu"],
+        serde_json::json!([
+            "--model",
+            fixtures.path("bitnet.gguf"),
+            "--backend",
+            "cuda",
+            "--ctx",
+            "4096"
+        ])
+    );
+}
+
+#[cfg(all(feature = "serve", not(feature = "cuda")))]
+mod binary {
+    use super::*;
+    use std::process::Command;
+
+    fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tritium-serve"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("TRITIUM_") {
+                command.env_remove(name);
+            }
+        }
+        command.args(args).output().expect("run tritium-serve")
+    }
+
+    /// The version line carries the build's source identity; the goldens do not.
+    fn probe_text(output: &std::process::Output, root: &Path) -> String {
+        assert!(output.status.success(), "{output:?}");
+        let mut json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["version"] = "<version>".into();
+        json["version_line"] = "<version_line>".into();
+        normalise(&(serde_json::to_string_pretty(&json).unwrap() + "\n"), root)
+    }
+
+    #[test]
+    fn probe_goldens() {
+        let fixtures = Fixtures::build("probe");
+        let bundle = fixtures.path("bundle");
+        let bitnet = fixtures.path("bitnet.gguf");
+        let cache = fixtures.path("calibration-cache.trit");
+        let cases: [(&str, Vec<&std::ffi::OsStr>); 4] = [
+            ("probe-plain.json", vec!["--probe".as_ref()]),
+            (
+                "probe-bundle.json",
+                vec!["--probe".as_ref(), "--bundle".as_ref(), bundle.as_os_str()],
+            ),
+            (
+                "probe-source-bitnet-gguf.json",
+                vec!["--probe".as_ref(), "--source".as_ref(), bitnet.as_os_str()],
+            ),
+            (
+                "probe-source-refuse-calibration-cache.json",
+                vec!["--probe".as_ref(), "--source".as_ref(), cache.as_os_str()],
+            ),
+        ];
+        for (golden, args) in cases {
+            check(golden, &probe_text(&run(&args), &fixtures.0));
+        }
+    }
+
+    #[test]
+    fn identify_flag_matches_the_library_and_exits_zero() {
+        let fixtures = Fixtures::build("flag");
+        for (input, _) in IDENTIFY_CASES {
+            let path = fixtures.path(input);
+            let output = run(&["--identify".as_ref(), path.as_os_str()]);
+            assert_eq!(output.status.code(), Some(0), "{input}: {output:?}");
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let library = tritium_serve::identify::identify(&path).unwrap().to_json();
+            assert_eq!(json, library, "{input}");
+        }
+    }
+
+    #[test]
+    fn identify_flag_fails_only_on_unreadable_paths() {
+        let output = run(&["--identify".as_ref(), "/nonexistent/tritium-model".as_ref()]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let output = run(&["--identify".as_ref()]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+    }
+
+    #[test]
+    fn source_is_probe_only_in_this_build() {
+        let output = run(&["--source".as_ref(), "model.gguf".as_ref()]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("only with --probe"),
+            "{output:?}"
+        );
+    }
+}

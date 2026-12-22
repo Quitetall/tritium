@@ -5222,6 +5222,7 @@ dependencies = [
  "async-stream",
  "axum",
  "blake3",
+ "ciborium",
  "futures-core",
  "getrandom 0.4.4",
  "http-body",
