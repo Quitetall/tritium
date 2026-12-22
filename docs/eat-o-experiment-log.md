@@ -369,3 +369,9 @@ sparse accumulation, mandatory zero crossings and adaptive rate limits.
 include an exact streamed identity check. Two-byte range choices recovered
 the earlier accuracy on this split. The adaptive and mandatory-zero arms
 lost accuracy. No production default changed.
+
+## 2026-12-22 · Independent SALT planes
+
+The [plane protocol](experiments/eat-o/planes-20261222/protocol.md)
+extends integer adjacent-trit credit to two-plane learning. Progressive
+growth and output-only refinement are compared with full P2 training.

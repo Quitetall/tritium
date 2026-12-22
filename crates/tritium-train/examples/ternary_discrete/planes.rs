@@ -1,0 +1,301 @@
+//! Independent credit for a coarse and a fine trit. Numerators stay in
+//! integer units of 1/3. A zero-initialized fine plane preserves every logit.
+use super::{Example, Model, Stats, state::trit};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+struct Plane {
+    trits: Vec<i8>,
+    evidence: Vec<i16>,
+    scale: i64,
+    cost: u32,
+    stats: Stats,
+}
+
+impl Plane {
+    fn new(trits: Vec<i8>, scale: i64, cost: u32) -> Self {
+        let stats = Stats::new(trits.len());
+        let evidence = trits.iter().map(|&w| i16::from(w) * 512).collect();
+        Self {
+            trits,
+            scale,
+            cost,
+            evidence,
+            stats,
+        }
+    }
+
+    fn apply(&mut self, i: usize, credit: i64, shift: u32) -> i8 {
+        if credit == 0 {
+            return 0;
+        }
+        self.stats.nonzero += 1;
+        let old = self.trits[i];
+        // 2^-11 credit, 512 units/trit. Nearest step, half retention.
+        let bits = shift + 7 + self.cost;
+        let step = (credit + (1_i64 << (bits - 1))) >> bits;
+        self.stats.underflow += u64::from(step == 0);
+        let v = i64::from(self.evidence[i]) - step;
+        let amount = v.clamp(-32767, 32767);
+        self.stats.saturated += u64::from(v != amount);
+        let t = trit(amount, 512);
+        let center = 512 * i64::from(t);
+        let value = if old == t {
+            amount
+        } else {
+            center + (amount - center) / 2
+        };
+        self.evidence[i] = value as i16;
+        self.stats.change(i, &mut self.trits[i], t);
+        (t - old) * self.scale as i8
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Planes {
+    net: Model,
+    layers: Vec<Plane>,
+    grow: Option<u64>,
+    shift: u32,
+    cost: u32,
+    output_only: bool,
+    split: usize,
+}
+
+fn slope(trit: i8, plus: i64, minus: i64) -> i64 {
+    match trit {
+        -1 => plus,
+        0 => (plus + minus) / 2,
+        1 => minus,
+        _ => unreachable!(),
+    }
+}
+
+impl Planes {
+    pub(super) fn new(m: Model, arm: &str, shift: u32, steps: u64) -> Self {
+        let split = m.inputs * m.hidden;
+        let mut value = Self {
+            layers: vec![Plane::new(m.trits.clone(), 3, 0)],
+            net: m,
+            shift,
+            cost: u32::from(arm == "salt/cost"),
+            grow: match arm {
+                "salt/one" => None,
+                "salt/grow" => Some(steps / 2),
+                "salt/two" | "salt/output" | "salt/cost" => Some(0),
+                _ => unreachable!(),
+            },
+            output_only: arm == "salt/output",
+            split,
+        };
+        for t in &mut value.net.trits {
+            *t *= 3;
+        }
+        if value.grow == Some(0) {
+            value.add_plane();
+        }
+        value
+    }
+
+    fn add_plane(&mut self) {
+        assert_eq!(self.layers.len(), 1);
+        let offset = if self.output_only { self.split } else { 0 };
+        self.layers.push(Plane::new(
+            vec![0; self.net.trits.len() - offset],
+            1,
+            self.cost,
+        ));
+        self.grow = None;
+    }
+
+    fn forward(&self, x: &Example) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+        let m = &self.net;
+        let raw: Vec<_> = m.trits[..self.split]
+            .chunks_exact(m.inputs)
+            .map(|r| {
+                r.iter()
+                    .zip(&x.pixels)
+                    .map(|(&a, &b)| i64::from(a) * i64::from(b))
+                    .sum::<i64>()
+            })
+            .collect();
+        let hidden: Vec<_> = raw.iter().map(|&v| (v / 768).max(0)).collect();
+        let output = m.trits[self.split..]
+            .chunks_exact(m.hidden)
+            .map(|r| {
+                r.iter()
+                    .zip(&hidden)
+                    .map(|(&a, &b)| i64::from(a) * b)
+                    .sum::<i64>()
+            })
+            .collect();
+        (raw, hidden, output)
+    }
+
+    pub(super) fn step(&mut self, x: &Example, step: u64) {
+        if self.grow == Some(step) {
+            self.add_plane();
+        }
+        let (raw, h, mut err) = self.forward(x);
+        err[x.label] -= 256 * 24;
+        let pixels: Vec<_> = x
+            .pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0)
+            .collect();
+        let m = &mut self.net;
+        for j in 0..m.hidden {
+            let rem = raw[j] - h[j] * 768;
+            if h[j] == 0 && rem <= 2 {
+                continue;
+            }
+            let mut linear = 0;
+            let mut square = 0;
+            for (k, &e) in err.iter().enumerate() {
+                let w = i64::from(m.trits[self.split + k * m.hidden + j]);
+                linear += 2 * e * w;
+                square += w * w;
+            }
+            for &(col, &v) in &pixels {
+                let i = j * m.inputs + col;
+                for (p, b) in self.layers.iter_mut().enumerate() {
+                    if self.output_only && p > 0 {
+                        break;
+                    }
+                    let d = b.scale * i64::from(v);
+                    let up = if rem + d >= 768 { linear + square } else { 0 };
+                    let down = if h[j] > 0 && rem < d {
+                        linear - square
+                    } else {
+                        0
+                    };
+                    // Both legal trials see the original frozen forward pass.
+                    let g = slope(b.trits[i], up * 32, down * 32) / 9;
+                    m.trits[i] += b.apply(i, g, self.shift);
+                }
+            }
+        }
+        for (k, &e) in err.iter().enumerate() {
+            for (j, &hidden) in h.iter().enumerate() {
+                if hidden == 0 {
+                    continue;
+                }
+                let i = self.split + k * m.hidden + j;
+                for (p, b) in self.layers.iter_mut().enumerate() {
+                    let pos = if p > 0 && self.output_only {
+                        i - self.split
+                    } else {
+                        i
+                    };
+                    let v = b.scale * hidden;
+                    let g = (2 * e - i64::from(b.trits[pos]) * v) * v * 32 / 9;
+                    m.trits[i] += b.apply(pos, g, self.shift);
+                }
+            }
+        }
+        m.version += 1;
+    }
+
+    pub(super) fn evaluate(&self, eval: &[Example]) -> Value {
+        let mut loss = 0i64;
+        let mut correct = 0;
+        for x in eval {
+            let (_, _, out) = self.forward(x);
+            let mut best = 0;
+            for (k, &raw) in out.iter().enumerate() {
+                let logit = raw / 24;
+                if logit > out[best] / 24 {
+                    best = k;
+                }
+                let e = logit - if k == x.label { 256 } else { 0 };
+                loss += e * e;
+            }
+            correct += usize::from(best == x.label);
+        }
+        let hash = blake3::hash(&self.net.trits.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        json!({"count":eval.len(),"correct":correct,"loss_sum":loss,"model":hash.to_hex().to_string()})
+    }
+
+    pub(super) fn stats(&self) -> Value {
+        let records:Vec<_>=self.layers.iter().map(|p|json!({
+            "scale_numerator":p.scale,"cost_bits":p.cost,"changes":p.stats.changes,
+            "reversals":p.stats.reversals,"jumps":p.stats.jumps,
+            "underflow":p.stats.underflow,"saturated":p.stats.saturated,"nonzero":p.stats.nonzero,
+            "state_bytes":p.evidence.len()*2,"trit_bytes":p.trits.len(),
+            "nonzero_weights":p.trits.iter().filter(|&&x|x!=0).count()
+        })).collect();
+        let sum = |key: &str| {
+            records
+                .iter()
+                .map(|v| v[key].as_u64().unwrap())
+                .sum::<u64>()
+        };
+        json!({"planes":records,"changes":sum("changes"),"reversals":sum("reversals"),
+            "jumps":sum("jumps"),"underflow":sum("underflow"),"saturated":sum("saturated"),
+            "nonzero":sum("nonzero"),"state_bytes":sum("state_bytes"),
+            "execution_bytes":sum("trit_bytes")+self.net.trits.len() as u64,
+            "instrumentation_bytes":sum("trit_bytes")})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Rng, stream::Stream};
+
+    #[test]
+    fn zero_fine_plane_preserves_logits_and_p1_matches_linear9() {
+        let mut rng = Rng(345);
+        let mut m = Model::new(48, 11, 5, &mut rng);
+        let mut p = Planes::new(m.clone(), "salt/one", 4, 500);
+        let mut s = Stream::new("linear9", 4, &m).unwrap();
+        let mut stats = Stats::new(m.trits.len());
+        for _ in 0..200 {
+            let x = Example {
+                pixels: (0..48).map(|_| rng.below(256) as u8).collect(),
+                label: rng.below(5) as usize,
+            };
+            let a = m.forward(&x);
+            let (_, h, y) = p.forward(&x);
+            assert_eq!(h, a.hidden);
+            assert_eq!(y.iter().map(|x| x / 24).collect::<Vec<_>>(), a.output);
+            let mut grown = p.clone();
+            grown.add_plane();
+            assert_eq!(p.forward(&x), grown.forward(&x));
+            p.step(&x, 0);
+            s.step(&mut m, &x, &mut stats);
+            assert_eq!(p.layers[0].trits, m.trits);
+            assert_eq!(p.layers[0].stats, stats);
+        }
+        assert!(stats.nonzero > 0 && stats.changes > 0);
+    }
+
+    #[test]
+    fn distinct_plane_state_preserves_balanced_digits() {
+        for name in ["salt/two", "salt/grow", "salt/output", "salt/cost"] {
+            let mut rng = Rng(1972);
+            let m = Model::new(64, 15, 3, &mut rng);
+            let mut p = Planes::new(m, name, 3, 80);
+            for i in 0..80 {
+                let x = Example {
+                    pixels: (0..64).map(|_| rng.below(256) as u8).collect(),
+                    label: rng.below(3) as usize,
+                };
+                p.step(&x, i);
+                for (i, &v) in p.net.trits.iter().enumerate() {
+                    let base = 3 * p.layers[0].trits[i];
+                    let fine = if p.layers.len() == 1 || (p.output_only && i < p.split) {
+                        0
+                    } else {
+                        p.layers[1].trits[if p.output_only { i - p.split } else { i }]
+                    };
+                    assert_eq!(base + fine, v);
+                    assert!((-4..=4).contains(&v));
+                }
+            }
+            assert_eq!(p.layers.len(), 2);
+            assert!(p.layers[1].stats.changes > 0);
+        }
+    }
+}
