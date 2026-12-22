@@ -353,3 +353,8 @@ The [protocol](experiments/eat-o/discrete-20261222/protocol.md) tests all
 coordinates against the same frozen integer model. It separates legal endpoint
 and adjacent-transition loss signals, final output rounding, residual retention,
 physically packed state and paired controls. Training research only.
+
+[Results and all 103 trials](experiments/eat-o/discrete-20261222/results.md)
+include 10 independently regenerated carry controls. Adjacent legal loss
+differences on integer pre-division logits came close to the FP32 master
+control on MNIST. A two-byte representation saturated and lost accuracy.

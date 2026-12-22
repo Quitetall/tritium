@@ -1,0 +1,98 @@
+{
+  "arms": {
+    "chord/carry": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "edge/carry": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "raw-chord/carry": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "raw-edge/carry": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "raw-edge/half": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "raw-edge/packed": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "ste/bop": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "ste/carry": [
+      4
+    ],
+    "ste/fp32": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "ste/half": [
+      4
+    ]
+  },
+  "binary": "f22b1f591b9bba587cc54db399cace5b75e56d5a2f2c2c15f61287b75a84e85f",
+  "commit": "9de1c72809a4617b438ee068a7f1767383691882",
+  "cpu": "\t: Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "machine": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "paired_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+  "script": "22c99f93ceb05a946d89c597acde78743bdc16300bcf7d49e838e63f43fca281",
+  "selection": "min(loss_sum, param)",
+  "status": "",
+  "tune_seed": 101,
+  "workers": 4
+}
