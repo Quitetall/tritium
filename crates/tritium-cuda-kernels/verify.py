@@ -14,7 +14,11 @@ def entries(path):
 
 if __name__ == "__main__":
     reference, images = map(Path, sys.argv[1:])
+    if entries(images / "eat/ptx/eat.ptx") != {"eat_validate", "eat_step"}:
+        raise SystemExit("EAT kernel inventory mismatch")
     for name, source in [
+        ("train", "train_grad"),
+        ("qtea", "qtea"),
         ("semantic", "semantic_additive"),
         ("tq", "tq2_0_add"),
         ("imma", "tq2_0_imma"),

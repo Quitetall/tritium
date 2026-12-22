@@ -15,9 +15,9 @@ pub fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
     let path = Path::new(&path);
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(path).expect("read Oxide image");
-    assert_eq!(
-        blake3::hash(&bytes).to_hex().as_str(),
-        digest,
+    let actual = blake3::hash(&bytes).to_hex();
+    assert!(
+        digest.split('|').any(|pin| pin == actual.as_str()),
         "unrecognized {name} ABI"
     );
     std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
@@ -31,6 +31,9 @@ mod tests {
     #[test]
     fn production_entry_inventories() {
         for (name, source, count) in [
+            ("eat", include_str!("../device/eat.rs"), 2),
+            ("train", include_str!("../device/train.rs"), 89),
+            ("qtea", include_str!("../device/qtea.rs"), 3),
             ("semantic", include_str!("../device/semantic.rs"), 23),
             ("tq", include_str!("../device/tq.rs"), 13),
             ("imma", include_str!("../device/imma.rs"), 9),

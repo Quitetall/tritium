@@ -42,7 +42,11 @@ use tritium_train::{AdamState, AdamW, LrSchedule, Optimizer, TrainGemm};
 
 use crate::cuda::{CudaBackend, EmbedSegments, TrainingSaltLinear};
 
+#[cfg(oxide_eat)]
+mod eat;
 mod portable;
+#[cfg(oxide_eat)]
+pub use eat::ResidentTrits;
 
 pub use portable::{CudaTrainBackendV1, CudaTrainBackendV2};
 

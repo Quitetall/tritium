@@ -1,7 +1,7 @@
 # EAT-O residual-carry update on Ada
 
 This benchmark implements the update in tritium_train::Eat for valid inputs.
-It leaves production dispatch unchanged. Both device kernels take disjoint
+The standalone harness leaves dispatch unchanged. See the production ResidentTrits adapter in tritium-cuda for device tape integration. Both device kernels take disjoint
 arrays of f32 trits, finite f32 gradients and i32 residuals. The host supplies
 a nonnegative signed count and the finite nonnegative f32 learning rate times
 65536 in f64. Use a one-dimensional grid with signed 32-bit indices. The caller

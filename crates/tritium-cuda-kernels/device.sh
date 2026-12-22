@@ -31,7 +31,7 @@ backend=${CUDA_OXIDE_BACKEND:?absolute path to librustc_codegen_cuda.so}
 test -f "$backend"
 # Keep the standalone legacy harnesses on their existing ABI pins.
 case "$name" in
-    semantic|tq|imma|salt|salt_mma|deltanet|qwen4_moe|qwen35_decode|qwen4_resident|dflash|decode)
+    semantic|tq|imma|salt|salt_mma|deltanet|qwen4_moe|qwen35_decode|qwen4_resident|dflash|decode|eat|qtea|train)
         export RUSTC_WORKSPACE_WRAPPER="$src/rustc-device.sh" ;;
 esac
 cargo rustc --manifest-path "$out/kernel/Cargo.toml" --release --lib -- -Zcodegen-backend="$backend"

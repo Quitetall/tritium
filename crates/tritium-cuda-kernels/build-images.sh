@@ -27,5 +27,8 @@ build_image qwen4_moe TRITIUM_QWEN4_MOE_OXIDE_PTX
 build_image qwen35_decode TRITIUM_QWEN35_OXIDE_PTX
 build_image qwen4_resident TRITIUM_QWEN4_OXIDE_PTX
 build_image dflash TRITIUM_DFLASH_OXIDE_PTX
+build_image eat TRITIUM_EAT_OXIDE_PTX
+build_image train TRITIUM_TRAIN_OXIDE_PTX
+build_image qtea TRITIUM_QTEA_OXIDE_PTX
 build_image decode TRITIUM_GEMV_PILOT_PTX
 /usr/bin/mv "$out/images/env.tmp" "$out/images/env.sh"
