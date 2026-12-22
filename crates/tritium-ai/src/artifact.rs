@@ -362,23 +362,7 @@ impl Artifact {
         let source = checkpoint.source().canonicalize()?;
         loc.source = Some(source.clone());
         let cfg = checkpoint.text();
-        if cfg.num_hidden_layers != 40
-            || cfg.vocab_size != 248320
-            || cfg.hidden_size != 2048
-            || cfg.moe.num_experts != 256
-            || cfg.moe.num_experts_per_tok != 8
-            || cfg.moe.moe_intermediate_size != 512
-            || cfg.moe.shared_expert_intermediate_size != 512
-            || data["layers_written"].as_u64() != Some(40)
-            || data["extensions"].as_array().is_some_and(|ext| {
-                ext.iter().any(|v| {
-                    v != tritium_nn::QWEN4_Q8_EXTENSION
-                        && v != tritium_nn::QWEN4_PLE_T2_EXTENSION
-                        && v != tritium_nn::QWEN4_PLE_T2_B3_EXTENSION
-                })
-            })
-            || (0..40).any(|i| checkpoint.layer_planes(i) != 2)
-        {
+        if !tritium_serve::identify::qwen4_is_flagship(&checkpoint, &data) {
             return Err(Error::invalid(
                 "expected a complete Qwen4-35B-A3B two-plane checkpoint (40 layers)",
             ));
@@ -465,26 +449,13 @@ impl Artifact {
                 .metadata()?
                 .len();
         }
-        let mixed = data["extensions"]
-            .as_array()
-            .is_some_and(|ext| ext.iter().any(|v| v == tritium_nn::QWEN4_Q8_EXTENSION));
         let info = ModelInfo {
             local_id: fingerprint(&loc, cfg.num_hidden_layers)?,
             location: loc,
             architecture: "Qwen4-35B-A3B".into(),
-            format: match (mixed, t2) {
-                (true, true) if b3 => "P2 + Q8 + T2/B3",
-                (false, true) if b3 => "P2 + T2/B3",
-                (true, true) => "P2 + Q8 + T2",
-                (false, true) => "P2 + T2",
-                (true, false) => "P2 + Q8",
-                (false, false) => "P2",
-            }
-            .into(),
+            format: tritium_serve::identify::qwen4_quant_label(&data).into(),
             layers: cfg.num_hidden_layers,
-            context_limit: 2048
-                .min(cfg.indexer.budget as usize)
-                .min(cfg.max_position_embeddings as usize),
+            context_limit: tritium_serve::identify::qwen4_served_context(cfg),
             checkpoint_bytes,
             embedding_bytes,
             stop_ids,

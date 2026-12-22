@@ -374,7 +374,7 @@ impl Qwen {
                     let free = cuda.start_memory_telemetry()
                         .and_then(|(_, telemetry)| telemetry.sample_synchronized())
                         .map_err(|e| crate::Error::invalid(e.to_string()))?.device_free_bytes;
-                    if free < 18 << 30 {
+                    if free < tritium_serve::identify::QWEN4_MIN_FREE_VRAM_BYTES {
                         return Err(crate::Error::invalid(format!(
                             "Qwen4 needs at least 18 GiB free VRAM for this profile; {} MiB available on cuda:{ordinal}", free >> 20
                         )));

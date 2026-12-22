@@ -151,6 +151,10 @@ pub fn refused_field(&self) -> Option<(&'static str, String)>
 impl ApiError
 pub fn new(kind: &str, message: impl Into<String>, param: Option<&str>) -> Self
 pub const REQUEST_FIELDS: &[(&str, FieldClass, &str)] = &[ ("model", FieldClass::Honoured, "the served id or `default`"), ( "messages", FieldClass::Honoured, "content is a string or text parts", ), ("stream", FieldClass::Honoured, "SSE deltas"), ( "stream_options", FieldClass::Honoured, "`include_usage`;
+[serve]
+flags --admin-host --admin-port --allow-incomplete-bundle --backend --batch-slots --bundle --config --converted --ctx --draft-model --eos --host --identify --kv-pool-tokens --max-completion-tokens --max-messages --max-new --max-prompt-bytes --max-prompt-tokens --max-total-tokens --model --model-id --no-raw-tokens --numerics --port --probe --profile --qtea --queue-cap --rate-limit-burst --rate-limit-rpm --raw-tokens --source --spec --typed
+tritium-identify/1
+tritium-serve-probe/2
 [routes]
 /v1/chat/completions post
 /v1/models get

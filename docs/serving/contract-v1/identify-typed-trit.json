@@ -1,0 +1,38 @@
+{
+  "architecture": null,
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": false,
+    "sampling": [],
+    "thinking": false,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [],
+    "trained_max": null
+  },
+  "contract_version": 1,
+  "devices": [],
+  "family": null,
+  "format": "typed-trit",
+  "launch": {},
+  "level": null,
+  "memory": {
+    "index_bytes_per_token": null,
+    "kv_bytes_per_token": null,
+    "state_bytes": null,
+    "streamed_bytes": null,
+    "weights_bytes": null
+  },
+  "params_b": null,
+  "path": "<fixtures>/typed.trit",
+  "quant": null,
+  "reason": "typed .trit model package: not yet described by --identify; serve it with --typed <load-json>",
+  "requires": {
+    "features": [],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": false
+}

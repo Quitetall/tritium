@@ -39,3 +39,12 @@ class InferenceFreezeTests(unittest.TestCase):
         expected = list(cli(main, local))
         self.assertNotEqual(expected, list(cli(main.replace("json: bool", "other: bool"), local)))
         self.assertNotEqual(expected, list(cli(main, local.replace('"/save"', '"/snapshot"'))))
+
+    def test_serve_flag_and_schema_drift(self):
+        base = GUARD["ROOT"] / "crates/tritium-serve/src"
+        main = (base / "main.rs").read_text()
+        identify = (base / "identify.rs").read_text()
+        serve = GUARD["serve_api"]
+        expected = list(serve(main, identify))
+        self.assertNotEqual(expected, list(serve(main.replace("  --identify <path>", "  --whoami <path>"), identify)))
+        self.assertNotEqual(expected, list(serve(main.replace("tritium-serve-probe/2", "tritium-serve-probe/3"), identify)))

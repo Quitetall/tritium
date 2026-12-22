@@ -27,6 +27,7 @@ pub use chat_template::ChatTemplate;
 pub use text_decoder::TextDecoder;
 pub mod dto;
 pub mod generator;
+pub mod identify;
 mod qwen_generator;
 #[cfg(all(test, feature = "cuda"))]
 mod test_support;
