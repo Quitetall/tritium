@@ -70,3 +70,30 @@ and [replay B](../experiments/salt/transcode-20261222/replay2.csv)
 matched the six input digests and all output bytes. The 144 warmed paired
 ratios had a median of 6.79×. Keep this repeat separate from the first
 two runs. The host was shared and clock rates were uncontrolled.
+
+## Whole-checkpoint conformance
+
+The [four runs](../experiments/salt/transcode-20261222/whole.csv) used
+the same two commits, the same P2 + Q8 + T2/B3 pilot and the same
+pre-existing image. Run variant 1 first, then 0, 0 and 1. The comparison
+checked all 80 expert tensors, every B3 byte, every scale and all source
+hashes on each pass. No image was rebuilt or modified.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --locked --release -p tritium-nn --example qwen4_prepack
+RAYON_NUM_THREADS=6 "$EXAMPLES/qwen4_prepack" compare "$MODEL" "$IMAGE"
+```
+
+The SHA-256 of the model manifest was
+`442fab5f1eefafce1d9005c89ec7b4483d1ea166df7b3e348917fd82de319e1c`.
+The image index had BLAKE3
+`a5ded897766134e8500a640594bb90601502d5a0a745388ec8e604d4ccdb335b`.
+All four comparisons passed. Source read plus pack was 16.71 and 16.41
+seconds with the new converter, and 22.51 and 23.03 seconds with the old
+one. Reading and verifying an existing B3 cache was faster in every run
+(9.92 to 11.78 seconds). I/O pressure varied and file caches were not
+flushed. These observations do not measure a cold start or GPU load time.
+The local command and timing records are `packFast1`, `packSlow2`,
+`pairLoad3` and `packLoadAudit` under the Tritium evidence directory
+`keep/oxide-complete-1222`.
