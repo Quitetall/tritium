@@ -15,6 +15,7 @@ pub struct Batch {
 #[derive(Clone, Copy, Debug)]
 pub struct Qwen4MtpPolicy {
     cost: [f64; 4],
+    recent: [[f64; 2]; 4],
     acceptance: f64,
     streak: usize,
     off: bool,
@@ -94,6 +95,7 @@ impl Qwen4MtpPolicy {
     pub fn calibrated(cost: [f64; 4]) -> Self {
         Self {
             cost,
+            recent: cost.map(|v| [v; 2]),
             acceptance: 0.90,
             streak: 0,
             off: cost.iter().any(|&x| !x.is_finite() || x <= 0.0),
@@ -133,7 +135,13 @@ impl Qwen4MtpPolicy {
             self.off = true;
             return;
         }
-        self.cost[depth] = 0.8 * self.cost[depth] + 0.2 * seconds;
+        // A single page fault / deschedule cannot be distinguished from
+        // a slow kernel. Retiring the draft is irreversible for this request.
+        // Median-filter each depth separately; actual misses count immediately.
+        let [a, b] = self.recent[depth];
+        self.recent[depth] = [b, seconds];
+        let typical = seconds.clamp(a.min(b), a.max(b));
+        self.cost[depth] = 0.8 * self.cost[depth] + 0.2 * typical;
         self.streak = if accepted == depth {
             self.streak.saturating_add(1)
         } else {

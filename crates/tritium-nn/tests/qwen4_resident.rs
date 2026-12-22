@@ -1467,6 +1467,30 @@ fn adaptive_decode_requires_a_repeated_paired_win() {
 }
 
 #[test]
+fn adaptive_decode_survives_one_stalled_round_but_retires_sustained_losses() {
+    use tritium_nn::Qwen4MtpPolicy;
+    let costs = [0.009, 0.0116, 0.0149, 0.0188];
+    let mut policy = Qwen4MtpPolicy::calibrated(costs);
+    // An isolated scheduler / page fault delay must not permanently
+    // disable speculation when the draft is predicting correctly.
+    policy.observe(1, 1, 0.062);
+    assert_eq!(policy.depth(128), 1);
+    for _ in 0..9 {
+        let k = policy.depth(128);
+        policy.observe(k, k, costs[k]);
+    }
+    assert_eq!(policy.depth(128), 3);
+    for _ in 0..16 {
+        let k = policy.depth(128);
+        if k == 0 {
+            break;
+        }
+        policy.observe(k, k, 0.055);
+    }
+    assert_eq!(policy.depth(128), 0);
+}
+
+#[test]
 fn adaptive_decode_backs_off_to_serial_after_expensive_misses() {
     use tritium_nn::Qwen4MtpPolicy;
     // Seconds for a serial step and each depth on an independent warmup.
