@@ -12,7 +12,7 @@
 # Still pinned to an exact version, not `stable`: `docs/security/threat-model.md` counts a
 # floating toolchain as a tampering vector, and this repo asserts bit-exact numerics across
 # CPU/CUDA/MCU, where silent compiler drift in generated code is a real hazard.
-channel = "1.98.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 # Required wasm and bare-metal foundation targets live HERE, not in the CI
 # actions' `targets:` inputs:

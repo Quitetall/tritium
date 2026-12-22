@@ -10,7 +10,7 @@ DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _ver(text: str) -> tuple[int, ...]:
-    """`1.98.0` -> (1, 98, 0), zero-padded so `1.96` and `1.96.0` compare equal."""
+    """`1.100.1` -> (1, 98, 0), zero-padded so `1.96` and `1.96.0` compare equal."""
     parts = tuple(int(p) for p in text.split("."))
     return parts + (0,) * (3 - len(parts))
 
