@@ -1211,10 +1211,19 @@ pub unsafe fn head_bounds4(
             let (lo, hi): (f32, f32);
             ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") lo,in("h") limits as u16,options(register_only));
             ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") hi,in("h") (limits >> 16) as u16,options(register_only));
-            let s = (hi - lo) / 15.0;
+            // A correctly rounded division per group dominates screening.
+            // The rounded reciprocal costs less than 2^-23 relative error,
+            // covered by the magnitude slack below.
+            let s = (hi - lo) * (1.0f32 / 15.0);
             let x = *h.add(i * 64 + lane);
             let y = *h.add(i * 64 + lane + 32);
-            sum += x * (lo + (q & 15) as f32 * s) + y * (lo + (q >> 4) as f32 * s);
+            // FMA is local to this approximate interval center. The exact
+            // FP16 recheck keeps its original rounding and reduction order.
+            let (a, b, partial): (f32, f32, f32);
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") a,in("f") (q & 15) as f32,in("f") s,in("f") lo,options(register_only));
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") b,in("f") (q >> 4) as f32,in("f") s,in("f") lo,options(register_only));
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") partial,in("f") x,in("f") a,in("f") sum,options(register_only));
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") sum,in("f") y,in("f") b,in("f") partial,options(register_only));
             let l1 = x.abs() + y.abs();
             // Even constant groups need rounding slack relative to
             // their absolute magnitude, independent of the interval width.

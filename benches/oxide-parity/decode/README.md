@@ -85,7 +85,8 @@ launch geometry when comparing the options.
   The radius is the sum of (0.501 s + 0.00005 M) times each group
   activation L1 norm, plus 1e-25. Nearest rounding costs half a step.
   The magnitude term covers endpoint arithmetic, the estimate and the
-  exact dot even for constant groups. Each dot has fewer than 100 FP32
+  exact dot even for constant groups. Only the estimate uses explicit
+  FMA and multiplication by rounded 1/15. Each dot has fewer than 100 FP32
   roundings on a path (relative error below 0.000006 when normal).
   Subtraction and reconstruction cost less than 0.000002 M, leaving
   slack for norm and final endpoint rounding. As with the five-bit

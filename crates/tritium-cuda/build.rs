@@ -199,7 +199,7 @@ fn main() {
         println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
         // Only pinned feedback images accept the extended control block.
         let affine =
-            digest.as_str() == "4135dc9b665b9d3855092f27a5f71662b59f568e3dcec3adc75808303ac5234c";
+            digest.as_str() == "42ba4c11e2e24de908d296b801714e70ae18490fd62115e79b3fe7b58ade214d";
         println!("cargo:rustc-env=TRITIUM_AFFINE={}", u8::from(affine));
         let trio = affine
             || digest.as_str()
