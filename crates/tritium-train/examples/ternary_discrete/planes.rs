@@ -1,6 +1,9 @@
 //! Independent credit for a coarse and a fine trit. Numerators stay in
 //! integer units of 1/3. A zero-initialized fine plane preserves every logit.
-use super::{Example, Model, Stats, state::trit};
+use super::{
+    Example, Model, Stats,
+    signal::{Activation, Signal, threshold},
+};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
@@ -11,6 +14,7 @@ struct Plane {
     scale: i64,
     cost: u32,
     stats: Stats,
+    delayed: u64,
 }
 
 impl Plane {
@@ -24,6 +28,7 @@ impl Plane {
             evidence,
             master: Vec::new(),
             stats,
+            delayed: 0,
         }
     }
 
@@ -47,7 +52,7 @@ impl Plane {
         (t - old) * self.scale as i8
     }
 
-    fn apply(&mut self, i: usize, credit: i64, shift: u32) -> i8 {
+    fn apply(&mut self, i: usize, credit: i64, shift: u32, margin: i64) -> i8 {
         if credit == 0 {
             return 0;
         }
@@ -60,7 +65,10 @@ impl Plane {
         let v = i64::from(self.evidence[i]) - step;
         let amount = v.clamp(-32767, 32767);
         self.stats.saturated += u64::from(v != amount);
-        let t = trit(amount, 512);
+        let t = threshold(amount, old, margin);
+        if margin > 0 && t != threshold(amount, old, 0) {
+            self.delayed += 1;
+        }
         let center = 512 * i64::from(t);
         let value = if old == t {
             amount
@@ -84,6 +92,7 @@ pub(super) struct Planes {
     ste: bool,
     master: bool,
     split: usize,
+    signal: Signal,
 }
 
 fn slope(trit: i8, plus: i64, minus: i64) -> i64 {
@@ -104,7 +113,20 @@ impl Planes {
             shift,
             cost: u32::from(matches!(
                 arm,
-                "salt/cost" | "salt/ste16" | "salt/master" | "salt/hints"
+                "salt/cost"
+                    | "salt/ste16"
+                    | "salt/master"
+                    | "salt/hints"
+                    | "salt/a8"
+                    | "salt/a4"
+                    | "salt/e8"
+                    | "salt/e4"
+                    | "salt/a8e8"
+                    | "salt/a4e4"
+                    | "salt/scale"
+                    | "salt/scale8"
+                    | "salt/hyst"
+                    | "salt/hyst8"
             )),
             ste: matches!(arm, "salt/ste16" | "salt/master" | "salt/master-output"),
             master: matches!(arm, "salt/master" | "salt/master-output"),
@@ -112,11 +134,14 @@ impl Planes {
                 "salt/one" => None,
                 "salt/grow" => Some(steps / 2),
                 "salt/two" | "salt/output" | "salt/cost" | "salt/ste16" | "salt/master"
-                | "salt/master-output" | "salt/hints" => Some(0),
+                | "salt/master-output" | "salt/hints" | "salt/a8" | "salt/a4" | "salt/e8"
+                | "salt/e4" | "salt/a8e8" | "salt/a4e4" | "salt/scale" | "salt/scale8"
+                | "salt/hyst" | "salt/hyst8" => Some(0),
                 _ => unreachable!(),
             },
             output_only: matches!(arm, "salt/output" | "salt/master-output"),
             split,
+            signal: Signal::new(arm),
         };
         for t in &mut value.net.trits {
             *t *= 3;
@@ -154,7 +179,7 @@ impl Planes {
                     .sum::<i64>()
             })
             .collect();
-        let hidden: Vec<_> = raw.iter().map(|&v| (v / 768).max(0)).collect();
+        let hidden: Vec<_> = raw.iter().map(|&v| self.signal.activation.at(v)).collect();
         let output = m.trits[self.split..]
             .chunks_exact(m.hidden)
             .map(|r| {
@@ -177,14 +202,16 @@ impl Planes {
             self.add_plane();
         }
         let (raw, h, mut err) = self.forward(x);
+        self.signal.observe(&raw, &h, &err, x.label);
         if let Some(hint) = hint {
             assert_eq!(hint.len(), err.len());
             for (e, &t) in err.iter_mut().zip(hint) {
                 *e -= t;
             }
         } else {
-            err[x.label] -= 256 * 24;
+            err[x.label] -= 256 * self.signal.denom;
         }
+        self.signal.errors(&mut err);
         let pixels: Vec<_> = x
             .pixels
             .iter()
@@ -194,7 +221,7 @@ impl Planes {
         let m = &mut self.net;
         for j in 0..m.hidden {
             let rem = raw[j] - h[j] * 768;
-            if h[j] == 0 && (self.ste || rem <= 2) {
+            if h[j] == 0 && (self.ste || self.signal.activation.at(raw[j] + 765) == 0) {
                 continue;
             }
             let mut linear = 0;
@@ -217,19 +244,26 @@ impl Planes {
                         m.trits[i] += if self.master {
                             b.master_step(i, (linear * d) as f32 / (216. * 2048.), self.shift)
                         } else {
-                            b.apply(i, linear * d / 216, self.shift)
+                            b.apply(i, linear * d / 216, self.shift, self.signal.margin)
                         };
                         continue;
                     }
-                    let up = if rem + d >= 768 { linear + square } else { 0 };
-                    let down = if h[j] > 0 && rem < d {
-                        linear - square
+                    let (up, down) = if self.signal.activation == Activation::Original {
+                        let up = if rem + d >= 768 { linear + square } else { 0 };
+                        let down = if h[j] > 0 && rem < d {
+                            linear - square
+                        } else {
+                            0
+                        };
+                        (up, down)
                     } else {
-                        0
+                        self.signal
+                            .activation
+                            .differences(raw[j], h[j], d, linear, square)
                     };
                     // Both legal trials see the original frozen forward pass.
                     let g = slope(b.trits[i], up * 32, down * 32) / 9;
-                    m.trits[i] += b.apply(i, g, self.shift);
+                    m.trits[i] += b.apply(i, g, self.shift, self.signal.margin);
                 }
             }
         }
@@ -255,11 +289,12 @@ impl Planes {
                     } else {
                         (2 * e - i64::from(b.trits[pos]) * v) * v * 32 / 9
                     };
-                    m.trits[i] += b.apply(pos, g, self.shift);
+                    m.trits[i] += b.apply(pos, g, self.shift, self.signal.margin);
                 }
             }
         }
         m.version += 1;
+        self.signal.finish(step);
     }
 
     pub(super) fn evaluate(&self, eval: &[Example]) -> Value {
@@ -269,8 +304,8 @@ impl Planes {
             let (_, _, out) = self.forward(x);
             let mut best = 0;
             for (k, &raw) in out.iter().enumerate() {
-                let logit = raw / 24;
-                if logit > out[best] / 24 {
+                let logit = raw / self.signal.denom;
+                if logit > out[best] / self.signal.denom {
                     best = k;
                 }
                 let e = logit - if k == x.label { 256 } else { 0 };
@@ -278,13 +313,25 @@ impl Planes {
             }
             correct += usize::from(best == x.label);
         }
-        let hash = blake3::hash(&self.net.trits.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        let mut identity = blake3::Hasher::new();
+        identity.update(&self.net.trits.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        // Preserve control hashes. Activation and learned scale change the
+        // deployed model even when all ternary weight bytes agree.
+        if self.signal.activation != Activation::Original || self.signal.extra() > 0 {
+            identity.update(&[match self.signal.activation {
+                Activation::Original => 0,
+                Activation::Eight => 8,
+                Activation::Four => 4,
+            }]);
+            identity.update(&self.signal.denom.to_le_bytes());
+        }
+        let hash = identity.finalize();
         json!({"count":eval.len(),"correct":correct,"loss_sum":loss,"model":hash.to_hex().to_string()})
     }
 
     pub(super) fn stats(&self) -> Value {
         let records:Vec<_>=self.layers.iter().map(|p|json!({
-            "scale_numerator":p.scale,"cost_bits":p.cost,"changes":p.stats.changes,
+            "scale_numerator":p.scale,"delayed":p.delayed,"cost_bits":p.cost,"changes":p.stats.changes,
             "reversals":p.stats.reversals,"jumps":p.stats.jumps,
             "underflow":p.stats.underflow,"saturated":p.stats.saturated,"nonzero":p.stats.nonzero,
             "state_bytes":p.evidence.len()*2+p.master.len()*4,"trit_bytes":p.trits.len(),
@@ -298,7 +345,8 @@ impl Planes {
         };
         json!({"planes":records,"changes":sum("changes"),"reversals":sum("reversals"),
             "jumps":sum("jumps"),"underflow":sum("underflow"),"saturated":sum("saturated"),
-            "nonzero":sum("nonzero"),"state_bytes":sum("state_bytes"),
+            "nonzero":sum("nonzero"),"state_bytes":sum("state_bytes")+self.signal.extra() as u64,
+            "delayed":sum("delayed"),"precision":self.signal.report(),
             "execution_bytes":sum("trit_bytes")+self.net.trits.len() as u64,
             "instrumentation_bytes":sum("trit_bytes")})
     }

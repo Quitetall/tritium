@@ -44,6 +44,11 @@ MATCHED_ARMS = {
     **{"salt/" + name: [2, 3, 4, 5, 6] for name in
        ("cost", "ste16", "master", "output", "master-output", "hints")},
 }
+SIGNAL_ARMS = {
+    "ste/carry": [4], "salt/cost": [4], "salt/master": [4], "salt/ste16": [5],
+    **{"salt/" + name: [3, 4, 5, 6] for name in
+       ("a8", "a4", "e8", "e4", "a8e8", "a4e4", "scale", "scale8", "hyst", "hyst8")},
+}
 SEEDS = [1, 2, 3, 4, 5]
 
 
@@ -90,9 +95,9 @@ def main():
     p.add_argument("data", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--workers", type=int, choices=range(1, 9), default=1)
-    p.add_argument("--study", choices=["credit", "range", "planes", "matched"], default="credit")
+    p.add_argument("--study", choices=["credit", "range", "planes", "matched", "signal"], default="credit")
     args = p.parse_args()
-    arms = {"credit": ARMS, "range": RANGE_ARMS, "planes": PLANE_ARMS, "matched": MATCHED_ARMS}[args.study]
+    arms = {"credit": ARMS, "range": RANGE_ARMS, "planes": PLANE_ARMS, "matched": MATCHED_ARMS, "signal": SIGNAL_ARMS}[args.study]
     exe, data, out = (path.resolve() for path in (args.exe, args.data, args.out))
     ref = ROOT / "docs/experiments/eat-o/credit-20261002/protocol.json"
     expected = json.loads(ref.read_text())["data_sha256"]

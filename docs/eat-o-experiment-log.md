@@ -391,3 +391,10 @@ teacher hints, output-only growth and a NITI-style int8 update.
 Full P2 finite and FP32 STE matched mean accuracy on this split. Same-state
 STE was faster with fewer reversals. The NITI-style int8 control and
 continuous SGD reached higher accuracy.
+
+## 2026-12-22 · Integer signal precision
+
+[Protocol](experiments/eat-o/signal-20261222/protocol.md) for saturation
+and binning in the forward activation, quantizing the output error,
+adaptive scale learning and direction-sensitive transition thresholds.
+Hold all use of the evaluation records outside training.
