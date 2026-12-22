@@ -26,6 +26,14 @@ ARMS = {
     "raw-edge/half": list(range(2, 8)),
     "raw-edge/packed": list(range(2, 8)),
 }
+RANGE_ARMS = {
+    "ste/carry": [4],
+    "raw-edge/half": [4],
+    "raw-edge/packed": [5],
+    "raw-edge/stream": [4],
+    **{"raw-edge/" + rule: [3, 4, 5, 6] for rule in
+       ("linear9", "linear11", "taper11", "taper15", "adjacent", "adaptive")},
+}
 SEEDS = [1, 2, 3, 4, 5]
 
 
@@ -72,7 +80,9 @@ def main():
     p.add_argument("data", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--workers", type=int, choices=range(1, 9), default=1)
+    p.add_argument("--study", choices=["credit", "range"], default="credit")
     args = p.parse_args()
+    arms = ARMS if args.study == "credit" else RANGE_ARMS
     exe, data, out = (path.resolve() for path in (args.exe, args.data, args.out))
     ref = ROOT / "docs/experiments/eat-o/credit-20261002/protocol.json"
     expected = json.loads(ref.read_text())["data_sha256"]
@@ -91,7 +101,7 @@ def main():
                 file.write("\n")
 
     write("protocol.json", dict(
-        arms=ARMS, tune_seed=101, paired_seeds=SEEDS, selection="min(loss_sum, param)",
+        arms=arms, tune_seed=101, paired_seeds=SEEDS, selection="min(loss_sum, param)",
         data=expected, machine=platform.platform(), rust=run(["rustc", "-Vv"]),
         commit=run(["git", "rev-parse", "HEAD"]), script=sha(__file__), binary=sha(exe),
         status=run(["git", "status", "--porcelain"]), workers=args.workers,
@@ -134,15 +144,15 @@ def main():
         return row
 
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-        tuning = [(a, p, 101, "tune") for a, grid in ARMS.items() for p in grid]
+        tuning = [(a, p, 101, "tune") for a, grid in arms.items() for p in grid]
         measured = list(pool.map(trial, tuning))
         best = {arm: min((r["curve"][-1]["eval"]["loss_sum"], r["param"])
-                         for r in measured if r["arm"] == arm)[1] for arm in ARMS}
+                         for r in measured if r["arm"] == arm)[1] for arm in arms}
         write("selected.json", best)
         paired = [(a, best[a], seed, "paired") for seed in SEEDS
-                  for a in (list(ARMS) if seed % 2 else list(ARMS)[::-1])]
+                  for a in (list(arms) if seed % 2 else list(arms)[::-1])]
         results = list(pool.map(trial, paired))
-    write("summary.json", aggregate({a: [x for x in results if x["arm"] == a] for a in ARMS}))
+    write("summary.json", aggregate({a: [x for x in results if x["arm"] == a] for a in arms}))
 
 
 if __name__ == "__main__":
