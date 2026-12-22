@@ -6,18 +6,30 @@ import unittest
 
 try:
     import torch
-except ModuleNotFoundError:
+    import safetensors  # noqa: F401
+except ImportError:
     torch = None
 
 if torch is not None:
     # Keep the CLI's source-only package resolution out of other tests.
+    from types import ModuleType
     from unittest.mock import patch
 
-    with patch.dict(sys.modules), patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    scripts = Path(__file__).resolve().parents[1]
+    source = scripts.parent / "crates/tritium-py/python/tritium"
+    # Installed wheels can predate the checkout's research modules.
+    with patch.dict(sys.modules), patch.object(sys, "path", [str(scripts), *sys.path]):
+        for key in list(sys.modules):
+            if key == "tritium" or key.startswith("tritium."):
+                del sys.modules[key]
+        for key, directory in (("tritium", source), ("tritium.torch", source / "torch")):
+            module = ModuleType(key)
+            module.__path__ = [str(directory)]
+            sys.modules[key] = module
         import salt_frontier as probe
 
 
-@unittest.skipIf(torch is None, "requires torch")
+@unittest.skipIf(torch is None, "requires torch and safetensors")
 class Frontier(unittest.TestCase):
     def test_canonical_b3_tiles_and_dense_payload(self):
         values = torch.tensor([1, 0, -1, 1] * 128, dtype=torch.int8)
