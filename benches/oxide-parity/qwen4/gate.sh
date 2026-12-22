@@ -9,7 +9,10 @@ out=$(realpath "${2:?empty external output directory}")
 test -z "$(git -C "$src" status --porcelain)"
 test -z "$(ls -A "$out")"
 export CUDA_COMPUTE_CAP=89 PYTHONDONTWRITEBYTECODE=1
-unset TRITIUM_QWEN4_SCREEN TRITIUM_QWEN4_SERVING_PTX TRITIUM_QWEN4_OXIDE_PTX TRITIUM_QWEN35_OXIDE_PTX TRITIUM_QWEN4_MOE_OXIDE_PTX TRITIUM_SALT_OXIDE_PTX TRITIUM_DELTANET_OXIDE_PTX
+unset TRITIUM_QWEN4_SCREEN TRITIUM_CUDA_BACKEND TRITIUM_NVCC_FREE TRITIUM_CHECK_ONLY
+for key in "${!TRITIUM_@}"; do
+    if [[ $key == *_PTX ]]; then unset "$key"; fi
+done
 # Leave the host crate on its workspace Rust compiler.
 bash "$here/build.sh" "$src" "$out"
 bash "$here/build_tile.sh" "$src" "$out"
@@ -30,7 +33,7 @@ if name == "oxide":
         shutil.copy2(module/(stem+".ptx"),out)
 ' "$out" "$1"
 }
-pilot baseline
+TRITIUM_CUDA_BACKEND=nvcc pilot baseline
 export TRITIUM_QWEN4_SERVING_PTX="$out/ptx/qwen4.ptx"
 pilot oxide
 cmp "$TRITIUM_QWEN4_SERVING_PTX" "$out/qwen4_oxide.ptx"

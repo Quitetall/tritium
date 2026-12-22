@@ -1,13 +1,6 @@
-// Compiles the CUDA kernel to PTX via nvcc, but only when the `cuda` feature is
-// enabled (Cargo sets CARGO_FEATURE_CUDA). With the feature off this is a no-op,
-// so cpu-only builds never need a CUDA toolkit — which is exactly how CI builds
-// this crate on lanes without a GPU.
-//
-// When the feature is on, we locate nvcc (via CUDA_PATH / CUDA_HOME, else the
-// conventional /usr/local/cuda, else PATH) and emit `tq2_0_add.ptx` into OUT_DIR.
-// The crate then `include_str!`s that PTX and JIT-loads it at runtime. A missing
-// nvcc is a hard error with an actionable message rather than a confusing link
-// failure later.
+// CUDA builds embed pinned Rust PTX on Ada. Reference builds use
+// nvcc, and CPU-only builds require neither compiler nor images.
+// See tritium-cuda-kernels/README.md for installation and selection.
 //
 // PTX is a *virtual* ISA, so a single `-ptx` build targets one `compute_XX` and
 // the driver JIT-recompiles it for the concrete device at load. We target the
@@ -18,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tritium_cuda_kernels::oxide_image;
+use tritium_cuda_kernels::embed_image;
 
 /// SM architectures this kernel is validated to run on: Turing, Ampere, Ada,
 /// Hopper. The emitted PTX is built for the *first* (lowest) of these; PTX is
@@ -33,8 +26,126 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 /// Ampere/Ada/Hopper/Blackwell (the rest of [`SUPPORTED_SM_ARCHS`]).
 const IMMA_MIN_ARCH: &str = "80";
 
+// Paths are relative to the installed image bundle. Explicit PTX lists
+// remain isolated so a missing entry in the strict gate cannot be masked.
+const IMAGES: &[(&str, &str)] = &[
+    ("TRITIUM_SEMANTIC_OXIDE_PTX", "semantic"),
+    ("TRITIUM_TQ_OXIDE_PTX", "tq"),
+    ("TRITIUM_IMMA_OXIDE_PTX", "imma"),
+    ("TRITIUM_SALT_OXIDE_PTX", "salt"),
+    ("TRITIUM_SALT_MMA_OXIDE_PTX", "salt_mma"),
+    ("TRITIUM_DELTANET_OXIDE_PTX", "deltanet"),
+    ("TRITIUM_QWEN4_MOE_OXIDE_PTX", "qwen4_moe"),
+    ("TRITIUM_QWEN35_OXIDE_PTX", "qwen35_decode"),
+    ("TRITIUM_QWEN4_OXIDE_PTX", "qwen4_resident"),
+    ("TRITIUM_DFLASH_OXIDE_PTX", "dflash"),
+    ("TRITIUM_EAT_OXIDE_PTX", "eat"),
+    ("TRITIUM_TRAIN_OXIDE_PTX", "train"),
+    ("TRITIUM_QTEA_OXIDE_PTX", "qtea"),
+    ("TRITIUM_GENERAL_OXIDE_PTX", "general"),
+    ("TRITIUM_GEMV_PILOT_PTX", "decode"),
+    ("TRITIUM_QWEN4_SERVING_PTX", "qwen4"),
+    ("TRITIUM_QUALIFICATION_OXIDE_PTX", "qualification"),
+];
+
+fn ada_target() -> bool {
+    if let Some(cap) = std::env::var_os("CUDA_COMPUTE_CAP") {
+        return cap == "89" || cap == "8.9";
+    }
+    if std::env::var_os("HOST") != std::env::var_os("TARGET")
+        || !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    {
+        return false;
+    }
+    // A build with no visible hardware, or a mixed fleet, retains the
+    // portable reference path. Cross-builds can set CUDA_COMPUTE_CAP.
+    let Ok(out) = Command::new("timeout")
+        .args([
+            "5",
+            "nvidia-smi",
+            "--query-gpu=compute_cap",
+            "--format=csv,noheader",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    let caps = String::from_utf8_lossy(&out.stdout);
+    out.status.success() && !caps.trim().is_empty() && caps.lines().all(|s| s.trim() == "8.9")
+}
+
+fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    for key in [
+        "TRITIUM_CUDA_BACKEND",
+        "TRITIUM_CUDA_IMAGES",
+        "CUDA_COMPUTE_CAP",
+        "XDG_DATA_HOME",
+        "HOME",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    for (key, _) in IMAGES {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let overrides = IMAGES
+        .iter()
+        .any(|(key, _)| std::env::var_os(key).is_some())
+        || std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_some();
+    match std::env::var("TRITIUM_CUDA_BACKEND").as_deref() {
+        Ok("nvcc") => {
+            assert!(
+                !overrides && explicit_mode.is_none(),
+                "nvcc conflicts with explicit PTX or NVCC-free mode"
+            );
+            return None;
+        }
+        Ok("rust") => {
+            assert!(
+                !overrides && explicit_mode.is_none_or(|m| m == "rust"),
+                "installed Rust mode conflicts with explicit image overrides"
+            );
+        }
+        Err(std::env::VarError::NotPresent) | Ok("auto") => {
+            if overrides
+                || explicit_mode.is_some_and(|m| m == "compat")
+                || (explicit_mode.is_none() && !ada_target())
+            {
+                return None;
+            }
+        }
+        _ => panic!("TRITIUM_CUDA_BACKEND expects auto, rust or nvcc"),
+    }
+    let root = std::env::var_os("TRITIUM_CUDA_IMAGES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(std::env::var_os("HOME").expect("set TRITIUM_CUDA_IMAGES"))
+                        .join(".local/share")
+                })
+                .join("tritium/sm_89")
+        });
+    assert!(
+        root.is_absolute() && root.is_dir(),
+        "missing Ada CUDA Rust images at {}. Run just install-ada or set TRITIUM_CUDA_BACKEND=nvcc",
+        root.display()
+    );
+    println!("cargo:rerun-if-changed={}", root.display());
+    println!(
+        "cargo:warning=CUDA Rust sm_89 images selected from {}",
+        root.display()
+    );
+    Some(
+        root.canonicalize()
+            .expect("resolve installed CUDA image bundle"),
+    )
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(oxide_imma)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_general)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_qualification)");
     println!("cargo:rustc-check-cfg=cfg(oxide_eat)");
     for name in [
         "TRITIUM_NVCC_FREE",
@@ -55,11 +166,6 @@ fn main() {
         assert!(
             std::env::var_os("CARGO_FEATURE_CUDA").is_some() && !check_only(),
             "NVCC-free gate requires real CUDA, no check-only builds"
-        );
-        assert!(
-            std::env::var_os("TRITIUM_EAT_OXIDE_PTX").is_some()
-                && std::env::var_os("TRITIUM_GEMV_PILOT_PTX").is_some(),
-            "NVCC-free gate requires EAT and decode images"
         );
     }
     println!("cargo:rustc-check-cfg=cfg(oxide_qwen4)");
@@ -150,9 +256,39 @@ fn main() {
         return;
     }
 
+    let bundle = installed_bundle(mode.as_deref());
+    let image_path = |key: &str| {
+        println!("cargo:rerun-if-env-changed={key}");
+        if let Some(path) = std::env::var_os(key) {
+            return Some(PathBuf::from(path));
+        }
+        let root = bundle.as_ref()?;
+        let name = IMAGES.iter().find(|(k, _)| *k == key)?.1;
+        Some(root.join(name).join("ptx").join(format!("{name}.ptx")))
+    };
+    if mode.is_some() {
+        assert!(
+            image_path("TRITIUM_EAT_OXIDE_PTX").is_some()
+                && image_path("TRITIUM_GEMV_PILOT_PTX").is_some(),
+            "NVCC-free gate requires EAT and decode images"
+        );
+    }
+    let oxide_image = |out: &Path, name: &str, key: &str, digest: &str| {
+        let Some(path) = image_path(key) else {
+            return false;
+        };
+        // Older ABI-compatible images are for explicit comparisons only.
+        let pin = if bundle.is_some() && key == "TRITIUM_QWEN4_SERVING_PTX" {
+            digest.split('|').next().expect("image digest")
+        } else {
+            digest
+        };
+        embed_image(out, name, &path, pin);
+        true
+    };
     // Never probe the compiler in a no-NVCC build. All fallback calls
     // pass through compile_ptx, including device-loss qualification.
-    let nvcc = if mode.is_none() {
+    let nvcc = if mode.is_none() && bundle.is_none() {
         Some(find_nvcc().expect("CUDA build requires nvcc or TRITIUM_NVCC_FREE"))
     } else {
         None
@@ -166,7 +302,7 @@ fn main() {
         &out_dir,
         "qwen4_oxide",
         "TRITIUM_QWEN4_SERVING_PTX",
-        "02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
+        "83b330e0ef6102147e4e3f604bcbaf122a608216d756179c4cc96ff261bd8bf9|02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
     ) {
         println!("cargo:rustc-cfg=oxide_qwen4");
     }
@@ -216,7 +352,7 @@ fn main() {
     // compiler from fusing `a*b+c` into one rounded `fma`, so these reproduce the
     // host f32 ops bit-for-bit (the kernels also use `__fmul_rn`/`__fadd_rn`
     // explicitly; the flag is defence-in-depth for future kernels). compute_75 floor.
-    let pilot = std::env::var_os("TRITIUM_GEMV_PILOT_PTX");
+    let pilot = image_path("TRITIUM_GEMV_PILOT_PTX");
     if let Some(path) = &pilot {
         let path = Path::new(path);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -227,6 +363,10 @@ fn main() {
         // Only pinned feedback images accept the extended control block.
         let vector =
             digest.as_str() == "2850b4860953260a1075532f3e1b55750bb9a75de9a51b872fce633e0ee08738";
+        assert!(
+            bundle.is_none() || vector,
+            "outdated installed decode image"
+        );
         println!("cargo:rustc-env=TRITIUM_VECTOR_HEAD={}", u8::from(vector));
         let affine = vector
             || digest.as_str()
@@ -261,7 +401,8 @@ fn main() {
         std::fs::write(out_dir.join("pilot.ptx"), bytes).expect("write benchmark PTX");
         println!("cargo:rustc-cfg=gemv_pilot");
     }
-    if std::env::var_os("TRITIUM_GENERAL_OXIDE_PTX").is_some() {
+    if image_path("TRITIUM_GENERAL_OXIDE_PTX").is_some() {
+        println!("cargo:rustc-cfg=oxide_general");
         assert!(
             std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_none(),
             "conflicting general decode images"
@@ -349,7 +490,18 @@ fn main() {
         } else {
             &["--fmad=false"]
         };
-    if std::env::var_os("CARGO_FEATURE_DEVICE_LOSS_QUALIFICATION").is_some()
+    let qualification = std::env::var_os("CARGO_FEATURE_DEVICE_LOSS_QUALIFICATION").is_some();
+    let rust_fault = qualification
+        && oxide_image(
+            &out_dir,
+            "qualification",
+            "TRITIUM_QUALIFICATION_OXIDE_PTX",
+            "5a9f7ceac30f27b081835fba1bb52e479c6ac36fd4c94412fef33b94afb6d0d4",
+        );
+    if rust_fault {
+        println!("cargo:rustc-cfg=oxide_qualification");
+    }
+    if (qualification && !rust_fault)
         || !oxide_image(
             &out_dir,
             "salt_v2",
@@ -494,7 +646,7 @@ fn main() {
         println!("cargo:rustc-cfg=oxide_resident");
         // The resident Rust image predates the optional MTP draft kernels.
         // The serving overlay supplies them directly when enabled.
-        if std::env::var_os("TRITIUM_QWEN4_SERVING_PTX").is_none() {
+        if image_path("TRITIUM_QWEN4_SERVING_PTX").is_none() {
             compile_ptx(
                 &nvcc,
                 Path::new("kernels/qwen4_resident.cu"),

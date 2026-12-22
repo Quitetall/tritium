@@ -1562,7 +1562,17 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_SALT_V2_GATHER)
             .map_err(|e| driver_err("resolve salt_v2_gather_rows kernel", &e))?;
         #[cfg(feature = "device-loss-qualification")]
-        let func_qualification_poison = salt_v2_module
+        #[cfg(oxide_qualification)]
+        let fault_module = ctx
+            .load_module(Ptx::from_src(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/qualification.ptx"
+            ))))
+            .map_err(|e| driver_err("load qualification PTX", &e))?;
+        #[cfg(all(feature = "device-loss-qualification", not(oxide_qualification)))]
+        let fault_module = &salt_v2_module;
+        #[cfg(feature = "device-loss-qualification")]
+        let func_qualification_poison = fault_module
             .load_function(KERNEL_NAME_QUALIFICATION_POISON)
             .map_err(|e| driver_err("resolve qualification context-poison kernel", &e))?;
 
@@ -7172,6 +7182,13 @@ impl CudaBackend {
         // ADR 0036 L2: opt-in int8 LM-head rung (TRITIUM_LM_HEAD=i8, parsed once,
         // loud-reject on typos). Default f16 stays byte-for-byte the shipped path.
         let head_dtype = lm_head_dtype_from_env()?;
+        #[cfg(gemv_pilot)]
+        let graph_mode = graph_mode(
+            spec,
+            kv_dtype,
+            head_dtype,
+            matches!(s.context().compute_capability(), Ok((8, 9))),
+        )?;
         // RFC 0001: kernel numerics tier (TRITIUM_KERNEL_TIER=exact|fast),
         // parsed once at model build — graphs bake the picked symbols at
         // capture, so this is the tier the whole process serves.
@@ -7240,8 +7257,7 @@ impl CudaBackend {
         // Rust prefill only dispatches dp4a. Avoid allocating unused weight
         // shadows or running NVRTC tuning kernels during model construction.
         #[cfg(gemv_pilot)]
-        let enable_imma =
-            enable_imma && std::env::var("TRITIUM_GEMV_PILOT").as_deref() != Ok("rust");
+        let enable_imma = enable_imma && graph_mode != "rust";
         if kv_dtype != KvDtype::F32 && !head_dim.is_multiple_of(4) {
             return Err(BackendError::InvalidInput(format!(
                 "TRITIUM_KV={kv_dtype:?} requires head_dim % 4 == 0 (got {head_dim})"
@@ -7337,14 +7353,13 @@ impl CudaBackend {
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
         #[cfg(gemv_pilot)]
-        let experiments =
-            if n_embd == 2560 && std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust") {
-                Experiments::read()?
-            } else {
-                Experiments::default()
-            };
+        let experiments = if n_embd == 2560 && graph_mode == "rust" {
+            Experiments::read()?
+        } else {
+            Experiments::default()
+        };
         #[cfg(gemv_pilot)]
-        let head_filter = if std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust")
+        let head_filter = if graph_mode == "rust"
             && n_embd == 2560
             && vocab == 128256
             && std::env::var_os("TRITIUM_FULL_HEAD").is_none()
@@ -7923,6 +7938,8 @@ impl CudaBackend {
                 .new_stream()
                 .map_err(|e| driver_err("decode capture stream", &e))?,
             graph: None,
+            #[cfg(gemv_pilot)]
+            graph_mode,
             #[cfg(gemv_pilot)]
             greedy_graph: None,
             #[cfg(gemv_pilot)]

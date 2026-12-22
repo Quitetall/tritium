@@ -1057,6 +1057,8 @@ pub struct CudaDecodeModel {
     /// `raw` so it drops (graph-exec destroyed) before the modules it references unload.
     graph: Option<SendGraph>,
     #[cfg(gemv_pilot)]
+    graph_mode: String,
+    #[cfg(gemv_pilot)]
     greedy_graph: Option<SendGraph>,
     #[cfg(gemv_pilot)]
     head_filter: Option<HeadFilter>,
@@ -2525,7 +2527,7 @@ impl CudaDecodeModel {
         // Resolve the pilot before the first prefill so the prompt and
         // subsequent graph launches use the same checked model geometry.
         #[cfg(gemv_pilot)]
-        if self.graph.is_none() && std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust") {
+        if self.graph.is_none() && self.graph_mode == "rust" {
             self.capture_graph()?;
         }
         let s = &self.stream;
@@ -3908,7 +3910,12 @@ impl CudaDecodeModel {
     fn capture_graph(&mut self) -> Result<(), BackendError> {
         if self.raw.is_none() {
             let ctx = self.cap_stream.context().clone();
-            let raw = RawGraphKernels::load(&ctx, self.kv_dtype)?;
+            let raw = RawGraphKernels::load(
+                &ctx,
+                self.kv_dtype,
+                #[cfg(gemv_pilot)]
+                &self.graph_mode,
+            )?;
             #[cfg(gemv_pilot)]
             if raw.rust_decode {
                 let geometry = (

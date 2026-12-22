@@ -1,7 +1,7 @@
 """Small real-device ABI checks. Python only launches pre-built device code."""
 
 import argparse
-from ctypes import CDLL, byref, c_uint32, c_uint64, c_void_p, cast
+from ctypes import CDLL, byref, c_float, c_uint32, c_uint64, c_void_p, cast
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +82,38 @@ def compare(name, outputs):
             diff = np.flatnonzero(outputs[0] != trial)
             raise ValueError(f"{name}: {len(diff)} different words, first {diff[0]}")
     print(name, len(outputs[0]), "words exact", flush=True)
+
+
+def bf16_dense(d, rng, out, rust):
+    # Partial last warp group and tile, split outputs and unaligned stride.
+    rows, k, cut = 35, 2048, 19
+    for m, stride in [(1, k), (3, k + 4), (9, k), (11, k + 1)]:
+        weights = rng.normal(size=(rows, k)).astype(np.float32)
+        w = d.upload((weights.view(np.uint32) >> 16).astype(np.uint16))
+        inputs = rng.normal(size=(m, stride)).astype(np.float32)
+        x = d.upload(inputs)
+        results = []
+        for module in (out / "qwen4_resident.ptx", rust):
+            y = d.output(m * rows)
+            common = [y, rows, k, 0, 0, c_float(1.0)]
+            if m == 1:
+                d.launch(
+                    module, "q4r_gemv_bf16_warp", ((rows + 7) // 8, 1, 1), 256,
+                    [w, x, *common, cut, cut],
+                )
+            else:
+                # The reference requires aligned float4 reads. Compare
+                # identical logical inputs using its legal compact layout.
+                step = k if module != rust else stride
+                activations = d.upload(inputs[:, :k].copy()) if step != stride else x
+                d.launch(
+                    module, "q4r_gemv_bf16_warp_rows",
+                    ((m + 7) // 8, (rows + 31) // 32, 1), 256,
+                    [w, activations, step, *common, m, cut, m * cut],
+                )
+            results.append(d.read(y, m * rows))
+        compare(f"bf16 m={m} stride={stride}", results)
+        d.clear()
 
 
 def salt_experts(d, rng, out, rust):
@@ -182,7 +214,8 @@ def verify(out, tile):
         n, m = 35, 11
         w = d.upload(rng.integers(-128, 128, (n, k), dtype=np.int8))
         s = d.upload(rng.uniform(0.0001, 1.0, (n, k // 32)).astype(np.float16))
-        x = d.upload(rng.normal(size=(m, stride)).astype(np.float32))
+        inputs = rng.normal(size=(m, stride)).astype(np.float32)
+        x = d.upload(inputs)
         results = []
         for module in (ref, rust):
             y = d.output(m * n)
@@ -251,6 +284,7 @@ def verify(out, tile):
         compare(f"mtp norm/add m={m}", results)
         d.clear()
     salt_experts(d, rng, out, rust)
+    bf16_dense(d, rng, out, rust)
     for module in d.modules.values():
         d.call("cuModuleUnload", module)
     d.call("cuDevicePrimaryCtxRelease_v2", 0)
