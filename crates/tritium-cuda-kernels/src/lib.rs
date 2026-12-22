@@ -3,6 +3,10 @@
 //! Host builds never import compiler internals or require a GPU.
 use std::path::Path;
 
+/// Pinned module names and comparison environment variables used by the build.
+#[doc(hidden)]
+pub const MODULES: &str = include_str!("../modules.txt");
+
 /// Embed a selected image only after validating its complete byte identity.
 ///
 /// # Panics
@@ -36,8 +40,41 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn unique_bundle_paths_and_keys() {
+        let mut keys = BTreeSet::new();
+        let mut modules = BTreeSet::new();
+        for line in super::MODULES.lines() {
+            let (name, key) = line.split_once(' ').unwrap();
+            assert!(name.starts_with(|c: char| c.is_ascii_lowercase()));
+            assert!(
+                name.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            );
+            assert!(key.starts_with("TRITIUM_") && key.ends_with("_PTX"));
+            assert!(
+                key.bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+            );
+            assert!(keys.insert(key) && modules.insert(name));
+        }
+        assert_eq!(keys.len(), 17);
+    }
+
+    #[test]
     fn production_entry_inventories() {
         for (name, source, count) in [
+            (
+                "qualification",
+                include_str!("../device/qualification.rs"),
+                1,
+            ),
+            ("qwen4", include_str!("../device/qwen4.rs"), 40),
+            ("qwen4_screen", include_str!("../device/qwen4_screen.rs"), 4),
+            ("decode", include_str!("../device/decode.rs"), 19),
+            ("compact", include_str!("../device/compact.rs"), 2),
+            ("prefill", include_str!("../device/prefill.rs"), 7),
+            ("gemv", include_str!("../device/gemv.rs"), 1),
+            ("residual", include_str!("../device/residual.rs"), 1),
             ("general", include_str!("../device/general.rs"), 110),
             ("eat", include_str!("../device/eat.rs"), 2),
             ("train", include_str!("../device/train.rs"), 89),

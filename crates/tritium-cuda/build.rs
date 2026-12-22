@@ -26,27 +26,13 @@ const SUPPORTED_SM_ARCHS: &[&str] = &["75", "80", "89", "90"];
 /// Ampere/Ada/Hopper/Blackwell (the rest of [`SUPPORTED_SM_ARCHS`]).
 const IMMA_MIN_ARCH: &str = "80";
 
-// Paths are relative to the installed image bundle. Explicit PTX lists
-// remain isolated so a missing entry in the strict gate cannot be masked.
-const IMAGES: &[(&str, &str)] = &[
-    ("TRITIUM_SEMANTIC_OXIDE_PTX", "semantic"),
-    ("TRITIUM_TQ_OXIDE_PTX", "tq"),
-    ("TRITIUM_IMMA_OXIDE_PTX", "imma"),
-    ("TRITIUM_SALT_OXIDE_PTX", "salt"),
-    ("TRITIUM_SALT_MMA_OXIDE_PTX", "salt_mma"),
-    ("TRITIUM_DELTANET_OXIDE_PTX", "deltanet"),
-    ("TRITIUM_QWEN4_MOE_OXIDE_PTX", "qwen4_moe"),
-    ("TRITIUM_QWEN35_OXIDE_PTX", "qwen35_decode"),
-    ("TRITIUM_QWEN4_OXIDE_PTX", "qwen4_resident"),
-    ("TRITIUM_DFLASH_OXIDE_PTX", "dflash"),
-    ("TRITIUM_EAT_OXIDE_PTX", "eat"),
-    ("TRITIUM_TRAIN_OXIDE_PTX", "train"),
-    ("TRITIUM_QTEA_OXIDE_PTX", "qtea"),
-    ("TRITIUM_GENERAL_OXIDE_PTX", "general"),
-    ("TRITIUM_GEMV_PILOT_PTX", "decode"),
-    ("TRITIUM_QWEN4_SERVING_PTX", "qwen4"),
-    ("TRITIUM_QUALIFICATION_OXIDE_PTX", "qualification"),
-];
+// Use the producer's inventory for the installed path and explicit overrides.
+fn images() -> impl Iterator<Item = (&'static str, &'static str)> {
+    tritium_cuda_kernels::MODULES.lines().map(|line| {
+        let (name, key) = line.split_once(' ').expect("CUDA image inventory");
+        (key, name)
+    })
+}
 
 fn ada_target() -> bool {
     if let Some(cap) = std::env::var_os("CUDA_COMPUTE_CAP") {
@@ -84,12 +70,10 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> 
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    for (key, _) in IMAGES {
+    for (key, _) in images() {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    let overrides = IMAGES
-        .iter()
-        .any(|(key, _)| std::env::var_os(key).is_some())
+    let overrides = images().any(|(key, _)| std::env::var_os(key).is_some())
         || std::env::var_os("TRITIUM_DECODE_COMPAT_PTX").is_some();
     match std::env::var("TRITIUM_CUDA_BACKEND").as_deref() {
         Ok("nvcc") => {
@@ -172,8 +156,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(oxide_resident)");
     println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_SERVING_PTX");
     println!("cargo:rerun-if-env-changed=TRITIUM_QWEN4_OXIDE_PTX");
-    println!("cargo:rerun-if-changed=kernels/oxide/qwen4.rs");
-    println!("cargo:rerun-if-changed=kernels/oxide/qwen4_screen.rs");
     println!("cargo:rustc-check-cfg=cfg(gemv_pilot)");
     println!("cargo:rerun-if-env-changed=TRITIUM_GEMV_PILOT_PTX");
     tritium_build_info::emit_source_identity();
@@ -230,7 +212,7 @@ fn main() {
             return Some(PathBuf::from(path));
         }
         let root = bundle.as_ref()?;
-        let name = IMAGES.iter().find(|(k, _)| *k == key)?.1;
+        let name = images().find(|(k, _)| *k == key)?.1;
         Some(root.join(name).join("ptx").join(format!("{name}.ptx")))
     };
     if mode.is_some() {
@@ -266,7 +248,7 @@ fn main() {
         &out_dir,
         "qwen4_oxide",
         "TRITIUM_QWEN4_SERVING_PTX",
-        "616ec013bcc92df8beb7014ba75c0f7b0757a8b51a2b3b75ac3c67e02c90ec87|7dbf4bcc1f12c969bf93babc9ede9ab5b2eb413a60fce8e054e88f7f7228aa91|83b330e0ef6102147e4e3f604bcbaf122a608216d756179c4cc96ff261bd8bf9|02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
+        "42d965a42e38ba7ad6eb150137bdd86f855156ef7fe6010703a15e9826613b58|616ec013bcc92df8beb7014ba75c0f7b0757a8b51a2b3b75ac3c67e02c90ec87|7dbf4bcc1f12c969bf93babc9ede9ab5b2eb413a60fce8e054e88f7f7228aa91|83b330e0ef6102147e4e3f604bcbaf122a608216d756179c4cc96ff261bd8bf9|02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
     ) {
         println!("cargo:rustc-cfg=oxide_qwen4");
     }
