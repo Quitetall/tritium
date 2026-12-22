@@ -166,7 +166,7 @@ fn main() {
         &out_dir,
         "qwen4_oxide",
         "TRITIUM_QWEN4_SERVING_PTX",
-        "02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
+        "02f5954e3189c5cbd74fa7d4ec2e2bff45d3686b87fa40a2b02ac7d8fce4d42c|02e7c4dc963225075d3cce05bb03607ad09c1902a56efde4092bab7d492253a4|d36e9a1468fb519a551bbd774aa1998ee5013b339053c69480489bb0421c0f0c",
     ) {
         println!("cargo:rustc-cfg=oxide_qwen4");
     }

@@ -194,37 +194,59 @@ unsafe fn dense(w: *const u16, x: *const f32, k: usize) -> f32 {
     reduce::<false>(acc)
 }
 #[device]
+unsafe fn q8_weights(ptr: *const i8) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        ptx_asm!("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];",out("=r") a,out("=r") b,out("=r") c,out("=r") d,in("l") ptr);
+    }
+    [a, b, c, d]
+}
+#[device]
+unsafe fn q8_dot(words: [u32; 4], x: *const f32) -> f32 {
+    let mut dot = 0.;
+    let mut i = 0;
+    #[unroll]
+    while i < 4 {
+        let (u, v, y, z): (f32, f32, f32, f32);
+        unsafe {
+            let src = x.add(4 * i);
+            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") u,out("=f") v,out("=f") y,out("=f") z,in("l") src);
+        }
+        let word = words[i];
+        dot = fm(word as i8 as f32, u, dot);
+        dot = fm((word >> 8) as i8 as f32, v, dot);
+        dot = fm((word >> 16) as i8 as f32, y, dot);
+        dot = fm((word >> 24) as i8 as f32, z, dot);
+        i += 1;
+    }
+    dot
+}
+// One 16-value chunk per lane. Keep the dot and scaled-accumulator
+// chains in exactly the reference order, including for verification.
+#[device]
 unsafe fn q8(w: *const i8, s: *const u16, x: *const f32, k: usize) -> f32 {
-    // Specialize the 2048-wide mixer. Independent chunks may issue
-    // together but both ordered FMA chains retain the reference order.
-    if k == 2048 && (x as usize | w as usize) & 15 == 0 {
+    if k % 512 == 0 && (x as usize | w as usize) & 15 == 0 {
         let mut acc = 0.;
-        let mut chunk = 0;
-        #[unroll]
-        while chunk < 4 {
-            let base = lane() * 16 + chunk * 512;
-            let mut dot = 0.;
-            unsafe {
-                let (a, b, c, d): (u32, u32, u32, u32);
-                let ptr = w.add(base);
-                ptx_asm!("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];",out("=r") a,out("=r") b,out("=r") c,out("=r") d,in("l") ptr);
-                let words = [a, b, c, d];
-                let mut i = 0;
-                #[unroll]
-                while i < 4 {
-                    let (u, v, y, z): (f32, f32, f32, f32);
-                    let src = x.add(base + 4 * i);
-                    ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") u,out("=f") v,out("=f") y,out("=f") z,in("l") src);
-                    let word = words[i];
-                    dot = fm(word as i8 as f32, u, dot);
-                    dot = fm((word >> 8) as i8 as f32, v, dot);
-                    dot = fm((word >> 16) as i8 as f32, y, dot);
-                    dot = fm((word >> 24) as i8 as f32, z, dot);
-                    i += 1;
+        let mut base = lane() * 16;
+        if k == 2048 {
+            let mut chunk = 0;
+            #[unroll]
+            while chunk < 4 {
+                unsafe {
+                    let dot = q8_dot(q8_weights(w.add(base)), x.add(base));
+                    acc = fm(half(*s.add(base / 32)), dot, acc);
                 }
+                chunk += 1;
+                base += 512;
+            }
+            return reduce::<false>(acc);
+        }
+        while base < k {
+            unsafe {
+                let dot = q8_dot(q8_weights(w.add(base)), x.add(base));
                 acc = fm(half(*s.add(base / 32)), dot, acc);
             }
-            chunk += 1;
+            base += 512;
         }
         return reduce::<false>(acc);
     }
@@ -320,7 +342,99 @@ pub unsafe fn q4r_gemv_q8_warp_rows(
     k: u32,
     m: u32,
 ) {
+    // The grid assigns four output rows and eight prompt tokens per
+    // warp. Keep four independent dots live so each activation vector
+    // only has to be fetched once. Unpack each weight once outside
+    // the activation loop. Tail warps use the general path.
     let first = (by() * size() + tid()) / 32 * 4;
+    let start = bx() * 8;
+    if first + 4 <= rows as usize
+        && k % 512 == 0
+        && (x as usize | w as usize | (stride as usize * 4)) & 15 == 0
+    {
+        unsafe {
+            let mut sums = [[0.0f32; 8]; 4];
+            let mut j = lane() * 16;
+            while j < k as usize {
+                let mut weights = [[0u32; 4]; 4];
+                let mut scale = [0.0f32; 4];
+                let mut r = 0;
+                #[unroll]
+                while r < 4 {
+                    let off = (first + r) * k as usize + j;
+                    weights[r] = q8_weights(w.add(off));
+                    scale[r] = half(*s.add(off / 32));
+                    r += 1;
+                }
+                let mut decoded = [[0f32; 16]; 4];
+                let mut r = 0;
+                #[unroll]
+                while r < 4 {
+                    let mut q = 0;
+                    #[unroll]
+                    while q < 4 {
+                        let word = weights[r][q];
+                        decoded[r][4 * q] = word as i8 as f32;
+                        decoded[r][4 * q + 1] = (word >> 8) as i8 as f32;
+                        decoded[r][4 * q + 2] = (word >> 16) as i8 as f32;
+                        decoded[r][4 * q + 3] = (word >> 24) as i8 as f32;
+                        q += 1;
+                    }
+                    r += 1;
+                }
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    if start + i < m as usize {
+                        let ptr = x.add((start + i) * stride as usize + j);
+                        let mut dots = [0.0f32; 4];
+                        let mut q = 0;
+                        #[unroll]
+                        while q < 4 {
+                            let (a, b, c, d): (f32, f32, f32, f32);
+                            let src = ptr.add(4 * q);
+                            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") src);
+                            let mut r = 0;
+                            #[unroll]
+                            while r < 4 {
+                                let v = fm(decoded[r][4 * q], a, dots[r]);
+                                let v = fm(decoded[r][4 * q + 1], b, v);
+                                let v = fm(decoded[r][4 * q + 2], c, v);
+                                dots[r] = fm(decoded[r][4 * q + 3], d, v);
+                                r += 1;
+                            }
+                            q += 1;
+                        }
+                        let mut r = 0;
+                        #[unroll]
+                        while r < 4 {
+                            sums[r][i] = fm(scale[r], dots[r], sums[r][i]);
+                            r += 1;
+                        }
+                    }
+                    i += 1;
+                }
+                j += 512;
+            }
+            let mut i = 0;
+            #[unroll]
+            while i < 8 {
+                if start + i < m as usize {
+                    let mut r = 0;
+                    #[unroll]
+                    while r < 4 {
+                        let v = reduce::<false>(sums[r][i]);
+                        if lane() == 0 {
+                            *y.add((start + i) * pitch as usize + first + r) = v;
+                        }
+                        r += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        return;
+    }
     let mut r = first;
     while r < (first + 4).min(rows as usize) {
         let base = r * k as usize;

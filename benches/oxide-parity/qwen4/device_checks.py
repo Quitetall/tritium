@@ -176,13 +176,24 @@ def verify(out, tile):
             compare(f"cuTile n={n}", [results[0], d.read(y, n)])
         d.clear()
 
-    # Check activation and weight tile tails as well as the scalar fallback
-    # for non-2048 columns. CUDA C++ vector loads require aligned strides.
-    for k, stride in [(2048, 2052), (512, 516)]:
-        n, m = 35, 11
+    # Include tail warps, full and partial tiles, and a non-512 multiple.
+    # CUDA C++ vector loads require aligned strides.
+    for k, stride, m in [
+        (2048, 2052, 11),
+        (512, 516, 11),
+        (4096, 4096, 4),
+        (2048, 2048, 2),
+        (2048, 2048, 3),
+        (4096, 4100, 8),
+        (512, 512, 1),
+        (1536, 1540, 9),
+        (768, 772, 4),
+    ]:
+        n = 35
         w = d.upload(rng.integers(-128, 128, (n, k), dtype=np.int8))
         s = d.upload(rng.uniform(0.0001, 1.0, (n, k // 32)).astype(np.float16))
-        x = d.upload(rng.normal(size=(m, stride)).astype(np.float32))
+        host = rng.normal(size=(m, stride)).astype(np.float32)
+        x = d.upload(host)
         results = []
         for module in (ref, rust):
             y = d.output(m * n)
@@ -194,7 +205,25 @@ def verify(out, tile):
                 [w, s, x, stride, y, n, n, k, m],
             )
             results.append(d.read(y, m * n))
-        compare(f"q8 rows k={k}", results)
+        compare(f"q8 rows k={k} m={m}", results)
+        # Replay decode against the same first row; compare every batch row
+        # again with deliberately unaligned activation strides (Rust fallback).
+        y = d.output(n)
+        d.launch(
+            rust, "q4r_gemv_q8_warp", ((n + 7) // 8, 1, 1), 256, [w, s, x, y, n, k]
+        )
+        compare(f"q8 decode k={k}", [results[0][:n], d.read(y, n)])
+        padded = np.pad(host, ((0, 0), (0, 1)))
+        unaligned = d.upload(padded)
+        y = d.output(m * n)
+        d.launch(
+            rust,
+            "q4r_gemv_q8_warp_rows",
+            ((m + 7) // 8, (n + 31) // 32, 1),
+            256,
+            [w, s, unaligned, stride + 1, y, n, n, k, m],
+        )
+        compare("q8 unaligned", [results[0], d.read(y, m * n)])
         d.clear()
 
     for k, rows, stride in [(2048, 1024, 0), (512, 2048, 512)]:
