@@ -7066,11 +7066,36 @@ fn sparse_kernel_partial_block() {
     }
 }
 
+/// The general Rust image allocates a shared score row in v2 and assigns
+/// one query to each warp in v3. Check the actual bodies of both twins.
+#[test]
+fn attn_dispatch_matches_rust_storage_and_warps() {
+    let src = include_str!("../../../tritium-cuda-kernels/device/general.rs");
+    let body = |prefix: &str, suffix: &str| {
+        let needle = format!("pub unsafe fn {prefix}_{suffix}(");
+        let (_, rest) = src.split_once(&needle).expect("missing attention twin");
+        rest.split_once("#[kernel]").unwrap().0
+    };
+    assert_eq!((ATTN_V2_HDMAX, ATTN_V2_THREADS), (128, 128));
+    assert_eq!(ATTN_V3_THREADS as usize, 32 * ATTN_V3_BQ);
+    for suffix in ["h", "f32"] {
+        let v2 = body("gqa_attention_batch_v2", suffix);
+        assert!(v2.contains(&format!(
+            "static mut ROW: SharedArray<f32, {ATTN_V2_MAX_CTX}>"
+        )));
+        let v3 = body("gqa_attention_batch_v3", suffix);
+        assert!(v3.contains(&format!(
+            "thread::blockIdx_y() as usize * {ATTN_V3_BQ} + tid() / 32"
+        )));
+    }
+}
+
 /// Review-98ab046 nit N2 guardrail: the host-side v2 attention dispatch
 /// bounds (consts.rs) must equal the kernel's shared-sizing `#define`s in
 /// decode.cu — a Rust-side value drifting LARGER than the kernel's would send
 /// out-of-bounds shared indices to production that the (ctx <= 3584) bitwise
 /// gates cannot catch. Parsed from source, no GPU needed.
+#[cfg(not(oxide_general))]
 #[test]
 fn attn_v2_consts_match_decode_cu_defines() {
     let src = include_str!("../../kernels/decode.cu");
@@ -7089,10 +7114,32 @@ fn attn_v2_consts_match_decode_cu_defines() {
     assert_eq!(get("ATTN_V3_THREADS"), ATTN_V3_THREADS as usize);
 }
 
+/// The general Rust implementation always includes the gated normalization
+/// entry. The default ABI consists of the other 109 symbols.
+#[test]
+fn adr_0022_twin_family_table_matches_rust() {
+    let src = include_str!("../../../tritium-cuda-kernels/device/general.rs");
+    let pilot: Vec<_> = src
+        .lines()
+        .filter_map(|s| s.strip_prefix("pub unsafe fn "))
+        .map(|s| s.split_once('(').unwrap().0)
+        .collect();
+    assert_eq!(pilot.len(), 110);
+    for name in ["rmsnorm_quant_i8", "gate_norm_quant_i8"] {
+        assert_eq!(pilot.iter().filter(|&&n| n == name).count(), 1);
+    }
+    let names: Vec<_> = pilot
+        .into_iter()
+        .filter(|&n| n != "gate_norm_quant_i8")
+        .collect();
+    assert_decode_families(&names);
+}
+
 /// ADR 0022 guardrail with teeth: the twin-kernel family table must match
 /// decode.cu. Drift — a new variant (the revisit trigger: a 4th KV rung or a
 /// new attention family) or a removed one — fails here mechanically instead
 /// of relying on reviewer memory. No GPU needed: this parses the source.
+#[cfg(not(oxide_general))]
 #[test]
 fn adr_0022_twin_family_table_matches_decode_cu() {
     let src = include_str!("../../kernels/decode.cu");
@@ -7137,6 +7184,10 @@ fn adr_0022_twin_family_table_matches_decode_cu() {
             l.split('(').next().unwrap_or(l).trim()
         })
         .collect();
+    assert_decode_families(&names);
+}
+
+fn assert_decode_families(names: &[&str]) {
     let count = |prefix: &str| {
         names
             .iter()
@@ -7180,7 +7231,7 @@ fn adr_0022_twin_family_table_matches_decode_cu() {
     assert_eq!(
         names.len(),
         109,
-        "decode.cu kernel count drifted from ADR 0022 — update the ADR \
+        "decode kernel count drifted from ADR 0022 — update the ADR \
          (65 → 64: gqa_attention_mdecode_f32 retired; 64 → 66: paged KV \
          twins added, ADR 0025 step 2; rmsnorm_quant_i8_fast was added and \
          DELETED by measurement — ADR 0023 rejected, +1.75% < the 3% bar; \
