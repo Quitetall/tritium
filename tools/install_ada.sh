@@ -9,6 +9,7 @@ trap '/usr/bin/rm -rf -- "$tmp"' EXIT
 while read -r k _; do
   install -Dm644 "$src/$k/ptx/$k.ptx" "$tmp/images/$k/ptx/$k.ptx"
 done <crates/tritium-cuda-kernels/modules.txt
+python3 -B crates/tritium-cuda-kernels/launch_abi.py "$tmp/images" --target "${TRITIUM_OXIDE_TARGET:-sm_89}"
 # Validate the optional qualification image too, without launching it.
 export TRITIUM_CUDA_IMAGES="$tmp/images" TRITIUM_CUDA_BACKEND=rust
 if compgen -e | grep -E '^TRITIUM_.*_PTX$|^TRITIUM_(CHECK_ONLY|NVCC_FREE)$' >/dev/null; then

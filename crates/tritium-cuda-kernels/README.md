@@ -6,6 +6,26 @@ or Rust compiler internals. Device crates are compiled out of tree because
 the Oxide backend requires a specific compiler. Existing parity harnesses
 link to these sources.
 
+## Independent launch inventory
+
+`launches.txt` records the device declarations, including argument names,
+order, pointer mutability and scalar widths. The production builder and
+installer check this contract against both the Rust source and emitted PTX.
+The PTX check distinguishes pointer parameters from same-width scalars.
+Only an explicit, reviewed ABI change should update the inventory. Recheck
+all raw launch sites and their fixtures when a parameter changes.
+
+```sh
+python3 -B crates/tritium-cuda-kernels/launch_abi.py "$IMAGES" --target sm_89
+python3 -B -m pytest -q scripts/tests/test_cuda_launch_abi.py
+```
+
+The signature audit includes the fault-injection image without invoking
+any driver functions. Numeric conformance, memory checks, hardware
+qualification and source-pinned digest checks are independent obligations.
+The 110-entry general decode comparison derives its fixtures from the
+Rust declarations and accepts a separately supplied reference image.
+
 ## Default selection on Ada
 
 A native Linux x86-64 CUDA build on a host reporting only compute capability 8.9

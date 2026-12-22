@@ -1,6 +1,5 @@
-"""Compare real launches for every general decode entry against the pilot NVCC image."""
+"""Compare every Rust general decode entry with a second independently supplied image."""
 
-import re
 import sys
 from ctypes import c_float, c_uint64, c_void_p
 from pathlib import Path
@@ -12,17 +11,18 @@ from check_abi import entries
 from device_checks import Driver
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crates/tritium-cuda-kernels"))
+import launch_abi
+
+
 def signatures():
-    src = Path(__file__).resolve().parents[3] / "crates/tritium-cuda/kernels/decode.cu"
-    text = re.sub(r"//[^\n]*|/\*.*?\*/|__launch_bounds__\([^)]*\)", "", src.read_text(), flags=re.S)
-    result = {}
-    for name, args in re.findall(r"__global__\s+void\s+(\w+)\s*\(([^)]*)\)", text):
-        fields = []
-        for arg in args.split(","):
-            parts = arg.replace("__restrict__", "").replace("*", " * ").split()
-            fields.append((parts[-1], " ".join(parts[:-1])))
-        result[name] = fields
-    return result
+    # Preserve the fixture labels and RNG order of the original differential.
+    aliases = {"values": "pvals", "indices": "pidx", "_scores": "scores", "_max_ctx": "max_ctx"}
+    launch_abi.verify_source()
+    return {
+        name: [(aliases.get(field, field), kind) for field, kind in args]
+        for name, args in launch_abi.signatures("general").items()
+    }
 
 
 def geometry(name, m, heads, width):
@@ -101,9 +101,9 @@ def exercise(driver, modules, name, fields, rng):
     inputs = {}
     for key, kind in fields:
         if "*" not in kind:
-            inputs[key] = c_float(1e-5 if key == "eps" else 0.125) if "float" in kind else meta[key]
+            inputs[key] = c_float(1e-5 if key == "eps" else 0.125) if kind == "f32" else meta[key]
             continue
-        if "int" in kind:
+        if kind.endswith(" i32"):
             inputs[key] = np.array(ints.get(key, [-5] * 128), np.int32)
             continue
         count = 16384
@@ -111,12 +111,12 @@ def exercise(driver, modules, name, fields, rng):
             count = 128 * (m * 544 if "mdecode" in name or "split_partial" in name else 768)
         if key == "scores":
             count = 544 * m * heads
-        if "char" in kind:
+        if kind.endswith(" i8"):
             data = rng.integers(-127, 128, count, dtype=np.int8)
         else:
             # Dyadic inputs make the reference atomic T2 sum order independent.
             data = rng.integers(-128, 128, count).astype(np.float32) / 128
-            if "__half" in kind:
+            if kind.endswith(" u16"):
                 data = data.astype(np.float16)
         inputs[key] = data
     grid, threads, shared = geometry(name, m, heads, width)
@@ -127,7 +127,7 @@ def exercise(driver, modules, name, fields, rng):
             value = inputs[key]
             if "*" in kind:
                 value = driver.upload(value)
-                if not kind.startswith("const"):
+                if kind.startswith("*mut "):
                     buffers[key] = value
             args.append(value)
         driver.launch(module, name, grid, threads, args, shared)

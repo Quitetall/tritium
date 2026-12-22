@@ -20,5 +20,6 @@ build_image() {
 while read -r name key; do
     build_image "$name" "$key" </dev/null
 done <"$src/modules.txt"
+python3 -B "$src/launch_abi.py" "$out/images" --target "${TRITIUM_OXIDE_TARGET:-sm_89}"
 /usr/bin/mv "$out/images/env.tmp" "$out/images/env.sh"
 python3 "$src/bundle.py" "$out/images" "$out/tritium-sm_89.tar"
