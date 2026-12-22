@@ -415,3 +415,15 @@ paired validation results.
 cover all 237 trials. Finite P2 at divisor 6 led the matched validation
 comparison. Same-bank STE was faster, made fewer reversals at 6, and
 led on accuracy at 18. Freeze the selected configurations before testing.
+
+## 2026-12-22 · Frozen scale evaluation
+
+[Protocol](experiments/eat-o/transfer-20261222/protocol.md) for terminal
+MNIST test evaluation and transfer to Fashion-MNIST. Lock settings to the
+preceding validation runs. Do not use test data to change the methods.
+
+[Terminal results](experiments/eat-o/transfer-20261222/results.md) include
+70 independent test evaluations and all validation model hashes. Finite
+P2 beat the two selected STE configurations on MNIST. The Fashion-MNIST
+interval against the i16 STE control included zero. Keep the test scores
+out of tuning.

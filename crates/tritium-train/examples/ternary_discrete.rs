@@ -46,22 +46,52 @@ fn training_index(seed: u64, step: u64, n: usize) -> usize {
     sampler.below(n as u64) as usize
 }
 
+#[derive(Clone, Copy)]
+struct Schedule {
+    steps: u64,
+    terminal_only: bool,
+}
+
+impl Schedule {
+    fn at(self, step: u64) -> bool {
+        step == self.steps || (!self.terminal_only && step.is_multiple_of(5000))
+    }
+}
+
+// Kept in sync with the frozen protocol and checked by the external runner.
+fn frozen(arm: &str, param: u32) -> bool {
+    matches!(
+        (arm, param),
+        ("salt/cost@6", 3)
+            | ("salt/master@12", 4)
+            | ("salt/ste16@wide", 5)
+            | ("salt/master@6", 4)
+            | ("salt/ste16@6", 4)
+            | ("float/sgd", 6)
+            | ("int8/shift", 3)
+    )
+}
+
 fn run_planes(
     mut network: planes::Planes,
     teacher: Option<Vec<f32>>,
     train: &[Example],
     eval: &[Example],
     seed: u64,
-    steps: u64,
+    schedule: Schedule,
 ) -> Value {
-    let mut curve = vec![json!({"at":0,"eval":network.evaluate(eval)})];
+    let steps = schedule.steps;
+    let mut curve = Vec::new();
+    if schedule.at(0) {
+        curve.push(json!({"at":0,"eval":network.evaluate(eval)}));
+    }
     let mut begin = Instant::now();
     let mut elapsed = std::time::Duration::ZERO;
     for step in 0..steps {
         let x = &train[training_index(seed, step, train.len())];
         let hint = teacher.as_ref().map(|w| controls::targets(w, x));
         network.step_with_hint(x, step, hint.as_deref());
-        if (step + 1) % 5000 == 0 {
+        if schedule.at(step + 1) {
             elapsed += begin.elapsed();
             let stats = network.stats();
             curve.push(json!({"at":step+1,"eval":network.evaluate(eval),"changes":stats["changes"],
@@ -78,7 +108,7 @@ fn run_planes(
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [dir, arm, param, seed, stage] = &args[..] else {
-        return Err("usage: ternary_discrete IDX_DIR ARM PARAM SEED tune|paired".into());
+        return Err("usage: ternary_discrete IDX_DIR ARM PARAM SEED tune|paired|frozen".into());
     };
     let seed = seed.parse::<u64>().map_err(|_| "bad seed")?;
     let param = param.parse::<u32>().map_err(|_| "bad parameter")?;
@@ -91,10 +121,25 @@ fn main() -> Result<(), String> {
         return Err("expected training IDX, 60000 records".into());
     }
     let (train, valid) = all.split_at(55_000);
+    let test;
     let (steps, eval) = match (stage.as_str(), seed) {
+        ("frozen", 1..=5) if frozen(arm, param) => {
+            test = model::mnist(
+                &dir.join("t10k-images-idx3-ubyte"),
+                &dir.join("t10k-labels-idx1-ubyte"),
+            )?;
+            if test.len() != 10000 {
+                return Err("expected 10000 independent examples".into());
+            }
+            (20000u64, test.as_slice())
+        }
         ("tune", 101) => (10_000u64, &valid[..1000]),
         ("paired", 1..=5) => (20_000u64, &valid[1000..]),
         _ => return Err("inconsistent split and seed".into()),
+    };
+    let schedule = Schedule {
+        steps,
+        terminal_only: stage == "frozen",
     };
     let mut m = Model::new(784, 128, 10, &mut Rng(seed));
     let (base, scale) = if let Some((base, tag)) = arm.split_once('@') {
@@ -134,7 +179,7 @@ fn main() -> Result<(), String> {
         }
         let weights = m.trits.len();
         let mut report = if matches!(arm.as_str(), "int8/shift" | "float/sgd") {
-            controls::run(m, train, eval, arm, param, seed, steps)
+            controls::run(m, train, eval, arm, param, seed, schedule)
         } else {
             let begin = Instant::now();
             let teacher = (arm == "salt/hints").then(|| controls::teacher(&m, train, seed, 20_000));
@@ -143,7 +188,7 @@ fn main() -> Result<(), String> {
             if let Some(scale) = scale {
                 network.set_scale(scale);
             }
-            let mut r = run_planes(network, teacher, train, eval, seed, steps);
+            let mut r = run_planes(network, teacher, train, eval, seed, schedule);
             if arm == "salt/hints" {
                 r["teacher_bytes"] = json!(weights * 4);
                 r["teacher_train_us"] = json!(setup);
@@ -210,4 +255,25 @@ fn main() -> Result<(), String> {
         "changes":stats.changes,"reversals":stats.reversals,"jumps":stats.jumps})
     );
     Ok(())
+}
+
+#[test]
+fn independent_split_is_terminal_and_locked() {
+    let schedule = Schedule {
+        steps: 20000,
+        terminal_only: true,
+    };
+    assert_eq!(
+        (0..=20000).filter(|&s| schedule.at(s)).collect::<Vec<_>>(),
+        [20000]
+    );
+    assert!(frozen("salt/cost@6", 3));
+    assert!(!frozen("salt/cost@6", 4));
+    assert!(!frozen("salt/cost@12", 3));
+    assert!(!frozen("salt/hints", 4));
+    let validation = Schedule {
+        terminal_only: false,
+        ..schedule
+    };
+    assert_eq!((0..=20000).filter(|&s| validation.at(s)).count(), 5);
 }
