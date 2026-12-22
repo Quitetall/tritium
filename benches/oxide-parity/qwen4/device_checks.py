@@ -162,10 +162,15 @@ def hc_tiles(d, rng, ref, rust):
 
 def salt_experts(d, rng, out, rust):
     # P2 B3, group size 128: cross rank boundaries and exercise tail warps.
-    for k, rows, stride, group in (
-        (2048, 1024, 0, 1),
-        (512, 2048, 512, 1),
-        (2048, 37, 2048, 4),
+    for k, rows, stride, group, routes in (
+        (2048, 1024, 0, 1, [2, 0, 3, 2, 0, 3, 2, 0]),
+        (512, 2048, 512, 1, [2, 0, 3, 2, 0, 3, 2, 0]),
+        (2048, 37, 2048, 4, [2, 0, 3, 2, 0, 3, 2, 0]),
+        (2048, 37, 2048, 1, [3] * 8),
+        (512, 37, 512, 1, [0] * 7 + [1]),
+        (512, 37, 512, 1, [0, 1] * 4),
+        (512, 37, 516, 1, [1] * 6 + [0] * 2),
+        (1024, 37, 1024, 1, [3] * 5 + [2] * 3),
     ):
         slots, experts = 8, 4
         tiles = experts * rows * (k // 256)
@@ -192,11 +197,14 @@ def salt_experts(d, rng, out, rust):
                 np.uint64,
             )
         )
-        ids = d.upload(np.array([2, 0, 3, 2, 0, 3, 2, 0], np.uint32))
-        items = d.upload(np.array([[0, 0, 3], [2, 3, 3], [3, 6, 2]], np.uint32))
-        count = d.upload(np.array([3], np.uint32))
-        order = d.upload(np.array([1, 4, 7, 0, 3, 6, 2, 5], np.uint32))
-        x = d.upload(rng.normal(size=k * slots).astype(np.float32))
+        ids = d.upload(np.array(routes, np.uint32))
+        unique, starts, counts = np.unique(
+            sorted(routes), return_index=True, return_counts=True
+        )
+        items = d.upload(np.column_stack((unique, starts, counts)).astype(np.uint32))
+        count = d.upload(np.array([len(unique)], np.uint32))
+        order = d.upload(np.argsort(routes, kind="stable").astype(np.uint32))
+        x = d.upload(rng.normal(size=max(k, stride) * slots).astype(np.float32))
         table = ((k // 256 * 3 + 3) // 4) * 4
         tail = [rows, experts, group, stride, k, table]
         results = []
