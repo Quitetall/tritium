@@ -1,6 +1,9 @@
 # tritium-cuda
 
-CUDA backend: dp4a decode, IMMA tensor-core prefill, device-resident training kernels.
+The CUDA backend runs packed integer decode, tensor-core prefill and
+device-resident training. CUDA builds use the [native kernel distribution](../tritium-cuda-kernels/README.md).
+Install a matching bundle before building with the `cuda` feature. The
+default CPU-only build needs no device images.
 
 The explicit shared-tensor device SwiGLU region rejects nonfinite input,
 intermediates and output atomically; see

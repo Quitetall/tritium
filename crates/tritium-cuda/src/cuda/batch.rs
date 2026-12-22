@@ -230,7 +230,6 @@ impl CudaDecodeModel {
             )));
         }
         // Invalidate before the first copy, including partial failure.
-        #[cfg(gemv_pilot)]
         {
             self.mirrored = 0;
         }

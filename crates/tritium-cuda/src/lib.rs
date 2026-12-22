@@ -1,8 +1,8 @@
 //! # tritium-cuda
 //!
 //! CUDA execution backend for Tritium. The host uses cudarc to load
-//! embedded PTX. Ada builds select digest-checked CUDA Rust images by
-//! default. The portable reference build compiles the CUDA C++ sources.
+//! embedded CUDA Rust PTX with build-time digest checks. Each build
+//! selects a complete set of images for one virtual architecture.
 //!
 //! See tritium-cuda-kernels/README.md for pinned images and the NVCC-free build gate.
 //!
@@ -13,11 +13,9 @@
 //! `cudarc`, runs no `nvcc`, and registers no backend. This is what cpu-only CI
 //! lanes (and developer machines without a GPU) build.
 //!
-//! The reference build with `--features cuda` requires a full CUDA toolkit (so `build.rs`
-//! can find `nvcc` to emit PTX) and a working **NVIDIA GPU + driver** at runtime
-//! (so the backend's `init` can open device 0). Neither is present on cpu-only
-//! lanes, so the feature is validated on a **separate GPU CI lane (Wave D)**, never
-//! in the default build matrix.
+//! With `--features cuda`, install the matching kernel images or set
+//! `TRITIUM_CUDA_IMAGES`. Only runtime execution requires an NVIDIA
+//! driver and compatible hardware. Check-only builds embed empty images.
 //!
 //! ## What it computes
 //!
@@ -128,7 +126,7 @@ pub use cuda::{
 mod autotune;
 
 // v0.60 / plan 0013: the GPU QAT training step + tiny-model pretrain smoke — the first real
-// consumer of the `train_grad.cu` forward + gradient kernels.
+// consumer of the `train.rs` forward + gradient kernels.
 #[cfg(feature = "cuda")]
 pub mod train;
 

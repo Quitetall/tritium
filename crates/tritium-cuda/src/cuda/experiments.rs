@@ -1,9 +1,6 @@
 //! Independent opt-ins for the packed 2B4T graph. No change to canonical KV.
 use super::*;
 
-pub(super) const AFFINE: bool = matches!(env!("TRITIUM_AFFINE").as_bytes(), b"1");
-pub(super) const TRIO: bool = matches!(env!("TRITIUM_TRIO").as_bytes(), b"1");
-
 // Select once, before allocating prefill shadows and the optional
 // vocabulary filter. Non-BitNet models stay on the general Rust image.
 pub(super) fn graph_mode(
@@ -28,8 +25,6 @@ pub(super) fn graph_mode(
         spec.layers.len(),
     );
     let packed = ada
-        && TRIO
-        && cfg!(oxide_general)
         && kv == KvDtype::F32
         && head == LmHeadDtype::F16
         && spec.vocab == 128256
@@ -83,8 +78,7 @@ impl Experiments {
                 }
             }
         }
-        if !TRIO
-            || (result.fuse && std::env::var("TRITIUM_FUSE_QKV").as_deref() == Ok("1"))
+        if (result.fuse && std::env::var("TRITIUM_FUSE_QKV").as_deref() == Ok("1"))
             || (result.head && std::env::var_os("TRITIUM_FULL_HEAD").is_some())
         {
             return Err(BackendError::InvalidInput("decode experiments require the current image and compatible projection/head options".into()));
@@ -102,7 +96,7 @@ pub(super) struct ExtraKernels {
     pub(super) bounds: sys::CUfunction,
 }
 
-// Keep the previous scale ABI for older pinned images. New metadata is
+// Metadata stores
 // two raw FP16 endpoints in one 32-bit slot. Nonfinite groups
 // force an exhaustive FP16 read by making their radius nonfinite.
 pub(super) fn pack_head4(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
@@ -125,23 +119,13 @@ pub(super) fn pack_head4(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
             lo = lo.min(x);
             hi = hi.max(x);
         }
-        let step = if AFFINE {
-            let bits = |v| u32::from(half::f16::from_f32(v).to_bits());
-            scales.push(f32::from_bits(bits(lo) | (bits(hi) << 16)));
-            (hi - lo) / 15.
-        } else {
-            let scale = hi.max(-lo) / 7.;
-            scales.push(scale);
-            scale
-        };
+        let bits = |v| u32::from(half::f16::from_f32(v).to_bits());
+        scales.push(f32::from_bits(bits(lo) | (bits(hi) << 16)));
+        let step = (hi - lo) / 15.;
         if step > 0. && step.is_finite() {
             let code = |i: usize| {
                 let x = half::f16::from_bits(group[i]).to_f32();
-                if AFFINE {
-                    ((x - lo) / step).round().clamp(0., 15.) as u8
-                } else {
-                    ((x / step).round() as i32 + 7) as u8
-                }
+                ((x - lo) / step).round().clamp(0., 15.) as u8
             };
             for (lane, b) in dst.iter_mut().enumerate() {
                 *b = (code(lane) | (code(lane + 32) << 4)) as i8;
@@ -150,12 +134,10 @@ pub(super) fn pack_head4(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
     }
     // One word per lane for four neighboring groups. No row crosses
     // the 128-byte tile boundary, including all-zero groups.
-    if matches!(env!("TRITIUM_VECTOR_HEAD").as_bytes(), b"1") {
-        for tile in bytes.as_chunks_mut::<128>().0 {
-            let original = *tile;
-            for (i, byte) in tile.iter_mut().enumerate() {
-                *byte = original[(i % 4) * 32 + i / 4];
-            }
+    for tile in bytes.as_chunks_mut::<128>().0 {
+        let original = *tile;
+        for (i, byte) in tile.iter_mut().enumerate() {
+            *byte = original[(i % 4) * 32 + i / 4];
         }
     }
     (bytes, scales)

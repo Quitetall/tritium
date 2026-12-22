@@ -18,7 +18,7 @@
 #
 # SCOPE: every published crate with a library API, per docs/STABILITY.md.
 # Still EXCLUDED, each for a stated reason:
-#   - tritium-cuda   the `cuda` feature needs nvcc, which CI does not have.
+#   - tritium-cuda   the published baseline needs nvcc, which CI does not have.
 #                    Tier 3 promises no stability — but this is still the
 #                    largest unwatched surface in the workspace.
 #   - tritium-cli / tritium-benches  binaries; no library API to freeze.
@@ -83,7 +83,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # cargo-semver-checks builds rustdoc for every crate with ALL features, which
-# drags in tritium-cuda's build script (nvcc) and tritium-rocm's (hipcc). On a
+# drags in tritium-cuda's build script (device images) and tritium-rocm's (hipcc). On a
 # machine without them the build script fails, rustdoc never runs, and
 # cargo-semver-checks exits 101 — so this gate's answer would otherwise depend on
 # whether the machine happens to have a CUDA toolkit installed. A gate that is

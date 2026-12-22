@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run inside a build slot from the repository root with validated image paths.
 set -euo pipefail
-case "${1:-rust}" in
-  rust) unset TRITIUM_DECODE_COMPAT_PTX ;;
-  compat) unset TRITIUM_GENERAL_OXIDE_PTX; : "${TRITIUM_DECODE_COMPAT_PTX:?compat needs pinned legacy decode PTX}" ;;
-  *) echo "expected rust or compat" >&2; exit 2 ;;
-esac
-export TRITIUM_NVCC_FREE=${1:-rust}
+if [[ ${1:-rust} != rust ]]; then
+    echo "only Rust images are accepted" >&2
+    exit 2
+fi
+python3 -B -m unittest scripts.tests.test_cuda_source_policy
+export TRITIUM_NVCC_FREE=rust
 if [[ ${TRITIUM_CHECK_ONLY:-0} != 0 ]]; then
   echo "check-only builds cannot pass the NVCC-free gate" >&2
   exit 2
@@ -30,8 +30,12 @@ if grep -Eq 'execve(at)?\([^"]*"([^"]*/)?nvcc(\.exe)?"' "$work/trace"; then
 fi
 grep -Eq 'execve(at)?\([^"]*"[^"]*/tritium-cuda-[^/]+/build-script-build"' "$work/trace" ||
   { echo "missing CUDA build-script execution" >&2; exit 1; }
-if [[ $TRITIUM_NVCC_FREE == rust ]] && grep -Eq 'open(at2?)?\([^"]*"([^"]*/)?kernels/[^"]+\.cuh?"[^)]*\) += [0-9]+' "$work/trace"; then
+if grep -Eq 'open(at2?)?\([^"]*"[^"]+\.cuh?"[^)]*\) += [0-9]+' "$work/trace"; then
   echo "CUDA C++ source opened during the Rust-only build" >&2
   exit 1
+fi
+if grep -Eq 'open(at2?)?\([^"]*"([^"]*/)?libnvrtc[^"]*"[^)]*\) += [0-9]+' "$work/trace"; then
+    echo "runtime compiler library opened during the Rust build" >&2
+    exit 1
 fi
 echo "NVCC-free build passed ($TRITIUM_NVCC_FREE)"

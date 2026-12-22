@@ -7,13 +7,13 @@ RUST_TOOLCHAIN="1.98.0"
 MATURIN_VERSION="1.10.2"
 PLATFORM_TAG="manylinux_2_28_x86_64"
 STATIC_CXX_LINKER="/io/scripts/manylinux-static-cxx-linker.sh"
-NVCC_CCBIN="/opt/rh/gcc-toolset-14/root/usr/bin/g++"
+OXIDE_TARGET="sm_89"
 
 if [[ "${1:-}" == "--print-contract" ]]; then
-  printf '{"image":"%s","rust":"%s","maturin":"%s","linker":"%s","static_cxx":"%s","nvcc_ccbin":"%s","platform":"%s"}\n' \
+  printf '{"image":"%s","rust":"%s","maturin":"%s","linker":"%s","static_cxx":"%s","oxide_target":"%s","platform":"%s"}\n' \
     "$IMAGE" "$RUST_TOOLCHAIN" "$MATURIN_VERSION" "$STATIC_CXX_LINKER" \
     "/opt/rh/gcc-toolset-14/root/usr/lib/gcc/x86_64-redhat-linux/14/libstdc++.a" \
-    "$NVCC_CCBIN" \
+    "$OXIDE_TARGET" \
     "$PLATFORM_TAG"
   exit 0
 fi
@@ -49,16 +49,14 @@ if [[ -n "$(find "$OUTPUT" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
   exit 1
 fi
 
-NVCC="$(command -v nvcc || true)"
-if [[ -z "$NVCC" || ! -x "$NVCC" ]]; then
-  echo "nvcc is required" >&2
+# Mount the resolved read-only artifact so replacing the active symlink
+# cannot mix images during a build. Cargo rechecks all production hashes.
+IMAGES="${TRITIUM_CUDA_IMAGES:-${XDG_DATA_HOME:-$HOME/.local/share}/tritium/$OXIDE_TARGET}"
+if [[ ! -d "$IMAGES" ]]; then
+  echo "missing CUDA Rust image bundle for $OXIDE_TARGET" >&2
   exit 1
 fi
-CUDA_HOME="$(cd "$(dirname "$NVCC")/.." && pwd -P)"
-if ! "$NVCC" --version | grep -Eq 'release 13\.'; then
-  echo "CUDA 13.x is required" >&2
-  exit 1
-fi
+IMAGES="$(cd "$IMAGES" && pwd -P)"
 if ! command -v docker >/dev/null; then
   echo "Docker is required" >&2
   exit 1
@@ -78,8 +76,8 @@ docker run --rm \
   --volume "$OUTPUT:/out" \
   --volume "$CACHE:/cargo" \
   --volume "$RUST_SYSROOT:/opt/rust:ro" \
-  --volume "$CUDA_HOME:$CUDA_HOME:ro" \
-  --env "CUDA_HOME=$CUDA_HOME" \
+  --volume "$IMAGES:/cuda-images:ro" \
+  --env "TRITIUM_CUDA_IMAGES=/cuda-images" \
   --env "CARGO_HOME=/cargo/cargo-home" \
   --env "CARGO_TARGET_DIR=/cargo/target" \
   --env "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" \
@@ -87,8 +85,8 @@ docker run --rm \
   --env "HOST_GID=$(id -g)" \
   --env "TRITIUM_SOURCE_ID=source-git:$SOURCE_REVISION" \
   --env "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$STATIC_CXX_LINKER" \
-  --env "NVCC_CCBIN=$NVCC_CCBIN" \
-  --env "PATH=/opt/rust/bin:$CUDA_HOME/bin:/opt/python/cp313-cp313/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  --env "TRITIUM_OXIDE_TARGET=$OXIDE_TARGET" \
+  --env "PATH=/opt/rust/bin:/opt/python/cp313-cp313/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   "$IMAGE" bash -c "
     set -euo pipefail
     /opt/python/cp313-cp313/bin/python -m pip install \

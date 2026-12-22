@@ -1978,7 +1978,7 @@ impl CudaDecodeModel {
                 ];
                 return raw_launch(ff, grid, (TREE_FUSED_THREADS, 1, 1), 0, cs, &mut params);
             }
-            const TREE_SCORE_CHUNK: usize = 128; // keep in sync with decode.cu
+            const TREE_SCORE_CHUNK: usize = 128; // keep in sync with general.rs
             let grid = (
                 (mb * n_head) as u32,
                 (self.max_ctx.div_ceil(TREE_SCORE_CHUNK)) as u32,
@@ -2202,7 +2202,7 @@ impl CudaDecodeModel {
         scale: f32,
         m: usize,
     ) -> Result<(), BackendError> {
-        // Keep in sync with `#define TREE_SCORE_CHUNK` in decode.cu.
+        // Keep in sync with the tree score chunk size in general.rs.
         const TREE_SCORE_CHUNK: usize = 128;
         let (ss_i, nh_i, nhkv_i, hd_i) = (
             score_stride as i32,
@@ -3177,7 +3177,7 @@ impl CudaDecodeModel {
         scale: f32,
         m: usize,
     ) -> Result<(), BackendError> {
-        // Keep in sync with `#define TREE_SCORE_CHUNK` in decode.cu.
+        // Keep in sync with the tree score chunk size in general.rs.
         const TREE_SCORE_CHUNK: usize = 128;
         let (ss_i, nh_i, nhkv_i, hd_i) = (
             score_stride as i32,

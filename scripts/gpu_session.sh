@@ -18,7 +18,7 @@
 #     prototyping/virtualized single-GPU mode cannot clear it (the *_multi_gpu gates self-skip).
 #
 # Env knobs:
-#   INSTALL_TOOLCHAIN=1        apt-install rust + cuda-nvcc/cudart if missing (bare base images)
+#   INSTALL_TOOLCHAIN=1        install the Rust toolchain if missing
 #   SKIP_SANITIZER=1           skip the compute-sanitizer warm-up (slow)
 #   ALLOW_VERSION_MISMATCH=1   proceed past a CUDA-MAJOR mismatch (you flipped the cudarc cuda-XXXX pin)
 #   GATE_TIMEOUT=900           per-stage timeout seconds (default 900)
@@ -55,7 +55,7 @@ shim_lib() {  # $1 = soname stem (libnccl)
 # ───────────────────────────── 1. preflight ─────────────────────────────
 sec "1. PREFLIGHT"
 
-# Optional: bootstrap a bare base image (no rust / no nvcc — common on minimal GPU rentals).
+# Optional host bootstrap. Supply the matching Rust images before running.
 if [ "${INSTALL_TOOLCHAIN:-0}" = "1" ]; then
   command -v rustc >/dev/null 2>&1 || {
     log "installing rust (stable, minimal)..."
@@ -63,35 +63,18 @@ if [ "${INSTALL_TOOLCHAIN:-0}" = "1" ]; then
   }
   # shellcheck disable=SC1091
   [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
-  if ! command -v nvcc >/dev/null 2>&1 && ! ls /usr/local/cuda*/bin/nvcc >/dev/null 2>&1; then
-    CM="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9]*\)\..*/\1/p' | head -1)"; CM="${CM:-13}"
-    log "installing cuda-nvcc/cudart for CUDA ${CM} (driver-reported)..."
-    export DEBIAN_FRONTEND=noninteractive
-    curl -fsSL -o /tmp/ck.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb \
-      && sudo dpkg -i /tmp/ck.deb && sudo apt-get update -q \
-      && sudo apt-get install -y -q build-essential "cuda-nvcc-${CM}-0" "cuda-cudart-dev-${CM}-0" \
-      || log "WARNING: toolchain auto-install failed — install a CUDA devel toolkit manually."
-  fi
 fi
 # shellcheck disable=SC1091
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
-# Locate nvcc (PATH or the CUDA tree) — build.rs compiles PTX with it.
-NVCC="$(command -v nvcc 2>/dev/null || ls /usr/local/cuda*/bin/nvcc 2>/dev/null | sort -V | tail -1)"
-[ -n "$NVCC" ] || fail "nvcc not found. Re-run with INSTALL_TOOLCHAIN=1 (bare base image) or install a CUDA *devel* toolkit."
-export PATH="$(dirname "$NVCC"):$PATH"; export CUDA_HOME="$(dirname "$(dirname "$NVCC")")"
-CUDA_VER="$("$NVCC" --version | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p')"
+command -v nvidia-smi >/dev/null 2>&1 || fail "nvidia-smi is required"
+CUDA_VER="$(timeout 10 nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9]*\.[0-9]*\).*/\1/p' | head -1)"
 CUDA_MAJOR="${CUDA_VER%%.*}"
-log "CUDA toolkit: ${CUDA_VER:-UNKNOWN} (nvcc: $NVCC)"
+log "CUDA driver capability: ${CUDA_VER:-UNKNOWN}"
 if [ "$CUDA_MAJOR" != "13" ] && [ "${ALLOW_VERSION_MISMATCH:-0}" != "1" ]; then
-  log "MISMATCH: cudarc is pinned to CUDA 13.x (cuda-13020); this box is CUDA ${CUDA_VER}."
-  log "FALLBACK: in crates/tritium-cuda/Cargo.toml set the cudarc \"cuda-13020\" feature to the highest"
-  log "          cuda-${CUDA_MAJOR}0XX pin <= your toolkit (pins are sparse — for CUDA 12: 12000/.../12060/12080/12090,"
-  log "          NO cuda-12070). Then re-run with ALLOW_VERSION_MISMATCH=1."
-  fail "CUDA major != 13 (apply the fallback, then set ALLOW_VERSION_MISMATCH=1)."
+  fail "Driver capability mismatch with the CUDA 13.x bindings"
 fi
 
-command -v nvidia-smi >/dev/null 2>&1 || fail "nvidia-smi not found — no NVIDIA driver?"
 GPU_COUNT="$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l | tr -d ' ')"
 log "GPUs: $GPU_COUNT"
 nvidia-smi --query-gpu=index,name,driver_version,memory.total --format=csv,noheader | tee -a "$SUMMARY"

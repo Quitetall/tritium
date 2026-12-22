@@ -3,32 +3,27 @@
 //! Host builds never import compiler internals or require a GPU.
 use std::path::Path;
 
-/// Pinned module names and comparison environment variables used by the build.
+/// Pinned module names and retired override names rejected by the consumer.
 #[doc(hidden)]
 pub const MODULES: &str = include_str!("../modules.txt");
 
-/// Digests for the opt-in Turing distribution with split MMA fragments.
+/// Device source for offline geometry and entry-point conformance tests.
+#[doc(hidden)]
+pub const GENERAL_SOURCE: &str = include_str!("../device/general.rs");
+
+/// Digests for the Turing distribution with split MMA fragments.
 #[doc(hidden)]
 pub const SM75_PINS: &str = include_str!("../sm_75.b3");
 
-/// Digests for the opt-in, forward-compatible Ampere PTX distribution.
+/// Digests for the forward-compatible Ampere PTX distribution.
 #[doc(hidden)]
 pub const SM80_PINS: &str = include_str!("../sm_80.b3");
 
-/// Embed a selected image only after validating its complete byte identity.
-///
-/// # Panics
-/// Fails the build if a requested image is unreadable, unexpected or unwritable.
-pub fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
-    println!("cargo:rerun-if-env-changed={key}");
-    let Some(path) = std::env::var_os(key) else {
-        return false;
-    };
-    embed_image(out, name, Path::new(&path), digest);
-    true
-}
+/// Ada images with the same ordered module inventory as the portable targets.
+#[doc(hidden)]
+pub const SM89_PINS: &str = include_str!("../sm_89.b3");
 
-/// Verify a concrete file using the same pins as an explicit override.
+/// Verify one module against the pin for the selected target.
 ///
 /// # Panics
 /// Fails the build on an unreadable, unexpected or unwritable image.
@@ -36,10 +31,7 @@ pub fn embed_image(out: &Path, name: &str, path: &Path, digest: &str) {
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(path).expect("read Oxide image");
     let actual = blake3::hash(&bytes).to_hex();
-    assert!(
-        digest.split('|').any(|pin| pin == actual.as_str()),
-        "unrecognized {name} ABI"
-    );
+    assert!(digest == actual.as_str(), "unrecognized {name} ABI");
     std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
 }
 
@@ -66,9 +58,14 @@ mod tests {
             assert!(keys.insert(key) && modules.insert(name));
         }
         assert_eq!(keys.len(), 17);
-        for pins in [super::SM75_PINS, super::SM80_PINS] {
+        for pins in [super::SM75_PINS, super::SM80_PINS, super::SM89_PINS] {
+            assert_eq!(pins.lines().count(), modules.len());
             let mut modules = modules.clone();
-            for line in pins.lines() {
+            for (line, decl) in pins.lines().zip(super::MODULES.lines()) {
+                assert_eq!(
+                    line.split_once(' ').unwrap().0,
+                    decl.split_once(' ').unwrap().0
+                );
                 let (name, digest) = line.split_once(' ').unwrap();
                 assert!(modules.remove(name), "duplicate or unknown module {name}");
                 assert!(blake3::Hash::from_hex(digest).is_ok());
