@@ -398,3 +398,8 @@ continuous SGD reached higher accuracy.
 and binning in the forward activation, quantizing the output error,
 adaptive scale learning and direction-sensitive transition thresholds.
 Hold all use of the evaluation records outside training.
+
+[All 114 trials](experiments/eat-o/signal-20261222/results.md) show a
+large gain from reducing the output denominator. Each learned denominator
+ended at the lower limit. The original STE comparisons used fixed scale,
+so a matched scale test is needed before drawing an optimizer conclusion.
