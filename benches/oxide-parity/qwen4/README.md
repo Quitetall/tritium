@@ -38,13 +38,31 @@ compiler path variables and, for the optional model run, the five
 For other developer binaries, set `TRITIUM_QWEN4_SERVING_PTX=$OUT/qwen4_oxide.ptx`
 **at build time**. Only the reviewed byte digest is accepted; a changed
 digest requires an explicit rebuild, comparison and pin change. Check-only
-PTX and non-Ada execution are rejected. Unset the variable and rebuild to
-restore NVCC. Keep the overlay-only comparison separate from the
+PTX and non-Ada execution are rejected. Unset image overrides and rebuild
+with `TRITIUM_CUDA_BACKEND=nvcc` to restore NVCC. Keep the overlay-only comparison separate from the
 all-Rust build in the kernel crate. For an isolated Q8 comparison,
 append `--prior /absolute/path/to/previous.ptx` to q8_timing.py.
-The 2048-column specialization uses aligned 16-byte weight and activation
-loads. Other widths and unaligned rows retain the scalar loop. Exercise
-both single and batched entry points with device_checks.py.
+For widths divisible by 512, aligned Q8 projections use 16-byte loads.
+The row kernel shares one decoded four-row weight tile across up to eight
+activations. Tail warps and unaligned inputs have a general path. The HC
+up projection reuses four streams of rank-256 weights; HC down tiles of
+four or more tokens share weights. Exercise decode, verifier and prefill
+shapes with device_checks.py.
+
+Installed Ada builds require the new Qwen4 image. To evaluate privately
+without changing the installed symlink, point `TRITIUM_CUDA_IMAGES` at
+a complete freshly built images directory and select
+`TRITIUM_CUDA_BACKEND=rust`. Do not substitute an older serving image.
+
+After profile admission and graph setup, serving measures serial and
+depth 1/2/3 rounds locally. One warmup and nine timed rounds per depth
+are charged to load time. The fixed prefix and all calibration state
+are discarded before serving. A losing local estimate disables the
+corresponding draft; it never grants a previously denied profile.
+Request-local timing uses a three-sample median per depth before the
+20% update. Misses still affect acceptance immediately. The trace line
+`Qwen4 local MTP seconds=` is emitted only with the existing trace switch.
+A serial-only run is not MTP performance evidence.
 
 ## Measurement
 
