@@ -119,11 +119,21 @@ pub(crate) struct Options { #[command(flatten)] source: Source, #[arg(long, defa
 REPL /clear /context /exit /help /info /load /retry /save /stats /system
 [http]
 #[derive(Debug, Clone, Deserialize, Serialize)] pub struct ChatMessage { pub role: String, pub content: String, }
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct RequestMessage { pub role: String, pub content: MessageContent, }
+#[derive(Debug, Clone, Deserialize, Serialize)] #[serde(untagged)] #[non_exhaustive] pub enum MessageContent { Text(String), Parts(Vec<ContentPart>), }
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct ContentPart { #[serde(rename = "type")] pub kind: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub text: Option<String>, }
+impl MessageContent
+pub fn text(&self) -> Result<Cow<'_, str>, String>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] #[non_exhaustive] pub enum FieldClass { Honoured, Ignored, NeutralOnly, }
+impl FieldClass
+pub fn as_str(self) -> &'static str
 #[derive(Debug, Clone, Deserialize, Serialize)] #[serde(untagged)] #[non_exhaustive] pub enum StopField { One(String), Many(Vec<String>), }
 impl StopField
 pub fn into_vec(self) -> Vec<String>
 #[derive(Debug, Clone, Copy, Default, Serialize)] pub struct ChatTemplateKwargs { #[serde(skip_serializing_if = "Option::is_none")] pub enable_thinking: Option<bool>, }
-#[derive(Debug, Clone, Deserialize)] pub struct ChatRequest { pub model: String, pub messages: Vec<ChatMessage>, #[serde(default)] pub chat_template_kwargs: Option<ChatTemplateKwargs>, #[serde(default)] pub stream: bool, #[serde(default)] pub stream_options: Option<StreamOptions>, #[serde(default)] pub logprobs: bool, #[serde(default)] pub top_logprobs: Option<u8>, #[serde(default)] pub max_tokens: Option<u32>, #[serde(default = "default_temperature")] pub temperature: f32, #[serde(default)] pub top_p: Option<f32>, #[serde(default)] pub seed: Option<u64>, #[serde(default)] pub stop: Option<StopField>, }
+#[derive(Debug, Clone, Deserialize)] pub struct ChatRequest { pub model: String, pub messages: Vec<RequestMessage>, #[serde(default)] pub chat_template_kwargs: Option<ChatTemplateKwargs>, #[serde(default)] pub stream: bool, #[serde(default)] pub stream_options: Option<StreamOptions>, #[serde(default)] pub logprobs: bool, #[serde(default)] pub top_logprobs: Option<u8>, #[serde(default)] pub max_tokens: Option<u32>, #[serde(default = "default_temperature")] pub temperature: f32, #[serde(default)] pub top_p: Option<f32>, #[serde(default)] pub seed: Option<u64>, #[serde(default)] pub stop: Option<StopField>, #[serde(default)] pub max_completion_tokens: Option<u32>, #[serde(default)] pub top_k: Option<i64>, #[serde(default)] pub min_p: Option<f32>, #[serde(default)] pub n: Option<u32>, #[serde(default)] pub presence_penalty: Option<f32>, #[serde(default)] pub frequency_penalty: Option<f32>, #[serde(default)] pub repeat_penalty: Option<f32>, #[serde(default)] pub logit_bias: Option<Value>, #[serde(default)] pub response_format: Option<Value>, #[serde(default)] pub tools: Option<Value>, #[serde(default)] pub tool_choice: Option<Value>, #[serde(default)] pub functions: Option<Value>, #[serde(default)] pub function_call: Option<Value>, #[serde(default)] pub modalities: Option<Value>, #[serde(default)] pub audio: Option<Value>, #[serde(default)] pub reasoning_effort: Option<Value>, #[serde(default)] pub verbosity: Option<Value>, #[serde(default)] pub web_search_options: Option<Value>, }
+impl ChatRequest
+pub fn refused_field(&self) -> Option<(&'static str, String)>
 #[derive(Debug, Clone, Serialize)] pub struct Usage { pub prompt_tokens: usize, pub completion_tokens: usize, pub total_tokens: usize, }
 #[derive(Debug, Clone, Serialize)] pub struct Choice { pub index: u32, pub message: ChatMessage, pub finish_reason: String, #[serde(skip_serializing_if = "Option::is_none")] pub logprobs: Option<ChoiceLogprobs>, }
 #[derive(Debug, Clone, Serialize)] pub struct ChoiceLogprobs { pub content: Vec<TokenLogprob>, }
@@ -140,9 +150,11 @@ pub fn into_vec(self) -> Vec<String>
 #[derive(Debug, Clone, Serialize)] pub struct ApiError { pub error: ApiErrorBody, }
 impl ApiError
 pub fn new(kind: &str, message: impl Into<String>, param: Option<&str>) -> Self
+pub const REQUEST_FIELDS: &[(&str, FieldClass, &str)] = &[ ("model", FieldClass::Honoured, "the served id or `default`"), ( "messages", FieldClass::Honoured, "content is a string or text parts", ), ("stream", FieldClass::Honoured, "SSE deltas"), ( "stream_options", FieldClass::Honoured, "`include_usage`;
 [routes]
 /v1/chat/completions post
 /v1/models get
 /healthz get
+/health get
 /readyz get
 /metrics get

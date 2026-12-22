@@ -17,10 +17,11 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use tritium_nn::Tokenizer;
+use tritium_serve::dto::REQUEST_FIELDS;
 use tritium_serve::{
     AdmissionPolicy, FinishReason, GenError, GenRequest, Generator, IdPassthroughTokenizer,
-    MockGenerator, PrincipalRateLimit, RequestLimits, ServeConfig, Step, build_router,
-    build_router_governed, build_router_with_limits,
+    MockGenerator, PrincipalRateLimit, RequestLimits, Sampling, ServeConfig, Step, build_router,
+    build_router_governed, build_router_with_limits, truncated_chain,
 };
 
 /// A generator that always fails (for the backend-error / panic-resilience tests).
@@ -2703,4 +2704,476 @@ async fn stream_logprobs_survive_stop_holdback() {
         want_rows >= 2,
         "sanity: stop at second token yields >= 2 rows"
     );
+}
+
+// ---- Engine contract v1 (ADR 0200 §4): sampling, tolerance, content, /health ----
+
+/// Records each dispatched request, then replays a script (or, with
+/// `logits`, samples from fixed logits with the request's own sampler).
+struct Capture {
+    seen: Arc<std::sync::Mutex<Vec<GenRequest>>>,
+    logits: Option<Vec<f32>>,
+    inner: MockGenerator,
+}
+
+impl Generator for Capture {
+    fn generate(
+        &mut self,
+        req: &GenRequest,
+        on_step: &mut dyn FnMut(Step) -> bool,
+    ) -> Result<(), GenError> {
+        self.seen.lock().unwrap().push(req.clone());
+        let Some(logits) = &self.logits else {
+            return self.inner.generate(req, on_step);
+        };
+        for index in 0..req.max_new {
+            let token = req.sampling.sample(logits, index as u64).unwrap();
+            let last = index + 1 == req.max_new;
+            let step = Step {
+                token,
+                finished: last,
+                finish_reason: last.then_some(FinishReason::Length),
+                logprobs: None,
+            };
+            if !on_step(step) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn n_ctx(&self) -> usize {
+        self.inner.n_ctx()
+    }
+    fn vocab(&self) -> usize {
+        self.inner.vocab()
+    }
+}
+
+type Seen = Arc<std::sync::Mutex<Vec<GenRequest>>>;
+
+fn capture_router(logits: Option<Vec<f32>>) -> (Router, Seen) {
+    let seen = Seen::default();
+    let (router, _) = build_router(
+        Box::new(Capture {
+            seen: seen.clone(),
+            logits,
+            inner: MockGenerator::new(vec![10, 11]),
+        }),
+        shared_tok(),
+        ServeConfig::default(),
+    );
+    (router, seen)
+}
+
+fn user(extra: Value) -> Value {
+    let mut body =
+        json!({"model":"tritium","messages":[{"role":"user","content":"1 2"}],"max_tokens":2});
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+async fn lowered(extra: Value) -> Sampling {
+    let (router, seen) = capture_router(None);
+    let (status, body) = send(&router, chat(user(extra.clone()))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{extra}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    seen.lock().unwrap()[0].sampling
+}
+
+const DEFAULT_SEED: u64 = 0x7A1C_0DE5;
+
+#[tokio::test]
+async fn sampling_lowering_follows_contract_v1() {
+    let chain = |temp, top_k, top_p, min_p, seed| Sampling::Chain {
+        temp,
+        top_k,
+        top_p,
+        min_p,
+        seed,
+    };
+    // Temperature alone samples (it used to be greedy without top_p).
+    assert_eq!(
+        lowered(json!({"temperature":0.7})).await,
+        chain(0.7, 0, 1.0, 0.0, DEFAULT_SEED)
+    );
+    // The wire default temperature is 1, so an empty request samples.
+    assert_eq!(
+        lowered(json!({})).await,
+        chain(1.0, 0, 1.0, 0.0, DEFAULT_SEED)
+    );
+    assert_eq!(
+        lowered(json!({"temperature":0.7,"top_p":0.9})).await,
+        chain(0.7, 0, 0.9, 0.0, DEFAULT_SEED)
+    );
+    assert_eq!(
+        lowered(json!({"temperature":0.5,"top_k":40})).await,
+        chain(0.5, 40, 1.0, 0.0, DEFAULT_SEED)
+    );
+    // top_k <= 0 disables it, as in llama.cpp.
+    assert_eq!(
+        lowered(json!({"temperature":0.5,"top_k":-1})).await,
+        chain(0.5, 0, 1.0, 0.0, DEFAULT_SEED)
+    );
+    assert_eq!(
+        lowered(json!({"temperature":0.6,"min_p":0.05,"seed":7})).await,
+        chain(0.6, 0, 1.0, 0.05, 7)
+    );
+    assert_eq!(
+        lowered(json!({"temperature":0.6,"top_k":20,"top_p":0.8,"min_p":0.1,"seed":9})).await,
+        chain(0.6, 20, 0.8, 0.1, 9)
+    );
+    // Temperature 0 is greedy whatever else is set.
+    assert_eq!(
+        lowered(json!({"temperature":0,"top_k":5,"top_p":0.5,"min_p":0.2,"seed":3})).await,
+        Sampling::Greedy
+    );
+    for (field, value) in [
+        ("min_p", json!(1.5)),
+        ("min_p", json!(-0.1)),
+        ("top_p", json!(0)),
+    ] {
+        let (router, seen) = capture_router(None);
+        let (status, body) = send(
+            &router,
+            chat(user(json!({field: value, "temperature":0.7}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}");
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["param"], field);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+/// Fixed logits with a clear argmax (token 3) and real mass elsewhere.
+fn test_logits() -> Vec<f32> {
+    vec![
+        0.1,
+        1.0,
+        1.5,
+        2.0,
+        1.9,
+        0.3,
+        -1.0,
+        1.2,
+        f32::NEG_INFINITY,
+        0.8,
+    ]
+}
+
+async fn sampled_content(extra: Value) -> String {
+    let (router, _) = capture_router(Some(test_logits()));
+    let mut body = user(extra);
+    body["max_tokens"] = json!(32);
+    let (status, bytes) = send(&router, chat(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn greedy_output_is_unchanged_and_seeded_sampling_reproduces() {
+    // Greedy: every token is tritium_nn's argmax, whatever the other samplers say.
+    let argmax = tritium_nn::sample_greedy(&test_logits()).unwrap();
+    let want = vec![argmax.to_string(); 32].join(" ");
+    for extra in [
+        json!({"temperature":0}),
+        json!({"temperature":0,"top_p":0.5,"top_k":3,"min_p":0.3,"seed":11}),
+    ] {
+        assert_eq!(sampled_content(extra).await, want);
+    }
+    // top_k 1 keeps only the argmax, so sampling degenerates to greedy.
+    assert_eq!(
+        sampled_content(json!({"temperature":1.3,"top_k":1})).await,
+        want
+    );
+    // A fixed seed reproduces; different seeds diverge on this distribution.
+    let a = sampled_content(json!({"temperature":1.0,"seed":1})).await;
+    assert_eq!(
+        a,
+        sampled_content(json!({"temperature":1.0,"seed":1})).await
+    );
+    assert_ne!(a, want, "temperature 1 must sample, not argmax");
+    assert_ne!(
+        a,
+        sampled_content(json!({"temperature":1.0,"seed":2})).await
+    );
+}
+
+#[test]
+fn sampler_chain_truncates_in_llama_cpp_order() {
+    let logits = test_logits();
+    let ids = |v: Option<(Vec<u32>, Vec<f32>)>| v.unwrap().0;
+    // Nothing set: every finite token, by descending logit.
+    assert_eq!(
+        ids(truncated_chain(&logits, 1.0, 0, 1.0, 0.0)),
+        vec![3, 4, 2, 7, 1, 9, 5, 0, 6]
+    );
+    assert_eq!(
+        ids(truncated_chain(&logits, 1.0, 3, 1.0, 0.0)),
+        vec![3, 4, 2]
+    );
+    // min_p 0.5 keeps p >= p_max / 2: logit >= 2 - ln 2 ~= 1.307.
+    assert_eq!(
+        ids(truncated_chain(&logits, 1.0, 0, 1.0, 0.5)),
+        vec![3, 4, 2]
+    );
+    // top_p runs on the top_k survivors, renormalized.
+    let (kept, probs) = truncated_chain(&logits, 1.0, 2, 0.5, 0.0).unwrap();
+    assert_eq!(kept, vec![3]);
+    assert_eq!(probs, vec![1.0]);
+    // Truncation ignores temperature; temperature only reshapes survivors.
+    for temp in [0.2, 1.0, 1.9] {
+        assert_eq!(ids(truncated_chain(&logits, temp, 4, 0.9, 0.0)).len(), {
+            ids(truncated_chain(&logits, 1.0, 4, 0.9, 0.0)).len()
+        });
+    }
+    let (_, cold) = truncated_chain(&logits, 0.2, 3, 1.0, 0.0).unwrap();
+    let (_, hot) = truncated_chain(&logits, 1.9, 3, 1.0, 0.0).unwrap();
+    assert!(cold[0] > hot[0]);
+    assert!((cold.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    // Temperature <= 0 is the argmax; at least one token always survives.
+    assert_eq!(ids(truncated_chain(&logits, 0.0, 0, 1.0, 0.0)), vec![3]);
+    assert_eq!(ids(truncated_chain(&logits, 1.0, 0, 1e-9, 1.0)), vec![3]);
+    assert!(truncated_chain(&[], 1.0, 0, 1.0, 0.0).is_none());
+}
+
+/// The body LAMU's `turn::upstream::payload` builds for a streamed turn to
+/// a local engine with a sampling profile (lamu-api, origin/yellow), with
+/// numeric text for the passthrough tokenizer. LAMU omits unset samplers,
+/// never sends nulls itself, and may forward a client's empty `tools` and
+/// null `response_format`.
+fn lamu_request() -> Value {
+    json!({
+        "messages": [
+            {"role": "system", "content": "7"},
+            {"role": "user", "content": "1"},
+            {"role": "assistant", "content": "2"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "5 "},
+                {"type": "text", "text": "1 2"}
+            ]}
+        ],
+        "max_tokens": 4,
+        "temperature": 0.7,
+        "stream": true,
+        "top_k": 20,
+        "top_p": 0.8,
+        "min_p": 0.0,
+        "repeat_penalty": 1.0,
+        "tools": [],
+        "tool_choice": "auto",
+        "response_format": null,
+        "cache_prompt": true,
+        "model": "tritium",
+        "stream_options": {"include_usage": true}
+    })
+}
+
+#[tokio::test]
+async fn realistic_lamu_request_is_served() {
+    let (router, seen) = capture_router(None);
+    let (status, body) = send(&router, chat(lamu_request())).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let chunks = sse_chunks(&parse_sse(&body));
+    assert!(chunks.last().unwrap()["usage"].is_object());
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!(
+        req.sampling,
+        Sampling::Chain {
+            temp: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            min_p: 0.0,
+            seed: DEFAULT_SEED
+        }
+    );
+}
+
+#[tokio::test]
+async fn request_tolerance_ignores_neutral_and_refuses_unsupported_fields() {
+    // Ignored: no effect on what is dispatched.
+    let (router, seen) = capture_router(None);
+    let base = user(json!({"temperature":0}));
+    assert_eq!(send(&router, chat(base.clone())).await.0, StatusCode::OK);
+    for extra in [
+        json!({"user":"u","metadata":{"k":"v"},"store":false,"cache_prompt":true}),
+        json!({"service_tier":"auto","prompt_cache_key":"p","safety_identifier":"s","prediction":{"type":"content","content":"x"}}),
+        json!({"parallel_tool_calls":true,"stream":true,"stream_options":{"include_usage":false,"include_obfuscation":true}}),
+        json!({"n":1,"presence_penalty":0,"frequency_penalty":0.0,"repeat_penalty":1,"logit_bias":{}}),
+        json!({"response_format":{"type":"text"},"tools":[],"tool_choice":"none","functions":[],"function_call":"auto"}),
+        json!({"modalities":["text"],"audio":null,"reasoning_effort":null,"verbosity":null,"web_search_options":null}),
+        json!({"tools":null,"tool_choice":null,"response_format":null,"logit_bias":null,"n":null}),
+        json!({"max_completion_tokens":2}),
+        json!({"mirostat":2,"typical_p":0.5,"some_vendor_field":{"x":1}}),
+    ] {
+        let mut body = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (status, bytes) = send(&router, chat(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{extra}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    {
+        let seen = seen.lock().unwrap();
+        for req in seen.iter() {
+            assert_eq!(req.prompt_tokens, seen[0].prompt_tokens);
+            assert_eq!(req.max_new, seen[0].max_new);
+            assert_eq!(req.sampling, Sampling::Greedy);
+            assert_eq!(req.logprobs, None);
+        }
+    }
+    // Refused: 400 invalid_request_error naming the field, never dispatched.
+    let before = seen.lock().unwrap().len();
+    for (field, extra) in [
+        ("n", json!({"n":2})),
+        ("presence_penalty", json!({"presence_penalty":0.5})),
+        ("frequency_penalty", json!({"frequency_penalty":-0.1})),
+        ("repeat_penalty", json!({"repeat_penalty":1.1})),
+        ("logit_bias", json!({"logit_bias":{"50256":-100}})),
+        (
+            "response_format",
+            json!({"response_format":{"type":"json_object"}}),
+        ),
+        (
+            "response_format",
+            json!({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{}}}}),
+        ),
+        (
+            "tools",
+            json!({"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}),
+        ),
+        ("tool_choice", json!({"tool_choice":"required"})),
+        (
+            "tool_choice",
+            json!({"tool_choice":{"type":"function","function":{"name":"f"}}}),
+        ),
+        ("functions", json!({"functions":[{"name":"f"}]})),
+        ("function_call", json!({"function_call":{"name":"f"}})),
+        ("modalities", json!({"modalities":["text","audio"]})),
+        ("audio", json!({"audio":{"voice":"alloy","format":"wav"}})),
+        ("reasoning_effort", json!({"reasoning_effort":"high"})),
+        ("verbosity", json!({"verbosity":"low"})),
+        ("web_search_options", json!({"web_search_options":{}})),
+        ("max_completion_tokens", json!({"max_completion_tokens":3})),
+        (
+            "max_completion_tokens",
+            json!({"max_tokens":null,"max_completion_tokens":0}),
+        ),
+    ] {
+        let mut body = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (status, bytes) = send(&router, chat(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{extra}");
+        assert_eq!(error["error"]["param"], field, "{extra}");
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(field),
+            "{extra}: {error}"
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn content_may_be_text_parts_and_other_parts_are_refused() {
+    let (router, seen) = capture_router(None);
+    let string = json!({"model":"tritium","temperature":0,"max_tokens":1,
+        "messages":[{"role":"user","content":"1 2 3"}]});
+    let parts = json!({"model":"tritium","temperature":0,"max_tokens":1,
+    "messages":[{"role":"user","content":[
+        {"type":"text","text":"1 "},{"type":"text","text":"2 3","cache_control":{"type":"ephemeral"}}
+    ]}]});
+    assert_eq!(send(&router, chat(string)).await.0, StatusCode::OK);
+    assert_eq!(send(&router, chat(parts)).await.0, StatusCode::OK);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].prompt_tokens, seen[1].prompt_tokens);
+    }
+    for (part, needle) in [
+        (
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}),
+            "\"image_url\"",
+        ),
+        (
+            json!({"type":"input_audio","input_audio":{"data":"AA","format":"wav"}}),
+            "\"input_audio\"",
+        ),
+        (json!({"type":"text"}), "text"),
+    ] {
+        let body = json!({"model":"tritium","messages":[{"role":"user","content":[
+            {"type":"text","text":"1"}, part
+        ]}]});
+        let (status, bytes) = send(&router, chat(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert_eq!(error["error"]["param"], "messages");
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(needle),
+            "{error}"
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn health_is_an_alias_of_healthz() {
+    let (router, draining) = mock_router(vec![1], FinishReason::Stop);
+    for drain in [false, true] {
+        draining.store(drain, Ordering::SeqCst);
+        let get = |path| Request::get(path).body(Body::empty()).unwrap();
+        let (s1, b1) = send(&router, get("/healthz")).await;
+        let (s2, b2) = send(&router, get("/health")).await;
+        assert_eq!(s1, s2);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&b1).unwrap(),
+            serde_json::from_slice::<Value>(&b2).unwrap()
+        );
+        assert_eq!(s2, StatusCode::OK);
+    }
+}
+
+/// The table in `docs/serving/engine-contract.md` is `REQUEST_FIELDS`.
+#[test]
+fn documented_field_table_matches_code() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/serving/engine-contract.md"),
+    )
+    .unwrap();
+    let section = doc
+        .split("## HTTP requests (v1)")
+        .nth(1)
+        .expect("HTTP requests (v1) section");
+    let rows: Vec<(String, String)> = section
+        .lines()
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let field = cells.get(1)?.strip_prefix('`')?.strip_suffix('`')?;
+            Some((field.to_owned(), (*cells.get(2)?).to_owned()))
+        })
+        .collect();
+    let code: Vec<(String, String)> = REQUEST_FIELDS
+        .iter()
+        .map(|(f, class, _)| ((*f).to_owned(), class.as_str().to_owned()))
+        .collect();
+    assert_eq!(rows, code);
 }
