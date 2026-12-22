@@ -4,6 +4,57 @@ use super::*;
 pub(super) const AFFINE: bool = matches!(env!("TRITIUM_AFFINE").as_bytes(), b"1");
 pub(super) const TRIO: bool = matches!(env!("TRITIUM_TRIO").as_bytes(), b"1");
 
+// Select once, before allocating prefill shadows and the optional
+// vocabulary filter. Non-BitNet models stay on the general Rust image.
+pub(super) fn graph_mode(
+    spec: &DecodeModelSpec<'_>,
+    kv: KvDtype,
+    head: LmHeadDtype,
+    ada: bool,
+) -> Result<String, BackendError> {
+    match std::env::var("TRITIUM_GEMV_PILOT") {
+        Ok(mode) => return Ok(mode),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(BackendError::InvalidInput("invalid GEMV mode".into()));
+        }
+        Err(std::env::VarError::NotPresent) => {}
+    }
+    let target = (
+        spec.n_embd,
+        spec.n_ff,
+        spec.n_head,
+        spec.n_head_kv,
+        spec.head_dim,
+        spec.layers.len(),
+    );
+    let packed = ada
+        && TRIO
+        && cfg!(oxide_general)
+        && kv == KvDtype::F32
+        && head == LmHeadDtype::F16
+        && spec.vocab == 128256
+        && spec.max_ctx <= 4096
+        && matches!(
+            target,
+            (2560, 6912, 20, 5, 128, 30) | (768, 2048, 12, 3, 64, 8)
+        )
+        && spec.layers.iter().all(|l| {
+            l.attn_sub_norm.len() == spec.n_embd
+                && l.ffn_sub_norm.len() == spec.n_ff
+                && [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down]
+                    .iter()
+                    .all(|v| {
+                        v.weights
+                            .as_any()
+                            .downcast_ref::<CudaBuffer>()
+                            .is_some_and(|b| {
+                                b.decode_row_bytes() == Some((b.dims().1 / 256 * 66, false))
+                            })
+                    })
+        });
+    Ok(if packed { "rust" } else { "base" }.into())
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Experiments {
     pub(super) fuse: bool,

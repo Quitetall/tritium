@@ -12,7 +12,15 @@ pub fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
     let Some(path) = std::env::var_os(key) else {
         return false;
     };
-    let path = Path::new(&path);
+    embed_image(out, name, Path::new(&path), digest);
+    true
+}
+
+/// Verify a concrete file using the same pins as an explicit override.
+///
+/// # Panics
+/// Fails the build on an unreadable, unexpected or unwritable image.
+pub fn embed_image(out: &Path, name: &str, path: &Path, digest: &str) {
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(path).expect("read Oxide image");
     let actual = blake3::hash(&bytes).to_hex();
@@ -21,7 +29,6 @@ pub fn oxide_image(out: &Path, name: &str, key: &str, digest: &str) -> bool {
         "unrecognized {name} ABI"
     );
     std::fs::write(out.join(format!("{name}.ptx")), bytes).expect("embed Oxide image");
-    true
 }
 
 #[cfg(test)]

@@ -204,7 +204,9 @@ cargo install tritium-serve --version 1.1.0-rc.2 \
     --features serve                                       # the HTTP server
 ```
 
-Add `--features cuda` to either for the CUDA backend (needs nvcc).
+Add `--features cuda` to either for the CUDA backend. On Linux x86-64 Ada
+hosts, [install the CUDA Rust images](crates/tritium-cuda-kernels/README.md)
+first. Use `TRITIUM_CUDA_BACKEND=nvcc` for the reference build.
 
 ## Architecture
 

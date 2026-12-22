@@ -60,6 +60,10 @@ gate:
 green-gate:
     bash tools/green_gate.sh
 
+# Install a validated Rust image bundle for Ada builds.
+install-ada images:
+    bash tools/install_ada.sh "$1"
+
 # Build real CUDA without nvcc. Default rust mode rejects the compatibility PTX.
 nvcc-free mode="rust":
     bash tools/nvcc_free.sh "$1"

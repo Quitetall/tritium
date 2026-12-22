@@ -6,7 +6,28 @@ or Rust compiler internals. Device crates are compiled out of tree because
 the Oxide backend requires a specific compiler. Existing parity harnesses
 link to these sources.
 
-## Build all fifteen images
+## Default selection on Ada
+
+A native Linux x86-64 CUDA build on a host reporting only compute capability 8.9
+uses the installed CUDA Rust bundle. A missing or mismatched image
+fails the build. Select the NVCC reference with
+`TRITIUM_CUDA_BACKEND=nvcc` and clear per-image overrides. On mixed,
+undetected or non-Ada hosts the ordinary build retains the reference
+backend. A build for a different target can set `CUDA_COMPUTE_CAP=89`
+or `TRITIUM_CUDA_BACKEND=rust`. Rebuild when moving a Cargo cache
+between machines. Detection happens at build time. Explicit PTX overrides
+continue to select a separate comparison configuration.
+
+Install the prepared images with `just install-ada "$OUT/images"` in
+a build slot before exporting any overrides. This validates the images
+using a release build with the qualification feature, then publishes
+an immutable directory under `$XDG_DATA_HOME/tritium` (default
+`~/.local/share/tritium`) and switches the sm_89 symlink. Set
+`TRITIUM_CUDA_IMAGES` to an absolute images directory for a private
+installation. Rust-only builds require no nvcc on the consumer.
+The standalone device toolchain and parity producers still use CUDA tools.
+
+## Build the Ada bundle
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at
 6450374d9b346a46c0de11f283ebd4d8db036622 and Rust 1.99.1 with rustc-dev,
@@ -17,22 +38,22 @@ directory. Run the commands below from the Tritium root in a build slot.
 ```bash
 export CUDA_OXIDE_BACKEND="$CUDA_RUST/cuda-oxide/crates/rustc-codegen-cuda/target/x86_64-unknown-linux-gnu/debug/librustc_codegen_cuda.so"
 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$OUT"
-source "$OUT/images/env.sh"
+just install-ada "$OUT/images"
 cargo test --locked -p tritium-cuda --features cuda --lib -- --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test salt_v2_g64 --test salt_v2_warp --test semantic_packed -- --test-threads=1
 ```
 
-The build helper emits sm_89 PTX with implicit FMA disabled and publishes
-the fifteen environment settings only after all builds succeed. The consumer
-checks every selected digest against its ABI pin. Unset variables retain
-NVCC defaults. Other backend modules still need the CUDA toolkit. The
-device-loss qualification feature deliberately uses the special NVCC
-SALT image containing its test-only fault injector.
-The Rust BitNet pilot uses DP4A, so its decode timing is independent
-of IMMA tuning.
+The builder produces fifteen backend modules, the Qwen4 serving overlay
+and a separate qualification-only image. The latter is embedded only
+with the device-loss qualification feature. Never launch the trap outside
+the existing armed qualification process. The gate and installer compile
+the library without launching the trap. An explicit image list remains
+available from `images/env.sh` for parity and rejection tests.
 
 | Source | Opt-in variable | Coverage |
 |---|---|---|
+| qualification.rs | TRITIUM_QUALIFICATION_OXIDE_PTX | Feature-gated test-only context trap |
+| qwen4.rs | TRITIUM_QWEN4_SERVING_PTX | Ada serving and packed MTP |
 | general.rs | TRITIUM_GENERAL_OXIDE_PTX | Eager, batch, paged and tree decode, KV codecs, split attention, logits and sampling |
 | eat.rs | TRITIUM_EAT_OXIDE_PTX | Resident EAT-O validation and residual update |
 | train.rs | TRITIUM_TRAIN_OXIDE_PTX | Resident training operations |
@@ -72,23 +93,18 @@ uses a separate 49-entry overlay selected by TRITIUM_QWEN4_SERVING_PTX.
 The 33-entry TRITIUM_QWEN4_OXIDE_PTX remains the resident base. With both
 set, the overlay handles the shared hot kernels and draft operations, and
 the base supplies QSA and low-rank kernels. Without the overlay the Rust
-base uses the NVCC draft module only when attaching MTP. Leave both unset
-for the NVCC baseline. The two images have separate digest checks.
+base uses the NVCC draft module only when attaching MTP. Force the NVCC backend for the reference. The two images have separate digest checks.
 
 ## NVCC-free migration gate
 
-Run in a build slot from the workspace root on Linux with strace and
-the generated env.sh above. Set TRITIUM_QWEN4_SERVING_PTX to the
-separately pinned Ada serving overlay described above. The gate traces
-the real release build, forces the CUDA build script to rerun and rejects NVCC execution and
-check-only stubs. Run `just nvcc-free` for the Rust-only target. The general image
-covers the decode.cu ABI with TRITIUM_GEMV_PILOT enabled. Select the
-separate Ada serving image to cover the Qwen4 MTP draft entries. Missing
-modules fail the build before any fallback can launch. To run binaries
-outside the gate, unset TRITIUM_DECODE_COMPAT_PTX and export
-TRITIUM_NVCC_FREE=rust before compiling. Select TRITIUM_GEMV_PILOT=rust
-at runtime only for the optimized F32 KV graph. The default base graph
-uses the general Rust image in this build, including for FP16 KV.
+Run `just nvcc-free` inside a build slot from the workspace root
+on Linux with strace. It uses the installed bundle or a complete explicit
+list, forces build-script execution, traces the release build and rejects
+compiler fallbacks or check-only stubs. For the default packed graph
+Tritium checks the actual Ada context, supported BitNet target or drafter
+shape, TQ2 storage, FP32 KV, FP16 head and context capacity at load.
+Other shapes use general Rust kernels. `TRITIUM_GEMV_PILOT=base` selects
+that route explicitly, including for differential testing.
 
 For differential testing, pass the matching reference and candidate to
 the checker on a free GPU inside a build slot. It compares entry names,
@@ -112,9 +128,9 @@ checked. Keep artifacts outside the repository.
 ```bash
 nvcc -ptx crates/tritium-cuda/kernels/decode.cu -o "$OUT/decode-compat.ptx" \
   -gencode arch=compute_75,code=compute_75 -O3 --fmad=false -DTRITIUM_GEMV_PILOT
+source "$OUT/images/env.sh"
 unset TRITIUM_GENERAL_OXIDE_PTX
 export TRITIUM_DECODE_COMPAT_PTX="$OUT/decode-compat.ptx"
-export TRITIUM_QWEN4_SERVING_PTX="$SERVING/qwen4_oxide.ptx"
 just nvcc-free compat
 bash tools/nvcc_free_rejections.sh
 TRITIUM_NVCC_FREE=compat cargo test --locked --release -p tritium-cuda \
