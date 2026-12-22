@@ -375,3 +375,8 @@ lost accuracy. No production default changed.
 The [plane protocol](experiments/eat-o/planes-20261222/protocol.md)
 extends integer adjacent-trit credit to two-plane learning. Progressive
 growth and output-only refinement are compared with full P2 training.
+
+[Measured results](experiments/eat-o/planes-20261222/results.md)
+include the model capacity caveat, plane-specific transition counts,
+and exact one-plane trajectory replay. Output-only growth was the most
+economical of the measured additions in optimizer bytes.
