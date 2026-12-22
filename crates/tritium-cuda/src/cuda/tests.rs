@@ -2652,16 +2652,10 @@ fn imma_matches_dp4a_tiled_scaled_bit_exact() {
     }
 }
 
-// ---- WF-B: autotune + nvrtc JIT determinism (ADR 0005) ---------------------
-//
-// These gate the WF-B contract: a JIT-compiled tile is BIT-IDENTICAL to the AOT
-// cubin for the same tile (cold-cache == warm-cache), and any tuned tile matches
-// the reference within the IMMA tolerance. Both are guaranteed by construction —
-// every tile does the same exact int32 mma accumulate + one f32 scale fold — but
-// these tests prove it on-device across tile shapes.
+// IMMA specialization equivalence and independent CPU oracle (ADR 0201).
 
 /// Deterministic int8 activations / ternary weights / scales for a WF-B probe.
-fn jit_probe_inputs(m: usize, n: usize, k: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>, Vec<i8>) {
+fn imma_probe_inputs(m: usize, n: usize, k: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>, Vec<i8>) {
     let qact: Vec<i8> = (0..m * k).map(|i| ((i % 7) as i8) - 3).collect();
     let act_scale: Vec<f32> = (0..m).map(|i| 0.5 + (i % 3) as f32 * 0.25).collect();
     let wscale: Vec<f32> = (0..n).map(|j| 1.0 + (j % 4) as f32 * 0.5).collect();
@@ -2672,7 +2666,7 @@ fn jit_probe_inputs(m: usize, n: usize, k: usize) -> (Vec<i8>, Vec<f32>, Vec<f32
 /// Run one IMMA contraction with an explicit `func`/`tile` (host-quantised int8
 /// inputs already supplied), returning the `[M, N]` f32 output. Drives
 /// `launch_imma_tile` directly so a test can force a specific tile + kernel image
-/// (AOT cubin vs a freshly JIT-compiled module).
+/// (freshly loaded PTX vs cached handles).
 #[allow(clippy::too_many_arguments)] // a test driver mirroring the kernel's operands
 fn run_imma_tile(
     cuda: &CudaBackend,
@@ -2715,150 +2709,85 @@ fn run_imma_tile(
     out
 }
 
-/// COLD-CACHE (JIT) == WARM-CACHE (AOT) BIT-IDENTICAL for a fixed tile.
-///
-/// The AOT-equivalent tile has two realisations: the embedded AOT cubin
-/// (`func_imma`, the warm/default path) and a fresh nvrtc JIT compile of the
-/// rendered source (the cold path). For a range of shapes their outputs must be
-/// **bit-for-bit equal** (`==` on the raw `f32`, not a tolerance) — the load-bearing
-/// WF-B determinism gate. If they ever diverge, JIT and AOT are not interchangeable
-/// and the autotune cache could change numerics, which ADR 0005 forbids.
-#[test]
-fn jit_aot_equivalent_is_bit_identical() {
-    let cuda = match CudaBackend::new(0) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skipping JIT==AOT bit-identity: no device ({e})");
-            return;
+/// Independent, literal signed contraction. Compare the uncompressed rows
+/// as well as the cached handle and a fresh driver load of the pinned PTX.
+fn assert_imma_oracle(cuda: &CudaBackend, m: usize, n: usize, k: usize) {
+    let (mut a, sa, sw, mut trits) = imma_probe_inputs(m, n, k);
+    for (i, v) in a.iter_mut().enumerate() {
+        *v = (((i * 31 + k) % 255) as i32 - 127) as i8;
+    }
+    for (i, v) in trits.iter_mut().enumerate() {
+        *v = ((i * 7 + m + i / k) % 3) as i8 - 1;
+    }
+    let packed = pack_i2s_int8_tiles(&trits, n, k);
+    let mut expected = Vec::with_capacity(m * n);
+    for (i, activation) in a.chunks_exact(k).enumerate() {
+        for (j, row) in trits.chunks_exact(k).enumerate() {
+            let dot: i64 = activation
+                .iter()
+                .zip(row)
+                .map(|(&x, &w)| i64::from(x) * i64::from(w))
+                .sum();
+            expected.push((dot as f32 * sw[j] * sa[i]).to_bits());
         }
-    };
-
-    // Freshly JIT-compile the AOT-equivalent tile (the cold path). The AOT side
-    // is the embedded cubin resolved by `imma_function_for_tile`.
-    let tile = TileConfig::AOT_EQUIVALENT;
-    let (_jit_mod, jit_func) = cuda
-        .imma_jit_function(tile)
-        .expect("JIT-compile AOT-equivalent tile");
-    let aot_func = cuda
-        .imma_function_for_tile(tile)
-        .expect("resolve AOT cubin");
-
-    // Tail + clean shapes; K a 32-multiple (one whole k-tile minimum).
-    let shapes = [
-        (1usize, 1usize, 32usize),
-        (3, 5, 64),
-        (16, 8, 256),
-        (17, 9, 96),
-        (33, 13, 512),
-        (64, 40, 2560), // a realistic-ish K (a 32-multiple, below the tiled cap)
-    ];
-    for (m, n, k) in shapes {
-        let k = k.max(IMMA_K); // never zero k-tiles
-        let k = k.div_ceil(IMMA_K) * IMMA_K; // snap to a whole k-tile
-        let (qact, act_scale, wscale, trits) = jit_probe_inputs(m, n, k);
-        let packed = pack_i2s_int8_tiles(&trits, n, k);
-
-        let aot = run_imma_tile(
-            &cuda, &aot_func, tile, &qact, &packed, &act_scale, &wscale, m, n, k,
-        );
-        let jit = run_imma_tile(
-            &cuda, &jit_func, tile, &qact, &packed, &act_scale, &wscale, m, n, k,
-        );
-
-        assert_eq!(aot.len(), jit.len(), "shape ({m},{n},{k}): len");
-        for (i, (&a, &j)) in aot.iter().zip(&jit).enumerate() {
-            // Bit-identical: compare the raw IEEE-754 bit patterns so even a
-            // signed-zero or NaN-payload difference would fail (none expected).
-            assert_eq!(
-                a.to_bits(),
-                j.to_bits(),
-                "shape ({m},{n},{k}): JIT vs AOT diverge at [{i}] aot={a} jit={j}"
-            );
+    }
+    let fresh = cuda
+        .stream
+        .context()
+        .load_module(Ptx::from_src(TQ2_0_IMMA_PTX))
+        .expect("load IMMA");
+    for (tile, name) in crate::autotune::native_tiles() {
+        if !cfg!(oxide_imma) && tile != TileConfig::AOT_EQUIVALENT {
+            assert!(cuda.imma_function_for_tile(tile).is_err());
+            continue;
+        }
+        for func in [
+            fresh.load_function(name).unwrap(),
+            cuda.imma_function_for_tile(tile).unwrap(),
+            cuda.imma_function_for_tile(tile).unwrap(),
+        ] {
+            let got = run_imma_tile(cuda, &func, tile, &a, &packed, &sa, &sw, m, n, k);
+            assert_eq!(got.len(), expected.len());
+            for (idx, (actual, &bits)) in got.iter().zip(&expected).enumerate() {
+                assert_eq!(actual.to_bits(), bits, "{name} {m}x{n}x{k} at {idx}");
+            }
         }
     }
 }
 
-/// A NON-TRIVIAL JIT tile (wider M/N, deeper K, multi-warp) is ALSO bit-identical
-/// to the AOT cubin. This proves the determinism guarantee holds across the tile
-/// shapes the autotune search actually considers, not just the AOT-equivalent
-/// anchor — the int32 accumulate is order-independent, so a 32×16/4-warp tile that
-/// splits the work differently still lands on the same bits.
 #[test]
-fn jit_wide_tile_matches_aot_bit_identical() {
-    let cuda = match CudaBackend::new(0) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skipping wide-tile JIT==AOT: no device ({e})");
-            return;
-        }
-    };
-    let aot_func = cuda
-        .imma_function_for_tile(TileConfig::AOT_EQUIVALENT)
-        .expect("AOT cubin");
+fn imma_cold_and_warm_match_independent_integer_oracle() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for (m, n, k) in [
+        (1, 1, 32),
+        (3, 5, 64),
+        (16, 8, 256),
+        (17, 9, 96),
+        (33, 13, 512),
+        (64, 40, 2560),
+        (40, 24, 256),
+    ] {
+        assert_imma_oracle(&cuda, m, n, k);
+    }
+}
 
-    // A representative spread of the search's candidate tiles.
-    let tiles = [
+#[test]
+fn imma_refuses_unavailable_geometry() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for tile in [
         TileConfig {
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 128,
-            warps: 1,
-            stages: 2,
+            warps: 0,
+            ..TileConfig::AOT_EQUIVALENT
         },
         TileConfig {
-            tile_m: 16,
-            tile_n: 16,
             tile_k: 64,
-            warps: 2,
-            stages: 2,
+            ..TileConfig::AOT_EQUIVALENT
         },
-        TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 4,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 64,
-            tile_n: 16,
-            tile_k: 32,
-            warps: 8,
-            stages: 3,
-        },
-    ];
-    let (m, n, k) = (40usize, 24usize, 256usize);
-    let (qact, act_scale, wscale, trits) = jit_probe_inputs(m, n, k);
-    let packed = pack_i2s_int8_tiles(&trits, n, k);
-
-    let aot = run_imma_tile(
-        &cuda,
-        &aot_func,
-        TileConfig::AOT_EQUIVALENT,
-        &qact,
-        &packed,
-        &act_scale,
-        &wscale,
-        m,
-        n,
-        k,
-    );
-
-    for tile in tiles {
-        assert!(tile.is_valid(), "test tile {tile:?} invalid");
-        let (_m, jit_func) = cuda
-            .imma_jit_function(tile)
-            .unwrap_or_else(|e| panic!("JIT-compile {tile:?}: {e:?}"));
-        let jit = run_imma_tile(
-            &cuda, &jit_func, tile, &qact, &packed, &act_scale, &wscale, m, n, k,
-        );
-        for (i, (&a, &j)) in aot.iter().zip(&jit).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                j.to_bits(),
-                "tile {tile:?}: JIT vs AOT diverge at [{i}] aot={a} jit={j}"
-            );
-        }
+    ] {
+        assert!(matches!(
+            cuda.imma_function_for_tile(tile),
+            Err(BackendError::InvalidInput(_))
+        ));
     }
 }
 
@@ -2949,132 +2878,20 @@ fn tuned_config_matches_reference_and_is_stable() {
     }
 }
 
-/// rev-4 staging coverage: JIT tiles must match the AOT anchor **bit-for-bit**
-/// on shapes the sweep never visits — `k % 16 != 0` (the cp.async fast path is
-/// invalid there; the per-byte staging fallback must produce the identical
-/// shared bytes) and `k % 32 != 0` with `k % 16 == 0` (a full zero-filled
-/// cp.async tail chunk inside the last k-tile). Tiles are chosen to exercise
-/// every rev-4 geometry regime: multi-subtile warp rectangles (WM_PER and
-/// WN_PER above 1), deep pipelines (stages 3/4), and oversubscribed warps
-/// (stage-only warps). The AOT kernel (`kernels/tq2_0_imma.cu`) is the
-/// unchanged pinned anchor, so `to_bits` equality here proves the rev-4
-/// staging rewrite is a pure perf change.
+/// Preserve the original byte and zero tail probes across every available
+/// tile and compare to an independent uncompressed host oracle.
 #[test]
-fn imma_jit_staging_matches_aot_bitwise_at_unaligned_k() {
-    let cuda = match CudaBackend::new(0) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skipping rev-4 staging gate: no device ({e})");
-            return;
-        }
-    };
-
-    let tiles = [
-        // 2x2 warp grid, one sub-tile each.
-        TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 4,
-            stages: 2,
-        },
-        // 1x8 warp grid, WM_PER=8, triple-buffered.
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 8,
-            stages: 3,
-        },
-        // WN_PER=2, quad-buffered.
-        TileConfig {
-            tile_m: 128,
-            tile_n: 128,
-            tile_k: 32,
-            warps: 8,
-            stages: 4,
-        },
-        // Oversubscribed: 4 warps, single sub-tile (3 warps stage-only).
-        TileConfig::BASELINE,
-        // tile_k=128 (CH=8, swizzle shift 0 — all three row bits in the XOR):
-        // the rev-5 review found this CH was bit-gated only on the aligned
-        // cp.async fast path; this tile runs it through the byte-fallback and
-        // zero-tail regimes below too.
-        TileConfig {
-            tile_m: 64,
-            tile_n: 32,
-            tile_k: 128,
-            warps: 4,
-            stages: 2,
-        },
-    ];
-
-    // k=40/88: k%16 != 0 (byte-staging fallback); k=48: k%16 == 0 but
-    // k%32 != 0 (cp.async path with a zero-filled tail chunk in k-tile 1);
-    // k=96: k%32 == 0 with num_ktiles=3, odd against tile_k=64 — a WHOLE
-    // out-of-range k-tile on the cp.async path (B zfill annihilated by zero
-    // A; review nit N1). n*k stays a 128-multiple (the I2_S packer's grain).
-    for &(m, n, k) in &[
-        (33usize, 32usize, 40usize),
+fn imma_specializations_match_at_unaligned_k() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for (m, n, k) in [
+        (33, 32, 40),
         (16, 16, 88),
         (20, 24, 48),
         (20, 24, 96),
+        (7, 13, 33),
+        (35, 17, 63),
     ] {
-        let shape = GemmShape::new(m, n, k);
-        let raw: Vec<i8> = (0..n * k).map(|i| ((i * 7 + m) % 3) as i8 - 1).collect();
-        let qact: Vec<i8> = (0..m * k)
-            .map(|i| (((i * 31 + k) % 255) as i32 - 127) as i8)
-            .collect();
-        let act_scale: Vec<f32> = (0..m).map(|i| 0.01 + (i % 5) as f32 * 0.007).collect();
-        let wscale: Vec<f32> = (0..n).map(|j| 1.0 + (j % 3) as f32 * 0.25).collect();
-        let num_ktiles = k.div_ceil(32);
-
-        let d_qact = cuda.stream.clone_htod(&qact).expect("qact htod");
-        let d_weights = cuda
-            .stream
-            .clone_htod(&pack_i2s_int8(&raw, shape))
-            .expect("weights htod");
-        let d_as = cuda.stream.clone_htod(&act_scale).expect("as htod");
-        let d_ws = cuda.stream.clone_htod(&wscale).expect("ws htod");
-
-        let run = |tile: TileConfig| -> Vec<f32> {
-            let func = if tile == TileConfig::AOT_EQUIVALENT {
-                cuda.imma_function_for_tile(tile).expect("anchor")
-            } else {
-                cuda.imma_jit_function(tile).expect("JIT staging probe").1
-            };
-            let mut d_out: cudarc::driver::CudaSlice<f32> =
-                cuda.stream.alloc_zeros(m * n).expect("out alloc");
-            launch_imma_tile_on(
-                &cuda.stream,
-                &func,
-                tile,
-                &d_qact,
-                &d_weights,
-                &d_as,
-                &d_ws,
-                &mut d_out,
-                m as i32,
-                n as i32,
-                k as i32,
-                num_ktiles as i32,
-            )
-            .expect("launch");
-            cuda.stream.clone_dtoh(&d_out).expect("out dtoh")
-        };
-
-        let anchor = run(TileConfig::AOT_EQUIVALENT);
-        for tile in tiles {
-            let got = run(tile);
-            for (i, (&g, &a)) in got.iter().zip(&anchor).enumerate() {
-                assert_eq!(
-                    g.to_bits(),
-                    a.to_bits(),
-                    "tile {tile:?} diverges from AOT anchor at ({m},{n},{k})[{i}]: \
-                     jit={g} aot={a}"
-                );
-            }
-        }
+        assert_imma_oracle(&cuda, m, n, k);
     }
 }
 
@@ -9105,7 +8922,7 @@ fn native_imma_specializations_match_anchor_and_cache() {
     let cuda = CudaBackend::new(0).expect("requires CUDA");
     for (m, n, k) in [(33, 32, 40), (20, 24, 96), (64, 128, 256)] {
         let shape = GemmShape::new(m, n, k);
-        let (a, sa, sw, trits) = jit_probe_inputs(m, n, k);
+        let (a, sa, sw, trits) = imma_probe_inputs(m, n, k);
         let w = pack_i2s_int8_tiles(&trits, n, k);
         let run = |tile| {
             let f = cuda.imma_function_for_tile(tile).unwrap();

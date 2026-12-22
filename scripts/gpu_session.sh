@@ -9,16 +9,16 @@
 #
 # Designed to survive a FRESH / minimal / virtualized GPU box. It handles the env gotchas that
 # silently burn GPU hours:
-#   • cudarc DLOPENS libnccl/libnvrtc by their UNVERSIONED soname (libnccl.so), but most images ship
+#   • cudarc DLOPENS libnccl by its UNVERSIONED soname (libnccl.so), but most images ship
 #     only the versioned file (libnccl.so.2 from pip-nvidia / torch). We auto-SHIM an unversioned
-#     symlink onto LD_LIBRARY_PATH so the runtime dlopen succeeds. (The IMMA JIT path needs libnvrtc.)
+#     symlink onto LD_LIBRARY_PATH so the runtime dlopen succeeds.
 #   • cudarc's NCCL bindings are ABI-stable across NCCL 2.x — NCCL 2.28 runs fine against the 2.30
 #     pin (validated). So we DO NOT hard-fail on NCCL < 2.30; we only require a loadable libnccl.
 #   • the wall needs a PRODUCTION-mode multi-GPU box (custom CUDA kernels + multi-GPU NCCL). A
 #     prototyping/virtualized single-GPU mode cannot clear it (the *_multi_gpu gates self-skip).
 #
 # Env knobs:
-#   INSTALL_TOOLCHAIN=1        apt-install rust + cuda-nvcc/cudart/nvrtc if missing (bare base images)
+#   INSTALL_TOOLCHAIN=1        apt-install rust + cuda-nvcc/cudart if missing (bare base images)
 #   SKIP_SANITIZER=1           skip the compute-sanitizer warm-up (slow)
 #   ALLOW_VERSION_MISMATCH=1   proceed past a CUDA-MAJOR mismatch (you flipped the cudarc cuda-XXXX pin)
 #   GATE_TIMEOUT=900           per-stage timeout seconds (default 900)
@@ -37,9 +37,9 @@ log()  { echo "[gpu_session] $*" | tee -a "$SUMMARY"; }
 sec()  { echo "" | tee -a "$SUMMARY"; echo "==== $* ====" | tee -a "$SUMMARY"; }
 fail() { echo "[gpu_session] FATAL: $*" | tee -a "$SUMMARY"; exit 1; }
 
-# Shim the UNVERSIONED soname cudarc dlopens (libnccl.so / libnvrtc.so) → the versioned file that
+# Shim the UNVERSIONED soname cudarc dlopens (libnccl.so) → the versioned file that
 # actually ships, onto LD_LIBRARY_PATH. Searches pip-nvidia dirs, the CUDA tree, and system libdirs.
-shim_lib() {  # $1 = soname stem (libnccl / libnvrtc)
+shim_lib() {  # $1 = soname stem (libnccl)
   local stem="$1" found
   found="$(find /usr/local/lib/python3*/dist-packages/nvidia /usr/local/cuda* \
                 /usr/lib /usr/lib/x86_64-linux-gnu -name "${stem}.so.*" 2>/dev/null \
@@ -65,11 +65,11 @@ if [ "${INSTALL_TOOLCHAIN:-0}" = "1" ]; then
   [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
   if ! command -v nvcc >/dev/null 2>&1 && ! ls /usr/local/cuda*/bin/nvcc >/dev/null 2>&1; then
     CM="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9]*\)\..*/\1/p' | head -1)"; CM="${CM:-13}"
-    log "installing cuda-nvcc/cudart/nvrtc for CUDA ${CM} (driver-reported)..."
+    log "installing cuda-nvcc/cudart for CUDA ${CM} (driver-reported)..."
     export DEBIAN_FRONTEND=noninteractive
     curl -fsSL -o /tmp/ck.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb \
       && sudo dpkg -i /tmp/ck.deb && sudo apt-get update -q \
-      && sudo apt-get install -y -q build-essential "cuda-nvcc-${CM}-0" "cuda-cudart-dev-${CM}-0" "cuda-nvrtc-${CM}-0" \
+      && sudo apt-get install -y -q build-essential "cuda-nvcc-${CM}-0" "cuda-cudart-dev-${CM}-0" \
       || log "WARNING: toolchain auto-install failed — install a CUDA devel toolkit manually."
   fi
 fi
@@ -103,7 +103,6 @@ fi
 
 # Shim the dlopen libs (the load-bearing fix) and export LD_LIBRARY_PATH for BUILD + RUNTIME.
 shim_lib libnccl
-shim_lib libnvrtc
 export LD_LIBRARY_PATH="$SHIM_DIR:${LD_LIBRARY_PATH:-}"
 log "LD_LIBRARY_PATH primed with the unversioned-.so shim dir: $SHIM_DIR"
 
@@ -144,7 +143,7 @@ sec "3. 1-GPU RE-VERIFY (datacenter arch) — full CUDA suite + compute-sanitize
 timeout "$GATE_TIMEOUT" cargo test -p tritium-cuda --features cuda --release -- --test-threads=1 2>&1 \
   | tee "$RESULTS/cuda_suite.log" | grep -E "test result|FAILED" | tee -a "$SUMMARY"
 CUDA_SUITE_EXIT="${PIPESTATUS[0]}"
-[ "$CUDA_SUITE_EXIT" -eq 0 ] || log "WARNING: 1-GPU suite exit $CUDA_SUITE_EXIT (124=timeout) — see $RESULTS/cuda_suite.log (IMMA/JIT tests need libnvrtc — shimmed above)."
+[ "$CUDA_SUITE_EXIT" -eq 0 ] || log "WARNING: 1-GPU suite exit $CUDA_SUITE_EXIT (124=timeout) — see $RESULTS/cuda_suite.log."
 if [ "${SKIP_SANITIZER:-0}" != "1" ] && command -v compute-sanitizer >/dev/null 2>&1; then
   log "compute-sanitizer memcheck over the core kernels (best-effort)..."
   timeout "$GATE_TIMEOUT" compute-sanitizer --tool memcheck --target-processes all \
