@@ -6,6 +6,7 @@ oxide=$(realpath "${1:?cuda-rust checkout}")/cuda-oxide
 out=$(realpath "${2:?empty build directory}")
 test "$(git -C "$oxide" rev-parse HEAD)" = 6450374d9b346a46c0de11f283ebd4d8db036622
 name=${3:?kernel name}
+[[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "invalid device crate name" >&2; exit 2; }
 mkdir "$out/kernel" "$out/ptx"
 export RUSTUP_TOOLCHAIN=1.99.1 RUSTC_BOOTSTRAP=1 CUDA_OXIDE_TARGET=sm_89 CUDA_OXIDE_NO_FMA=1
 export CUDA_OXIDE_PTX_DIR="$out/ptx"
@@ -21,6 +22,8 @@ path = "$name.rs"
 cuda-device = { path = "$oxide/crates/cuda-device" }
 cuda-macros = { path = "$oxide/crates/cuda-macros", default-features = false }
 TOML
+# Only the package name changes across these isolated device crates.
+sed "s/^name = \"tritium-device\"$/name = \"$name\"/" "$src/device.lock" >"$out/kernel/Cargo.lock"
 input=${4:-$src/device/$name.rs}
 case "$name" in
     qwen35_decode|qwen4_resident|dflash)
@@ -31,7 +34,7 @@ backend=${CUDA_OXIDE_BACKEND:?absolute path to librustc_codegen_cuda.so}
 test -f "$backend"
 # Keep the standalone legacy harnesses on their existing ABI pins.
 case "$name" in
-    semantic|tq|imma|salt|salt_mma|deltanet|qwen4_moe|qwen35_decode|qwen4_resident|dflash|decode|general|qualification|eat|qtea|train)
+    semantic|tq|imma|salt|salt_mma|deltanet|qwen4_moe|qwen35_decode|qwen4_resident|dflash|decode|general|qualification|eat|qtea|train|qwen4)
         export RUSTC_WORKSPACE_WRAPPER="$src/rustc-device.sh" ;;
 esac
-cargo rustc --manifest-path "$out/kernel/Cargo.toml" --release --lib -- -Zcodegen-backend="$backend"
+cargo rustc --locked --manifest-path "$out/kernel/Cargo.toml" --release --lib -- -Zcodegen-backend="$backend"

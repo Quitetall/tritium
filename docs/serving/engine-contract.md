@@ -46,7 +46,7 @@ always present, with `null` where the value is unknown or does not apply.
 | `devices` | backends that can run the format, e.g. `["cpu", "cuda"]` |
 | `requires` | `features` (cargo features of `tritium-serve`, e.g. `["cuda"]`) and `min_cuda_arch` (`null` until recorded) |
 | `capabilities` | `sampling` (honoured controls), `tools`, `logprobs`, `thinking`, `vision`, `embeddings` |
-| `memory` | `weights_bytes`, `state_bytes`, `kv_bytes_per_token`, `index_bytes_per_token` |
+| `memory` | `weights_bytes`, `state_bytes`, `kv_bytes_per_token`, `index_bytes_per_token`, `streamed_bytes` (an addition: bytes read from disk per lookup, never held in memory) |
 | `context` | `trained_max`, and `tiers[]` of `{name, max_ctx, vram_bytes, host_bytes}` |
 | `launch` | per tier this binary can launch, the exact `tritium-serve` arguments; `{}` when unsupported |
 
@@ -72,17 +72,23 @@ it a measured research bundle and `experimental`; `qwen4-ternary` is
 `experimental` while the flagship's release gates are open (README).
 
 `capabilities.sampling` lists the request controls that change the output.
-The shared route honours `greedy` and nucleus sampling when `top_p` is present
-(which then also applies `temperature` and `seed`); `temperature` alone does
-not sample yet and is therefore not listed. The Qwen4 route is greedy only and
+The shared route lists `greedy`, `temperature`, `top_k`, `top_p`, `min_p` and
+`seed`: `temperature` 0 is greedy, any other value samples, shaped by the
+others (see "HTTP requests (v1)" below). The Qwen4 route is greedy only and
 refuses `logprobs`. No format serves `tools`, `vision` or `embeddings` yet.
 
 `memory` and `context`:
 
-- `weights_bytes` is weights as stored: the GGUF tensor-data section; the
-  bundle's `compact-v1` `resident_bytes`; for Qwen4 the checkpoint files plus
-  the PLE table it reads (B3 56 or T2 68 bytes per row, else the source's
-  bf16 rows).
+- `weights_bytes` is the weights held in memory at serve time, as stored: the
+  GGUF tensor-data section; the bundle's `compact-v1` `resident_bytes`; for
+  Qwen4 the checkpoint files the resident executor uploads (manifest, preserved
+  tensors, layer files).
+- `streamed_bytes` is data read from disk row by row while serving and never
+  held in memory, so it is not part of any tier budget. For Qwen4 it is the PLE
+  n-gram table (about 160M rows: B3 56 or T2 68 bytes per row from
+  `ple-t2.safetensors`, else the source checkpoint's bf16 rows), which
+  `Qwen4PleShardTable` reads with positioned reads behind at most a small fixed
+  row cache. It is 0 for formats without such a table.
 - `kv_bytes_per_token` is the K/V cache as the executor allocates it: f32 keys
   and values on every full-attention layer (BitNet: the CPU `KvCache` and the
   CUDA default `TRITIUM_KV=f32`; bundle: the fast tier; Qwen4: the resident
@@ -179,6 +185,96 @@ defaults < config file < environment < CLI.
 
 A manager should treat "connection refused" as "still loading" until its own
 timeout, and read the exit status and stderr if the process exits first.
+
+## HTTP requests (v1)
+
+Engine contract v1 (ADR 0200 §4) for `POST /v1/chat/completions` on the shared
+route. The Qwen4 route keeps its own stricter rules until its own change lands.
+`GET /health` is an alias of `GET /healthz`: same handler, same status codes,
+same body.
+
+Every field of the OpenAI chat request falls into one class:
+
+- **honoured:** it changes the output and the engine implements it.
+- **ignored:** it is accepted and has no effect on the output.
+- **neutral only:** ignored at its neutral value; any other value is refused
+  with HTTP 400, `type: "invalid_request_error"`, and `param` naming the field.
+
+A `null` field counts as absent. A field not in the table, OpenAI or vendor, is
+ignored. The table is `REQUEST_FIELDS` in `crates/tritium-serve/src/dto.rs`; a
+contract test keeps the two identical.
+
+| Field | Class | Rule or neutral value |
+|---|---|---|
+| `model` | honoured | the served id or `default` |
+| `messages` | honoured | content is a string or text parts |
+| `stream` | honoured | SSE deltas |
+| `stream_options` | honoured | `include_usage`; other keys ignored |
+| `max_tokens` | honoured | >= 1 |
+| `max_completion_tokens` | honoured | alias of `max_tokens`; must agree with it |
+| `temperature` | honoured | [0, 2]; 0 is greedy; default 1 |
+| `top_p` | honoured | (0, 1]; default 1 |
+| `top_k` | honoured | <= 0 disables; llama.cpp extension |
+| `min_p` | honoured | [0, 1]; 0 disables; llama.cpp extension |
+| `seed` | honoured | reproducible sampling |
+| `stop` | honoured | up to 4 non-empty strings |
+| `logprobs` | honoured | per-token logprobs |
+| `top_logprobs` | honoured | [0, 20]; needs `logprobs` |
+| `chat_template_kwargs` | honoured | `enable_thinking` only |
+| `user` | ignored | |
+| `metadata` | ignored | |
+| `store` | ignored | |
+| `service_tier` | ignored | |
+| `prompt_cache_key` | ignored | |
+| `safety_identifier` | ignored | |
+| `prediction` | ignored | latency hint only |
+| `cache_prompt` | ignored | llama.cpp extension |
+| `parallel_tool_calls` | ignored | tools are refused |
+| `n` | neutral only | 1 |
+| `presence_penalty` | neutral only | 0 |
+| `frequency_penalty` | neutral only | 0 |
+| `repeat_penalty` | neutral only | 1 (llama.cpp extension) |
+| `logit_bias` | neutral only | `{}` |
+| `response_format` | neutral only | `{"type":"text"}` |
+| `tools` | neutral only | `[]` |
+| `tool_choice` | neutral only | `"none"` or `"auto"` |
+| `functions` | neutral only | `[]` |
+| `function_call` | neutral only | `"none"` or `"auto"` |
+| `modalities` | neutral only | `["text"]` |
+| `audio` | neutral only | none (only null) |
+| `reasoning_effort` | neutral only | none (only null) |
+| `verbosity` | neutral only | none (only null) |
+| `web_search_options` | neutral only | none (only null) |
+
+Tools are refused until tool calls land (ADR 0200 §4, a later change). A
+request with `tools: []` or no tools is served.
+
+**Content.** A message's `content` is a string or an array of
+`{"type":"text","text":...}` parts. Parts are concatenated in order with no
+separator, as Hugging Face chat templates render them; other keys in a part
+are ignored. Any other part type (`image_url`, `input_audio`, ...) is refused
+with 400, `param: "messages"`, and a message naming the part type.
+
+**Sampling.** `temperature: 0` is greedy (argmax) whatever else is set, and
+its output is unchanged by this contract. Any `temperature > 0` samples; it no
+longer needs `top_p`. The truncation order is llama.cpp's default sampler
+sequence:
+
+1. drop non-finite logits;
+2. `top_k`: keep the `k` highest logits (absent or `<= 0`: keep all);
+3. `top_p`: keep the smallest prefix whose probability mass, at temperature 1
+   over the tokens still kept, reaches `top_p` (absent: 1, keep all);
+4. `min_p`: keep tokens whose temperature-1 probability is at least `min_p`
+   times the most likely token's (absent: 0, keep all);
+5. temperature: divide the survivors' logits by `temperature`, renormalize,
+   and draw one token.
+
+At least one token always survives; ties keep vocabulary order. Draws are
+seeded from `seed` and the decode step, so a fixed seed reproduces the output
+on the same build and decode path (the plain, batched and speculative paths
+draw differently). An absent `seed` uses a fixed default, so
+unseeded requests are reproducible too. Defaults are unchanged: `temperature`
+1 on the shared route.
 
 ## Exit codes
 

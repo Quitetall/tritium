@@ -6,9 +6,9 @@ root=${XDG_DATA_HOME:-"$HOME/.local/share"}/tritium
 mkdir -p "$root"
 tmp=$(mktemp -d "$root/.install.XXXXXXXX")
 trap '/usr/bin/rm -rf -- "$tmp"' EXIT
-for k in semantic tq imma salt salt_mma deltanet qwen4_moe qwen35_decode qwen4_resident dflash eat train qtea general decode qwen4 qualification; do
+while read -r k _; do
   install -Dm644 "$src/$k/ptx/$k.ptx" "$tmp/images/$k/ptx/$k.ptx"
-done
+done <crates/tritium-cuda-kernels/modules.txt
 # Validate the optional qualification image too, without launching it.
 export TRITIUM_CUDA_IMAGES="$tmp/images" TRITIUM_CUDA_BACKEND=rust
 if compgen -e | grep -E '^TRITIUM_.*_PTX$|^TRITIUM_(CHECK_ONLY|NVCC_FREE)$' >/dev/null; then

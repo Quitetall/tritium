@@ -26,6 +26,7 @@
     "index_bytes_per_token": null,
     "kv_bytes_per_token": null,
     "state_bytes": null,
+    "streamed_bytes": null,
     "weights_bytes": null
   },
   "params_b": null,

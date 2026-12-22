@@ -902,7 +902,8 @@ impl RequestBudget {
         method: &Method,
         path: &str,
     ) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
-        let probe = method == Method::GET && matches!(path, "/healthz" | "/readyz" | "/metrics");
+        let probe = method == Method::GET
+            && matches!(path, "/health" | "/healthz" | "/readyz" | "/metrics");
         // Normal scrape concurrency uses the shared budget. Only exhausted
         // ordinary capacity invokes the one-slot reserve; otherwise routine
         // concurrent collectors would be unnecessarily serialized.
@@ -1001,6 +1002,8 @@ fn build_router_inner(
         )
         .route("/v1/models", get(models))
         .route("/healthz", get(health))
+        // Engine contract v1 alias (ADR 0200 §4): same handler, same semantics.
+        .route("/health", get(health))
         .route("/readyz", get(readiness))
         .route("/metrics", get(metrics))
         .route("/v1/tree/session", post(tree_session))
@@ -1336,7 +1339,7 @@ fn route_class(method: &Method, path: &str) -> &'static str {
     match (method, path) {
         (&Method::POST, "/v1/chat/completions") => "chat_completions",
         (&Method::GET, "/v1/models") => "models",
-        (&Method::GET, "/healthz") => "healthz",
+        (&Method::GET, "/healthz" | "/health") => "healthz",
         (&Method::GET, "/readyz") => "readyz",
         (&Method::GET, "/metrics") => "metrics",
         (&Method::POST, "/v1/tree/session") => "tree_session",
@@ -1473,21 +1476,26 @@ fn json_rejection(rejection: JsonRejection) -> Response {
     api_error(status, "invalid_request_error", message, None)
 }
 
-/// Lower the OpenAI sampling fields to the internal [`Sampling`]. `temperature
-/// <= 0` is deterministic greedy; otherwise top-p if given, else greedy (we do
-/// not invent a default top_p).
+/// Lower the OpenAI sampling fields to the internal [`Sampling`].
+///
+/// `temperature <= 0` is deterministic greedy, whatever else is set. Any
+/// `temperature > 0` samples through [`Sampling::Chain`]: `top_k` (`<= 0` or
+/// absent disables), then `top_p` (absent is 1, no cut), then `min_p` (absent
+/// is 0), then temperature. An absent `seed` uses a fixed default, so an
+/// unseeded request is reproducible too.
 fn lower_sampling(req: &ChatRequest) -> Sampling {
-    let seed = req.seed.unwrap_or(0x7A1C_0DE5);
     if req.temperature <= 0.0 {
-        Sampling::Greedy
-    } else if let Some(p) = req.top_p {
-        Sampling::TopP {
-            p,
-            temp: req.temperature,
-            seed,
-        }
-    } else {
-        Sampling::Greedy
+        return Sampling::Greedy;
+    }
+    Sampling::Chain {
+        temp: req.temperature,
+        top_k: req
+            .top_k
+            .filter(|&k| k > 0)
+            .map_or(0, |k| usize::try_from(k).unwrap_or(usize::MAX)),
+        top_p: req.top_p.unwrap_or(1.0),
+        min_p: req.min_p.unwrap_or(0.0),
+        seed: req.seed.unwrap_or(0x7A1C_0DE5),
     }
 }
 
@@ -1566,17 +1574,14 @@ async fn qwen4_chat(
     controls.enable_thinking.get_or_insert(false);
     let request = ChatRequest {
         model: req.model,
-        messages: req.messages,
+        messages: req.messages.into_iter().map(Into::into).collect(),
         chat_template_kwargs: Some(controls),
         stream: req.stream,
         stream_options: req.stream_options,
-        logprobs: false,
-        top_logprobs: None,
         max_tokens: req.max_tokens,
         temperature: 0.,
-        top_p: None,
-        seed: None,
         stop: req.stop,
+        ..ChatRequest::default()
     };
     chat_completions(state, Ok(Json(request))).await
 }
@@ -1603,6 +1608,14 @@ async fn chat_completions(
             "server_error",
             "server is not ready",
             None,
+        );
+    }
+    if let Some((field, message)) = req.refused_field() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            Some(field),
         );
     }
     if req.top_logprobs.is_some() && !req.logprobs {
@@ -1645,11 +1658,29 @@ async fn chat_completions(
             Some("messages"),
         );
     }
-    let prompt_bytes = req.messages.iter().try_fold(0_usize, |total, message| {
-        total
-            .checked_add(message.role.len())?
-            .checked_add(message.content.len())
-    });
+    let mut contents = Vec::with_capacity(req.messages.len());
+    for message in &req.messages {
+        match message.content.text() {
+            Ok(text) => contents.push(text),
+            Err(message) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    message,
+                    Some("messages"),
+                );
+            }
+        }
+    }
+    let prompt_bytes =
+        req.messages
+            .iter()
+            .zip(&contents)
+            .try_fold(0_usize, |total, (message, content)| {
+                total
+                    .checked_add(message.role.len())?
+                    .checked_add(content.len())
+            });
     if prompt_bytes.is_none_or(|bytes| bytes > st.max_prompt_bytes) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1711,6 +1742,16 @@ async fn chat_completions(
             Some("top_p"),
         );
     }
+    if let Some(p) = req.min_p
+        && !(p.is_finite() && (0.0..=1.0).contains(&p))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "min_p must be in [0, 1]",
+            Some("min_p"),
+        );
+    }
     if req.max_tokens == Some(0) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1719,11 +1760,31 @@ async fn chat_completions(
             Some("max_tokens"),
         );
     }
+    if req.max_completion_tokens == Some(0) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "max_completion_tokens must be >= 1",
+            Some("max_completion_tokens"),
+        );
+    }
+    if let (Some(a), Some(b)) = (req.max_tokens, req.max_completion_tokens)
+        && a != b
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "max_tokens and max_completion_tokens disagree; send one",
+            Some("max_completion_tokens"),
+        );
+    }
+    let max_tokens = req.max_tokens.or(req.max_completion_tokens);
 
     let messages: Vec<_> = req
         .messages
         .iter()
-        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .zip(&contents)
+        .map(|(m, content)| (m.role.as_str(), content.as_ref()))
         .collect();
     let thinking = req
         .chat_template_kwargs
@@ -1786,7 +1847,7 @@ async fn chat_completions(
         );
     }
     let prompt_len = prompt_tokens.len();
-    let max_new = req.max_tokens.map_or(st.max_new_default, |m| m as usize);
+    let max_new = max_tokens.map_or(st.max_new_default, |m| m as usize);
     if let Some(info) = st.runtime.runner_runtime_info
         && prompt_len > info.max_context
     {

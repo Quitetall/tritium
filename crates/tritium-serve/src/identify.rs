@@ -54,11 +54,12 @@ const MANIFEST_LIMIT: u64 = 16 << 20;
 /// Largest `.trit` manifest read.
 const TRIT_MANIFEST_LIMIT: u64 = 16 << 20;
 
-/// Sampling controls the shared OpenAI route honours today (`router.rs`
-/// `lower_sampling`): greedy, and nucleus sampling when `top_p` is present,
-/// which then also applies `temperature` and `seed`. `temperature` alone does
-/// not sample yet, so it is not listed.
-const SHARED_ROUTE_SAMPLING: &[&str] = &["greedy", "top_p", "seed"];
+/// Sampling controls the shared OpenAI route honours (`router.rs`
+/// `lower_sampling`, engine-contract.md "HTTP requests (v1)"): `temperature`
+/// 0 is greedy, any other temperature samples, and `top_k`, `top_p`, `min_p`
+/// and `seed` shape that sampling.
+const SHARED_ROUTE_SAMPLING: &[&str] =
+    &["greedy", "temperature", "top_k", "top_p", "min_p", "seed"];
 
 const NOT_YET_SERVED: &str = "not yet served by this binary";
 
@@ -151,6 +152,9 @@ pub struct Memory {
     pub kv_bytes_per_token: Option<u64>,
     /// Sparse-attention index bytes per context token.
     pub index_bytes_per_token: Option<u64>,
+    /// Bytes read from disk row by row while serving and never held in memory
+    /// (for example Qwen4's PLE n-gram table). Not part of any tier budget.
+    pub streamed_bytes: Option<u64>,
 }
 
 /// One context tier.
@@ -460,6 +464,7 @@ fn bitnet(
         state_bytes: Some(0),
         kv_bytes_per_token: Some(kv),
         index_bytes_per_token: Some(0),
+        streamed_bytes: Some(0),
     };
     // Tier bytes are weights as stored + full-context KV; they exclude the
     // backend's own context, scratch, and any repacking of the stored weights.
@@ -691,6 +696,7 @@ fn bundle(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> 
         state_bytes: state,
         kv_bytes_per_token: kv,
         index_bytes_per_token: Some(0),
+        streamed_bytes: Some(0),
     };
     let trained = summary["max_position_embeddings"].as_u64();
     id.context.trained_max = trained;
@@ -867,8 +873,12 @@ fn qwen4(dir: &Path, mut id: Identity) -> io::Result<Identity> {
     for index in 0..cfg.num_hidden_layers {
         weights += fs::metadata(dir.join(format!("layer-{index:02}.safetensors")))?.len();
     }
-    // The PLE n-gram table, priced per row as `tritium_ai::Artifact` does:
-    // B3 56 bytes, T2 68 bytes, else the source's bf16 rows.
+    // The PLE n-gram table (about 160M rows), priced per row as
+    // `tritium_ai::Artifact` does: B3 56 bytes, T2 68 bytes, else the source's
+    // bf16 rows. It is file-backed, not resident: `Qwen4PleShardTable` reads
+    // each looked-up row with a positioned read (bf16 source shards, or
+    // `ple-t2.safetensors` behind a small fixed row cache), so it is reported
+    // as `streamed_bytes`, outside `weights_bytes` and the tier budget.
     let b3 = has_extension(&manifest, tritium_nn::QWEN4_PLE_T2_B3_EXTENSION);
     let t2 = b3 || has_extension(&manifest, tritium_nn::QWEN4_PLE_T2_EXTENSION);
     let table = tritium_nn::Qwen4PleNgramHasher::new(ple, cfg.vocab_size, 0)
@@ -909,11 +919,14 @@ fn qwen4(dir: &Path, mut id: Identity) -> io::Result<Identity> {
     let mtp = u64::from(cfg.mtp.num_hidden_layers) * 2 * 2048 * kv_width;
     let state = (deltanet * per_deltanet + ple_history + mtp) * 4;
     id.memory = Memory {
-        weights_bytes: table.map(|table| weights + table),
+        // The checkpoint files the resident executor uploads (manifest,
+        // preserved tensors, the 40 layer files), as stored.
+        weights_bytes: Some(weights),
         state_bytes: Some(state),
         kv_bytes_per_token: Some(kv),
         // The served dense path keeps no QSA index.
         index_bytes_per_token: Some(0),
+        streamed_bytes: table,
     };
     id.context = Context {
         trained_max: Some(u64::from(cfg.max_position_embeddings)),

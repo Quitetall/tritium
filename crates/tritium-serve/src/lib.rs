@@ -50,7 +50,7 @@ mod worker;
 pub use generator::{
     CancellationCapabilitiesV1, CancellationCheckpoint, FinishReason, GenError, GenRequest,
     Generator, MockGenerator, RunnerResourceAdmission, RunnerRuntimeInfo, Sampling, Step,
-    TreeOpError,
+    TreeOpError, truncated_chain,
 };
 pub use portable_generator::RunnerGenerator;
 pub use qwen_generator::{QwenGenerator, QwenNumerics};

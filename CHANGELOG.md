@@ -18,6 +18,22 @@ see `docs/v1.0-api-freeze-audit.md` for the tier policy.
   registration and generation. `tritium serve` embeds the existing HTTP
   router and supports optional managed residency on Linux. Existing exact-ID
   and deployment commands remain available. See the [quickstart](docs/book/src/quickstart.md).
+- Engine contract v1 HTTP requests on the shared chat route (ADR 0200 §4):
+  `top_k`, `min_p` and `seed` are honoured through one llama.cpp-ordered
+  sampler chain; `content` may be an array of text parts; `GET /health` is an
+  alias of `/healthz`. Every OpenAI request field is now honoured, ignored, or
+  refused with a 400 that names it (`docs/serving/engine-contract.md`).
+
+### Changed
+
+- **Sampling without `top_p`.** On the shared chat route, a request with
+  `temperature > 0` and no `top_p` used to decode greedily; it now samples,
+  which is the documented OpenAI meaning. `temperature: 0` output is
+  unchanged. A request with `temperature` and `top_p` now applies the nucleus
+  cut before temperature, as llama.cpp does. A request that sets an
+  output-changing field the engine does not implement (`n > 1`, non-neutral
+  penalties, `logit_bias`, JSON `response_format`, `tools`) now gets a 400
+  instead of having the field silently ignored.
 
 ## [1.1.0-rc.2] — 2026-09-03
 

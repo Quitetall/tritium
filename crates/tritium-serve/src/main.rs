@@ -592,7 +592,7 @@ fn probe_json(
         "numerics": numerics,
         "fast_max_context": fast_max_context,
         "endpoints": [
-            "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/chat/completions",
+            "/health", "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/chat/completions",
             "/v1/tree/session", "/v1/tree/verify"
         ],
     });

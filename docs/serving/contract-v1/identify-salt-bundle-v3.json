@@ -5,7 +5,10 @@
     "logprobs": true,
     "sampling": [
       "greedy",
+      "temperature",
+      "top_k",
       "top_p",
+      "min_p",
       "seed"
     ],
     "thinking": true,
@@ -52,6 +55,7 @@
     "index_bytes_per_token": 0,
     "kv_bytes_per_token": 256,
     "state_bytes": 6144,
+    "streamed_bytes": 0,
     "weights_bytes": 4096
   },
   "params_b": null,

@@ -35,6 +35,7 @@
   },
   "contract_version": 1,
   "endpoints": [
+    "/health",
     "/healthz",
     "/readyz",
     "/metrics",

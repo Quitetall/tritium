@@ -43,6 +43,29 @@ cargo test --locked -p tritium-cuda --features cuda --lib -- --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test salt_v2_g64 --test salt_v2_warp --test semantic_packed -- --test-threads=1
 ```
 
+The canonical sources and assembly scripts live entirely in this crate.
+The isolated device manifests share `device.lock`. The pinned compiler
+wrapper stabilizes crate disambiguators when moving the checkout. Build
+twice into different empty directories and compare `tritium-sm_89.tar`
+byte for byte. Each archive contains PTX and a relative SHA256SUMS file.
+Compiler outputs, absolute environment paths and the producer's host
+toolchain stay out of the archive.
+
+On another Ada consumer with a matching checkout, unpack a trusted build
+in a fresh external directory and run the following in a build slot.
+
+```bash
+tar -xf "$ARCHIVE" -C "$IMAGES"
+(cd "$IMAGES" && sha256sum --check --strict SHA256SUMS)
+just install-ada "$IMAGES"
+just nvcc-free
+```
+
+The checksums detect transfer errors. The installer separately checks
+each image against the ABI digests pinned in the consumer source, including
+the isolated qualification module. The archive is a development artifact
+until it passes the applicable release gates.
+
 The builder produces fifteen backend modules, the Qwen4 serving overlay
 and a separate qualification-only image. The latter is embedded only
 with the device-loss qualification feature. Never launch the trap outside
