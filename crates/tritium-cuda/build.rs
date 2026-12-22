@@ -526,7 +526,7 @@ fn main() {
         &out_dir,
         "dflash",
         "TRITIUM_DFLASH_OXIDE_PTX",
-        "c98e2d9423a4951204d9f9be2f29f3aaf11806374f3fffbe9a401a9023534d3d",
+        "4816d970854bf00d0a329b1e7b7dd1e21b1640af22332e5be52095e7f2563c95",
     ) {
         compile_ptx(
             &nvcc,
