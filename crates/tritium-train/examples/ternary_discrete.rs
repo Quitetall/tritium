@@ -12,6 +12,8 @@ mod model;
 mod numeric;
 #[path = "ternary_discrete/planes.rs"]
 mod planes;
+#[path = "ternary_discrete/signal.rs"]
+mod signal;
 #[path = "ternary_discrete/state.rs"]
 mod state;
 #[path = "ternary_discrete/stream.rs"]
@@ -63,7 +65,7 @@ fn run_planes(
             elapsed += begin.elapsed();
             let stats = network.stats();
             curve.push(json!({"at":step+1,"eval":network.evaluate(eval),"changes":stats["changes"],
-                "reversals":stats["reversals"],"state_bytes":stats["state_bytes"],"train_us":elapsed.as_micros()}));
+                "reversals":stats["reversals"],"state_bytes":stats["state_bytes"],"precision":stats["precision"],"train_us":elapsed.as_micros()}));
             begin = Instant::now();
         }
     }
@@ -106,6 +108,16 @@ fn main() -> Result<(), String> {
             | "salt/master"
             | "salt/master-output"
             | "salt/hints"
+            | "salt/a8"
+            | "salt/a4"
+            | "salt/e8"
+            | "salt/e4"
+            | "salt/a8e8"
+            | "salt/a4e4"
+            | "salt/scale"
+            | "salt/scale8"
+            | "salt/hyst"
+            | "salt/hyst8"
             | "int8/shift"
             | "float/sgd"
     ) {
