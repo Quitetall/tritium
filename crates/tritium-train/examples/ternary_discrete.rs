@@ -8,6 +8,8 @@ mod model;
 #[allow(dead_code)]
 #[path = "ternary_lab/numeric.rs"]
 mod numeric;
+#[path = "ternary_discrete/planes.rs"]
+mod planes;
 #[path = "ternary_discrete/state.rs"]
 mod state;
 #[path = "ternary_discrete/stream.rs"]
@@ -33,6 +35,40 @@ fn evaluate(m: &Model, eval: &[Example]) -> Value {
     json!({"count":eval.len(), "correct":correct, "loss_sum":loss, "model":hash.to_hex().to_string()})
 }
 
+fn training_index(seed: u64, step: u64, n: usize) -> usize {
+    let mut sampler = Rng(seed
+        .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .max(1));
+    sampler.below(n as u64) as usize
+}
+
+fn run_planes(
+    mut network: planes::Planes,
+    train: &[Example],
+    eval: &[Example],
+    seed: u64,
+    steps: u64,
+) -> Value {
+    let mut curve = vec![json!({"at":0,"eval":network.evaluate(eval)})];
+    let mut begin = Instant::now();
+    let mut elapsed = std::time::Duration::ZERO;
+    for step in 0..steps {
+        let x = &train[training_index(seed, step, train.len())];
+        network.step(x, step);
+        if (step + 1) % 5000 == 0 {
+            elapsed += begin.elapsed();
+            let stats = network.stats();
+            curve.push(json!({"at":step+1,"eval":network.evaluate(eval),"changes":stats["changes"],
+                "reversals":stats["reversals"],"state_bytes":stats["state_bytes"],"train_us":elapsed.as_micros()}));
+            begin = Instant::now();
+        }
+    }
+    let mut report = network.stats();
+    report["curve"] = json!(curve);
+    report["train_us"] = json!(elapsed.as_micros());
+    report
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [dir, arm, param, seed, stage] = &args[..] else {
@@ -55,6 +91,31 @@ fn main() -> Result<(), String> {
         _ => return Err("inconsistent split and seed".into()),
     };
     let mut m = Model::new(784, 128, 10, &mut Rng(seed));
+    if matches!(
+        arm.as_str(),
+        "salt/one" | "salt/two" | "salt/grow" | "salt/output" | "salt/cost"
+    ) {
+        if param > 16 {
+            return Err("bad shift".into());
+        }
+        let weights = m.trits.len();
+        let mut report = run_planes(
+            planes::Planes::new(m, arm, param, steps),
+            train,
+            eval,
+            seed,
+            steps,
+        );
+        report["arm"] = json!(arm);
+        report["param"] = json!(param);
+        report["seed"] = json!(seed);
+        report["stage"] = json!(stage);
+        report["weights"] = json!(weights);
+        report["steps"] = json!(steps);
+        report["signal"] = json!("RawEdge");
+        println!("{report}");
+        return Ok(());
+    }
     let (signal, mut optimizer) = Optimizer::new(arm, param, &mut m, seed)?;
     let mut stats = Stats::new(m.trits.len());
     let mut g = if matches!(optimizer, Optimizer::Stream(_)) {
@@ -66,10 +127,7 @@ fn main() -> Result<(), String> {
     let mut begin = Instant::now();
     let mut elapsed = std::time::Duration::ZERO;
     for step in 0..steps {
-        let mut sampler = Rng(seed
-            .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            .max(1));
-        let i = sampler.below(train.len() as u64) as usize;
+        let i = training_index(seed, step, train.len());
         if let Optimizer::Stream(s) = &mut optimizer {
             s.step(&mut m, &train[i], &mut stats);
         } else {
