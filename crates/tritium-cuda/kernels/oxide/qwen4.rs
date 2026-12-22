@@ -2167,6 +2167,126 @@ pub unsafe fn salt_v2_stream_rows_f32(
     }
 }
 #[device]
+unsafe fn is_p2(d: *const u64, k: u32) -> bool {
+    unsafe {
+        let tiles = *d.add(4) >> 32;
+        (k == 512 || k == 2048) && *d.add(5) as u32 as u64 == tiles * 2
+    }
+}
+
+// The two G128 scales change inside word 6. Each tile is a single
+// 26-word stream (two planes) with the same lane order as salt().
+// Decode a word once for all active slots. Do not round a per-plane
+// subtotal or materialize the reconstructed weights.
+#[device]
+unsafe fn p2_expert<const N: usize>(
+    x: *const f32,
+    d: *const u64,
+    out: *mut f32,
+    slots: [u32; N],
+    n: usize,
+    row: usize,
+    local: usize,
+    rows: u32,
+    group: u32,
+    stride: u32,
+    k: u32,
+    table: *const u32,
+) {
+    unsafe {
+        let mut offsets = [0usize; N];
+        let mut r = 0;
+        #[unroll]
+        while r < N {
+            offsets[r] = (slots[r] / group) as usize * stride as usize;
+            r += 1;
+        }
+        let tiles = k as usize / 256;
+        let first = row * tiles;
+        let w = (*d as *const u32).add(first * 26);
+        let s = (*d.add(1) as *const u16).add(first * 4);
+        let mut sums = [0.0f32; N];
+        let mut i = lane();
+        while i < tiles * 26 {
+            let plane = i / 13;
+            let word = i % 13;
+            let code = *w.add(i);
+            let offset = (plane / 2) * 256 + word * 20;
+            let mut digits = [0u32; 4];
+            let mut b = 0;
+            #[unroll]
+            while b < 4 {
+                digits[b] = *table.add(((code >> (b * 8)) & 255) as usize);
+                b += 1;
+            }
+            let l = half(*s.add(plane * 2));
+            let h = half(*s.add(plane * 2 + 1));
+            // Two slots share the unpacked digits. Vectorize full quads
+            // only. The padded tail of word 12 has no activation storage.
+            let mut low = [0.0f32; N];
+            let mut high = [0.0f32; N];
+            let mut q = 0;
+            #[unroll]
+            while q < 5 {
+                let mut trits = [0.0; 4];
+                let mut z = 0;
+                #[unroll]
+                while z < 4 {
+                    let j = q * 4 + z;
+                    let digit = (digits[j / 5] >> (2 * (j % 5))) & 3;
+                    trits[z] = f32::from_bits(0x4b000000 | digit) - 8388609.;
+                    z += 1;
+                }
+                let mut r = 0;
+                #[unroll]
+                while r < N {
+                    if r < n {
+                        let values = if word == 12 && q == 4 {
+                            [0.; 4]
+                        } else {
+                            let ptr = x.add(offsets[r] + offset + q * 4);
+                            let (a, b, c, d): (f32, f32, f32, f32);
+                            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
+                            [a, b, c, d]
+                        };
+                        let mut z = 0;
+                        #[unroll]
+                        while z < 4 {
+                            if q < 2 {
+                                low[r] = fm(trits[z], values[z], low[r]);
+                            } else {
+                                high[r] = fm(trits[z], values[z], high[r]);
+                            }
+                            z += 1;
+                        }
+                    }
+                    r += 1;
+                }
+                q += 1;
+            }
+            let mut r = 0;
+            #[unroll]
+            while r < N {
+                sums[r] = fm(if word <= 6 { l } else { h }, low[r], sums[r]);
+                sums[r] = fm(if word <= 5 { l } else { h }, high[r], sums[r]);
+                r += 1;
+            }
+            i += 32;
+        }
+        let mut i = 0;
+        #[unroll]
+        while i < N {
+            if i < n {
+                let dot = reduce::<false>(sums[i]);
+                if lane() == 0 {
+                    *out.add(slots[i] as usize * rows as usize + local) = dot;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+#[device]
 unsafe fn expert(
     x: *const f32,
     d: *const u64,
@@ -2182,6 +2302,23 @@ unsafe fn expert(
     table: *const u32,
 ) {
     unsafe {
+        if id < experts && stride % 4 == 0 && (x as usize) % 16 == 0 && is_p2(d, k) {
+            p2_expert(
+                x,
+                d,
+                out,
+                [slot],
+                1,
+                id as usize * rows as usize + local,
+                local,
+                rows,
+                group,
+                stride,
+                k,
+                table,
+            );
+            return;
+        }
         let value = if id >= experts {
             f32::NAN
         } else {
@@ -2262,7 +2399,32 @@ pub unsafe fn salt_v2_stream_rows_experts(
         }
         let item = items.add(3 * by());
         let mut j = 0;
-        while j < (*item.add(2)).min(8) {
+        let count = (*item.add(2)).min(8);
+        if count > 1 && *item < experts && stride % 4 == 0 && (x as usize) % 16 == 0 && is_p2(d, k)
+        {
+            while j < count {
+                let n = (count - j).min(2);
+                let start = (*item.add(1) + j) as usize;
+                let slots = [*ids.add(start), *ids.add(start + (n - 1) as usize)];
+                p2_expert(
+                    x,
+                    d,
+                    out,
+                    slots,
+                    n as usize,
+                    *item as usize * rows as usize + warp(),
+                    warp(),
+                    rows,
+                    group,
+                    stride,
+                    k,
+                    table,
+                );
+                j += n;
+            }
+            return;
+        }
+        while j < count {
             let slot = *ids.add((*item.add(1) + j) as usize);
             expert(
                 x,

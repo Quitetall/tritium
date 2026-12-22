@@ -49,6 +49,16 @@ up projection reuses four streams of rank-256 weights; HC down tiles of
 four or more tokens share weights. Exercise decode, verifier and prefill
 shapes with device_checks.py.
 
+For uniform two-plane B3 routed experts, aligned 2048- and 512-column
+activations use a single 26-word pass per 256 columns. Each warp reuses
+decoded words within pairs of slots for the same expert. The last word
+of each plane contains 16 live inputs. The two FP16 scales for a plane
+switch after column 127. Splitting word six into eight and twelve terms
+keeps accumulation order identical to the reference. Other uniform
+geometries and alignments retain the scalar path. The general image
+still handles nonuniform allocation. Grouping improves reuse in prompt
+and verifier batches. A single slot has no cross-token reuse.
+
 Installed Ada builds require the new Qwen4 image. To evaluate privately
 without changing the installed symlink, point `TRITIUM_CUDA_IMAGES` at
 a complete freshly built images directory and select
