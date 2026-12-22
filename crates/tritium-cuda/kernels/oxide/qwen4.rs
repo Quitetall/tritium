@@ -1758,6 +1758,47 @@ pub unsafe fn q4r_hc_dots_rows(
     let stream = thread::blockIdx_z() as usize;
     let h = h as usize;
     let c = c as usize;
+    // Sharing weights pays for its register cost on four or more tokens.
+    // Use the actual tile length, including a short final prefill tile.
+    if h == 2048 && c == 4 && bx() * 8 + 4 <= m as usize && (w as usize | xn as usize) & 15 == 0 {
+        let start = bx() * 8;
+        let mut r = first;
+        while r < (first + 4).min(rows as usize) {
+            let mut sums = [0.0f32; 8];
+            let mut j = lane() * 8;
+            while j < 2048 {
+                let weights = unsafe { weights8(w.add((r * 4 + stream) * 2048 + j)) };
+                let mut a = 0;
+                #[unroll]
+                while a < 8 {
+                    let t = start + a;
+                    if t < m as usize {
+                        sums[a] =
+                            unsafe { dot8(weights, xn.add((t * 4 + stream) * 2048 + j), sums[a]) };
+                    }
+                    a += 1;
+                }
+                j += 256;
+            }
+            let mut a = 0;
+            #[unroll]
+            while a < 8 {
+                let t = start + a;
+                if t < m as usize {
+                    let dot = reduce::<false>(sums[a]);
+                    if lane() == 0 {
+                        unsafe {
+                            *out.add((t * rows as usize + r) * 4 + stream) =
+                                dot * *inv.add(t * 4 + stream);
+                        }
+                    }
+                }
+                a += 1;
+            }
+            r += 1;
+        }
+        return;
+    }
     let mut r = first;
     while r < (first + 4).min(rows as usize) {
         let mut t = bx() * 8;
@@ -1874,6 +1915,40 @@ pub unsafe fn q4r_hc_up_combine_rows(
     k: u32,
     m: u32,
 ) {
+    // The four-stream verifier repeatedly reads the same 256-column
+    // up projection. One warp lane owns eight weights for each stream.
+    let i = warp();
+    if i >= h as usize {
+        return;
+    }
+    if k == 256 && c == 4 && (w as usize | low as usize | (stride as usize * 4)) & 15 == 0 {
+        unsafe {
+            let mut weights = [[0u32; 4]; 4];
+            let mut s = 0;
+            #[unroll]
+            while s < 4 {
+                weights[s] = weights8(w.add((s * h as usize + i) * 256 + lane() * 8));
+                s += 1;
+            }
+            let mut t = by() * 8;
+            while t < (by() * 8 + 8).min(m as usize) {
+                let mut acc = 0.;
+                let mut s = 0;
+                #[unroll]
+                while s < 4 {
+                    let v = dot8(weights[s], low.add(t * stride as usize + lane() * 8), 0.);
+                    let gate = sigmoid(reduce::<false>(v));
+                    acc = fm(gate, *normed.add((t * 4 + s) * h as usize + i), acc);
+                    s += 1;
+                }
+                if lane() == 0 {
+                    *mixed.add(t * h as usize + i) = acc * 0.25;
+                }
+                t += 1;
+            }
+        }
+        return;
+    }
     let mut t = by() * 8;
     while t < (by() * 8 + 8).min(m as usize) {
         unsafe {

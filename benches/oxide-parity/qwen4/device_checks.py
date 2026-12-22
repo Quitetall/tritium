@@ -98,7 +98,10 @@ def bf16_dense(d, rng, out, rust):
             common = [y, rows, k, 0, 0, c_float(1.0)]
             if m == 1:
                 d.launch(
-                    module, "q4r_gemv_bf16_warp", ((rows + 7) // 8, 1, 1), 256,
+                    module,
+                    "q4r_gemv_bf16_warp",
+                    ((rows + 7) // 8, 1, 1),
+                    256,
                     [w, x, *common, cut, cut],
                 )
             else:
@@ -107,12 +110,53 @@ def bf16_dense(d, rng, out, rust):
                 step = k if module != rust else stride
                 activations = d.upload(inputs[:, :k].copy()) if step != stride else x
                 d.launch(
-                    module, "q4r_gemv_bf16_warp_rows",
-                    ((m + 7) // 8, (rows + 31) // 32, 1), 256,
+                    module,
+                    "q4r_gemv_bf16_warp_rows",
+                    ((m + 7) // 8, (rows + 31) // 32, 1),
+                    256,
                     [w, activations, step, *common, m, cut, m * cut],
                 )
             results.append(d.read(y, m * rows))
         compare(f"bf16 m={m} stride={stride}", results)
+        d.clear()
+
+
+def hc_tiles(d, rng, ref, rust):
+    # 4-stream, rank-256 Qwen4 mixer. Cover both tile tails and a full tile.
+    h, c, k, rows = 2048, 4, 256, 260
+    for m in (1, 2, 3, 4, 9):
+
+        def bf16(n):
+            bits = rng.normal(size=n).astype(np.float32).view(np.uint32)
+            return d.upload((bits >> 16).astype(np.uint16))
+
+        def floats(n):
+            return d.upload(rng.normal(size=n).astype(np.float32))
+
+        w, u = bf16(rows * h * c), bf16(c * h * k)
+        xn, inv = floats(m * c * h), floats(m * c)
+        low = floats(m * rows)
+        results = []
+        for module in (ref, rust):
+            partial, mixed = d.output(m * rows * c), d.output(m * h)
+            d.launch(
+                module,
+                "q4r_hc_dots_rows",
+                ((m + 7) // 8, (rows + 31) // 32, c),
+                256,
+                [w, xn, inv, partial, rows, h, c, m],
+            )
+            d.launch(
+                module,
+                "q4r_hc_up_combine_rows",
+                ((h + 7) // 8, (m + 7) // 8, 1),
+                256,
+                [u, low, rows, xn, mixed, h, c, k, m],
+            )
+            results.append(
+                np.concatenate((d.read(partial, m * rows * c), d.read(mixed, m * h)))
+            )
+        compare(f"hc tiles m={m}", results)
         d.clear()
 
 
@@ -311,6 +355,7 @@ def verify(out, tile):
             )
         compare(f"mtp norm/add m={m}", results)
         d.clear()
+    hc_tiles(d, rng, ref, rust)
     salt_experts(d, rng, out, rust)
     bf16_dense(d, rng, out, rust)
     for module in d.modules.values():
