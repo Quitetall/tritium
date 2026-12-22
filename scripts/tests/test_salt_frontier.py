@@ -62,6 +62,32 @@ class Frontier(unittest.TestCase):
             with self.assertRaises(ValueError):
                 route.solve(bad, hits, 2, 99)
 
+    def test_reserve_limits_and_zero_reserve_control(self):
+        from unittest.mock import patch
+        import numpy as np
+
+        cal = [dict(p2_loss=10., p3_loss=2.*i, gate_loss=4.+i, down_loss=5.-i)
+               for i in range(4)]
+        counts = dict(serial=np.asarray([21, 9, 5, 2]), reuse8=np.asarray([9, 8, 4, 2]))
+        with patch.object(route, "BUDGETS", (1, 2)):
+            plain = list(route.policies(cal, counts))
+            checks = list(route.policies(cal, counts, reserve=True))
+        self.assertEqual(len(checks), 12)
+        for row in checks:
+            self.assertEqual(row["planes"], "matrix")
+            n = row["budget"]
+            mode = row["mode"]
+            self.assertIn(mode, counts)
+            nominal = 3*counts[mode].sum()*n//4
+            self.assertEqual(row["nominal"], nominal)
+            self.assertEqual(row["limit"], nominal*(100-row["reserve"])//100)
+            self.assertLessEqual(row["reads"], row["limit"])
+            if row["reserve"] == 0:
+                control = next(x for x in plain if x["planes"] == "matrix"
+                               and x["mode"] == mode and x["budget"] == n)
+                for k, v in control.items():
+                    self.assertEqual(row[k], v)
+
     def test_matrix_cost_and_selective_composition(self):
         ids = torch.tensor([[1, 0], [2, 3]]*4)
         frequency = route.frequencies(ids, 4)

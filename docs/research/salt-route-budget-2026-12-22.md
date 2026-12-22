@@ -111,3 +111,21 @@ concerns aggregate logical payload under a fixed route distribution.
 It cannot guarantee a latency or memory-bandwidth ceiling. Keep these
 methods experimental. The next test should reserve part of the fitted
 budget and measure the overrun on fresh sequences.
+
+## Follow-up protocol for traffic reserves
+
+Run the same command with `--reserve` at a fresh output path. Retain
+the calibration panel, the calibration-only matrix choices, both serial
+and reuse8 accounting and all three storage budgets. Re-optimize at
+100%, 90% and 80% of the original **additional** payload allowance.
+Leave base precision and values fixed. The unreserved assignments must
+match the prior panel before comparing results.
+
+Use rows 2, 11, 20 and so on as the first separate check panel, then
+3, 12, 21 and so on as the second. Freeze these checks before the run.
+Retain 256 tokens per sequence. Compare the full output errors, number
+of aggregate overruns of the original limits across the twelve panel
+and policy pairs per reserve, and per-sequence overruns using actual
+per-sequence routing. Report the cost in recovery and any reversals.
+Keep the two panels separate. A reduction in mean traffic cannot
+establish a per-request guarantee.
