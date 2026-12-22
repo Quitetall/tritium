@@ -19,6 +19,10 @@ import salt_moe_output as moe
 OPTIONS = ("p2_loss", "down_loss", "gate_loss", "p3_loss")
 HOLDOUT = "10d7b1b1fe4b685b87f39f3e2022ca430c8f4614c9312ec0ba173bdcb6ea8deb"
 BUDGETS = (32, 64, 128)
+RESERVE_PANELS = {
+    2: "9ba622fb7d5f21e3a9c56342f688022815e34582663b36c0b7475f305f937481",
+    3: "f782372cad60c96bfc60c3cde0bf6cff70f05a35f99f16885295a1572296b6dc",
+}
 
 
 def subsets(root):
@@ -32,6 +36,21 @@ def subsets(root):
     if len(new) != len(hold) or new & old:
         raise ValueError("panel overlap")
     return dict(calibration=earlier["calibration"], check=hold)
+
+
+def reserve_subsets(root):
+    previous = subsets(root)
+    inputs = torch.load(root / "calibration.pt", map_location="cpu", weights_only=True)["input_ids"]
+    seen = set(map(moe.digest, torch.cat(list(previous.values()))))
+    rows = dict(calibration=previous["calibration"])
+    for start, checksum in RESERVE_PANELS.items():
+        x = inputs[start::9, :256].long().contiguous()
+        keys = set(map(moe.digest, x))
+        if x.shape != (16, 256) or moe.digest(x) != checksum or len(keys) != 16 or seen & keys:
+            raise ValueError("wrong reserve panel")
+        seen.update(keys)
+        rows[f"check{start}"] = x
+    return rows
 
 
 def frequencies(ids, experts):
@@ -134,18 +153,25 @@ def solve(gain, hits, space, limit, *, whole=False):
                 used=int(best.sum()), reads=int(hits @ best), space=space, limit=limit)
 
 
-def policies(calibration, counts):
+def policies(calibration, counts, *, reserve=False):
     gain = np.asarray([[item["p2_loss"]-item[key] for key in OPTIONS] for item in calibration])
     for n in BUDGETS:
         space = 3*n
-        for mode in ("static", "serial", "reuse8"):
+        modes = ("serial", "reuse8") if reserve else ("static", "serial", "reuse8")
+        for mode in modes:
             hits = counts["serial" if mode == "static" else mode]
             limit = int(hits.sum())*3
             if mode != "static":
                 limit = limit*n//len(hits)
-            for whole in (True, False):
-                result = solve(gain, hits, space, limit, whole=whole)
-                yield dict(planes="whole" if whole else "matrix", budget=n, mode=mode, **result)
+            if reserve:
+                for percent in (0, 10, 20):
+                    result = solve(gain, hits, space, limit*(100-percent)//100)
+                    yield dict(planes="matrix", budget=n, mode=mode, reserve=percent,
+                               nominal=limit, **result)
+            else:
+                for whole in (True, False):
+                    result = solve(gain, hits, space, limit, whole=whole)
+                    yield dict(planes="whole" if whole else "matrix", budget=n, mode=mode, **result)
 
 
 def compose(buf, ids, plan):
@@ -181,7 +207,7 @@ def run(args):
     source = moe.Qwen4LayerSource(config, moe.SafetensorsCheckpoint(args.model))
     layer = source.load_layer(0, torch.device("cpu"))
     embed = source.dense(moe.LANGUAGE_PREFIX+"embed_tokens.weight", torch.device("cpu"))
-    sample = subsets(args.data)
+    sample = reserve_subsets(args.data) if args.reserve else subsets(args.data)
     data = {k: moe.capture(config, layer, embed, v) for k, v in sample.items()}
     if moe.digest(data["calibration"][1]) != moe.CAL_ROUTES:
         raise ValueError("calibration drift")
@@ -197,7 +223,16 @@ def run(args):
         yield dict(kind="expert", **record)
     controls = [dict(mode="control", planes=name, plan=[i]*moe.EXPERTS)
                 for i, name in enumerate(("p2", "down", "gate", "p3"))]
-    plans = list(policies([r["calibration"] for r in records], counts["calibration"]))
+    plans = list(policies([r["calibration"] for r in records], counts["calibration"],
+                          reserve=args.reserve))
+    if args.reserve:
+        for k, (_, ids, _) in data.items():
+            samples = [frequencies(group, moe.EXPERTS) for group in ids.split(256)]
+            if len(samples) != 16:
+                raise ValueError("incomplete route counts")
+            yield dict(kind="sequence_counts", split=k,
+                       counts={mode: [sample[mode].tolist() for sample in samples]
+                               for mode in ("serial", "reuse8")})
     for policy in controls + plans:
         result = dict(kind="mixture", **policy)
         for split in data:
@@ -217,6 +252,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("model", "ternary", "data", "output"):
         parser.add_argument("--"+field, type=Path, required=True)
+    parser.add_argument("--reserve", action="store_true",
+                        help="use two separate panels and reserve 0, 10 or 20 percent of extra payload")
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.set_grad_enabled(False)
