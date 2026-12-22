@@ -1521,6 +1521,35 @@ fn adaptive_decode_backs_off_to_serial_after_expensive_misses() {
     );
 }
 
+#[test]
+fn adaptive_decode_uses_one_bounded_probe_after_a_miss() {
+    use tritium_nn::Qwen4MtpPolicy;
+    let costs = [0.007, 0.0124, 0.0156, 0.0189];
+    let mut p = Qwen4MtpPolicy::calibrated(costs);
+    assert_eq!(p.depth(128), 1);
+    p.observe(1, 0, costs[1]);
+    assert_eq!(p.depth(7), 0);
+    assert_eq!(p.depth(8), 1);
+    let mut miss = p;
+    miss.observe(1, 0, costs[1]);
+    assert_eq!(miss.depth(128), 0);
+    miss.observe(1, 1, costs[1]);
+    assert_eq!(miss.depth(128), 0);
+    p.observe(1, 1, costs[1]);
+    assert_eq!(p.depth(128), 1);
+    for _ in 0..6 {
+        let k = p.depth(128);
+        assert!(k > 0);
+        p.observe(k, k, costs[k]);
+    }
+    assert_eq!(p.depth(128), 3);
+    p.observe(3, 2, costs[3]);
+    assert_eq!(p.depth(2), 1);
+    assert_eq!(p.depth(128), 2);
+    p.observe(2, 3, costs[2]);
+    assert_eq!(p.depth(128), 0);
+}
+
 // ------------------------------------------------- expert extra planes
 
 /// Experts given one extra plane per layer: a few, none, every one, and two at
