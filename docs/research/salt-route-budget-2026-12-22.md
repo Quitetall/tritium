@@ -61,3 +61,53 @@ CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS
   python3 -B scripts/salt_route_budget.py --model "$MODEL" --ternary "$QUANT" \
   --data "$DATA" --output "$REPORT"
 ```
+
+## Results
+
+At commit `8e9b7fb182e08735a0aaf0dd85b709f01a25f7a0` the command above
+ran in 284.06 seconds on an i9-14900K, four PyTorch 2.11 threads, peak
+RSS 4,855,492 KiB. The host was shared. The reference fallback handled
+the causal convolution and gated delta rule. The [22 assignments and all
+expert records](../experiments/salt/route-budget-20261222/trials.jsonl)
+include the actual file, input, activation and route digests. The separate
+routeAudit1 accounting check reproduced scores, byte totals, calibration
+constraints and the earlier routes, weights and P2 and P3 errors. See the
+[full summary](../experiments/salt/route-budget-20261222/summary.csv).
+
+P2's squared error divided by BF16-source output energy was 0.003869.
+P3 reduced it to 0.001660. Recovery is the fraction of that gap closed
+on the 16 check sequences. P2 takes 3.500 bits per routed expert weight
+in B3 with FP16 scales. Serial and reuse8 extra bytes are relative to
+11.010 and 7.950 MB per check token respectively. Static selects with
+no traffic cap. The whole and matrix columns compare the two option
+sets at identical calibration budgets. The last three columns describe
+the matrix assignment.
+
+| Budget | Policy | Whole recovery | Matrix recovery | B3 bits/weight | Extra serial | Extra reuse8 |
+|---|---|---:|---:|---:|---:|---:|
+| 32 | Static | 54.41% | 54.34% | 3.719 | 12.79% | 12.32% |
+| 32 | Serial | 30.26% | 37.71% | 3.639 | 6.65% | 6.79% |
+| 32 | Reuse8 | 30.29% | 38.52% | 3.632 | 6.74% | 6.64% |
+| 64 | Static | 76.58% | 76.74% | 3.938 | 23.01% | 22.78% |
+| 64 | Serial | 53.43% | 58.59% | 3.812 | 13.31% | 13.63% |
+| 64 | Reuse8 | 53.07% | 57.59% | 3.794 | 12.76% | 12.83% |
+| 128 | Static | 92.73% | 92.70% | 4.375 | 37.51% | 36.90% |
+| 128 | Serial | 83.31% | 83.17% | 4.115 | 26.05% | 26.24% |
+| 128 | Reuse8 | 82.29% | 83.29% | 4.102 | 26.25% | 26.13% |
+
+Under the tightest serial cap, 47 down-only, one gate/up-only and four
+joint upgrades beat 24 joint upgrades on 15 of 16 sequences. The gain
+was 7.45 percentage points with 0.054 percentage points more routed
+traffic. The gap shrank to 5.16 points at the middle budget. At the
+largest serial budget it reversed by 0.13 points. Static storage control
+alone gave almost identical recovery for the two option sets. Across
+the 18 assignments, the additive calibration upper bound exceeded
+the feasible score by at most 1.79% of that score.
+
+**The nominal traffic caps did not transfer.** All twelve constrained
+assignments met their calibration limits. Every one exceeded its chosen
+limit on the check rows, even after accounting for reuse. The limit
+concerns aggregate logical payload under a fixed route distribution.
+It cannot guarantee a latency or memory-bandwidth ceiling. Keep these
+methods experimental. The next test should reserve part of the fitted
+budget and measure the overrun on fresh sequences.
