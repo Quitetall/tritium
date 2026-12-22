@@ -30,6 +30,53 @@ struct Dispatch {
     long: Option<Qwen4MtpPolicy>,
 }
 
+impl Dispatch {
+    fn retime(&mut self, costs: [f64; 4]) {
+        let local = Qwen4MtpPolicy::calibrated(costs);
+        let usable = (local.depth(4) != 0).then_some(local);
+        self.short = self.short.and(usable);
+        self.long = self.long.and(usable);
+    }
+}
+
+// Profile eligibility is an admission decision, not a cross-compiler clock.
+// Time both sides of the comparison on the loaded graphs. Keep calibration
+// out of the caller's token stream and clear both KV positions before use.
+fn measure_costs(model: &mut Qwen4TernaryResident) -> Result<[f64; 4], tritium_nn::NnError> {
+    use std::time::Instant;
+    // A short, fixed numeric sequence disjoint from the benchmark requests.
+    let mut times: [[f64; 9]; 4] = [[0.0; 9]; 4];
+    for (depth, samples) in times.iter_mut().enumerate() {
+        model.reset()?;
+        let mut pending = vec![model.prefill_mtp(&[16, 11, 220, 17, 11, 220, 18, 11])?];
+        for round in 0..=samples.len() {
+            let current = *pending
+                .last()
+                .ok_or_else(|| tritium_nn::NnError::Backend("missing calibration token".into()))?;
+            let start = Instant::now();
+            if depth == 0 {
+                pending[0] = model.step(current)?;
+            } else {
+                let guesses = model
+                    .executor_mut()
+                    .mtp_propose(&pending, depth)
+                    .map_err(|e| tritium_nn::NnError::Backend(e.to_string()))?;
+                let mut input = [current; 4];
+                input[1..1 + guesses.len()].copy_from_slice(&guesses);
+                pending = model.verify_mtp(&input[..1 + guesses.len()])?;
+            }
+            if round != 0 {
+                samples[round - 1] = start.elapsed().as_secs_f64();
+            }
+        }
+    }
+    model.reset()?;
+    Ok(times.map(|mut row| {
+        row.sort_by(f64::total_cmp);
+        row[row.len() / 2]
+    }))
+}
+
 impl Profile {
     fn dispatch(&self) -> Option<Dispatch> {
         Qwen4MtpPolicy::admit(self.costs, self.mixed)?;
@@ -338,16 +385,25 @@ impl Qwen {
                         layers: None,
                     };
                     let mut model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
-                    let mtp = dispatch(&cuda, &mut model, free, context);
+                    let mut mtp = dispatch(&cuda, &mut model, free, context);
                     model.executor_mut().prepare_serving_graphs()
                         .map_err(|e| crate::Error::invalid(e.to_string()))?;
+                    let trace_mtp = std::env::var_os("TRITIUM_QWEN4_TRACE_MTP").as_deref()
+                        == Some(std::ffi::OsStr::new("1"));
+                    if let Some(policy) = &mut mtp {
+                        let costs = measure_costs(&mut model)
+                            .map_err(|e| crate::Error::invalid(e.to_string()))?;
+                        policy.retime(costs);
+                        if trace_mtp {
+                            eprintln!("Qwen4 local MTP seconds={costs:?}");
+                        }
+                    }
                     Ok((
                         cuda,
                         Decoder {
                             model,
                             mtp,
-                            trace_mtp: std::env::var_os("TRITIUM_QWEN4_TRACE_MTP").as_deref()
-                                == Some(std::ffi::OsStr::new("1")),
+                            trace_mtp,
                             prefix: None,
                             context,
                             vocab,
@@ -456,6 +512,25 @@ impl Qwen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_timing_only_retunes_previously_admitted_buckets() {
+        let pinned = Qwen4MtpPolicy::calibrated([0.009, 0.0116, 0.0149, 0.0188]);
+        let mut dispatch = Dispatch {
+            short: None,
+            long: Some(pinned),
+        };
+        dispatch.retime([0.014, 0.021, 0.027, 0.032]);
+        assert!(dispatch.short.is_none());
+        let mut p = dispatch.long.unwrap();
+        for _ in 0..6 {
+            let k = p.depth(128);
+            assert!(k > 0);
+            p.observe(k, k, [0.014, 0.021, 0.027, 0.032][k]);
+        }
+        dispatch.retime([0.009, 0.022, 0.027, 0.032]);
+        assert!(dispatch.long.is_none());
+    }
 
     #[test]
     fn verified_tokens_stream_individually_and_cancel_inside_a_round() {
