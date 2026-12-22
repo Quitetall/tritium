@@ -1,0 +1,89 @@
+//! Controlled experiments on full-coverage finite integer loss credit.
+//! See scripts/run-eat-discrete.py for the fixed split, sweep and paired comparison.
+#[path = "ternary_discrete/credit.rs"]
+mod credit;
+#[allow(dead_code)]
+#[path = "ternary_lab/model.rs"]
+mod model;
+#[allow(dead_code)]
+#[path = "ternary_lab/numeric.rs"]
+mod numeric;
+#[path = "ternary_discrete/state.rs"]
+mod state;
+
+use credit::Credit;
+use model::{Example, Model};
+use numeric::Rng;
+use serde_json::{Value, json};
+use state::{Optimizer, Stats};
+use std::{path::Path, time::Instant};
+
+fn evaluate(m: &Model, eval: &[Example]) -> Value {
+    let mut correct = 0;
+    let mut loss = 0i128;
+    for x in eval {
+        let a = m.forward(x);
+        loss += m.loss_from(x, &a);
+        let best = (1..m.outputs).fold(0, |b, k| if a.output[k] > a.output[b] { k } else { b });
+        correct += usize::from(best == x.label);
+    }
+    let hash = blake3::hash(&m.trits.iter().map(|&t| t as u8).collect::<Vec<_>>());
+    json!({"count":eval.len(), "correct":correct, "loss_sum":loss, "model":hash.to_hex().to_string()})
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [dir, arm, param, seed, stage] = &args[..] else {
+        return Err("usage: ternary_discrete IDX_DIR ARM PARAM SEED tune|paired".into());
+    };
+    let seed = seed.parse::<u64>().map_err(|_| "bad seed")?;
+    let param = param.parse::<u32>().map_err(|_| "bad parameter")?;
+    let dir = Path::new(dir);
+    let all = model::mnist(
+        &dir.join("train-images-idx3-ubyte"),
+        &dir.join("train-labels-idx1-ubyte"),
+    )?;
+    if all.len() != 60_000 {
+        return Err("expected training IDX, 60000 records".into());
+    }
+    let (train, valid) = all.split_at(55_000);
+    let (steps, eval) = match (stage.as_str(), seed) {
+        ("tune", 101) => (10_000u64, &valid[..1000]),
+        ("paired", 1..=5) => (20_000u64, &valid[1000..]),
+        _ => return Err("inconsistent split and seed".into()),
+    };
+    let mut m = Model::new(784, 128, 10, &mut Rng(seed));
+    let (signal, mut optimizer) = Optimizer::new(arm, param, &mut m, seed)?;
+    let mut stats = Stats::new(m.trits.len());
+    let mut g = vec![0; m.trits.len()];
+    let mut curve = vec![json!({"at":0,"eval":evaluate(&m, eval)})];
+    let mut begin = Instant::now();
+    let mut elapsed = std::time::Duration::ZERO;
+    for step in 0..steps {
+        let mut sampler = Rng(seed
+            .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .max(1));
+        let i = sampler.below(train.len() as u64) as usize;
+        signal.fill(&m, &train[i], &mut g);
+        optimizer.update(&mut m, &g, &mut stats);
+        if (step + 1) % 5000 == 0 {
+            elapsed += begin.elapsed();
+            m.validate()?;
+            curve.push(
+                json!({"at":step+1,"eval":evaluate(&m,eval),"changes":stats.changes,
+                "reversals":stats.reversals, "train_us":elapsed.as_micros()}),
+            );
+            begin = Instant::now();
+        }
+    }
+    println!(
+        "{}",
+        json!({"arm":arm, "param":param,"seed":seed,"stage":stage,"steps":steps,
+        "weights":m.trits.len(), "state_bytes":optimizer.bytes(), "signal":format!("{signal:?}"),
+        "scratch_credit_bytes":std::mem::size_of_val(g.as_slice()),
+        "instrumentation_bytes":stats.last.len(), "curve":curve, "train_us":elapsed.as_micros(),
+        "nonzero":stats.nonzero,"underflow":stats.underflow,"saturated":stats.saturated,
+        "changes":stats.changes,"reversals":stats.reversals,"jumps":stats.jumps})
+    );
+    Ok(())
+}
