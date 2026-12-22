@@ -386,3 +386,8 @@ economical of the measured additions in optimizer bytes.
 [Protocol](experiments/eat-o/matched-20261222/protocol.md) for the
 two-plane STE and integer comparison, including conventional SGD,
 teacher hints, output-only growth and a NITI-style int8 update.
+
+[Results](experiments/eat-o/matched-20261222/results.md) cover all 92 trials.
+Full P2 finite and FP32 STE matched mean accuracy on this split. Same-state
+STE was faster with fewer reversals. The NITI-style int8 control and
+continuous SGD reached higher accuracy.
