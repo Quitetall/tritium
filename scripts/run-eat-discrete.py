@@ -38,6 +38,12 @@ PLANE_ARMS = {
     "ste/carry": [4], "raw-edge/linear9": [4], "salt/one": [4],
     **{"salt/"+name: [2,3,4,5,6] for name in ("two","grow","output","cost")},
 }
+MATCHED_ARMS = {
+    "ste/carry": [4], "salt/one":[4],
+    "int8/shift": [1, 2, 3, 4, 5], "float/sgd": [4, 5, 6, 7, 8],
+    **{"salt/" + name: [2, 3, 4, 5, 6] for name in
+       ("cost", "ste16", "master", "output", "master-output", "hints")},
+}
 SEEDS = [1, 2, 3, 4, 5]
 
 
@@ -84,9 +90,9 @@ def main():
     p.add_argument("data", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--workers", type=int, choices=range(1, 9), default=1)
-    p.add_argument("--study", choices=["credit", "range", "planes"], default="credit")
+    p.add_argument("--study", choices=["credit", "range", "planes", "matched"], default="credit")
     args = p.parse_args()
-    arms = {"credit": ARMS, "range": RANGE_ARMS, "planes": PLANE_ARMS}[args.study]
+    arms = {"credit": ARMS, "range": RANGE_ARMS, "planes": PLANE_ARMS, "matched": MATCHED_ARMS}[args.study]
     exe, data, out = (path.resolve() for path in (args.exe, args.data, args.out))
     ref = ROOT / "docs/experiments/eat-o/credit-20261002/protocol.json"
     expected = json.loads(ref.read_text())["data_sha256"]

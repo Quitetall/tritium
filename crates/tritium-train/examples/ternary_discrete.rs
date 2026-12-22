@@ -1,5 +1,7 @@
 //! Controlled experiments on full-coverage finite integer loss credit.
 //! See scripts/run-eat-discrete.py for the fixed split, sweep and paired comparison.
+#[path = "ternary_discrete/controls.rs"]
+mod controls;
 #[path = "ternary_discrete/credit.rs"]
 mod credit;
 #[allow(dead_code)]
@@ -44,6 +46,7 @@ fn training_index(seed: u64, step: u64, n: usize) -> usize {
 
 fn run_planes(
     mut network: planes::Planes,
+    teacher: Option<Vec<f32>>,
     train: &[Example],
     eval: &[Example],
     seed: u64,
@@ -54,7 +57,8 @@ fn run_planes(
     let mut elapsed = std::time::Duration::ZERO;
     for step in 0..steps {
         let x = &train[training_index(seed, step, train.len())];
-        network.step(x, step);
+        let hint = teacher.as_ref().map(|w| controls::targets(w, x));
+        network.step_with_hint(x, step, hint.as_deref());
         if (step + 1) % 5000 == 0 {
             elapsed += begin.elapsed();
             let stats = network.stats();
@@ -93,26 +97,55 @@ fn main() -> Result<(), String> {
     let mut m = Model::new(784, 128, 10, &mut Rng(seed));
     if matches!(
         arm.as_str(),
-        "salt/one" | "salt/two" | "salt/grow" | "salt/output" | "salt/cost"
+        "salt/one"
+            | "salt/two"
+            | "salt/grow"
+            | "salt/output"
+            | "salt/cost"
+            | "salt/ste16"
+            | "salt/master"
+            | "salt/master-output"
+            | "salt/hints"
+            | "int8/shift"
+            | "float/sgd"
     ) {
         if param > 16 {
             return Err("bad shift".into());
         }
         let weights = m.trits.len();
-        let mut report = run_planes(
-            planes::Planes::new(m, arm, param, steps),
-            train,
-            eval,
-            seed,
-            steps,
-        );
+        let mut report = if matches!(arm.as_str(), "int8/shift" | "float/sgd") {
+            controls::run(m, train, eval, arm, param, seed, steps)
+        } else {
+            let begin = Instant::now();
+            let teacher = (arm == "salt/hints").then(|| controls::teacher(&m, train, seed, 20_000));
+            let setup = begin.elapsed().as_micros();
+            let mut r = run_planes(
+                planes::Planes::new(m, arm, param, steps),
+                teacher,
+                train,
+                eval,
+                seed,
+                steps,
+            );
+            if arm == "salt/hints" {
+                r["teacher_bytes"] = json!(weights * 4);
+                r["teacher_train_us"] = json!(setup);
+                r["teacher_steps"] = json!(20_000);
+            }
+            r["signal"] = json!(match arm.as_str() {
+                "salt/master" | "salt/master-output" => "STE float master",
+                "salt/ste16" => "STE integer carry",
+                "salt/hints" => "integer edges with teacher logits",
+                _ => "RawEdge",
+            });
+            r
+        };
         report["arm"] = json!(arm);
         report["param"] = json!(param);
         report["seed"] = json!(seed);
         report["stage"] = json!(stage);
         report["weights"] = json!(weights);
         report["steps"] = json!(steps);
-        report["signal"] = json!("RawEdge");
         println!("{report}");
         return Ok(());
     }

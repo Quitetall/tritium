@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 struct Plane {
     trits: Vec<i8>,
     evidence: Vec<i16>,
+    master: Vec<f32>,
     scale: i64,
     cost: u32,
     stats: Stats,
@@ -21,8 +22,29 @@ impl Plane {
             scale,
             cost,
             evidence,
+            master: Vec::new(),
             stats,
         }
+    }
+
+    fn use_master(&mut self) {
+        self.master = self.trits.iter().map(|&t| f32::from(t)).collect();
+        self.evidence = Vec::new();
+    }
+
+    fn master_step(&mut self, i: usize, g: f32, shift: u32) -> i8 {
+        if g == 0. {
+            return 0;
+        }
+        self.stats.nonzero += 1;
+        let old = self.trits[i];
+        let value = self.master[i] - g * 2f32.powi(-5 - (shift + self.cost) as i32);
+        assert!(value.is_finite());
+        self.stats.underflow += u64::from(value == self.master[i]);
+        self.master[i] = value;
+        let t = value.round().clamp(-1., 1.) as i8;
+        self.stats.change(i, &mut self.trits[i], t);
+        (t - old) * self.scale as i8
     }
 
     fn apply(&mut self, i: usize, credit: i64, shift: u32) -> i8 {
@@ -59,6 +81,8 @@ pub(super) struct Planes {
     shift: u32,
     cost: u32,
     output_only: bool,
+    ste: bool,
+    master: bool,
     split: usize,
 }
 
@@ -78,14 +102,20 @@ impl Planes {
             layers: vec![Plane::new(m.trits.clone(), 3, 0)],
             net: m,
             shift,
-            cost: u32::from(arm == "salt/cost"),
+            cost: u32::from(matches!(
+                arm,
+                "salt/cost" | "salt/ste16" | "salt/master" | "salt/hints"
+            )),
+            ste: matches!(arm, "salt/ste16" | "salt/master" | "salt/master-output"),
+            master: matches!(arm, "salt/master" | "salt/master-output"),
             grow: match arm {
                 "salt/one" => None,
                 "salt/grow" => Some(steps / 2),
-                "salt/two" | "salt/output" | "salt/cost" => Some(0),
+                "salt/two" | "salt/output" | "salt/cost" | "salt/ste16" | "salt/master"
+                | "salt/master-output" | "salt/hints" => Some(0),
                 _ => unreachable!(),
             },
-            output_only: arm == "salt/output",
+            output_only: matches!(arm, "salt/output" | "salt/master-output"),
             split,
         };
         for t in &mut value.net.trits {
@@ -93,6 +123,11 @@ impl Planes {
         }
         if value.grow == Some(0) {
             value.add_plane();
+        }
+        if value.master {
+            for layer in &mut value.layers {
+                layer.use_master();
+            }
         }
         value
     }
@@ -132,12 +167,24 @@ impl Planes {
         (raw, hidden, output)
     }
 
+    #[cfg(test)]
     pub(super) fn step(&mut self, x: &Example, step: u64) {
+        self.step_with_hint(x, step, None);
+    }
+
+    pub(super) fn step_with_hint(&mut self, x: &Example, step: u64, hint: Option<&[i64]>) {
         if self.grow == Some(step) {
             self.add_plane();
         }
         let (raw, h, mut err) = self.forward(x);
-        err[x.label] -= 256 * 24;
+        if let Some(hint) = hint {
+            assert_eq!(hint.len(), err.len());
+            for (e, &t) in err.iter_mut().zip(hint) {
+                *e -= t;
+            }
+        } else {
+            err[x.label] -= 256 * 24;
+        }
         let pixels: Vec<_> = x
             .pixels
             .iter()
@@ -147,7 +194,7 @@ impl Planes {
         let m = &mut self.net;
         for j in 0..m.hidden {
             let rem = raw[j] - h[j] * 768;
-            if h[j] == 0 && rem <= 2 {
+            if h[j] == 0 && (self.ste || rem <= 2) {
                 continue;
             }
             let mut linear = 0;
@@ -164,6 +211,16 @@ impl Planes {
                         break;
                     }
                     let d = b.scale * i64::from(v);
+                    if self.ste {
+                        // Linear extension of hidden truncation. Use the same
+                        // raw loss and trit spacing as the finite-credit arms.
+                        m.trits[i] += if self.master {
+                            b.master_step(i, (linear * d) as f32 / (216. * 2048.), self.shift)
+                        } else {
+                            b.apply(i, linear * d / 216, self.shift)
+                        };
+                        continue;
+                    }
                     let up = if rem + d >= 768 { linear + square } else { 0 };
                     let down = if h[j] > 0 && rem < d {
                         linear - square
@@ -189,7 +246,15 @@ impl Planes {
                         i
                     };
                     let v = b.scale * hidden;
-                    let g = (2 * e - i64::from(b.trits[pos]) * v) * v * 32 / 9;
+                    if self.master {
+                        m.trits[i] += b.master_step(pos, (2 * e * v) as f32 / 576., self.shift);
+                        continue;
+                    }
+                    let g = if self.ste {
+                        2 * e * v * 32 / 9
+                    } else {
+                        (2 * e - i64::from(b.trits[pos]) * v) * v * 32 / 9
+                    };
                     m.trits[i] += b.apply(pos, g, self.shift);
                 }
             }
@@ -222,7 +287,7 @@ impl Planes {
             "scale_numerator":p.scale,"cost_bits":p.cost,"changes":p.stats.changes,
             "reversals":p.stats.reversals,"jumps":p.stats.jumps,
             "underflow":p.stats.underflow,"saturated":p.stats.saturated,"nonzero":p.stats.nonzero,
-            "state_bytes":p.evidence.len()*2,"trit_bytes":p.trits.len(),
+            "state_bytes":p.evidence.len()*2+p.master.len()*4,"trit_bytes":p.trits.len(),
             "nonzero_weights":p.trits.iter().filter(|&&x|x!=0).count()
         })).collect();
         let sum = |key: &str| {
@@ -269,6 +334,31 @@ mod tests {
             assert_eq!(p.layers[0].stats, stats);
         }
         assert!(stats.nonzero > 0 && stats.changes > 0);
+    }
+
+    #[test]
+    fn matched_controls_use_the_same_forward_and_different_banks() {
+        let mut rng = Rng(339);
+        let m = Model::new(128, 16, 4, &mut rng);
+        let mut controls = ["salt/cost", "salt/master", "salt/ste16"]
+            .map(|arm| Planes::new(m.clone(), arm, 4, 20));
+        let x = Example {
+            pixels: vec![255; 128],
+            label: 0,
+        };
+        assert_eq!(controls[0].forward(&x), controls[1].forward(&x));
+        assert_eq!(controls[0].forward(&x), controls[2].forward(&x));
+        let count = m.trits.len();
+        for (i, c) in controls.iter_mut().enumerate() {
+            assert_eq!(
+                c.stats()["state_bytes"],
+                if i == 1 { count * 8 } else { count * 4 }
+            );
+            for j in 0..10 {
+                c.step(&x, j);
+            }
+            assert!(c.layers[0].stats.nonzero > 0 && c.layers[1].stats.nonzero > 0);
+        }
     }
 
     #[test]
