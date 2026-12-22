@@ -1,4 +1,4 @@
-"""Compare the Ada Qwen4 launch ABI against the actual NVCC reference PTX."""
+"""Compare the Ada Qwen4 launch ABI against the unoptimized Rust device references."""
 
 import argparse
 import re
@@ -35,7 +35,7 @@ def verify(out):
             ):
                 wanted[name] = args
     candidate = out / "qwen4_oxide.ptx"
-    # New greedy screen kernels, not part of the NVCC reference.
+    # Screening entries have a separate exhaustive greedy audit.
     wanted.update(
         {
             "q4s_pack": ("u64",) * 3 + ("u32",),
