@@ -38,24 +38,108 @@ blut/data/drafter-8L768-s3.gguf. Check the log for skips.
 TRITIUM_GEMV_PILOT=rust cargo test --locked --release -p tritium-nn --features cuda --test acceptance -- --nocapture --test-threads=1 cuda_greedy_matches_transformers cuda_perplexity_within_1pct cuda_truncate_kv_matches_fresh_prefill
 ```
 
+## Device-resident greedy generation
+
+With the current Rust image and screened target, the existing
+`decode_greedy_chain` and cancellable variant feed each selected ID
+directly into the next graph replay. The host queues one replay per
+step, uploads one control header and reads one ID array per chain.
+The last kernel writes the selected ID, updates the position and switches
+attention widths at bucket boundaries. EOS is included once. Remaining
+replays freeze the input and return sentinel IDs. Cancellation drains
+outstanding work without publishing a new KV watermark. The full-logit
+path, older images and the drafter retain the previous chain implementation.
+
+For the benchmark, set `TRITIUM_GENERATE_CHUNK=64` for up to 64 tokens per
+transfer. Use 1 (default) for per-token greedy steps. The fixed-length
+benchmark disables EOS termination and includes the final readback in
+elapsed time. Use the per-token path for the exhaustive head audit.
+The serving generator keeps its existing streaming chunk limits.
+
+## Packed target experiments
+
+Use the current pinned Rust image and set `TRITIUM_DECODE_EXPERIMENTS` to
+one or more of `fuse,keys,head4` separated by commas. Unset it for the
+baseline. These options apply to the 2560-wide target. Each combination
+has a separate tuning cache. Use `TRITIUM_DECODE_TUNE=off` for fixed
+launch geometry when comparing the options.
+
+* `fuse` uses one cooperative launch for each of QKV and gate/up. Block
+  zero computes the canonical activation normalization and quantization.
+  Other blocks prefetch packed rows. All 120 blocks cross a grid barrier
+  before consuming the shared result from the existing device scratch.
+  This saves two launches per layer and retains the global activation
+  scratch. The driver must support cooperative launches and the grid
+  must fit. Do not combine with the older `TRITIUM_FUSE_QKV=1` pilot.
+* `keys` mirrors keys as [tile, KV head, component, lane] with 32 tokens
+  per tile. Warp lanes read adjacent keys at the same component. Values
+  already have contiguous output columns and stay in the canonical arena.
+  RoPE writes both key layouts. After prefill or other canonical writes
+  the next graph step refreshes missing rows. The mirror costs 300 MiB
+  for 30 layers at capacity 4096. Rollback truncates its valid prefix.
+* `head4` uses 40 groups of 64 FP16 weights per row. The current
+  image stores the FP16 minimum and maximum in each metadata word,
+  with two unsigned codes per byte. The previous pinned image retains
+  its symmetric scale and offset codes. Both read 1440 bytes per row.
+  For the new image let s = (max - min)/15 and M = max(abs(min), abs(max)).
+  The radius is the sum of (0.501 s + 0.00005 M) times each group
+  activation L1 norm, plus 1e-25. Nearest rounding costs half a step.
+  The magnitude term covers endpoint arithmetic, the estimate and the
+  exact dot even for constant groups. Only the estimate uses explicit
+  FMA and multiplication by rounded 1/15. Each dot has fewer than 100 FP32
+  roundings on a path (relative error below 0.000006 when normal).
+  Subtraction and reconstruction cost less than 0.000002 M, leaving
+  slack for norm and final endpoint rounding. As with the five-bit
+  screen, the absolute term covers underflow.
+  Nonfinite rows and unsafe norms force full evaluation. Every surviving
+  row is rescored from FP16. Use the head audit to measure total logical
+  reads, since extra survivors can erase the screening savings.
+  Do not combine with `TRITIUM_FULL_HEAD=1`.
+
+For long contexts, append `long` to the attention checker invocation.
+It checks both layouts against split attention and alternates their
+order in six rounds of 128 launches. Each line gives context, stripe
+width (0 means adaptive), round, tiled flag and microseconds per launch.
+These repeated reads use warm caches. Exclude round zero.
+For full-model measurements set `TRITIUM_LONG_DECODE=1` on gemv_decode
+with the GGUF as its only argument. Compare unset experiments against
+`keys`. Each process grows one prefix, then replays the final 64 tokens
+of each supported window through 4096 seven times. Exclude repetition
+zero and verify the JSONL tokens including the intervening chains.
+
+Run the existing attention checker with the extra argument `tiled` to
+check incremental mirror construction and all target stripe widths.
+Run the QKV checker with the extra argument `coop` for both cooperative
+projection sizes. The standard commands below still exercise the baseline.
+
 ## Native decode tuning
 
 Build the current decode image, select the Rust graph and set
 `TRITIUM_DECODE_TUNE=on` to tune once on an idle Ada GPU. Use `load`
 for a cache-only lookup, `refresh` for a new sweep or `off` (default)
-for the original geometry. This setting is independent of IMMA tuning.
+for the original geometry. Use `split` for a fixed split prefetch
+schedule. Attention issues ten 128 KiB output requests followed by
+38 gate/up requests. The following FFN normalization requests the
+remaining 64 chunks of 32 KiB, starting at the first untouched byte.
+The tuner also compares other partitions with early-only plans.
+Its v3 cache rejects overlapping or out-of-range requests.
+This setting is independent of IMMA tuning.
 The drafter and older pinned images keep their existing geometry.
 
 The cold sweep uses an empty KV arena and a synthetic token before graph
 capture for serving. It replays the 30 transformer layers at several prefix
 lengths. The vocabulary head does not depend on the configuration and is
 excluded from tuning. Candidate hidden vectors must match the untuned
-graph bit for bit. CUDA events measure the median of five batches of four
-replays. A coordinate search selects warp counts for each packed projection,
-prefetch budgets for QKV, down, attention weights and KV, then stripe widths
+graph bit for bit. CUDA events measure the median of three batches of
+three replays. The search starts with complete projection schedules, then
+crosses the attention weight and KV prefetch budgets, then explores packed
+GEMV warp counts and pairs of QKV and down budgets. Every plan is measured
+with adaptive, 32-, 64- and 128-column attention. It keeps one graph-wide
+projection schedule and selects the fastest width within that schedule
 for lengths 1–64, 65–127, 128–255 and 256 or more. The last bucket uses a
 384-token probe when capacity permits. This is a short-context heuristic.
-The combined settings are checked again before saving. Cache entries in
+The finalists, including the original and previous Ada schedules, run in
+both orders and must match the same reference before saving. Cache entries in
 `$XDG_CACHE_HOME/tritium` (default `~/.cache/tritium`) are keyed by GPU UUID,
 driver, image digest, capacity and graph options. A malformed entry is a miss.
 Tuning is skipped on nonempty caches or capacities below 256.

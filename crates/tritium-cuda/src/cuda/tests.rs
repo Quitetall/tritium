@@ -7410,6 +7410,19 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
 #[cfg(gemv_pilot)]
 #[test]
 fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
+    check_head_screen(false);
+}
+
+#[cfg(gemv_pilot)]
+#[test]
+fn grouped_head_matches_fp16_on_ties_outliers_and_fallbacks() {
+    if TRIO {
+        check_head_screen(true);
+    }
+}
+
+#[cfg(gemv_pilot)]
+fn check_head_screen(grouped: bool) {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
     if env!("TRITIUM_DECODE_BUNDLE") != "1" {
@@ -7423,7 +7436,13 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
             "/pilot.ptx"
         ))))
         .unwrap();
-    let bounds = module.load_function("head_bounds").unwrap();
+    let bounds = module
+        .load_function(if grouped {
+            "head_bounds4"
+        } else {
+            "head_bounds"
+        })
+        .unwrap();
     let threshold = module.load_function("head_threshold").unwrap();
     let refine = module.load_function("head_refine").unwrap();
     let full = module.load_function("lm_head_warp_f16").unwrap();
@@ -7439,10 +7458,19 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
     table[12 * width + 1] = f16::from_f32(21.0).to_bits();
     table[width] = f16::NAN.to_bits();
     table[2 * width] = 1;
+    // Constant and narrow, large-offset groups exercise the absolute
+    // magnitude term even when the quantizer step is zero.
+    table[13 * width..14 * width].fill(f16::from_f32(-2048.).to_bits());
+    table[14 * width..15 * width].fill(f16::from_f32(-1024.).to_bits());
+    table[14 * width + 1] = f16::from_f32(-1025.).to_bits();
     for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
         *x = f16::from_f32(((i * 61) % 101) as f32 / 128.0 - 0.4).to_bits();
     }
-    let (bytes, scale) = pack_head(&table);
+    let (bytes, scale) = if grouped {
+        pack_head4(&table)
+    } else {
+        pack_head(&table)
+    };
     let weights = stream.clone_htod(&table).unwrap();
     let bytes = stream.clone_htod(&bytes).unwrap();
     let scale = stream.clone_htod(&scale).unwrap();
@@ -7529,7 +7557,9 @@ fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
             }
         }
         if case == 0 {
-            assert!(estimate[12] > estimate[0]);
+            if !grouped {
+                assert!(estimate[12] > estimate[0]);
+            }
             assert_eq!(got[0], 1.25);
             assert_eq!(got[31], 1.25);
             assert_eq!(got[30], f32::NEG_INFINITY);
@@ -9081,5 +9111,77 @@ fn rust_argmax_preserves_ties_and_ignores_nan() {
             stream.clone_dtoh(&out).unwrap(),
             [-1, n as i32 - 1, n as i32 - 2]
         );
+    }
+}
+
+#[cfg(gemv_pilot)]
+#[test]
+fn feedback_honors_boundaries_eos_and_cursor() {
+    if !FEEDBACK {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/pilot.ptx"
+        ))))
+        .unwrap();
+    let feedback = module.load_function("greedy_feedback").unwrap();
+    let v = stream.clone_htod(&[1f32; 16]).unwrap();
+    let ids = stream.clone_htod(&(0..16i32).collect::<Vec<_>>()).unwrap();
+    let mut out = stream.alloc_zeros::<i32>(1).unwrap();
+    for pos in [62, 63, 125, 126, 253, 254, 4095] {
+        for (cursor, eos, halt) in [
+            (0, -1, 0),
+            (63, -1, 0),
+            (1, 15, 0),
+            (2, 15, 1),
+            (-1, -1, 0),
+            (64, -1, 0),
+        ] {
+            let mut want = [-2i32; CTRL_WORDS];
+            want[..CHAIN_START]
+                .copy_from_slice(&[3, pos, pos, 64, cursor, eos, halt, 32, 64, 128, 0]);
+            let mut ctrl = stream.clone_htod(&want).unwrap();
+            // SAFETY: one warp, 16 candidates, one output and the complete control allocation.
+            #[allow(unsafe_code)]
+            unsafe {
+                stream
+                    .launch_builder(&feedback)
+                    .arg(&v)
+                    .arg(&ids)
+                    .arg(&mut out)
+                    .arg(&mut ctrl)
+                    .launch(LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            if (0..64).contains(&cursor) {
+                want[4] += 1;
+                want[CHAIN_START + cursor as usize] = if halt == 1 { -1 } else { 15 };
+                if halt == 0 && eos == 15 {
+                    want[6] = 1;
+                }
+                if halt == 0 && eos != 15 {
+                    let config = decode_tune::Config {
+                        stripes: [32, 64, 128, 0],
+                        ..Default::default()
+                    };
+                    want[..4].copy_from_slice(&[
+                        15,
+                        pos + 1,
+                        pos + 1,
+                        config.columns(pos as usize + 2),
+                    ]);
+                }
+            }
+            assert_eq!(stream.clone_dtoh(&ctrl).unwrap(), want);
+            assert_eq!(stream.clone_dtoh(&out).unwrap(), [15]);
+        }
     }
 }

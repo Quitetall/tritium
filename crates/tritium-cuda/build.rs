@@ -197,7 +197,23 @@ fn main() {
         let bytes = std::fs::read(path).expect("read benchmark PTX");
         let digest = blake3::hash(&bytes).to_hex();
         println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
+        // Only pinned feedback images accept the extended control block.
+        let affine =
+            digest.as_str() == "42ba4c11e2e24de908d296b801714e70ae18490fd62115e79b3fe7b58ade214d";
+        println!("cargo:rustc-env=TRITIUM_AFFINE={}", u8::from(affine));
+        let trio = affine
+            || digest.as_str()
+                == "5093e354871004011c750bd6b92b899d2d59a347d943d91dc529092c5a2e25cb";
+        println!("cargo:rustc-env=TRITIUM_TRIO={}", u8::from(trio));
+        let feedback = trio
+            || digest.as_str()
+                == "3c3fdf813ecdbb3d0c9a2b0454e6b531bcb9f94a52d3f13d4db7459a1d803cf5";
+        println!("cargo:rustc-env=TRITIUM_FEEDBACK={}", u8::from(feedback));
         match digest.as_str() {
+            _ if feedback => {
+                println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1");
+                println!("cargo:rustc-env=TRITIUM_DECODE_TUNABLE=1");
+            }
             "401322cdcf19a8a688943d63edaf6259f84971517484c0d63c63e863cc56064c" => {
                 println!("cargo:rustc-env=TRITIUM_DECODE_BUNDLE=1");
                 println!("cargo:rustc-env=TRITIUM_DECODE_TUNABLE=1");

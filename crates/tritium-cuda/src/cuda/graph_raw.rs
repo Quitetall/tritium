@@ -164,6 +164,8 @@ pub(super) struct RawGraphKernels {
     #[cfg(gemv_pilot)]
     pub(super) rust_decode: bool,
     #[cfg(gemv_pilot)]
+    pub(super) extra: Option<ExtraKernels>,
+    #[cfg(gemv_pilot)]
     pub(super) head_filter: Option<[sys::CUfunction; 3]>,
     #[cfg(gemv_pilot)]
     pub(super) greedy_argmax: Option<[sys::CUfunction; 2]>,
@@ -257,6 +259,8 @@ impl RawGraphKernels {
         let kernels = Self {
             #[cfg(gemv_pilot)]
             rust_decode,
+            #[cfg(gemv_pilot)]
+            extra: None,
             #[cfg(gemv_pilot)]
             head_filter: None,
             #[cfg(gemv_pilot)]
@@ -363,8 +367,24 @@ impl RawGraphKernels {
             kernels.packed5 = Some(get(module, "packed5_gemv")?);
             kernels.greedy_argmax = Some([
                 get(module, KERNEL_NAME_ARGMAX_PARTIAL)?,
-                get(module, KERNEL_NAME_ARGMAX_COMBINE)?,
+                get(
+                    module,
+                    if FEEDBACK {
+                        "greedy_feedback"
+                    } else {
+                        KERNEL_NAME_ARGMAX_COMBINE
+                    },
+                )?,
             ]);
+            if TRIO {
+                kernels.extra = Some(ExtraKernels {
+                    refresh: get(module, "refresh_keys")?,
+                    rope: get(module, "rope_tiled")?,
+                    attention: get(module, "attention_tiled")?,
+                    projection: get(module, "cooperative_projection")?,
+                    bounds: get(module, "head_bounds4")?,
+                });
+            }
             kernels.head_filter = Some([
                 get(module, "head_bounds")?,
                 get(module, "head_threshold")?,
