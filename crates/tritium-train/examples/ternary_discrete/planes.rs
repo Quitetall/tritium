@@ -157,6 +157,11 @@ impl Planes {
         value
     }
 
+    pub(super) fn set_scale(&mut self, scale: super::signal::Scale) {
+        assert_eq!(self.net.version, 0);
+        self.signal.set_scale(scale);
+    }
+
     fn add_plane(&mut self) {
         assert_eq!(self.layers.len(), 1);
         let offset = if self.output_only { self.split } else { 0 };
@@ -317,7 +322,10 @@ impl Planes {
         identity.update(&self.net.trits.iter().map(|&v| v as u8).collect::<Vec<_>>());
         // Preserve control hashes. Activation and learned scale change the
         // deployed model even when all ternary weight bytes agree.
-        if self.signal.activation != Activation::Original || self.signal.extra() > 0 {
+        if self.signal.activation != Activation::Original
+            || self.signal.extra() > 0
+            || self.signal.denom != 24
+        {
             identity.update(&[match self.signal.activation {
                 Activation::Original => 0,
                 Activation::Eight => 8,

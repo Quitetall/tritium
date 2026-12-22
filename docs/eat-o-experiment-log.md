@@ -403,3 +403,15 @@ Hold all use of the evaluation records outside training.
 large gain from reducing the output denominator. Each learned denominator
 ended at the lower limit. The original STE comparisons used fixed scale,
 so a matched scale test is needed before drawing an optimizer conclusion.
+
+## 2026-12-22 · Matched output scale
+
+[Protocol](experiments/eat-o/scale-20261222/protocol.md) for equal
+learning-rate and scale searches under finite credit, same-bank STE
+and FP32-master STE. Select both the rate and scale before reporting
+paired validation results.
+
+[Results and counterexamples](experiments/eat-o/scale-20261222/results.md)
+cover all 237 trials. Finite P2 at divisor 6 led the matched validation
+comparison. Same-bank STE was faster, made fewer reversals at 6, and
+led on accuracy at 18. Freeze the selected configurations before testing.
