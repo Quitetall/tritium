@@ -73,6 +73,52 @@ class Frontier(unittest.TestCase):
         self.assertEqual(x.shape, ids.shape)
         self.assertTrue(torch.equal(weights[:,12],scores))
 
+    def test_whole_row_budget_matches_exhaustive_projection(self):
+        torch.set_num_threads(2)
+        gen = torch.Generator().manual_seed(43)
+        x = torch.randn(15, 768, generator=gen, dtype=torch.float64)
+        weight, base, extra = [torch.randn(2, 768, dtype=torch.float64, generator=gen)
+                               for _ in range(3)]
+        loss, flags = probe.row_costs(weight, base, extra, x)
+        best, select = probe.optimal_rows(loss, flags)
+        brute = torch.full_like(best, torch.inf)
+        for f in flags:
+            for g in flags:
+                mask = torch.stack([f,g]).bool()
+                approx = torch.where(mask.repeat_interleave(256, dim=1), extra, base)
+                cost = ((weight-approx) @ x.T).square().sum()
+                k = int(mask.sum())
+                brute[k] = min(brute[k], cost)
+        torch.testing.assert_close(best,brute)
+        for k in range(7):
+            mask = select(k)
+            self.assertEqual(int(mask.sum()), k)
+            approx = torch.where(mask.repeat_interleave(256, dim=1), extra, base)
+            torch.testing.assert_close(((weight-approx) @ x.T).square().sum(), brute[k])
+        with self.assertRaises(ValueError):
+            select(7)
+
+    def test_anchor_and_mixed_budget(self):
+        torch.set_num_threads(2)
+        gen = torch.Generator().manual_seed(166)
+        w = torch.randn(16,512,generator=gen)
+        x, y = [torch.randn(n,512,generator=gen) for n in (8,31)]
+        stored = probe.geometric(w,torch.ones(512),2)
+        r = probe.evaluate(w, stored, x, y, torch.ones(len(y)), "fixture", "anchored")
+        trials = {t["method"]:t for t in r["records"]}
+        self.assertEqual(len(trials),21)
+        control = trials["stored-gptq"]
+        for prior in [32,128,512,2048]:
+            item = trials[f"anchor-{prior}"]
+            self.assertLessEqual(item["relative_weight"],control["relative_weight"]*1.010001)
+            self.assertLessEqual(item["calibration"], control["calibration"] + 1e-10)
+        for k in (1,2,4,6,7):
+            opt = trials[f"upgrade-row-{k}"]
+            self.assertEqual(opt["b3_bpw"], (2 + k/8)*1.75 + 1/256)
+            self.assertEqual(opt["tiles"], [0,32-4*k,4*k])
+            for metric in ("weight", "output"):
+                self.assertLessEqual(opt["calibration"], trials[f"upgrade-{metric}-{k}"]["calibration"] + 1e-10)
+
     def test_full_grid_and_refit(self):
         torch.set_num_threads(2)
         gen = torch.Generator().manual_seed(321)
