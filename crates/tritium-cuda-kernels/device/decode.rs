@@ -693,6 +693,66 @@ pub unsafe fn argmax_rows_partial_f32(
     }
 }
 
+// The screened graph owns one row. Finish greedy selection and feed
+// the next replay without a separate kernel, CPU transfer or graph update.
+#[kernel]
+pub unsafe fn greedy_feedback(
+    values: *const f32,
+    indices: *const i32,
+    out: *mut i32,
+    ctrl: *mut i32,
+) {
+    if thread::threadIdx_x() != 0 {
+        return;
+    }
+    unsafe {
+        let mut best = f32::NEG_INFINITY;
+        let mut id = -1;
+        let mut i = 0;
+        #[unroll]
+        while i < 16 {
+            let a = *values.add(i);
+            let b = *indices.add(i);
+            if a > best || (a == best && b > id) {
+                best = a;
+                id = b;
+            }
+            i += 1;
+        }
+        *out = id;
+        let step = *ctrl.add(4);
+        if !(0..64).contains(&step) {
+            return;
+        }
+        let dst = ctrl.add(11 + step as usize);
+        *ctrl.add(4) = step + 1;
+        if *ctrl.add(6) != 0 {
+            *dst = -1;
+            return;
+        }
+        let token = id.max(0);
+        *dst = token;
+        if token == *ctrl.add(5) {
+            *ctrl.add(6) = 1;
+            return;
+        }
+        *ctrl = token;
+        let pos = *ctrl.add(2) + 1;
+        *ctrl.add(1) = pos;
+        *ctrl.add(2) = pos;
+        let bucket = if pos < 64 {
+            0
+        } else if pos < 127 {
+            1
+        } else if pos < 255 {
+            2
+        } else {
+            3
+        };
+        *ctrl.add(3) = *ctrl.add(7 + bucket);
+    }
+}
+
 #[kernel]
 pub unsafe fn argmax_rows_combine_f32(
     values: *const f32,

@@ -7904,7 +7904,7 @@ impl CudaBackend {
             rms_eps,
             attn_scale: 1.0f32 / (head_dim as f32).sqrt(),
             d_ctrl: s
-                .alloc_zeros::<i32>(4)
+                .alloc_zeros::<i32>(CTRL_WORDS)
                 .map_err(|e| driver_err("decode d_ctrl", &e))?,
             cap_stream: self
                 .stream

@@ -13,7 +13,7 @@ pub(super) struct Config {
     pub down: usize,
     pub proj: u32,
     pub kv: u32,
-    stripes: [i32; 4],
+    pub(super) stripes: [i32; 4],
 }
 
 impl Default for Config {
@@ -85,6 +85,84 @@ fn save(path: &Path, key: String, config: Config) -> std::io::Result<()> {
     result
 }
 
+// Keep graph-wide choices together. A stripe selected for one projection
+// plan cannot be combined with the measured time of a different plan.
+fn select(mut c: Config, trials: &[(i32, [f32; 4])]) -> Option<(Config, f32)> {
+    if trials.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for i in 0..4 {
+        let (width, times) = trials.iter().min_by(|a, b| a.1[i].total_cmp(&b.1[i]))?;
+        c.stripes[i] = if times[i] == 0.0 { 0 } else { *width };
+        total += times[i];
+    }
+    Some((c, total))
+}
+
+fn schedules(anchor: Config, stage: usize) -> Vec<Config> {
+    let anchor = Config {
+        stripes: [0; 4],
+        ..anchor
+    };
+    let mut plans = vec![anchor];
+    let mut add = |c| {
+        if !plans.contains(&c) {
+            plans.push(c);
+        }
+    };
+    match stage {
+        0 => {
+            // Seed with complete schedules, including the previous Ada winner.
+            for warps in [
+                [4; 4],
+                [16, 4, 4, 8],
+                [4, 8, 4, 8],
+                [4, 4, 8, 4],
+                [8, 8, 4, 4],
+            ] {
+                for (qkv, down, proj, kv) in [(48, 64, 56, 16), (0, 64, 64, 24), (60, 96, 64, 21)] {
+                    add(Config {
+                        warps,
+                        qkv,
+                        down,
+                        proj,
+                        kv,
+                        ..anchor
+                    });
+                }
+            }
+        }
+        1 => {
+            // Attention CTAs compete with projection prefetch for SMs and L2.
+            for proj in [0, 32, 48, 56, 64] {
+                for kv in [0, 12, 16, 21, 24, 32] {
+                    add(Config { proj, kv, ..anchor });
+                }
+            }
+        }
+        _ => {
+            for site in 0..4 {
+                for w in [2, 4, 8, 16] {
+                    let mut c = anchor;
+                    c.warps[site] = w;
+                    add(c);
+                }
+            }
+            for qkv in [0, 32, 48, 60] {
+                for down in [0, 32, 64, 80, 96, 110] {
+                    add(Config {
+                        qkv,
+                        down,
+                        ..anchor
+                    });
+                }
+            }
+        }
+    }
+    plans
+}
+
 impl CudaDecodeModel {
     pub(super) fn configure_decode(&mut self) -> Result<(), BackendError> {
         let mode = std::env::var("TRITIUM_DECODE_TUNE").unwrap_or_default();
@@ -105,7 +183,7 @@ impl CudaDecodeModel {
             .map_err(|e| driver_err("decode GPU UUID", &e))?;
         let id = u128::from_ne_bytes(uuid.bytes.map(|b| b as u8));
         let key = format!(
-            "bitnet-v2-{id:032x}-{}-{}-{}-{}-{}",
+            "bitnet-joint-v2-{id:032x}-{}-{}-{}-{}-{}",
             backend::query_driver_version(),
             env!("TRITIUM_DECODE_IMAGE"),
             self.max_ctx,
@@ -152,77 +230,95 @@ impl CudaDecodeModel {
             .map(|&pos| self.probe(&graph, pos))
             .collect::<Result<_, _>>()?;
         drop(graph);
-        for axis in 0..9 {
-            let choices: &[u32] = match axis {
-                0..=3 => &[2, 4, 8, 16],
-                4 => &[0, 32, 48, 60],
-                5 => &[0, 32, 64, 80, 96, 110],
-                6 => &[0, 32, 48, 56, 64],
-                7 => &[0, 12, 16, 21, 24, 32],
-                _ => &[32, 64, 128],
-            };
+        // Each candidate captures the projection geometry and budgets
+        // once. Replay it with all stripe widths and rank the resulting
+        // *joint* schedule, including interactions across the layers.
+        let mut finalists = vec![
+            Config {
+                warps: [4; 4],
+                qkv: 48,
+                down: 64,
+                proj: 56,
+                kv: 16,
+                stripes: [32, 0, 64, 64],
+            },
+            best,
+        ];
+        for stage in 0..3 {
+            let mut fastest = f32::INFINITY;
             let anchor = best;
-            let mut times = [f32::INFINITY; 4];
-            for choice in std::iter::once(None).chain(choices.iter().copied().map(Some)) {
-                let mut c = anchor;
-                if let Some(v) = choice {
-                    match axis {
-                        0..=3 => c.warps[axis] = v,
-                        4 => c.qkv = v as usize,
-                        5 => c.down = v as usize,
-                        6 => c.proj = v,
-                        7 => c.kv = v,
-                        _ => c.stripes = [v as i32; 4],
-                    }
-                    if c == anchor {
-                        continue;
-                    }
-                }
+            for c in schedules(anchor, stage) {
                 self.decode_config = c;
                 let graph = self.record_forward(false, true)?;
-                let mut scores = [0.0; 4];
-                let mut correct = true;
-                for (&pos, expected) in positions.iter().zip(&reference) {
-                    if self.probe(&graph, pos)? != *expected {
-                        correct = false;
-                        break;
-                    }
-                    let ms = self.time_graph(&graph)?;
-                    if !ms.is_finite() || ms <= 0.0 {
-                        correct = false;
-                        break;
-                    }
-                    scores[bucket(pos + 1)] += ms;
-                }
-                eprintln!("decode axis={axis} {c:?} correct={correct} ms={scores:?}");
-                if !correct {
-                    if choice.is_none() {
-                        return Err(BackendError::Backend("decode anchor failed replay".into()));
-                    }
-                    continue;
-                }
-                if axis == 8 {
-                    for i in 0..4 {
-                        if scores[i] > 0.0 && scores[i] < times[i] {
-                            best.stripes[i] = c.stripes[i];
-                            times[i] = scores[i];
+                let mut trials = Vec::new();
+                for width in [0, 32, 64, 128] {
+                    self.decode_config.stripes = [width; 4];
+                    let mut scores = [0.0; 4];
+                    let mut correct = true;
+                    for (&pos, expected) in positions.iter().zip(&reference) {
+                        if self.probe(&graph, pos)? != *expected {
+                            correct = false;
+                            break;
                         }
+                        let ms = self.time_graph(&graph)?;
+                        if !ms.is_finite() || ms <= 0.0 {
+                            correct = false;
+                            break;
+                        }
+                        scores[bucket(pos + 1)] += ms;
                     }
-                } else if scores.iter().sum::<f32>() < times.iter().sum::<f32>() {
-                    best = c;
-                    times = scores;
+                    eprintln!(
+                        "joint stage={stage} {c:?} width={width} correct={correct} ms={scores:?}"
+                    );
+                    if correct {
+                        trials.push((width, scores));
+                    }
                 }
+                if let Some((candidate, score)) = select(c, &trials)
+                    && score < fastest
+                {
+                    best = candidate;
+                    fastest = score;
+                }
+            }
+            if !fastest.is_finite() {
+                return Err(BackendError::Backend("no valid decode schedule".into()));
+            }
+            if !finalists.contains(&best) {
+                finalists.push(best);
             }
         }
-        // Recheck the final combination, including per-bucket stripe choices.
-        self.decode_config = best;
-        let graph = self.record_forward(false, true)?;
-        for (&pos, expected) in positions.iter().zip(&reference) {
-            if self.probe(&graph, pos)? != *expected {
-                return Err(BackendError::Backend(
-                    "combined decode plan failed parity".into(),
-                ));
+        // Short independent measurements can overfit noise. Retest complete
+        // plans in both orders, including the original and prior Ada plans.
+        let mut scores = vec![0.0f32; finalists.len()];
+        for index in (0..finalists.len()).chain((0..finalists.len()).rev()) {
+            self.decode_config = finalists[index];
+            let graph = self.record_forward(false, true)?;
+            for (&pos, expected) in positions.iter().zip(&reference) {
+                if self.probe(&graph, pos)? != *expected {
+                    scores[index] = f32::INFINITY;
+                    break;
+                }
+                let ms = self.time_graph(&graph)?;
+                if !ms.is_finite() || ms <= 0.0 {
+                    scores[index] = f32::INFINITY;
+                    break;
+                }
+                scores[index] += ms;
             }
+        }
+        let mut fastest = f32::INFINITY;
+        for (candidate, score) in finalists.into_iter().zip(scores) {
+            eprintln!("decode finalist {candidate:?} total_ms={score}");
+            if score < fastest {
+                best = candidate;
+                fastest = score;
+            }
+        }
+        if !fastest.is_finite() {
+            return Err(BackendError::Backend(
+                "combined decode plan failed parity".into(),
+            ));
         }
         Ok(best)
     }
@@ -254,10 +350,10 @@ impl CudaDecodeModel {
                 .record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
                 .map_err(|e| driver_err("decode event", &e))
         };
-        let mut samples = [0.0; 5];
+        let mut samples = [0.0; 3];
         for s in &mut samples {
             let start = event()?;
-            for _ in 0..4 {
+            for _ in 0..3 {
                 graph
                     .launch()
                     .map_err(|e| driver_err("decode timing", &e))?;
@@ -265,16 +361,52 @@ impl CudaDecodeModel {
             *s = start
                 .elapsed_ms(&event()?)
                 .map_err(|e| driver_err("decode elapsed", &e))?
-                / 4.0;
+                / 3.0;
         }
         samples.sort_by(f32::total_cmp);
-        Ok(samples[2])
+        Ok(samples[1])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joint_search_keeps_projection_and_stripe_scores_together() {
+        let base = Config::default();
+        let plans = schedules(base, 0);
+        assert!(
+            plans
+                .iter()
+                .any(|c| c.warps != base.warps && c.proj != base.proj && c.kv != base.kv)
+        );
+        for stage in 0..3 {
+            let all = schedules(base, stage);
+            for (i, plan) in all.iter().enumerate() {
+                assert!(plan.valid());
+                assert!(!all[..i].contains(plan));
+            }
+        }
+        let (selected, score) = select(
+            plans[1],
+            &[
+                (32, [1., 3., 4., 0.]),
+                (64, [2., 2., 5., 0.]),
+                (128, [4., 5., 1., 0.]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            selected,
+            Config {
+                stripes: [32, 64, 128, 0],
+                ..plans[1]
+            }
+        );
+        assert_eq!(score, 4.);
+        assert_eq!(select(base, &[]), None);
+    }
+
     #[test]
     fn stripe_boundaries() {
         let c = Config {
