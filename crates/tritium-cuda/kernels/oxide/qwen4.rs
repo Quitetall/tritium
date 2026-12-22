@@ -169,15 +169,33 @@ pub unsafe fn q4r_inject_rows(
 
 // Warp per output row. Preserve the reference lane grouping and round only
 // at the same boundaries (16 int8 values per dot, two dots per half scale).
+// Aligned BF16 rows stream 16 bytes per lane. Keep the eight ordered
+// FMAs inside each chunk, including the last partial activation tile.
 #[device]
-unsafe fn dot8(w: *const u16, x: *const f32, mut acc: f32) -> f32 {
-    let mut j = 0usize;
+unsafe fn weights8(w: *const u16) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        ptx_asm!("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];",out("=r") a,out("=r") b,out("=r") c,out("=r") d,in("l") w);
+    }
+    [a, b, c, d]
+}
+#[device]
+unsafe fn dot8(w: [u32; 4], x: *const f32, mut acc: f32) -> f32 {
+    let mut i = 0;
     #[unroll]
-    while j < 8 {
+    while i < 2 {
+        let (a, b, c, d): (f32, f32, f32, f32);
         unsafe {
-            acc = fm(bf(*w.add(j)), *x.add(j), acc);
+            let ptr = x.add(i * 4);
+            ptx_asm!("ld.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
         }
-        j += 1;
+        let u = w[i * 2];
+        let v = w[i * 2 + 1];
+        acc = fm(bf(u as u16), a, acc);
+        acc = fm(bf((u >> 16) as u16), b, acc);
+        acc = fm(bf(v as u16), c, acc);
+        acc = fm(bf((v >> 16) as u16), d, acc);
+        i += 1;
     }
     acc
 }
@@ -185,11 +203,26 @@ unsafe fn dot8(w: *const u16, x: *const f32, mut acc: f32) -> f32 {
 unsafe fn dense(w: *const u16, x: *const f32, k: usize) -> f32 {
     let mut j = lane() * 8;
     let mut acc = 0.;
-    while j < k {
-        unsafe {
-            acc = dot8(w.add(j), x.add(j), acc);
+    unsafe {
+        if k == 2048 && (w as usize | x as usize) & 15 == 0 {
+            let mut i = 0;
+            #[unroll]
+            while i < 8 {
+                acc = dot8(weights8(w.add(j)), x.add(j), acc);
+                j += 256;
+                i += 1;
+            }
+        } else {
+            while j < k {
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    acc = fm(bf(*w.add(j + i)), *x.add(j + i), acc);
+                    i += 1;
+                }
+                j += 256;
+            }
         }
-        j += 256;
     }
     reduce::<false>(acc)
 }
@@ -357,6 +390,48 @@ pub unsafe fn q4r_gemv_bf16_warp_rows(
     cut: u32,
     second: u32,
 ) {
+    // MTP verification and prefill share eight activation rows. Read
+    // each vocabulary row once per tile instead of once per proposal.
+    if k == 2048 && (w as usize | x as usize | (stride as usize * 4)) & 15 == 0 {
+        let first = (by() * size() + tid()) / 32 * 4;
+        let start = bx() * 8;
+        let mut r = first;
+        while r < (first + 4).min(rows as usize) {
+            let mut sums = [0.0f32; 8];
+            let mut j = lane() * 8;
+            while j < 2048 {
+                let weights = unsafe { weights8(w.add(r * 2048 + j)) };
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    if start + i < m as usize {
+                        sums[i] = unsafe {
+                            dot8(weights, x.add((start + i) * stride as usize + j), sums[i])
+                        };
+                    }
+                    i += 1;
+                }
+                j += 256;
+            }
+            let mut i = 0;
+            while i < 8 && start + i < m as usize {
+                let v = reduce::<false>(sums[i]);
+                let dst = if r < cut as usize {
+                    (start + i) * cut as usize + r
+                } else {
+                    second as usize + (start + i) * (rows - cut) as usize + r - cut as usize
+                };
+                if lane() == 0 {
+                    unsafe {
+                        *y.add(dst) = finish(v, mode, r, split, inv);
+                    }
+                }
+                i += 1;
+            }
+            r += 1;
+        }
+        return;
+    }
     let first = (by() * size() + tid()) / 32 * 4;
     let mut r = first;
     while r < (first + 4).min(rows as usize) {

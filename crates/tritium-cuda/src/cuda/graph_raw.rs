@@ -213,7 +213,11 @@ pub(super) struct RawGraphKernels {
 unsafe impl Send for RawGraphKernels {}
 
 impl RawGraphKernels {
-    pub(super) fn load(ctx: &Arc<CudaContext>, kv_dtype: KvDtype) -> Result<Self, BackendError> {
+    pub(super) fn load(
+        ctx: &Arc<CudaContext>,
+        kv_dtype: KvDtype,
+        #[cfg(gemv_pilot)] mode: &str,
+    ) -> Result<Self, BackendError> {
         let sel = |a, b, c| kv_dtype.pick(a, b, c);
         ctx.bind_to_thread()
             .map_err(|e| driver_err("raw kernels bind", &e))?;
@@ -227,12 +231,7 @@ impl RawGraphKernels {
                 .map_err(|e| driver_err("raw get_function", &e))
         };
         #[cfg(gemv_pilot)]
-        let mode = std::env::var("TRITIUM_GEMV_PILOT").unwrap_or_else(|_| "base".into());
-        #[cfg(gemv_pilot)]
-        if !matches!(
-            mode.as_str(),
-            "base" | "dispatch" | "fusion" | "both" | "rust"
-        ) {
+        if !matches!(mode, "base" | "dispatch" | "fusion" | "both" | "rust") {
             return Err(BackendError::InvalidInput("unknown GEMV pilot mode".into()));
         }
         #[cfg(gemv_pilot)]
@@ -250,7 +249,7 @@ impl RawGraphKernels {
         let dm = modules.load(DECODE_PTX)?;
         let am = modules.load(TQ2_0_ADD_PTX)?;
         #[cfg(gemv_pilot)]
-        let oxide = if matches!(mode.as_str(), "dispatch" | "both" | "rust") {
+        let oxide = if matches!(mode, "dispatch" | "both" | "rust") {
             let module = modules.load(include_str!(concat!(env!("OUT_DIR"), "/pilot.ptx")))?;
             Some(get(module, "gemv")?)
         } else {
@@ -274,7 +273,7 @@ impl RawGraphKernels {
             #[cfg(gemv_pilot)]
             oxide,
             #[cfg(gemv_pilot)]
-            gate_norm: if matches!(mode.as_str(), "fusion" | "both") {
+            gate_norm: if matches!(mode, "fusion" | "both") {
                 Some(get(dm, "gate_norm_quant_i8")?)
             } else {
                 None

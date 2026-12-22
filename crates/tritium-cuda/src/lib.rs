@@ -1,9 +1,8 @@
 //! # tritium-cuda
 //!
-//! CUDA execution backend for Tritium. The host side is built on
-//! [`cudarc`](https://docs.rs/cudarc); the addition-only ternary mpGEMM kernel is
-//! compiled from `kernels/tq2_0_add.cu` to PTX by `build.rs` (via `nvcc`) and
-//! loaded at runtime with [`include_str!`].
+//! CUDA execution backend for Tritium. The host uses cudarc to load
+//! embedded PTX. Ada builds select digest-checked CUDA Rust images by
+//! default. The portable reference build compiles the CUDA C++ sources.
 //!
 //! See tritium-cuda-kernels/README.md for pinned images and the NVCC-free build gate.
 //!
@@ -14,7 +13,7 @@
 //! `cudarc`, runs no `nvcc`, and registers no backend. This is what cpu-only CI
 //! lanes (and developer machines without a GPU) build.
 //!
-//! By default, building with `--features cuda` requires a full CUDA toolkit (so `build.rs`
+//! The reference build with `--features cuda` requires a full CUDA toolkit (so `build.rs`
 //! can find `nvcc` to emit PTX) and a working **NVIDIA GPU + driver** at runtime
 //! (so the backend's `init` can open device 0). Neither is present on cpu-only
 //! lanes, so the feature is validated on a **separate GPU CI lane (Wave D)**, never
