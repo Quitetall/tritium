@@ -427,3 +427,12 @@ preceding validation runs. Do not use test data to change the methods.
 P2 beat the two selected STE configurations on MNIST. The Fashion-MNIST
 interval against the i16 STE control included zero. Keep the test scores
 out of tuning.
+
+## 2026-12-22 · Compact finite P2 replay
+
+[Ten frozen training replays](experiments/eat-o/compact-20261222/README.md)
+matched all 20,326,400,000 evidence-word comparisons. The compact
+representation removes three cached bytes per edge, reducing persistent
+model and optimizer storage by 42.9%. CPU timing favored different
+implementations on the two datasets. The reconstruction only applies
+to the fixed, zero-hysteresis research rule.

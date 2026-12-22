@@ -1,5 +1,7 @@
 //! Controlled experiments on full-coverage finite integer loss credit.
 //! See scripts/run-eat-discrete.py for the fixed split, sweep and paired comparison.
+#[path = "ternary_discrete/bank.rs"]
+mod bank;
 #[path = "ternary_discrete/controls.rs"]
 mod controls;
 #[path = "ternary_discrete/credit.rs"]
@@ -12,6 +14,8 @@ mod model;
 mod numeric;
 #[path = "ternary_discrete/planes.rs"]
 mod planes;
+#[path = "ternary_discrete/replay.rs"]
+mod replay;
 #[path = "ternary_discrete/signal.rs"]
 mod signal;
 #[path = "ternary_discrete/state.rs"]
@@ -107,6 +111,11 @@ fn run_planes(
 
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, root, out, seed, steps] = args.as_slice()
+        && mode == "--finite-replay"
+    {
+        return replay::export(root, out, seed, steps);
+    }
     let [dir, arm, param, seed, stage] = &args[..] else {
         return Err("usage: ternary_discrete IDX_DIR ARM PARAM SEED tune|paired|frozen".into());
     };
