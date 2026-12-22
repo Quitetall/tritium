@@ -46,6 +46,11 @@ unsafe fn five_dot<const GROUPS: usize, const STEPS: usize>(
         // sum fits i32, so the hardware integer reduction is order independent.
         let sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
         let total: i32;
+        #[cfg(tritium_sm75)]
+        {
+            total = turing_reduce::<true>(sum as u32) as i32;
+        }
+        #[cfg(not(tritium_sm75))]
         ptx_asm!("redux.sync.add.s32 %0, %1, 0xffffffff;",out("=r") total,in("r") sum);
         total
     }

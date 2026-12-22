@@ -592,6 +592,11 @@ unsafe fn quant_factor(
         // Each warp contributes one maximum. All warps are full.
         // Absolute values have the same order as unsigned IEEE bits.
         let bits: u32;
+        #[cfg(tritium_sm75)]
+        {
+            bits = turing_reduce::<false>(mx.to_bits());
+        }
+        #[cfg(not(tritium_sm75))]
         ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") mx.to_bits());
         mx = f32::from_bits(bits);
         if t % 32 == 0 {
@@ -605,6 +610,11 @@ unsafe fn quant_factor(
                 0.0
             };
             let bits: u32;
+            #[cfg(tritium_sm75)]
+            {
+                bits = turing_reduce::<false>(peak.to_bits());
+            }
+            #[cfg(not(tritium_sm75))]
             ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") peak.to_bits());
             peak = f32::from_bits(bits);
             if t == 0 {

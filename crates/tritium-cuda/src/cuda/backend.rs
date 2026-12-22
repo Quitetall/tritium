@@ -1183,15 +1183,15 @@ impl CudaBackend {
         result::init().map_err(|e| driver_err("initialize CUDA driver", &e))?;
         let _context = CurrentContextRestore::capture()?;
         let ctx = CudaContext::new(ordinal).map_err(|e| driver_err("open cuda device", &e))?;
-        #[cfg(oxide_sm80)]
-        if ctx
+        let capability = ctx
             .compute_capability()
-            .map_err(|e| driver_err("query portable device capability", &e))?
-            < (8, 0)
-        {
-            return Err(BackendError::InvalidInput(
-                "portable Rust PTX requires SM 80 or newer".into(),
-            ));
+            .map_err(|e| driver_err("query device capability", &e))?;
+        let floor = if cfg!(oxide_sm75) { (7, 5) } else { (8, 0) };
+        if capability < floor {
+            return Err(BackendError::InvalidInput(format!(
+                "SM {}{} cannot load Tritium's SM {}{} kernels",
+                capability.0, capability.1, floor.0, floor.1
+            )));
         }
         // A fresh wrapper has no owned allocations/work to migrate. Fork joins
         // prior legacy-stream work by event and establishes multistream tracking
@@ -1224,10 +1224,8 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_TILED_I8_SCALED_SPARSE)
             .map_err(|e| driver_err("resolve tq2_0_add_tiled_i8_scaled_sparse kernel", &e))?;
 
-        // The IMMA kernels live in their own compute_80 PTX (the add kernel's
-        // compute_75 PTX cannot assemble `mma.m16n8k32`). Loading it JITs to the
-        // present device, which the GPU lane guarantees is sm_80+ (the 4090 is
-        // sm_89). A pre-sm_80 device would fail here, which is the correct error.
+        // SM 75 uses four m8n8k16 fragments for every m16n8k32 operation.
+        // The reference image and the other distributions require Ampere or later.
         let imma_module = ctx
             .load_module(Ptx::from_src(TQ2_0_IMMA_PTX))
             .map_err(|e| driver_err("load tq2_0_imma ptx", &e))?;
@@ -1668,10 +1666,8 @@ impl CudaBackend {
         let physical_device_id =
             format_cuda_physical_id(ordinal, device_uuid.bytes.map(|byte| byte as u8));
 
-        // SM arch tag for the autotune cache key (e.g. "sm_89" on the 4090). Read the
-        // device's compute capability via the driver attributes; default to the IMMA
-        // floor `sm_80` if the query fails (the kernel requires sm_80+ anyway).
-        let sm_arch = query_sm_arch(&ctx);
+        // Never seed another architecture's tuning cache on a failed probe.
+        let sm_arch = format!("sm_{}{}", capability.0, capability.1);
         // CUDA driver version for cache invalidation (e.g. 13030 for 13.3).
         let cuda_version = query_driver_version();
         warn_if_cuda_driver_outside_bound_major(cuda_version);
@@ -9423,9 +9419,6 @@ pub(super) fn format_cuda_physical_id(ordinal: usize, bytes: [u8; 16]) -> String
     )
 }
 
-/// Read the device compute capability and format it as an `sm_XY` tag for the
-/// autotune cache key. Falls back to the IMMA floor `sm_80` if the query fails (the
-/// kernel needs sm_80+ regardless, so this is the most conservative correct default).
 /// The tensor-core SALT V2 GEMM's entry points, with their module kept alive.
 #[derive(Clone, Debug)]
 pub(super) struct SaltMmaKernels {
@@ -9505,13 +9498,6 @@ pub(super) const fn salt_v2_mma_shared_bytes(rows: u32) -> u32 {
         16 * row_bytes
     } else {
         64 * row_bytes
-    }
-}
-
-fn query_sm_arch(ctx: &Arc<CudaContext>) -> String {
-    match ctx.compute_capability() {
-        Ok((major, minor)) => format!("sm_{major}{minor}"),
-        Err(_) => "sm_80".to_owned(),
     }
 }
 

@@ -12,7 +12,7 @@ INVENTORY = Path(__file__).with_name("modules.txt")
 
 
 def package(images, output, target="sm_89"):
-    if target not in ("sm_80", "sm_89"):
+    if target not in ("sm_75", "sm_80", "sm_89"):
         raise ValueError("unsupported bundle target")
     names = [line.split()[0] for line in INVENTORY.read_text().splitlines()]
     if not names or len(names) != len(set(names)):
@@ -44,5 +44,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--target", default="sm_89", choices=("sm_80", "sm_89"))
+    parser.add_argument("--target", default="sm_89", choices=("sm_75", "sm_80", "sm_89"))
     package(**vars(parser.parse_args()))
