@@ -1190,6 +1190,16 @@ impl CudaBackend {
         result::init().map_err(|e| driver_err("initialize CUDA driver", &e))?;
         let _context = CurrentContextRestore::capture()?;
         let ctx = CudaContext::new(ordinal).map_err(|e| driver_err("open cuda device", &e))?;
+        #[cfg(oxide_sm80)]
+        if ctx
+            .compute_capability()
+            .map_err(|e| driver_err("query portable device capability", &e))?
+            < (8, 0)
+        {
+            return Err(BackendError::InvalidInput(
+                "portable Rust PTX requires SM 80 or newer".into(),
+            ));
+        }
         // A fresh wrapper has no owned allocations/work to migrate. Fork joins
         // prior legacy-stream work by event and establishes multistream tracking
         // without new_stream's first-stream context-wide synchronization, which

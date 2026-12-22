@@ -21,4 +21,5 @@ while read -r name key; do
     build_image "$name" "$key" </dev/null
 done <"$src/modules.txt"
 /usr/bin/mv "$out/images/env.tmp" "$out/images/env.sh"
-python3 "$src/bundle.py" "$out/images" "$out/tritium-sm_89.tar"
+arch=${TRITIUM_OXIDE_TARGET:-sm_89}
+python3 "$src/bundle.py" "$out/images" "$out/tritium-$arch.tar" --target "$arch"
