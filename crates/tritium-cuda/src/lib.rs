@@ -124,15 +124,8 @@ pub use cuda::{
     SaltV2ResidentAllocationReceipt, SaltV2ResidentTensor,
 };
 
-// v0.30 (ADR 0005) skeletons. `autotune` is pure Rust (tile config + on-disk
-// cache keying) so it builds and tests on cpu-only lanes; `codegen` links
-// cudarc's nvrtc path, so it is gated behind `cuda`. WF-B implements both and the
-// IMMA kernel (WF-A) selects a tuned tile through them.
+// Candidate selection, validation and cache identity for precompiled IMMA tiles.
 mod autotune;
-
-#[cfg(feature = "cuda")]
-#[cfg(any(not(oxide_imma), test))]
-mod codegen;
 
 // v0.60 / plan 0013: the GPU QAT training step + tiny-model pretrain smoke — the first real
 // consumer of the `train_grad.cu` forward + gradient kernels.

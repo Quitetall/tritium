@@ -1,37 +1,9 @@
-//! Autotune tile config + on-disk cache keying for the IMMA kernel (v0.30,
-//! ADR 0005 / WF-B — skeleton).
+//! Precompiled IMMA tile selection and cache validation (ADR 0201).
 //!
-//! The IMMA (`mma.m16n8k32`) kernel is templated over its tile shape (M/N/K,
-//! warps, pipeline stages); the winning [`TileConfig`] per (GPU arch, weight
-//! dtype, shape bucket) is searched once and cached on disk so later runs reuse
-//! it. This module fixes the **cache key** and the **config type** now (both pure
-//! Rust, testable on cpu-only lanes); WF-B adds the nvrtc codegen
-//! (`super::codegen`), the tile search, and serde-backed persistence under the
-//! [`cache_dir`].
-//!
-//! Autotuning must never change numerics: every candidate tile is held to the
-//! vs-reference gate, so a tuned config is bit-equivalent to the untuned kernel
-//! (cold-cache == warm-cache). The key includes the CUDA/driver version (WF-B) so
-//! a toolkit bump invalidates stale entries rather than loading an ABI-mismatched
-//! cubin.
-//!
-//! ## Determinism (WF-B)
-//!
-//! The on-device contraction is an **exact int32 `mma` accumulate**; the only
-//! float step is one per-output scale fold. Reordering the K loop or splitting work
-//! across warps/sub-tiles cannot change the accumulated integer, and the fold is a
-//! fixed-order `float` multiply chain emitted identically for every tile. So *every*
-//! candidate this module searches produces bit-identical output — the tuner only
-//! ever picks the fastest, never a numerically different, kernel. The search still
-//! validates each candidate against the reference (a tile whose launch geometry is
-//! mis-shaped would produce a *wrong* result, not merely a slow one), and the
-//! cold-cache == warm-cache gate pins JIT == AOT bit-for-bit for a fixed tile.
-//!
-//! Most items here are consumed only by the `cuda`-gated launcher (`super::cuda`)
-//! and the tuner tests; in the default (cpu-only) build the tile/key helpers are
-//! exercised solely by unit tests, so the module carries a crate-private
-//! `allow(dead_code)` rather than threading `cfg(test)`/`cfg(feature = "cuda")`
-//! through every helper.
+//! Every candidate must match the host integer contraction and ordered
+//! scale fold bit for bit. The driver, tile inventory, architecture,
+//! image digest and shape bucket invalidate stale measurements.
+//! The portable reference has only its anchor, so it needs no sweep.
 #![allow(dead_code)]
 
 #[cfg(feature = "cuda")]
@@ -59,26 +31,12 @@ pub(crate) struct TileConfig {
     pub(crate) tile_k: u16,
     /// Warps per block.
     pub(crate) warps: u8,
-    /// Software-pipeline stages (double-buffer = 2).
+    /// Reserved layout field. All current precompiled entries use 2.
     pub(crate) stages: u8,
 }
 
 impl TileConfig {
-    /// A conservative default that is valid on every supported arch (one warp,
-    /// double-buffered, minimal `mma`-aligned tile). WF-B's search starts here.
-    pub(crate) const BASELINE: TileConfig = TileConfig {
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 32,
-        warps: 4,
-        stages: 2,
-    };
-
-    /// The config whose rendered source matches the committed AOT kernel
-    /// (`kernels/tq2_0_imma.cu`) launch shape **exactly**: one 16×8 `mma` sub-tile
-    /// per block, one warp, double-buffered, one k-tile per step. This is the config
-    /// the cold-cache (JIT) == warm-cache (AOT) bit-identity test pins, and the
-    /// guaranteed-correct fallback when the cache is empty and tuning is disabled.
+    /// One 16 by 8 warp, also available in the reference image.
     pub(crate) const AOT_EQUIVALENT: TileConfig = TileConfig {
         tile_m: 16,
         tile_n: 8,
@@ -87,73 +45,16 @@ impl TileConfig {
         stages: 2,
     };
 
-    /// Whether this config is a launchable IMMA tile: every tile dim a positive
-    /// multiple of the corresponding `mma` dimension (16/8/32), at least one
-    /// warp, and at least two pipeline stages (the rev-4 `cp.async` pipeline's
-    /// `wait_group(STAGES-2)` immediate needs a double buffer minimum). Codegen
-    /// and the launcher both require this.
-    pub(crate) const fn is_valid(&self) -> bool {
-        self.tile_m != 0
-            && self.tile_m.is_multiple_of(16)
-            && self.tile_n != 0
-            && self.tile_n.is_multiple_of(8)
-            && self.tile_k != 0
-            && self.tile_k.is_multiple_of(32)
-            // rev-5 A-tile XOR swizzle: CH = tile_k/16 must be a power of
-            // two or the (chunk ^ masked-row) mapping is non-bijective —
-            // stores collide and the last row writes past A_STAGE. The
-            // shipped candidate list only emits 32/64/128, but load_cached
-            // accepts any on-disk entry that passes this predicate.
-            && (self.tile_k / 16).is_power_of_two()
-            && self.warps >= 1
-            && self.stages >= 2
+    /// Reject any geometry with no corresponding device function.
+    pub(crate) fn is_valid(&self) -> bool {
+        native_tiles().any(|(tile, _)| tile == *self)
     }
 
     /// Threads per block this config launches (`warps · 32`).
     pub(crate) const fn block_threads(&self) -> u32 {
         self.warps as u32 * 32
     }
-
-    /// The contiguous `(warps_m, warps_n)` warp-grid partition of the block's
-    /// `M_SUBTILES × N_SUBTILES` sub-tile grid (rev-4 codegen). Deterministic:
-    /// the largest divisor of `n_subtiles` that is `<= warps` becomes `warps_n`
-    /// (splitting across N first maximises B-fragment locality), then the
-    /// largest divisor of `m_subtiles` that fits the remaining warps becomes
-    /// `warps_m`. Always well-formed (both `>= 1`, product `<= warps`); warps
-    /// beyond the grid stage but do not compute.
-    pub(crate) const fn warp_grid(&self) -> (u16, u16) {
-        let m_sub = self.tile_m / 16;
-        let n_sub = self.tile_n / 8;
-        let w = self.warps as u16;
-        let mut wn = if w < n_sub { w } else { n_sub };
-        while !n_sub.is_multiple_of(wn) {
-            wn -= 1;
-        }
-        let cap = w / wn;
-        let mut wm = if cap < m_sub { cap } else { m_sub };
-        while !m_sub.is_multiple_of(wm) {
-            wm -= 1;
-        }
-        (wm, wn)
-    }
-
-    /// Static shared bytes the rendered kernel stages: `stages` deep, each holding
-    /// the unpacked int8 A (`tile_m·tile_k`) and the PACKED I2sInt8 B tiles
-    /// (`tile_n·tile_k/4` — rev-4 codegen keeps B 2-bit-packed in shared and
-    /// expands at fragment-load time). Used to prune candidates that would exceed
-    /// the per-block shared budget.
-    pub(crate) const fn shared_bytes(&self) -> u32 {
-        let per_stage =
-            self.tile_m as u32 * self.tile_k as u32 + self.tile_n as u32 * self.tile_k as u32 / 4;
-        per_stage * self.stages as u32
-    }
 }
-
-/// The conservative per-block shared-memory ceiling used to prune candidates. The
-/// kernel's staging is `__shared__` (static), and 48 KiB is the portable static
-/// shared limit (no opt-in to the larger dynamic budget), so a candidate over this
-/// would fail to launch — prune it before it reaches the device.
-const SHARED_BUDGET_BYTES: u32 = 48 * 1024;
 
 /// Each warp owns one 16 x 8 tile. There is no runtime compiler on
 /// this dispatch route. The first entry is the deterministic fallback.
@@ -183,194 +84,9 @@ pub(crate) fn native_tiles() -> impl Iterator<Item = (TileConfig, &'static str)>
     })
 }
 
-/// The candidate tile configs the search considers, in a **stable** order (the
-/// search is a deterministic sweep so the same hardware + shape always evaluates the
-/// same set; ties break toward the earlier, smaller tile). Pruned to those that are
-/// valid and fit the shared budget.
-///
-/// The set is intentionally small and correctness-first (WF-B's mandate is "never
-/// change numerics", not "win every shape"): the AOT-equivalent single-warp tile,
-/// plus a handful of wider M/N tiles and deeper K steps that the int8 tensor cores
-/// reward on prefill-shaped problems.
+/// Ordered inventory. The reference route dispatches only its anchor.
 pub(crate) fn candidate_tiles() -> Vec<TileConfig> {
-    if cfg!(oxide_imma) {
-        return native_tiles().map(|(tile, _)| tile).collect();
-    }
-    const RAW: &[TileConfig] = &[
-        // The guaranteed-correct anchor (== AOT kernel).
-        TileConfig::AOT_EQUIVALENT,
-        // Single warp, deeper K step (more mma per sync).
-        TileConfig {
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 64,
-            warps: 1,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 128,
-            warps: 1,
-            stages: 2,
-        },
-        // Wider N (more output cols per block), 2 warps.
-        TileConfig {
-            tile_m: 16,
-            tile_n: 16,
-            tile_k: 32,
-            warps: 2,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 16,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 2,
-            stages: 2,
-        },
-        // Wider M (more output rows per block), 2 warps.
-        TileConfig {
-            tile_m: 32,
-            tile_n: 8,
-            tile_k: 32,
-            warps: 2,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 32,
-            tile_n: 8,
-            tile_k: 64,
-            warps: 2,
-            stages: 2,
-        },
-        // Square-ish 32x16, 4 warps — prefill workhorse.
-        TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 32,
-            warps: 4,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 4,
-            stages: 2,
-        },
-        // Larger 64x16, 8 warps, triple-buffered.
-        TileConfig {
-            tile_m: 64,
-            tile_n: 16,
-            tile_k: 32,
-            warps: 8,
-            stages: 3,
-        },
-        // v1.x (post fragment-u32/B-reuse codegen): genuinely large block tiles.
-        // The old per-byte fragment packing made big tiles pointless (SIMT pack
-        // cost dwarfed the mma); with single-u32 fragment loads and B-fragment
-        // reuse the tensor cores finally see back-to-back work, and these are
-        // where compute-bound prefill shapes want to be.
-        TileConfig {
-            tile_m: 64,
-            tile_n: 32,
-            tile_k: 64,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 32,
-            tile_k: 32,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 32,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 128,
-            tile_k: 32,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 256,
-            tile_n: 64,
-            tile_k: 32,
-            warps: 8,
-            stages: 2,
-        },
-        // rev-4 (cp.async pipeline + packed-B shared): deeper pipelines and the
-        // genuinely large tiles the quartered B footprint now affords. These are
-        // where a compute-bound M>=256 prefill wants to land.
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 8,
-            stages: 3,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 8,
-            stages: 4,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 128,
-            tile_k: 64,
-            warps: 8,
-            stages: 3,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 128,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 256,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 8,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 64,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 4,
-            stages: 3,
-        },
-        TileConfig {
-            tile_m: 128,
-            tile_n: 128,
-            tile_k: 32,
-            warps: 8,
-            stages: 4,
-        },
-    ];
-    RAW.iter()
-        .copied()
-        .filter(|c| c.is_valid() && c.shared_bytes() <= SHARED_BUDGET_BYTES)
-        .collect()
+    native_tiles().map(|(tile, _)| tile).collect()
 }
 
 /// Coarse shape bucket for cache keying. `N`/`K` are fixed per weight tensor so
@@ -424,23 +140,12 @@ pub(crate) struct CacheKey {
     pub(crate) cuda_version: u32,
 }
 
-/// Codegen revision, part of the cache key: bump when `codegen.rs` changes the
-/// rendered kernel's PERFORMANCE characteristics (fragment loads, loop order,
-/// staging) so previously tuned winners re-tune instead of persisting a choice
-/// made for a different kernel. rev 2 = u32 fragment loads + B-fragment reuse.
-/// rev 3 = epilogue association unified with the dp4a family
-/// ((float)acc * weight_scale * act_scale) — the ADR 0026 Track P
-/// bit-identity contract; outputs shift at ULP level vs rev 2.
-/// rev 4 = cp.async staging pipeline + packed-B shared + contiguous warp-grid
-/// ownership + full unrolls (outputs bit-identical to rev 3; perf only).
-/// rev 5 = XOR-swizzled A-tile shared layout (bank-conflict-free fragment
-/// loads; store and load share the mapping, so it is a pure byte relayout —
-/// outputs bit-identical to rev 4; perf only).
-pub(crate) const CODEGEN_REV: u32 = 5;
+/// Revision 6 retires runtime-compiled tiles. Never reuse a legacy winner.
+pub(crate) const CODEGEN_REV: u32 = 6;
 
 impl CacheKey {
     /// Stable filesystem-safe string form, e.g.
-    /// `sm_89-i2sint8-m5-n2560-k2560-cuda13030-r5`. The CUDA version and codegen
+    /// `sm_89-i2sint8-m5-n2560-k2560-cuda13030-r6`. The CUDA version and codegen
     /// revision suffixes mean a driver bump or a codegen change keys a *different*
     /// file, transparently invalidating stale entries.
     pub(crate) fn to_key_string(&self) -> String {
@@ -529,7 +234,7 @@ pub(crate) fn load_cached(dir: &Path, key: &CacheKey) -> Option<TileConfig> {
     let entry: TunedEntry = serde_json::from_slice(&bytes).ok()?;
     if entry.matches(key)
         && entry.tile.is_valid()
-        && (!key.dtype.starts_with("oxide-") || native_tiles().any(|(t, _)| t == entry.tile))
+        && (key.dtype != "reference-anchor" || entry.tile == TileConfig::AOT_EQUIVALENT)
     {
         Some(entry.tile)
     } else {
@@ -553,16 +258,25 @@ pub(crate) fn store_cached(dir: &Path, key: &CacheKey, tile: TileConfig) -> std:
     let entry = TunedEntry::new(key, tile);
     let json = serde_json::to_vec_pretty(&entry)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    // Temp file in the same dir so the rename stays on one filesystem. Include the
-    // process id so two concurrent tuners writing the same key do not clobber each
-    // other's temp file before their respective renames.
+    // A process may tune the same shape on multiple worker threads.
+    // Never share a writer between concurrent attempts or follow a stale link.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         key.to_key_string(),
-        std::process::id()
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ));
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, cache_file(dir, key))
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(&json);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp, cache_file(dir, key)));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// On-disk autotune cache directory: `$XDG_CACHE_HOME/tritium` if set, else
@@ -596,7 +310,7 @@ pub(crate) struct CandidateResult {
 /// one, persist it, and return it.
 ///
 /// `evaluate` is the device-specific half (supplied by `cuda.rs`): given a candidate
-/// tile it JIT-compiles + launches it on the tuning shape and reports correctness +
+/// tile it resolves and launches it on the tuning shape and reports correctness +
 /// timing. Keeping it a callback lets all the *policy* (cache I/O, candidate set,
 /// winner selection, determinism guarantees) live here and stay unit-testable
 /// without a GPU.
@@ -704,7 +418,7 @@ mod tests {
         // driver bump invalidates the on-disk entry.
         assert_eq!(
             sample_key().to_key_string(),
-            "sm_89-i2sint8-m5-n2560-k2560-cuda13030-r5"
+            "sm_89-i2sint8-m5-n2560-k2560-cuda13030-r6"
         );
     }
 
@@ -728,7 +442,7 @@ mod tests {
 
     #[test]
     fn baseline_tile_is_mma_aligned() {
-        let t = TileConfig::BASELINE;
+        let t = TileConfig::AOT_EQUIVALENT;
         assert_eq!(t.tile_m % 16, 0);
         assert_eq!(t.tile_n % 8, 0);
         assert_eq!(t.tile_k % 32, 0);
@@ -753,8 +467,7 @@ mod tests {
         assert!(!TileConfig { tile_m: 24, ..ok }.is_valid());
         assert!(!TileConfig { tile_n: 12, ..ok }.is_valid());
         assert!(!TileConfig { tile_k: 48, ..ok }.is_valid());
-        // Zero dims / no warps / not enough pipeline stages for the cp.async
-        // wait_group immediate (rev 4 requires a double buffer minimum).
+        // The former pipeline settings have no matching device entry.
         assert!(!TileConfig { tile_m: 0, ..ok }.is_valid());
         assert!(!TileConfig { warps: 0, ..ok }.is_valid());
         assert!(!TileConfig { stages: 0, ..ok }.is_valid());
@@ -762,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_set_is_nonempty_valid_and_fits_budget() {
+    fn candidate_set_is_unique_and_matches_warp_geometry() {
         let cands = candidate_tiles();
         assert!(!cands.is_empty(), "candidate set must not be empty");
         assert_eq!(
@@ -772,10 +485,11 @@ mod tests {
         );
         for c in &cands {
             assert!(c.is_valid(), "candidate {c:?} is not a valid tile");
-            assert!(
-                c.shared_bytes() <= SHARED_BUDGET_BYTES,
-                "candidate {c:?} exceeds the shared budget"
-            );
+            assert_eq!(u16::from(c.warps), (c.tile_m / 16) * (c.tile_n / 8));
+            assert_eq!(cands.iter().filter(|t| *t == c).count(), 1);
+            assert!(c.block_threads() <= 256);
+            assert_eq!(c.tile_k, 32);
+            assert_eq!(c.stages, 2);
         }
     }
 
@@ -796,18 +510,21 @@ mod tests {
         // Cold: nothing cached yet.
         assert!(load_cached(&dir, &key).is_none());
 
-        let tile = TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 4,
-            stages: 2,
-        };
+        let tile = candidate_tiles()[3];
         store_cached(&dir, &key, tile).expect("store cached tile");
 
-        // A valid NVRTC tile may have no symbol in the Rust image.
+        // Wrong K step or warp count must never reach a precompiled entry.
         let mut native = key.clone();
         native.dtype = "oxide-test";
+        for invalid in [
+            TileConfig { tile_k: 64, ..tile },
+            TileConfig { warps: 8, ..tile },
+            TileConfig { stages: 3, ..tile },
+        ] {
+            store_cached(&dir, &native, invalid).unwrap();
+            assert_eq!(load_cached(&dir, &native), None);
+        }
+        native.dtype = "reference-anchor";
         store_cached(&dir, &native, tile).unwrap();
         assert_eq!(load_cached(&dir, &native), None);
 
@@ -823,6 +540,26 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn concurrent_writers_publish_complete_entries() {
+        let dir = std::env::temp_dir().join(format!("imma-writers-{}", std::process::id()));
+        let key = sample_key();
+        let tiles = candidate_tiles();
+        let barrier = std::sync::Barrier::new(tiles.len());
+        std::thread::scope(|scope| {
+            for tile in &tiles {
+                scope.spawn(|| {
+                    barrier.wait();
+                    store_cached(&dir, &key, *tile).unwrap();
+                    assert!(tiles.contains(&load_cached(&dir, &key).unwrap()));
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "cuda")]
