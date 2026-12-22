@@ -91,7 +91,7 @@ def snapshot(root=ROOT):
     sections["routes"] = (
         path + " " + ",".join(sorted(set(re.findall(r"\b(get|post|put|patch|delete)\(", handler))))
         for path, handler in re.findall(r'\.route\(\s*"([^"]+)",(.*?)(?=\n        \.)', router, re.S)
-        if path in ("/v1/chat/completions", "/v1/models", "/healthz", "/readyz", "/metrics")
+        if path in ("/v1/chat/completions", "/v1/models", "/health", "/healthz", "/readyz", "/metrics")
     )
     lines = []
     for section, items in sections.items():

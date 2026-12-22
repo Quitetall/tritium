@@ -309,14 +309,19 @@ fn sample(logits: &[f32], s: &Sampling, seed_salt: (u64, u64)) -> Option<u32> {
                 draw_seed(seed, salt),
             ))
         }
+        Sampling::Chain { .. } => {
+            let (idx, probs) = s.distribution(logits)?;
+            Some(tritium_nn::sample_categorical(
+                &idx,
+                &probs,
+                draw_seed(seed, salt),
+            ))
+        }
     }
 }
 
 fn req_seed(s: &Sampling) -> u64 {
-    match *s {
-        Sampling::Greedy => 0,
-        Sampling::TopK { seed, .. } | Sampling::TopP { seed, .. } => seed,
-    }
+    s.seed()
 }
 
 /// Return a vacated row's KV pages to the pool (no-op on a dense batch).

@@ -301,7 +301,7 @@ pub struct GenRequest {
 }
 
 /// Sampling strategy, lowered from the OpenAI request fields.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Sampling {
     /// Deterministic argmax (OpenAI `temperature == 0`).
@@ -324,6 +324,138 @@ pub enum Sampling {
         /// Base PRNG seed (advanced per step inside the generator).
         seed: u64,
     },
+    /// Temperature sampling through the llama.cpp truncation chain, the HTTP
+    /// lowering for every `temperature > 0` request (engine contract v1).
+    ///
+    /// Order, as llama.cpp's default sampler sequence: `top_k`, then `top_p`,
+    /// then `min_p`, each on the temperature-1 distribution of the
+    /// candidates the previous stage kept; temperature is applied last, to
+    /// the survivors only. See [`truncated_chain`].
+    Chain {
+        /// Softmax temperature, applied after truncation. `<= 0` is argmax.
+        temp: f32,
+        /// Keep the `top_k` most likely tokens (`0` = disabled).
+        top_k: usize,
+        /// Nucleus cutoff in `(0, 1]` (`1.0` = disabled).
+        top_p: f32,
+        /// Keep tokens with `p >= min_p * p_max`, in `[0, 1]` (`0.0` = disabled).
+        min_p: f32,
+        /// Base PRNG seed (advanced per step inside the generator).
+        seed: u64,
+    },
+}
+
+impl Sampling {
+    /// The base PRNG seed of a stochastic strategy (`0` for greedy).
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        match *self {
+            Sampling::Greedy => 0,
+            Sampling::TopK { seed, .. }
+            | Sampling::TopP { seed, .. }
+            | Sampling::Chain { seed, .. } => seed,
+        }
+    }
+
+    /// The truncated, renormalized distribution this strategy draws from, as
+    /// parallel `(indices, probs)`. Greedy is the argmax at probability 1.
+    #[must_use]
+    pub fn distribution(&self, logits: &[f32]) -> Option<(Vec<u32>, Vec<f32>)> {
+        match *self {
+            Sampling::Greedy => tritium_nn::sample_greedy(logits).map(|t| (vec![t], vec![1.0])),
+            Sampling::TopK { k, temp, .. } => tritium_nn::truncated_top_k(logits, k, temp),
+            Sampling::TopP { p, temp, .. } => tritium_nn::truncated_top_p(logits, p, temp),
+            Sampling::Chain {
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                ..
+            } => truncated_chain(logits, temp, top_k, top_p, min_p),
+        }
+    }
+
+    /// Draw decode step `step`'s token: the plain-loop sampler. Greedy is
+    /// `tritium_nn::sample_greedy`; stochastic strategies seed one draw per
+    /// step from `(seed, step)`, so a fixed seed reproduces the stream.
+    #[must_use]
+    pub fn sample(&self, logits: &[f32], step: u64) -> Option<u32> {
+        sample(logits, self, step)
+    }
+}
+
+/// The distribution [`Sampling::Chain`] draws from, as parallel
+/// `(indices, probs)` sorted by descending probability.
+///
+/// llama.cpp semantics, in its default order: non-finite logits are dropped;
+/// `top_k` keeps the `k` highest logits (`0` = all); `top_p` keeps the
+/// smallest prefix whose temperature-1 mass reaches `top_p` (`>= 1` = all);
+/// `min_p` keeps tokens whose temperature-1 probability is at least
+/// `min_p` times the most likely one's (`<= 0` = all). At least one token
+/// always survives. Temperature then rescales the survivors' logits and the
+/// result is renormalized. `temp <= 0` (or non-finite) is the argmax, as in
+/// the other samplers. Ties keep vocabulary order.
+#[must_use]
+pub fn truncated_chain(
+    logits: &[f32],
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+) -> Option<(Vec<u32>, Vec<f32>)> {
+    if logits.is_empty() {
+        return None;
+    }
+    if !temp.is_finite() || temp <= 0.0 {
+        return tritium_nn::sample_greedy(logits).map(|t| (vec![t], vec![1.0]));
+    }
+    let mut cands: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.is_finite())
+        .map(|(i, &l)| (i as u32, l))
+        .collect();
+    if cands.is_empty() {
+        return None;
+    }
+    let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if top_k > 0 && top_k < cands.len() {
+        cands.select_nth_unstable_by(top_k - 1, order);
+        cands.truncate(top_k);
+    }
+    cands.sort_unstable_by(order);
+    let max = cands[0].1;
+    if top_p < 1.0 {
+        let weights: Vec<f32> = cands.iter().map(|&(_, l)| (l - max).exp()).collect();
+        let total: f32 = weights.iter().sum();
+        let mut cum = 0.0_f32;
+        let mut keep = cands.len();
+        for (i, w) in weights.iter().enumerate() {
+            cum += w / total;
+            if cum >= top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        cands.truncate(keep.max(1));
+    }
+    if min_p > 0.0 {
+        // p_i >= min_p * p_max  <=>  logit_i >= max_logit + ln(min_p).
+        let floor = max + min_p.ln();
+        let keep = cands.iter().take_while(|&&(_, l)| l >= floor).count();
+        cands.truncate(keep.max(1));
+    }
+    let mut probs: Vec<f32> = cands
+        .iter()
+        .map(|&(_, l)| ((l - max) / temp).exp())
+        .collect();
+    let sum: f32 = probs.iter().sum();
+    if sum > 0.0 {
+        for p in &mut probs {
+            *p /= sum;
+        }
+    }
+    Some((cands.into_iter().map(|(i, _)| i).collect(), probs))
 }
 
 /// One decoded step handed to the `on_step` callback.
@@ -844,6 +976,16 @@ pub(crate) fn sample(logits: &[f32], sampling: &Sampling, step: u64) -> Option<u
         }
         Sampling::TopP { p, temp, seed } => {
             tritium_nn::sample_top_p(logits, p, temp, seed.wrapping_add(step))
+        }
+        Sampling::Chain { seed, .. } => {
+            // `seed + step` (the older samplers) makes seed s+1 replay seed
+            // s's stream one step later; an odd multiplier keeps them apart.
+            let (indices, probs) = sampling.distribution(logits)?;
+            Some(tritium_nn::sample_categorical(
+                &indices,
+                &probs,
+                seed.wrapping_mul(0xD1B5_4A32_D192_ED03).wrapping_add(step),
+            ))
         }
     }
 }
@@ -1858,11 +2000,7 @@ impl LegacyRunnerGenerator {
     /// sampler's distribution, not a reimplementation).
     #[cfg(feature = "cuda")]
     fn truncated(logits: &[f32], s: &Sampling) -> Option<(Vec<u32>, Vec<f32>)> {
-        match *s {
-            Sampling::Greedy => tritium_nn::sample_greedy(logits).map(|t| (vec![t], vec![1.0])),
-            Sampling::TopK { k, temp, .. } => tritium_nn::truncated_top_k(logits, k, temp),
-            Sampling::TopP { p, temp, .. } => tritium_nn::truncated_top_p(logits, p, temp),
-        }
+        s.distribution(logits)
     }
 
     /// One accept-rule step for a DETERMINISTIC drafter (q = δ_d): accept
@@ -1942,10 +2080,7 @@ impl LegacyRunnerGenerator {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
         let n_ctx = self.runner.config.n_ctx as usize;
-        let seed = match req.sampling {
-            Sampling::TopK { seed, .. } | Sampling::TopP { seed, .. } => seed,
-            Sampling::Greedy => 0,
-        };
+        let seed = req.sampling.seed();
         if max_new == 0 {
             return Ok(());
         }
@@ -2348,7 +2483,7 @@ impl Generator for LegacyRunnerGenerator {
                     // (lossless IN DISTRIBUTION, not stream-equal to the plain
                     // loop — the plain loop and this one consume randomness
                     // differently by construction).
-                    Sampling::TopK { .. } | Sampling::TopP { .. } => self
+                    Sampling::TopK { .. } | Sampling::TopP { .. } | Sampling::Chain { .. } => self
                         .generate_spec_lookup_sampled(
                             req,
                             prompt_len,
