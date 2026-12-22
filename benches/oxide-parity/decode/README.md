@@ -325,8 +325,27 @@ Only the optional historical comparison needs archived data. Replace
 their manifest.sha256. Verify the producer and the manifest independently.
 
 The Rust checks evaluate all six former C++ fixtures with scalar CPU
-references. The 110-entry general differential runs separately using
-the Python driver. Timings from instrumented runs are diagnostic only.
+references. For the 110 general operations the Python driver supplies
+the same inputs to an independent CPU Rust interpreter and both device
+images. All three outputs must agree byte for byte, including scratch
+and padding. The signed zero in an empty logit shard matters. Keep the
+original seeded fixtures and the two-image differential even if the
+interpreter fails.
+
+Run the following offline to check every fixture without a device. The
+composition tests independently check grouped attention with a dense
+FP64 softmax, paged addressing, inactive rows, fused versus separate
+normalization and quantization, cache formats, vocabulary tiling, tied
+maxima, stop handling and one-byte mutations. The numerical tolerance
+in this high-precision cross-check does not change the bitwise gate.
+
+```bash
+python3 -B benches/oxide-parity/decode/verify_cpu.py "$PARITY"
+python3 -B benches/oxide-parity/decode/general_check.py --oracle "$PARITY" --cpu-only \
+  "$CONTROL/general/ptx/general.ptx" "$IMAGES/general/ptx/general.ptx"
+```
+
+Timings from instrumented runs are diagnostic only.
 Use the plain run for CUDA events and the generation harness for tokens/s.
 Pass `--only` more than once to select a subset. Run the full suite for
 a migration decision.

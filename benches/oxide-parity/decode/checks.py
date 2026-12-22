@@ -70,7 +70,7 @@ def commands(binary, ref, candidate):
     def cmd(mode, left, right, *opts):
         return [binary, "check", mode, ref[left], candidate[right], *opts]
 
-    general = [sys.executable, "-B", HERE / "general_check.py", ref["general"], candidate["general"]]
+    general = [sys.executable, "-B", HERE / "general_check.py", "--oracle", binary, ref["general"], candidate["general"]]
     return [
         ("delta", cmd("delta", "deltanet", "deltanet")),
         ("external", cmd("external", "train", "train")),

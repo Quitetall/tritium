@@ -49,6 +49,7 @@ class DecodeChecks(unittest.TestCase):
             self.assertEqual(cases["coop"], [*cases["qkv"], "coop"])
             self.assertEqual(cases["qkv"][3], "new-decode" if archive else "prior-decode")
             self.assertEqual(cases["head"][3:], ["prior-general", "new-decode"])
+            self.assertEqual(cases["general"][-4:-2], ["--oracle", "driver"])
             self.assertEqual(cases["general"][-2:], ["prior-general", "new-general"])
 
     def test_preflight_never_executes_and_duplicate_image_fails_closed(self):

@@ -1,5 +1,7 @@
-"""Compare every Rust general decode entry with a second independently supplied image."""
+"""Check each general entry against CPU Rust and an independently supplied device image."""
 
+import argparse
+import subprocess
 import sys
 from ctypes import c_float, c_uint64, c_void_p
 from pathlib import Path
@@ -81,7 +83,7 @@ def geometry(name, m, heads, width):
     return (x, y, 1), threads, shared
 
 
-def exercise(driver, modules, name, fields, rng):
+def fixture(name, fields, rng):
     m, heads, width = 8, 4, 256
     meta = dict(n=width, m=m, rows=m, row_len=37, k=width, n_embd=width, vocab=37,
                 n_head=heads, n_head_kv=2, head_dim=64, kv_width=128, tok=5,
@@ -119,7 +121,56 @@ def exercise(driver, modules, name, fields, rng):
             if kind.endswith(" u16"):
                 data = data.astype(np.float16)
         inputs[key] = data
-    grid, threads, shared = geometry(name, m, heads, width)
+    return inputs, geometry(name, m, heads, width)
+
+
+def reference(binary, name, fields, inputs):
+    header = []
+    payload = bytearray()
+    outputs = []
+    for key, kind in fields:
+        value = inputs[key]
+        if isinstance(value, c_float):
+            value = np.array([value.value], dtype="<f4")
+        elif isinstance(value, int):
+            value = np.array([value], dtype="<i4")
+        writable = kind.startswith("*mut ")
+        if writable:
+            outputs.append(key)
+        header.append(f"{key} {kind.split()[-1]} {value.nbytes} {'w' if writable else 'r'}")
+        payload.extend(value.tobytes())
+    data = ("\n".join(header) + "\n\n").encode("ascii") + payload
+    raw = subprocess.run([binary, "general-cpu", name], input=data,
+                         stdout=subprocess.PIPE, check=True, timeout=30).stdout
+    result = {}
+    offset = 0
+    for key in outputs:
+        value = inputs[key]
+        result[key] = np.frombuffer(raw, dtype=value.dtype, count=value.size, offset=offset)
+        offset += value.nbytes
+    if offset != len(raw) or not result:
+        raise ValueError("incomplete Rust reference response")
+    return result
+
+
+def same(name, expected, actual):
+    if expected.keys() != actual.keys():
+        raise ValueError(f"{name}: missing or extra outputs")
+    for key, ref in expected.items():
+        got = actual[key]
+        if ref.dtype != got.dtype or ref.shape != got.shape:
+            raise ValueError(f"{name} {key}: wrong storage")
+        if ref.tobytes() != got.tobytes():
+            different = (ref.view(np.uint8) != got.view(np.uint8)).reshape(-1, ref.itemsize).any(1)
+            idx = np.flatnonzero(different)
+            raise ValueError(f"{name} {key} mismatch {len(idx)} at {idx[:4]} {ref[idx[:4]]} {got[idx[:4]]}")
+
+
+def exercise(driver, modules, name, fields, rng, binary):
+    inputs, (grid, threads, shared) = fixture(name, fields, rng)
+    expected = reference(binary, name, fields, inputs)
+    if driver is None:
+        return expected
     results = []
     for module in modules:
         args, buffers = [], {}
@@ -138,29 +189,37 @@ def exercise(driver, modules, name, fields, rng):
             out[key] = data
         driver.clear()
         results.append(out)
-    for key, ref in results[0].items():
-        got = results[1][key]
-        if ref.tobytes() != got.tobytes():
-            idx = np.flatnonzero(ref != got)
-            raise ValueError(f"{name} {key} mismatch {len(idx)} at {idx[:4]} {ref[idx[:4]]} {got[idx[:4]]}")
+    # The original two-image comparison is mandatory, including signed
+    # zeros and untouched padding. The CPU result is a third independent leg.
+    same(name + " differential", results[0], results[1])
+    same(name + " CPU", expected, results[1])
+    return expected
 
 
-def main(ref, rust):
+def main(ref, rust, binary, cpu_only):
     if ref.read_bytes() == rust.read_bytes():
         raise ValueError("identical differential inputs")
     abi = entries(ref)
     funcs = signatures()
     if len(abi) != 110 or entries(rust) != abi or set(funcs) != set(abi):
         raise ValueError("decode ABI mismatch")
-    d = Driver()
+    d = None if cpu_only else Driver()
     rng = np.random.default_rng(170)
     for name, fields in funcs.items():
-        exercise(d, (ref, rust), name, fields, rng)
-        print(name, "PASS", flush=True)
+        exercise(d, (ref, rust), name, fields, rng, binary)
+        print(name, "CPU fixture" if cpu_only else "PASS", flush=True)
+    if cpu_only:
+        return
     for module in d.modules.values():
         d.call("cuModuleUnload", module)
     d.call("cuDevicePrimaryCtxRelease_v2", 0)
 
 
 if __name__ == "__main__":
-    main(*map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("ref", type=Path)
+    parser.add_argument("rust", type=Path)
+    args = parser.parse_args()
+    main(args.ref, args.rust, args.oracle.resolve(strict=True), args.cpu_only)
