@@ -42,3 +42,42 @@ Run in a build slot with the pinned GGUF, hidden state file and metadata.
 CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=3 OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 \
   python3 -B benches/oxide-parity/decode/head_cascade.py "$MODEL" "$HIDDEN" "$INFO"
 ```
+
+## Results
+
+Commit `5a26552cc9deb91256e812ec2e6214b094735cfa` produced the
+[20 records](traffic.jsonl) with the command above, NumPy 2.5.5 and
+the same hashed table and hidden vectors as the preceding study. The
+shared CPU run took 1,840 seconds with peak RSS 2,182,932 KiB. The
+[summary](summary.csv) includes persistent storage, tail demand and
+per-position comparisons. The independent accounting check reproduced
+all retained counts that overlap the previous single-filter experiment,
+all 5,100 paired read counts, means and upper percentiles. Local evidence
+is in cascadeCheck1, cascadeStudy1 and cascadeAudit1.
+
+All 20 variants kept all 255 decisions. No upper-bound miss was observed.
+The smallest observed second-stage slack was 2.725 logits. The bytes
+below are decimal MB per step. Exact counts exclude the 16 initial probes.
+
+| First bits / group | Correction bits / group | First survivors | Exact survivors | Mean MB | p95 MB | Max MB |
+|---|---|---:|---:|---:|---:|---:|
+| 3 / 32 | 1 / 2560 | 21,610 | 799 | 155.38 | 187.85 | 263.96 |
+| 3 / 64 | 1 / 2560 | 30,797 | 1,596 | 152.19 | 194.30 | 336.70 |
+| 3 / 128 | 1 / 2560 | 35,722 | 2,240 | 151.97 | 205.29 | 391.10 |
+| 3 / 2560 | 1 / 2560 | 40,387 | 3,401 | 154.56 | 219.02 | 487.87 |
+| 4 / 2560 | 2 / 128 | 2,979 | 177 | 167.96 | 178.32 | 218.68 |
+
+The lowest mean is 14.90% below the earlier single-filter minimum
+of 178.58 MB. Ten positions still cost more than the earlier minimum
+layout on those positions. The 64-column variant used 0.23 MB more
+on average, improved p95 by 10.99 MB, and reduced logical reads on
+every position. It is a useful candidate for a device implementation.
+The best p95 came from four bits plus a two-bit residual. That screen
+requires 252,664,320 bytes of additional resident weights compared with
+175,710,720 for three bits in groups of 64 plus a one-bit residual.
+Each also needs 513,024 bytes to retain one FP32 score per row.
+
+Every refinement lowered logical reads relative to its own first filter
+alone on this trace. Both stages may still cost more time than one
+filter because unpacking, extra reductions and synchronization are real
+work. No GPU selection follows from the CPU accounting.
