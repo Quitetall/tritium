@@ -22,4 +22,5 @@ while read -r name key; do
 done <"$src/modules.txt"
 python3 -B "$src/launch_abi.py" "$out/images" --target "${TRITIUM_OXIDE_TARGET:-sm_89}"
 /usr/bin/mv "$out/images/env.tmp" "$out/images/env.sh"
-python3 "$src/bundle.py" "$out/images" "$out/tritium-sm_89.tar"
+arch=${TRITIUM_OXIDE_TARGET:-sm_89}
+python3 "$src/bundle.py" "$out/images" "$out/tritium-$arch.tar" --target "$arch"

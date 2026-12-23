@@ -60,9 +60,28 @@ fn ada_target() -> bool {
     out.status.success() && !caps.trim().is_empty() && caps.lines().all(|s| s.trim() == "8.9")
 }
 
-fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+fn portable_pin(key: &str, target: &str) -> &'static str {
+    let module = images()
+        .find(|(k, _)| *k == key)
+        .expect("unknown portable module")
+        .1;
+    let pins = match target {
+        "sm_75" => tritium_cuda_kernels::SM75_PINS,
+        "sm_80" => tritium_cuda_kernels::SM80_PINS,
+        _ => unreachable!(),
+    };
+    pins.lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(name, _)| *name == module)
+        .expect("missing portable module pin")
+        .1
+}
+
+fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>, target: &str) -> Option<PathBuf> {
+    let portable = target != "sm_89";
     for key in [
         "TRITIUM_CUDA_BACKEND",
+        "TRITIUM_OXIDE_TARGET",
         "TRITIUM_CUDA_IMAGES",
         "CUDA_COMPUTE_CAP",
         "XDG_DATA_HOME",
@@ -78,7 +97,7 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> 
     match std::env::var("TRITIUM_CUDA_BACKEND").as_deref() {
         Ok("nvcc") => {
             assert!(
-                !overrides && explicit_mode.is_none(),
+                !overrides && explicit_mode.is_none() && !portable,
                 "nvcc conflicts with explicit PTX or NVCC-free mode"
             );
             return None;
@@ -90,9 +109,16 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> 
             );
         }
         Err(std::env::VarError::NotPresent) | Ok("auto") => {
+            if portable {
+                assert!(
+                    explicit_mode.is_none_or(|m| m == "rust"),
+                    "portable Rust images cannot use compatibility mode"
+                );
+                assert!(!overrides, "portable Rust images require a complete bundle");
+            }
             if overrides
                 || explicit_mode.is_some_and(|m| m == "compat")
-                || (explicit_mode.is_none() && !ada_target())
+                || (explicit_mode.is_none() && !portable && !ada_target())
             {
                 return None;
             }
@@ -108,16 +134,17 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> 
                     PathBuf::from(std::env::var_os("HOME").expect("set TRITIUM_CUDA_IMAGES"))
                         .join(".local/share")
                 })
-                .join("tritium/sm_89")
+                .join("tritium")
+                .join(target)
         });
     assert!(
         root.is_absolute() && root.is_dir(),
-        "missing Ada CUDA Rust images at {}. Run just install-ada or set TRITIUM_CUDA_BACKEND=nvcc",
+        "missing Ada CUDA Rust images or portable bundle at {}. Set TRITIUM_CUDA_IMAGES or install the matching bundle",
         root.display()
     );
     println!("cargo:rerun-if-changed={}", root.display());
     println!(
-        "cargo:warning=CUDA Rust sm_89 images selected from {}",
+        "cargo:warning=CUDA Rust {target} images selected from {}",
         root.display()
     );
     Some(
@@ -127,6 +154,8 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>) -> Option<PathBuf> 
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_sm75)");
+    println!("cargo:rustc-check-cfg=cfg(oxide_sm80)");
     println!("cargo:rustc-check-cfg=cfg(oxide_imma)");
     println!("cargo:rustc-check-cfg=cfg(oxide_general)");
     println!("cargo:rustc-check-cfg=cfg(oxide_qualification)");
@@ -205,7 +234,25 @@ fn main() {
         return;
     }
 
-    let bundle = installed_bundle(mode.as_deref());
+    let target = match std::env::var("TRITIUM_OXIDE_TARGET").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("sm_89") => "sm_89",
+        Ok("sm_80") => "sm_80",
+        Ok("sm_75") => "sm_75",
+        _ => panic!("TRITIUM_OXIDE_TARGET expects sm_75, sm_80 or sm_89"),
+    };
+    let portable = target != "sm_89";
+    let bundle = installed_bundle(mode.as_deref(), target);
+    if portable {
+        assert!(
+            bundle.is_some(),
+            "portable builds require a complete pinned Rust bundle"
+        );
+        if target == "sm_75" {
+            println!("cargo:rustc-cfg=oxide_sm75");
+        } else {
+            println!("cargo:rustc-cfg=oxide_sm80");
+        }
+    }
     let image_path = |key: &str| {
         println!("cargo:rerun-if-env-changed={key}");
         if let Some(path) = std::env::var_os(key) {
@@ -227,7 +274,9 @@ fn main() {
             return false;
         };
         // Older ABI-compatible images are for explicit comparisons only.
-        let pin = if bundle.is_some() && key == "TRITIUM_QWEN4_SERVING_PTX" {
+        let pin = if portable {
+            portable_pin(key, target)
+        } else if bundle.is_some() && key == "TRITIUM_QWEN4_SERVING_PTX" {
             digest.split('|').next().expect("image digest")
         } else {
             digest
@@ -275,7 +324,11 @@ fn main() {
     // The IMMA prefill kernel: its `mma.m16n8k32` int8 shape needs sm_80+, so it
     // gets a SECOND PTX target at compute_80 (the sm_75 floor cannot assemble it).
     // PTX is forward-compatible, so this image still JITs up to Ada/Hopper/etc.
-    let imma_digest = "544e102f16a8d89d74869251bcd304d2ee2f4c7f1aafea856366535d293f3931";
+    let imma_digest = if portable {
+        portable_pin("TRITIUM_IMMA_OXIDE_PTX", target)
+    } else {
+        "544e102f16a8d89d74869251bcd304d2ee2f4c7f1aafea856366535d293f3931"
+    };
     if oxide_image(
         &out_dir,
         "tq2_0_imma",
@@ -307,8 +360,12 @@ fn main() {
         let digest = blake3::hash(&bytes).to_hex();
         println!("cargo:rustc-env=TRITIUM_DECODE_IMAGE={digest}");
         // Only pinned feedback images accept the extended control block.
-        let vector =
-            digest.as_str() == "2850b4860953260a1075532f3e1b55750bb9a75de9a51b872fce633e0ee08738";
+        let vector = digest.as_str()
+            == if portable {
+                portable_pin("TRITIUM_GEMV_PILOT_PTX", target)
+            } else {
+                "2850b4860953260a1075532f3e1b55750bb9a75de9a51b872fce633e0ee08738"
+            };
         assert!(
             bundle.is_none() || vector,
             "outdated installed decode image"
@@ -526,7 +583,7 @@ fn main() {
         &out_dir,
         "dflash",
         "TRITIUM_DFLASH_OXIDE_PTX",
-        "c98e2d9423a4951204d9f9be2f29f3aaf11806374f3fffbe9a401a9023534d3d",
+        "4816d970854bf00d0a329b1e7b7dd1e21b1640af22332e5be52095e7f2563c95",
     ) {
         compile_ptx(
             &nvcc,

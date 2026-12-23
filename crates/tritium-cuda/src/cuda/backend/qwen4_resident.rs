@@ -1154,8 +1154,15 @@ impl CudaBackend {
             .map_err(|error| driver_err("load qwen4_resident ptx", &error))?;
         #[cfg(oxide_qwen4)]
         let oxide = {
-            if !matches!(stream.context().compute_capability(), Ok((8, 9))) {
-                return Err(invalid("Qwen4 Oxide requires Ada"));
+            let cc = stream
+                .context()
+                .compute_capability()
+                .map_err(|e| driver_err("query Qwen4 capability", &e))?;
+            if !(cc == (8, 9)
+                || (cfg!(oxide_sm80) && cc >= (8, 0))
+                || (cfg!(oxide_sm75) && cc >= (7, 5)))
+            {
+                return Err(invalid("incompatible Qwen4 Oxide image"));
             }
             stream
                 .context()

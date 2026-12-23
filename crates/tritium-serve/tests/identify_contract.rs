@@ -270,6 +270,54 @@ const IDENTIFY_CASES: &[(&str, &str)] = &[
     ("llama.gguf", "identify-refuse-gguf-arch.json"),
 ];
 
+// The public weight count includes the manifest itself. The synthetic
+// source path is encoded in that file. Check actual bytes first and
+// normalize only that string's JSON length to the original fixture root.
+// A change elsewhere in the manifest still changes the golden comparison.
+fn normalise_qwen4_bytes(fixtures: &Fixtures, json: &mut serde_json::Value) {
+    let dir = fixtures.path("qwen4");
+    let manifest = std::fs::read(dir.join("tritium-ternary.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    let source = serde_json::to_vec(&parsed["source"]).unwrap();
+    assert_eq!(
+        source,
+        serde_json::to_vec(&fixtures.path("qwen4-source")).unwrap()
+    );
+    let original =
+        serde_json::to_vec("/tmp/tritium-identify-identify-0000000/qwen4-source").unwrap();
+    let actual = json["memory"]["weights_bytes"].as_u64().unwrap();
+    // Read all files independently of the engine's metadata walk.
+    let on_disk: u64 = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap().len() as u64)
+        .sum();
+    assert_eq!(
+        actual, on_disk,
+        "Qwen4 fixture must charge every physical byte"
+    );
+    json["memory"]["weights_bytes"] = (actual - source.len() as u64 + original.len() as u64).into();
+}
+
+#[test]
+fn qwen4_byte_accounting_tracks_real_manifest_edits() {
+    let fixtures = Fixtures::build("identify-extra-long-root");
+    let path = fixtures.path("qwen4");
+    let read = || {
+        let mut value = identify_for(&path, Binary { cuda: false })
+            .unwrap()
+            .to_json();
+        let actual = value["memory"]["weights_bytes"].as_u64().unwrap();
+        normalise_qwen4_bytes(&fixtures, &mut value);
+        (actual, value["memory"]["weights_bytes"].as_u64().unwrap())
+    };
+    let before = read();
+    let manifest = path.join("tritium-ternary.json");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes.extend_from_slice(b"   ");
+    std::fs::write(manifest, bytes).unwrap();
+    assert_eq!(read(), (before.0 + 3, before.1 + 3));
+}
+
 /// Goldens are for a CPU-only build, whatever features this test runs with.
 #[test]
 fn identify_goldens() {
@@ -277,7 +325,11 @@ fn identify_goldens() {
     for (input, golden) in IDENTIFY_CASES {
         let identity = identify_for(&fixtures.path(input), Binary { cuda: false })
             .unwrap_or_else(|e| panic!("{input}: {e}"));
-        let json = serde_json::to_string_pretty(&identity.to_json()).unwrap() + "\n";
+        let mut value = identity.to_json();
+        if *input == "qwen4" {
+            normalise_qwen4_bytes(&fixtures, &mut value);
+        }
+        let json = serde_json::to_string_pretty(&value).unwrap() + "\n";
         check(golden, &normalise(&json, &fixtures.0));
     }
 }

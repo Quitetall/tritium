@@ -36,9 +36,16 @@ impl<'a> ResidentTrits<'a> {
         state: &Checkpoint<Vec<i32>>,
     ) -> Result<Self, BackendError> {
         let stream = backend.stream();
-        if stream.context().compute_capability().map_err(driver)? < (8, 9) {
+        let floor = if cfg!(oxide_sm75) {
+            (7, 5)
+        } else if cfg!(oxide_sm80) {
+            (8, 0)
+        } else {
+            (8, 9)
+        };
+        if stream.context().compute_capability().map_err(driver)? < floor {
             return Err(BackendError::InvalidInput(
-                "EAT-O requires SM 89 or newer".into(),
+                "EAT-O requires a device compatible with its kernel image".into(),
             ));
         }
         if state.leaves.is_empty()
