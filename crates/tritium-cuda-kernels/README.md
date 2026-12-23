@@ -158,6 +158,7 @@ shape, TQ2 storage, FP32 KV, FP16 head and context capacity at load.
 Other shapes use general Rust kernels. `TRITIUM_GEMV_PILOT=base` selects
 that route explicitly, including for differential testing.
 
+Set PARITY to the [Rust comparison driver](../../benches/oxide-parity/decode/README.md#decode-and-training-comparisons).
 For differential testing, pass the matching reference and candidate to
 the checker on a free GPU inside a build slot. It compares entry names,
 parameter widths and mutable buffer contents. The fixtures include page
@@ -168,7 +169,7 @@ launch interface and arithmetic but use simpler row scheduling. Performance
 equivalence across these paths has not been established.
 
 ```bash
-python3 -B benches/oxide-parity/decode/general_check.py "$REFERENCE" "$IMAGES/general/ptx/general.ptx"
+python3 -B benches/oxide-parity/decode/general_check.py --oracle "$PARITY" "$REFERENCE" "$IMAGES/general/ptx/general.ptx"
 ```
 
 Use a separately retained reference with verified provenance. The
