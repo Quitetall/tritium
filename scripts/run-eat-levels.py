@@ -18,6 +18,9 @@ LEVELS = ("carry", "ste", "pair", "decay", "compete")
 PLANES = ("salt/cost@6", "salt/ste16@6", "salt/master@6")
 RULES = LEVELS + PLANES
 SHIFTS = range(8)
+SPLIT_ARMS = ("pair", "carry", "ste")
+RATES = range(12)
+GRID = tuple((a, b) for a in RATES for b in RATES)
 
 
 def require(ok, why):
@@ -56,11 +59,17 @@ def controls():
     return old, exact
 
 
-def verify(result, dataset, arm, shift, seed, refs):
+def verify(result, dataset, arm, shift, seed, refs, *, split=False):
     tuning = seed == 101
     old, exact = refs
     require(
-        arm in RULES and shift in SHIFTS and dataset in ("mnist", "fashion"), "design"
+        (
+            (arm in SPLIT_ARMS and shift in GRID)
+            if split
+            else (arm in RULES and shift in SHIFTS)
+        )
+        and dataset in ("mnist", "fashion"),
+        "design",
     )
     require((tuning and dataset == "mnist") or seed in range(1, 6), "split")
     require(result["arm"] == arm and result["seed"] == seed, "identity")
@@ -71,7 +80,7 @@ def verify(result, dataset, arm, shift, seed, refs):
     )
     if arm in LEVELS:
         require(
-            result["shift"] == shift
+            result["shift"] == (list(shift) if split else shift)
             and result["bytes"] == result["directions"] == N * 2,
             "packed geometry",
         )
@@ -134,6 +143,12 @@ def verify(result, dataset, arm, shift, seed, refs):
                     and s[prefix + "_reversals"] <= s[prefix + "_changes"],
                     "digit movement",
                 )
+            if split:
+                require(
+                    s["hidden_transitions"] + s["output_transitions"]
+                    == s["transitions"],
+                    "layer accounting",
+                )
             if arm in ("pair", "decay", "compete"):
                 require(
                     s["skips"] == s["clamps"] == s["coarse_jumps"] == 0
@@ -181,8 +196,57 @@ def select(results):
     return {a: min(SHIFTS, key=lambda s: (measured[a, s], s)) for a in RULES}
 
 
+def split_select(results):
+    scores = {}
+    for r in results:
+        key = (r["arm"], tuple(r["shift"]))
+        require(r["seed"] == 101 and key not in scores, "invalid tuning result")
+        scores[key] = r["curve"][-1]["eval"]["loss_sum"]
+    require(
+        set(scores) == {(a, s) for a in SPLIT_ARMS for s in GRID}, "incomplete search"
+    )
+    return {
+        a: {
+            policy: min(
+                (s for s in GRID if policy == "split" or s[0] == s[1]),
+                key=lambda s: (scores[a, s], s),
+            )
+            for policy in ("tied", "split")
+        }
+        for a in SPLIT_ARMS
+    }
+
+
+def shared_controls():
+    with (STUDY / "p2-levels-20261223/curve.csv").open() as f:
+        old = {
+            (r["dataset"], r["arm"], int(r["shift"]), int(r["seed"]), int(r["step"])): r
+            for r in csv.DictReader(f)
+            if r["arm"] in SPLIT_ARMS
+        }
+    require(len(old) == 222, "old trajectories")
+    return old
+
+
+def compare_tied(result, dataset, old):
+    h, o = result["shift"]
+    if h == o:
+        for point in result["curve"]:
+            row = old.get((dataset, result["arm"], h, result["seed"], point["at"]))
+            if row is None:
+                require(
+                    result["seed"] != 101 or h not in SHIFTS, "old tuning case missing"
+                )
+                continue
+            for k, v in (point["eval"] | point["stats"]).items():
+                if k not in ("hidden_transitions", "output_transitions"):
+                    require(str(v) == row[k], f"tied control drift in {k}")
+
+
 def command(exe, root, dataset, arm, shift, seed):
     data = str(root / dataset)
+    if isinstance(shift, tuple):
+        shift = ",".join(map(str, shift))
     if arm in LEVELS:
         return [str(exe), "--levels", data, arm, str(shift), str(seed)]
     return [
@@ -200,7 +264,13 @@ def main():
     for key in ("executable", "datasets", "output"):
         cli.add_argument(key, type=Path)
     cli.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    cli.add_argument(
+        "--layer-rates",
+        action="store_true",
+        help="compare a tied step against two step sizes at equal storage",
+    )
     args = cli.parse_args()
+    old = shared_controls() if args.layer_rates else {}
     exe, root, out = map(Path.resolve, (args.executable, args.datasets, args.output))
     refs = controls()
     inputs = {}
@@ -226,12 +296,16 @@ def main():
         .splitlines()[0]
         .strip(": \t"),
     }
+    if args.layer_rates:
+        meta["layer_rates"] = True
     write(out / "environment.json", meta)
     require(not meta["status"], "clean experiment checkout required")
 
     def trial(item):
         dataset, arm, shift, seed = item
         name = f"{dataset}-{arm.replace('/', '-')}-{shift}-{seed}"
+        if args.layer_rates:
+            name = f"{dataset}-{arm}-{shift[0]}-{shift[1]}-{seed}"
         cmd = command(exe, root, *item)
         entry = {
             "command": cmd,
@@ -253,7 +327,9 @@ def main():
                 stderr=proc.stderr,
                 result=json.loads(proc.stdout),
             )
-            verify(entry["result"], *item, refs)
+            verify(entry["result"], *item, refs, split=args.layer_rates)
+            if args.layer_rates:
+                compare_tied(entry["result"], dataset, old)
             write(out / (name + ".json"), entry)
         except Exception as error:
             entry.update(error=str(error), stderr=str(getattr(error, "stderr", None)))
@@ -268,16 +344,30 @@ def main():
         return entry["result"]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        tune = [("mnist", a, s, 101) for s in SHIFTS for a in RULES[s:] + RULES[:s]]
-        selected = select(list(pool.map(trial, tune)))
+        if args.layer_rates:
+            tune = []
+            for i, s in enumerate(GRID):
+                k = i % len(SPLIT_ARMS)
+                tune.extend(
+                    ("mnist", a, s, 101) for a in SPLIT_ARMS[k:] + SPLIT_ARMS[:k]
+                )
+            selected = split_select(list(pool.map(trial, tune)))
+            plans = list(
+                dict.fromkeys((a, s) for a in SPLIT_ARMS for s in selected[a].values())
+            )
+        else:
+            tune = [("mnist", a, s, 101) for s in SHIFTS for a in RULES[s:] + RULES[:s]]
+            selected = select(list(pool.map(trial, tune)))
+            plans = [(a, selected[a]) for a in RULES]
         write(out / "selected.json", selected)
         print("fixed", selected, flush=True)
         for ds in ("mnist", "fashion"):
             jobs = []
             for i in range(5):
-                arms = RULES[i:] + RULES[:i]
+                k = i % len(plans)
+                arms = plans[k:] + plans[:k]
                 jobs.extend(
-                    (ds, a, selected[a], i + 1) for a in (arms[::-1] if i % 2 else arms)
+                    (ds, a, s, i + 1) for a, s in (arms[::-1] if i % 2 else arms)
                 )
             list(pool.map(trial, jobs))
     require(
