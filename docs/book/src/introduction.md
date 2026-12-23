@@ -1,10 +1,9 @@
 # Introduction
 
 **Tritium** is a from-scratch library for **ternary-model inference and
-training**, GPU- and CPU-first. It is written in Rust as a single Cargo
-workspace (no CMake): the CUDA backend shells `nvcc` from `build.rs` and loads
-PTX/cubin at runtime via `cudarc`, and every backend is gated behind a feature
-flag so the default build is CPU-only.
+training**. The default Cargo build runs on CPU. The optional
+[CUDA backend](./backends.md) embeds a matching bundle of precompiled
+Rust kernels. The NVIDIA driver loads the PTX through `cudarc`.
 
 ## What "ternary" means here
 
@@ -46,7 +45,8 @@ Each component has a single responsibility:
 | `tritium-testkit` | Conformance vectors + a generic harness any backend runs to prove it matches the reference. |
 | `tritium-runtime` | Backend registry and dispatch; backends self-register via `linkme` with no central edit. |
 | `tritium-cpu` | CPU backend: runtime-dispatched ternary mpGEMM — AVX-512 → AVX2 on x86-64, NEON on aarch64, scalar fallback. |
-| `tritium-cuda` | CUDA backend: `cudarc` host side + an addition-only `.cu` kernel built by `build.rs`/`nvcc`. |
+| `tritium-cuda` | CUDA host backend, image selection and kernel dispatch through `cudarc`. |
+| `tritium-cuda-kernels` | Rust device sources, reproducible PTX bundles and launch checks. |
 | `tritium-metal` / `tritium-rocm` | Feature-gated Apple Metal and AMD HIP backends. |
 | `tritium-wgpu` | Native cross-platform WGSL backend over `wgpu`; target qualification is receipt-specific. |
 | `tritium-wasm` | Scalar `wasm32-wasip1` backend: the reference mpGEMM with no host-only deps. |

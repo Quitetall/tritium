@@ -36,3 +36,11 @@ not certify faster inference. In particular, the earlier Qwen4 Rust
 overlay failed the paired mixed-throughput threshold. The unchanged
 paired gate, resident correctness checks and device qualification remain
 independent requirements before promotion.
+
+## Amendment of 2026-12-23
+
+[ADR 0204](0204-rust-cuda-consumer.md) replaced the mixed-fleet NVCC
+path with complete Rust bundles. The current consumer rejects the old
+NVCC setting. [ADR 0205](0205-ada-migration-criteria.md) supersedes the
+source retention rule above. Use Git history and the prior matching
+bundle for rollback. The paired comparison remains independent.

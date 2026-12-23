@@ -64,6 +64,10 @@ green-gate:
 install-ada images:
     bash tools/install_ada.sh "$1"
 
+# Milestone A also requires retiring every historical CUDA C++ source.
+cuda-source-free:
+    python3 -B -m scripts.tests.test_cuda_source_policy --source-free
+
 # Build real CUDA without nvcc. Reject compiler fallbacks and legacy PTX.
 nvcc-free mode="rust":
     bash tools/nvcc_free.sh "$1"
