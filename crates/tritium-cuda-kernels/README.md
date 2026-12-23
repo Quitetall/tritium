@@ -122,8 +122,14 @@ fragments and warp shuffles as described in [ADR 0203](../../docs/adr/0203-turin
 | dflash.rs | Draft attention, W4/W8 tensor cores, grouped convolution and selection |
 | decode.rs | Packed BitNet graph |
 
-The SALT MMA activation layouts are private to each image. Never mix a
-split stage from one compiler with a consumer from another. Both TB1 entry
+The SALT MMA activation layouts are private to each image. Keep the
+split kernel and consumer in the same module. For batches of up to 16 rows
+the Ada image prepares three signed limbs once, then shares a weight tile
+between groups of eight activations. Portable images default to the inline
+integer calculation. Neither layout changes the checkpoint. See the
+[paired checks and streaming measurements](../../docs/experiments/salt/activation-reuse-20261223/README.md).
+
+Both TB1 entry
 points share the same signed-bit decoder in Rust. Their names preserve the
 existing ABI, without a distinct LUT optimization. Correctness tests do
 not establish performance parity. See the [parity harness](../../benches/oxide-parity/decode/README.md)

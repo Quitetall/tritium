@@ -53,31 +53,86 @@ unsafe fn planes(d: *const u64, tile: usize) -> usize {
 }
 #[inline(always)]
 unsafe fn rank(d: *const u64, tile: usize) -> usize {
+    // Four lanes share the rank of a row. Each map byte encodes four
+    // counts as (count - 1) mod 4. Adding one per two-bit field flips
+    // its low bit and xors the old low bit into the high one.
+    let c = thread::threadIdx_x() as usize % 4;
     let chunk = tile / 256;
-    let mut sum = 0;
+    let mut n = 0u32;
     unsafe {
+        let map = *d.add(2) as *const u8;
+        let mut b = chunk * 64 + c;
+        while b < tile / 4 {
+            let v = *map.add(b) as u32;
+            let encoded = v ^ 0x55 ^ ((v & 0x55) << 1);
+            n += (encoded & 0x55).count_ones() + 2 * (encoded & 0xaa).count_ones();
+            b += 4;
+        }
+        let last = tile / 4 * 4 + c;
+        if last < tile {
+            n += planes(d, last) as u32;
+        }
+        for delta in [1u32, 2] {
+            let peer: u32;
+            ptx_asm!("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;",out("=r") peer,in("r") n,in("r") delta);
+            n += peer;
+        }
         if chunk != 0 {
-            let ptr = (*d.add(2) as *const u8).add(field(d, 3) + (chunk - 1) * 4);
+            let ptr = map.add(field(d, 3) + (chunk - 1) * 4);
             for j in 0..4 {
-                sum |= (*ptr.add(j) as usize) << (8 * j);
+                n += (*ptr.add(j) as u32) << (8 * j);
             }
         }
-        for i in chunk * 256..tile {
-            sum += planes(d, i);
-        }
     }
-    sum
+    n as usize
 }
+
+// A B3 byte contains five trits. Decode all possible bytes once per CTA.
+// Store the fifth trit separately for quartets that cross byte boundaries.
 #[inline(always)]
-unsafe fn trit(p: *const u8, i: usize) -> i32 {
-    let div = match i % 5 {
-        0 => 1,
-        1 => 3,
-        2 => 9,
-        3 => 27,
-        _ => 81,
-    };
-    (unsafe { *p.add(i / 5) } as i32 / div) % 3 - 1
+unsafe fn init_trits(table: *mut u32) {
+    let i = thread::threadIdx_x() as usize;
+    let mut v = i as u32;
+    let mut first = 0;
+    for j in 0..4 {
+        first |= ((v % 3).wrapping_sub(1) & 255) << (8 * j);
+        v /= 3;
+    }
+    unsafe {
+        *table.add(i) = first;
+        *table.add(i + 256) = (v % 3).wrapping_sub(1) & 255;
+    }
+    thread::sync_threads();
+}
+
+#[inline(always)]
+unsafe fn four(table: *const u32, p: *const u8, i: usize) -> u32 {
+    let idx = i as u32 / 5;
+    let shift = ((i as u32) - 5 * idx) * 8;
+    unsafe {
+        let code = *p.add(idx as usize) as usize;
+        let lo = *table.add(code);
+        // i is the first column of a complete quartet, at most 252.
+        let next = *p.add(idx as usize + 1) as usize;
+        let hi = *table.add(code + 256) | (*table.add(next) << 8);
+        let result: u32;
+        ptx_asm!("shf.r.clamp.b32 %0, %1, %2, %3;",out("=r") result,in("r") lo,in("r") hi,in("r") shift, options(register_only));
+        result
+    }
+}
+
+#[inline(always)]
+fn most(x: u32) -> usize {
+    let n: u32;
+    #[cfg(tritium_sm75)]
+    {
+        n = turing_reduce::<false>(x);
+    }
+    #[cfg(not(tritium_sm75))]
+    unsafe {
+        ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") n,in("r") x);
+    }
+    n as usize
 }
 
 #[kernel]
@@ -169,7 +224,7 @@ fn quant(x: f32, up: f32) -> i32 {
     }
     let q: i32;
     unsafe {
-        ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") (x*up),options(register_only));
+        ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") x*up,options(register_only));
     }
     q
 }
@@ -182,23 +237,32 @@ pub unsafe fn salt_v2_imma2_split_act(
     k: u32,
 ) {
     let t = thread::threadIdx_x() as usize;
-    let r = thread::blockIdx_y() as usize * 8 + t / 32;
-    if r >= m as usize {
-        return;
-    }
+    let batch = thread::blockIdx_y() as usize;
+    let r = batch * 8 + t / 32;
     let tile = thread::blockIdx_x() as usize;
+    let lane = t % 32;
+    let pair = (t / 32 * 4 + lane % 4) * 2;
+    let step = lane / 8;
+    let half = (lane / 4) % 2;
     unsafe {
         for group in 0..2 {
-            let src = a.add(r * k as usize + tile * 256 + group * 128);
-            let (up, down) = group_scale(src);
-            let at = (tile * 16 + r) * 256 + group * 128;
-            if t % 32 == 0 {
-                *meta.add((tile * 16 + r) * 4 + group) = down;
+            let mut words = [0; 3];
+            let mut down = 0.;
+            if r < m as usize {
+                let group_ptr = a.add(r * k as usize + tile * 256 + group * 128);
+                let (scale, inv) = group_scale(group_ptr);
+                down = inv;
+                words = limbs(group_ptr.add(lane * 4), scale);
             }
-            for j in 0..4 {
-                let i = t % 32 * 4 + j;
-                *frags.add(at + i) = quant(*src.add(i), up);
+            if lane == 0 {
+                *meta.add((tile * 16 + r) * 2 + group) = down;
             }
+            // Pack two 32-bit B operands per lane, then all three signed
+            // limbs of a k32 step. Reserve exactly 3,072 words per tile.
+            let at = tile * 3072 + (2 * batch + group) * 768 + step * 192 + pair + half;
+            *frags.add(at) = words[0] as i32;
+            *frags.add(at + 64) = words[1] as i32;
+            *frags.add(at + 128) = words[2] as i32;
         }
     }
 }
@@ -235,42 +299,29 @@ fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
 
 // Pack the activation fragments in register order. The v2 path uses the
 // same quantized integers as the inline path but shares them across CTAs.
-#[inline(always)]
-unsafe fn limbs<const SPLIT: bool>(
-    a: *const f32,
-    frags: *const i32,
-    row: usize,
-    k: usize,
-    tile: usize,
-    col: usize,
-    up: f32,
-) -> [u32; 3] {
+#[device]
+unsafe fn limbs(a: *const f32, up: f32) -> [u32; 3] {
     let mut words = [0u32; 3];
-    for i in 0..4 {
-        let x = unsafe {
-            if SPLIT {
-                *frags.add((tile * 16 + row) * 256 + col + i)
-            } else {
-                quant(*a.add(row * k + tile * 256 + col + i), up)
-            }
-        };
+    let mut i = 0;
+    #[unroll]
+    while i < 4 {
+        let x = unsafe { quant(*a.add(i), up) };
         let mid = (x + 128) >> 8;
         let top = (mid + 128) >> 8;
-        for (j, v) in [top, mid, x].into_iter().enumerate() {
-            words[j] |= (v as u8 as u32) << (i * 8);
-        }
+        words[0] |= ((top as u32) & 255) << (i * 8);
+        words[1] |= ((mid as u32) & 255) << (i * 8);
+        words[2] |= ((x as u32) & 255) << (i * 8);
+        i += 1;
     }
     words
 }
 
 #[device]
-unsafe fn rows<const HALF: bool, const SPLIT: bool>(
+unsafe fn rows<const HALF: bool>(
     a: *const f32,
     hi: *const u16,
     lo: *const u16,
     scales: *const f32,
-    frags: *const i32,
-    meta: *const f32,
     ds: *const u64,
     count: u32,
     total: u32,
@@ -283,6 +334,9 @@ unsafe fn rows<const HALF: bool, const SPLIT: bool>(
     let c = lane % 4;
     let first = (thread::blockIdx_x() as usize * 8 + thread::threadIdx_x() as usize / 32) * 16;
     let (m, k, total) = (m as usize, k as usize, total as usize);
+    static mut LOOKUP: SharedArray<u32, 512> = SharedArray::UNINIT;
+    let table = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LOOKUP) };
+    unsafe { init_trits(table) };
     if first >= total {
         return;
     }
@@ -297,37 +351,43 @@ unsafe fn rows<const HALF: bool, const SPLIT: bool>(
 
         let payload = *d as *const u8;
         let weights = *d.add(1) as *const u16;
+        let initial = [
+            rank(d, row * tiles + start),
+            rank(d, (row + 8) * tiles + start),
+        ];
         let mut batch = 0;
         while batch < m {
             let mut sums = [0.0f32; 4];
-            let mut ranks = [
-                rank(d, row * tiles + start),
-                rank(d, (row + 8) * tiles + start),
-            ];
+            let mut ranks = initial;
             for tile in start..end {
                 let counts = [
                     planes(d, row * tiles + tile),
                     planes(d, (row + 8) * tiles + tile),
                 ];
+                let max_planes = most(counts[0].max(counts[1]) as u32);
                 for group in 0..2 {
                     let col = group * 128;
-                    let mut up = [0.0f32; 8];
-                    let mut down = [0.0f32; 8];
+                    let mut up = 0.0;
+                    let mut down = [0.0; 2];
                     if !HALF {
                         for b in 0..8 {
                             if batch + b < m {
-                                if SPLIT {
-                                    down[b] = *meta.add((tile * 16 + batch + b) * 4 + group);
-                                } else {
-                                    (up[b], down[b]) =
-                                        group_scale(a.add((batch + b) * k + tile * 256 + col));
+                                let (u, v) = group_scale(a.add((batch + b) * k + tile * 256 + col));
+                                if b == g {
+                                    up = u;
+                                }
+                                if b == 2 * c {
+                                    down[0] = v;
+                                }
+                                if b == 2 * c + 1 {
+                                    down[1] = v;
                                 }
                             }
                         }
                     }
                     // A quad supplies two output rows. Different quads can have
                     // different plane counts, so inactive fragments must be zeroed.
-                    for plane in 0..3 {
+                    for plane in 0..max_planes {
                         let mut part = [0.0f32; 4];
                         if HALF {
                             for step in 0..8 {
@@ -339,9 +399,10 @@ unsafe fn rows<const HALF: bool, const SPLIT: bool>(
                                     for r in 0..2 {
                                         if plane < counts[r] {
                                             let p = payload.add((ranks[r] + plane) * 52);
+                                            let bytes = four(table, p, j & !3) >> (8 * (j & 2));
                                             aw[h * 2 + r] = pair(
-                                                to_half(trit(p, j) as f32),
-                                                to_half(trit(p, j + 1) as f32),
+                                                to_half(bytes as i8 as f32),
+                                                to_half((bytes >> 8) as i8 as f32),
                                             );
                                         }
                                     }
@@ -356,35 +417,50 @@ unsafe fn rows<const HALF: bool, const SPLIT: bool>(
                             }
                         } else {
                             let mut dots = [[0i32; 4]; 3];
-                            for step in 0..4 {
+                            let mut step = 0;
+                            #[unroll]
+                            while step < 4 {
                                 let mut aw = [0u32; 4];
                                 let mut b = [[0u32; 2]; 3];
-                                for h in 0..2 {
+                                let mut h = 0;
+                                #[unroll]
+                                while h < 2 {
                                     let j = col + step * 32 + h * 16 + c * 4;
-                                    for r in 0..2 {
+                                    let mut r = 0;
+                                    #[unroll]
+                                    while r < 2 {
                                         if plane < counts[r] {
                                             let p = payload.add((ranks[r] + plane) * 52);
-                                            for i in 0..4 {
-                                                aw[h * 2 + r] |=
-                                                    (trit(p, j + i) as u8 as u32) << (8 * i);
-                                            }
+                                            aw[h * 2 + r] = four(table, p, j);
                                         }
+                                        r += 1;
                                     }
                                     if batch + g < m {
                                         let words =
-                                            limbs::<SPLIT>(a, frags, batch + g, k, tile, j, up[g]);
-                                        for l in 0..3 {
+                                            limbs(a.add((batch + g) * k + tile * 256 + j), up);
+                                        let mut l = 0;
+                                        #[unroll]
+                                        while l < 3 {
                                             b[l][h] = words[l];
+                                            l += 1;
                                         }
                                     }
+                                    h += 1;
                                 }
-                                for l in 0..3 {
+                                let mut l = 0;
+                                #[unroll]
+                                while l < 3 {
                                     dots[l] = mma_i(aw, b[l], dots[l]);
+                                    l += 1;
                                 }
+                                step += 1;
                             }
-                            for i in 0..4 {
+                            let mut i = 0;
+                            #[unroll]
+                            while i < 4 {
                                 let value = (dots[0][i] * 256 + dots[1][i]) * 256 + dots[2][i];
-                                part[i] = value as f32 * down[2 * c + i % 2];
+                                part[i] = value as f32 * down[i % 2];
+                                i += 1;
                             }
                         }
                         for i in 0..4 {
@@ -456,13 +532,11 @@ pub unsafe fn salt_v2_mma_rows16_f32(
     partial: *mut f32,
 ) {
     unsafe {
-        rows::<true, false>(
+        rows::<true>(
             core::ptr::null(),
             hi,
             lo,
             scales,
-            core::ptr::null(),
-            core::ptr::null(),
             ds,
             count,
             total,
@@ -485,13 +559,11 @@ pub unsafe fn salt_v2_mma_rows64_f32(
     partial: *mut f32,
 ) {
     unsafe {
-        rows::<true, false>(
+        rows::<true>(
             core::ptr::null(),
             hi,
             lo,
             scales,
-            core::ptr::null(),
-            core::ptr::null(),
             ds,
             count,
             total,
@@ -512,10 +584,8 @@ pub unsafe fn salt_v2_imma_rows16_f32(
     partial: *mut f32,
 ) {
     unsafe {
-        rows::<false, false>(
+        rows::<false>(
             a,
-            core::ptr::null(),
-            core::ptr::null(),
             core::ptr::null(),
             core::ptr::null(),
             core::ptr::null(),
@@ -526,6 +596,163 @@ pub unsafe fn salt_v2_imma_rows16_f32(
             m,
             partial,
         );
+    }
+}
+// Both halves of a 16-row group use the same A operands. The caller
+// zero-pads the last eight-row group in the split kernel. Every lane
+// participates in every matrix product regardless of its row's plane count.
+#[device]
+unsafe fn prepared_dot<const BATCHES: usize>(
+    left: *const u8,
+    right: *const u8,
+    table: *const u32,
+    c: usize,
+    lane: usize,
+    group: usize,
+    base: *const i32,
+) -> [[i32; 4]; BATCHES] {
+    let mut dots = [[[0; 4]; 3]; BATCHES];
+    unsafe {
+        let mut step = 0;
+        #[unroll]
+        while step < 4 {
+            let col = group * 128 + step * 32 + c * 4;
+            let weights = [
+                four(table, left, col),
+                four(table, right, col),
+                four(table, left, col + 16),
+                four(table, right, col + 16),
+            ];
+            let mut b = 0;
+            #[unroll]
+            while b < BATCHES {
+                let mut limb = 0;
+                #[unroll]
+                while limb < 3 {
+                    let p = base.add(b * 1536 + step * 192 + limb * 64 + lane * 2);
+                    let x: u32;
+                    let y: u32;
+                    ptx_asm!("ld.global.v2.u32 {%0,%1}, [%2];",out("=r") x,out("=r") y,in("l") p);
+                    dots[b][limb] = mma_i(weights, [x, y], dots[b][limb]);
+                    limb += 1;
+                }
+                b += 1;
+            }
+            step += 1;
+        }
+    }
+    let mut out = [[0; 4]; BATCHES];
+    let mut b = 0;
+    #[unroll]
+    while b < BATCHES {
+        for i in 0..4 {
+            out[b][i] = (dots[b][0][i] * 256 + dots[b][1][i]) * 256 + dots[b][2][i];
+        }
+        b += 1;
+    }
+    out
+}
+
+#[device]
+unsafe fn prepared_rows<const BATCHES: usize>(
+    frags: *const i32,
+    meta: *const f32,
+    ds: *const u64,
+    count: u32,
+    total: u32,
+    k: u32,
+    m: u32,
+    partial: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    let lane = t % 32;
+    let c = lane % 4;
+    let first = (thread::blockIdx_x() as usize * 8 + t / 32) * 16;
+    let (m, k, total) = (m as usize, k as usize, total as usize);
+    static mut LOOKUP: SharedArray<u32, 512> = SharedArray::UNINIT;
+    let table = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LOOKUP) };
+    unsafe { init_trits(table) };
+    if first >= total {
+        return;
+    }
+    let split = thread::blockIdx_y() as usize;
+    let splits = thread::gridDim_y() as usize;
+    let tiles = k / 256;
+    let start = tiles * split / splits;
+    let end = tiles * (split + 1) / splits;
+    unsafe {
+        let d = tensor(ds, count, first);
+        let row = first - field(d, 6) + lane / 4;
+        let payload = *d as *const u8;
+        let weights = *d.add(1) as *const u16;
+        let mut l = rank(d, row * tiles + start);
+        let mut h = rank(d, (row + 8) * tiles + start);
+        let mut sums = [[0.0f32; 4]; BATCHES];
+        for tile in start..end {
+            let lo = planes(d, row * tiles + tile);
+            let hi = planes(d, (row + 8) * tiles + tile);
+            let n = most(lo.max(hi) as u32);
+            for group in 0..2 {
+                let base = frags.add(tile * 3072 + group * 768);
+                let mut down = [[0.0f32; 2]; BATCHES];
+                let mut b = 0;
+                #[unroll]
+                while b < BATCHES {
+                    let p = meta.add((tile * 16 + b * 8 + 2 * c) * 2 + group);
+                    down[b] = [*p, *p.add(2)];
+                    b += 1;
+                }
+                for plane in 0..n {
+                    // No out-of-bounds weight read for a masked plane.
+                    // The warp needs the tile's products even if this
+                    // quad's contribution is discarded at the fold.
+                    let a = if plane < lo { l + plane } else { 0 };
+                    let z = if plane < hi { h + plane } else { 0 };
+                    let dots = prepared_dot::<BATCHES>(
+                        payload.add(a * 52),
+                        payload.add(z * 52),
+                        table,
+                        c,
+                        lane,
+                        group,
+                        base,
+                    );
+                    let ls = from_half(*weights.add(a * 2 + group));
+                    let hs = from_half(*weights.add(z * 2 + group));
+                    let mut b = 0;
+                    #[unroll]
+                    while b < BATCHES {
+                        for j in 0..2 {
+                            if plane < lo {
+                                sums[b][j] += (dots[b][j] as f32 * down[b][j]) * ls;
+                            }
+                            if plane < hi {
+                                sums[b][j + 2] += (dots[b][j + 2] as f32 * down[b][j]) * hs;
+                            }
+                        }
+                        b += 1;
+                    }
+                }
+            }
+            l += lo;
+            h += hi;
+        }
+        let mut block = 0;
+        #[unroll]
+        while block < BATCHES {
+            for i in 0..4 {
+                let r = row + i / 2 * 8;
+                let b = block * 8 + 2 * c + i % 2;
+                if b < m {
+                    if splits == 1 {
+                        *(*d.add(3) as *mut f32).add(b * field(d, 0) + r) = sums[block][i];
+                    } else {
+                        *partial.add((split * m + b) * total + field(d, 6) + r) = sums[block][i];
+                    }
+                }
+            }
+            block += 1;
+        }
     }
 }
 #[kernel]
@@ -540,20 +767,7 @@ pub unsafe fn salt_v2_imma2_rows8_f32(
     partial: *mut f32,
 ) {
     unsafe {
-        rows::<false, true>(
-            core::ptr::null(),
-            core::ptr::null(),
-            core::ptr::null(),
-            core::ptr::null(),
-            frags,
-            meta,
-            ds,
-            count,
-            total,
-            k,
-            m,
-            partial,
-        );
+        prepared_rows::<1>(frags, meta, ds, count, total, k, m, partial);
     }
 }
 #[kernel]
@@ -568,19 +782,6 @@ pub unsafe fn salt_v2_imma2_rows16_f32(
     partial: *mut f32,
 ) {
     unsafe {
-        rows::<false, true>(
-            core::ptr::null(),
-            core::ptr::null(),
-            core::ptr::null(),
-            core::ptr::null(),
-            frags,
-            meta,
-            ds,
-            count,
-            total,
-            k,
-            m,
-            partial,
-        );
+        prepared_rows::<2>(frags, meta, ds, count, total, k, m, partial);
     }
 }

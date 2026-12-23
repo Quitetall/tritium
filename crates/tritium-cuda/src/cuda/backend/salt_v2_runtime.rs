@@ -243,11 +243,11 @@ pub(super) struct SaltMmaScratch {
     partial: CudaSlice<f32>,
     /// The v2 int8 GEMM's fragment-ordered activation limbs,
     /// [`SALT_V2_IMMA2_TILE_WORDS`] per 256-column tile. Allocated whichever
-    /// kernel is selected (about 1.2 MB at K = 17408), so
+    /// kernel is selected (816 KiB at K = 17408), so
     /// `TRITIUM_SALT_MMA_SMALL` can switch to `imma2` between forwards of a
     /// loaded model, as it can between `int8` and `f16`.
     imma2_frags: CudaSlice<u32>,
-    /// The v2 int8 GEMM's per-row group sums and scales,
+    /// The v2 int8 GEMM's per-row group scales,
     /// [`SALT_V2_IMMA2_TILE_META_WORDS`] per tile.
     imma2_meta: CudaSlice<u32>,
     /// Tiles the v2 buffers hold: `max_k / 256`.
@@ -261,13 +261,12 @@ pub(super) struct SaltMmaScratch {
 /// Most K-splits the tensor-core GEMM launches.
 const SALT_V2_MMA_MAX_SPLITS: u32 = 8;
 
-/// 32-bit words of fragment-ordered limbs per 256-column tile for the v2 int8
-/// GEMM: two n-tiles of eight rows, three limbs, eleven 256-byte fragment slots
-/// (see the split activation layout in `salt_mma.rs`).
-pub(super) const SALT_V2_IMMA2_TILE_WORDS: usize = 2 * 3 * 11 * 64;
-/// 32-bit words of group sums and scales per tile: sixteen rows of four
-/// (see the split activation layout in `salt_mma.rs`).
-pub(super) const SALT_V2_IMMA2_TILE_META_WORDS: usize = 16 * 4;
+/// Every 256-column tile contains two batches of eight rows, two
+/// scale groups, four K32 steps and three signed limbs. Each lane reads
+/// a pair of 32-bit words per limb. See prepared_dot in salt_mma.rs.
+pub(super) const SALT_V2_IMMA2_TILE_WORDS: usize = 2 * 2 * 4 * 3 * 32 * 2;
+/// One inverse activation scale for each row and 128-column group.
+pub(super) const SALT_V2_IMMA2_TILE_META_WORDS: usize = 16 * 2;
 
 impl SaltMmaScratch {
     /// The most fused rows one launch can take.
@@ -359,28 +358,35 @@ fn salt_v2_mma_splits(total_rows: u32, k: u32, resident: u32) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SmallRows {
     /// `salt_v2_imma_rows16_f32`: int8 MMAs, activations split into three int8
-    /// limbs per 128-column group as the block stages them (the default).
+    /// limbs per 128-column group inside the matrix product.
     Int8,
     /// `salt_v2_mma_rows16_f32`: f16 hi/lo MMAs after a separate split launch.
     F16,
     /// `salt_v2_imma2_split_act` then `salt_v2_imma2_rows{8,16}_f32`: the int8
     /// kernel's arithmetic, bit for bit, with the activation split done once per
-    /// launch into fragment-ordered limbs and a barrier-free GEMM (experimental,
-    /// pending GPU measurement; see `salt_mma.rs`).
+    /// launch. A warp reuses its weights across up to two eight-row products.
     Imma2,
 }
 
 impl SmallRows {
-    /// `TRITIUM_SALT_MMA_SMALL=f16` selects the f16 kernel, `imma2` the v2 int8
-    /// kernel, and `int8`, an empty value or none the int8 one. Any other value
-    /// warns once and reads as `int8`, so a misspelt A/B setting is visible
-    /// instead of quietly measuring the default. Read once per forward by the
-    /// callers that loop over launches.
+    // Keep the portable fallback until hardware measurements support
+    // different defaults there. A diagnostic override always wins.
+    fn for_image(floor: (i32, i32)) -> Self {
+        if floor == (8, 9) {
+            Self::Imma2
+        } else {
+            Self::Int8
+        }
+    }
+
+    /// Read once per forward. Explicit int8, f16 and imma2 values select
+    /// a fixed method. Unknown values warn and use the inline int8 path.
     pub(super) fn from_env() -> Self {
         match std::env::var("TRITIUM_SALT_MMA_SMALL") {
-            Err(std::env::VarError::NotPresent) => Self::Int8,
+            Err(std::env::VarError::NotPresent) => Self::for_image(crate::cuda::image_floor()),
             Ok(value) => match value.as_str() {
-                "" | "int8" => Self::Int8,
+                "" => Self::for_image(crate::cuda::image_floor()),
+                "int8" => Self::Int8,
                 "f16" => Self::F16,
                 "imma2" => Self::Imma2,
                 _ => Self::unknown(&format!("{value:?}")),
@@ -445,7 +451,7 @@ pub(super) fn launch_salt_v2_mma_rows_on(
         // SAFETY: the scratch holds `64 * max_k` halves per array and
         // `MAX_SPLITS * 64 * max_total_rows` partials, both checked above against
         // this launch's `m`, `k` and rows, and the v2 kernels' fragments and
-        // sums for `imma2_tiles` tiles, checked against `k` before they launch;
+        // scales for `imma2_tiles` tiles, checked against `k` before they launch;
         // the caller sized `input` for `m * k` floats and every descriptor's
         // output for `m * rows` floats.
         #[allow(unsafe_code)]
@@ -570,10 +576,10 @@ pub(super) fn launch_salt_v2_mma_rows_on(
         "launch tensor-core GEMM activation split",
     )?;
 
-    let (function, staged_rows) = if m <= 16 {
-        (&kernels.rows16, 16)
+    let function = if m <= 16 {
+        &kernels.rows16
     } else {
-        (&kernels.rows64, SALT_V2_MMA_ROWS_MAX)
+        &kernels.rows64
     };
     let mut builder = stream.launch_builder(function);
     builder
@@ -591,7 +597,7 @@ pub(super) fn launch_salt_v2_mma_rows_on(
         LaunchConfig {
             grid_dim: grid,
             block_dim: (SALT_V2_MMA_WARPS * 32, 1, 1),
-            shared_mem_bytes: salt_v2_mma_shared_bytes(staged_rows),
+            shared_mem_bytes: 0,
         },
         "launch tensor-core SALT V2 GEMM",
     )?;
@@ -2037,6 +2043,69 @@ impl CudaBackend {
         }
         output.copy_from_slice(&staged);
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::{SALT_V2_IMMA2_TILE_META_WORDS, SALT_V2_IMMA2_TILE_WORDS, SmallRows};
+
+    #[test]
+    fn prepared_dispatch_is_specific_to_the_ada_bundle() {
+        assert_eq!(SmallRows::for_image((8, 9)), SmallRows::Imma2);
+        for floor in [(7, 5), (8, 0)] {
+            assert_eq!(SmallRows::for_image(floor), SmallRows::Int8);
+        }
+    }
+
+    #[test]
+    fn producer_and_consumer_cover_each_fragment_exactly_once() {
+        let mut owner = [usize::MAX; SALT_V2_IMMA2_TILE_WORDS];
+        let mut used = [false; SALT_V2_IMMA2_TILE_META_WORDS];
+        for row in 0..16 {
+            for group in 0..2 {
+                assert!(!std::mem::replace(&mut used[row * 2 + group], true));
+                for lane in 0..32 {
+                    for limb in 0..3 {
+                        let pair = (row % 8 * 4 + lane % 4) * 2;
+                        let at = (2 * (row / 8) + group) * 768
+                            + (lane / 8) * 192
+                            + pair
+                            + (lane / 4) % 2
+                            + limb * 64;
+                        let expected = (row * 64 + group * 32 + lane) * 3 + limb;
+                        assert_eq!(std::mem::replace(&mut owner[at], expected), usize::MAX);
+                    }
+                }
+            }
+        }
+        assert!(used.into_iter().all(|b| b));
+        for batch in 0..2 {
+            for group in 0..2 {
+                for step in 0..4 {
+                    for limb in 0..3 {
+                        for lane in 0..32 {
+                            let at = batch * 1536 + group * 768 + step * 192 + limb * 64 + lane * 2;
+                            let row = batch * 8 + lane / 4;
+                            for h in 0..2 {
+                                let col = group * 128 + step * 32 + h * 16 + lane % 4 * 4;
+                                assert_eq!(owner[at + h], (row * 64 + col / 4) * 3 + limb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_chunk_arithmetic_includes_empty_tiles() {
+        for value in 0u32..=255 {
+            let code = value ^ 0x55 ^ ((value & 0x55) << 1);
+            let total = (code & 0x55).count_ones() + 2 * (code & 0xaa).count_ones();
+            let reference = (0..4).map(|i| ((value >> (2 * i)) + 1) & 3).sum::<u32>();
+            assert_eq!(total, reference);
+        }
     }
 }
 

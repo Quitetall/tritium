@@ -1,0 +1,3 @@
+drafter attached in 42.6s
+prompt 0: tau 4.32  plain 86.61 ms/tok  spec 789.56 ms/tok (0.11x)  draft 159.54 ms  verify+commit 3252.95 ms per cycle  identical
+overall: tau 4.322, plain 86.61 ms/tok, spec 789.56 ms/tok, speedup 0.11x
