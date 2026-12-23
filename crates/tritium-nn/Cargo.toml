@@ -32,7 +32,7 @@ rayon = { workspace = true }
 # `tritium_cuda::CudaBackend` and builds a device-resident `CudaDecodeModel`, so the
 # concrete type must be nameable in library code (not just tests) — hence a regular
 # optional dep, not a dev-dependency. The default cpu-only build pulls in no `cudarc`
-# and runs no `nvcc`; only `--features cuda` links it (and forwards its own `cuda`
+# and needs no CUDA images. Only `--features cuda` links it (and forwards its own `cuda`
 # feature so the backend self-registers as `"cuda"` into the runtime `BACKENDS` slice).
 tritium-cuda = { workspace = true, optional = true }
 # `ModelConfig::from_hf_config` parses a HuggingFace `config.json` (library code, so a
@@ -58,7 +58,7 @@ tritium-cpu = { workspace = true }
 tritium-testkit = { workspace = true }
 proptest = { workspace = true }
 # `cargo test -p tritium-nn --features cuda` enables the CUDA backend (and its
-# build.rs `nvcc` PTX compile) so the GPU acceptance + CPU↔CUDA parity tests in
+# pinned Rust image validation) so the GPU acceptance + CPU↔CUDA parity tests in
 # `tests/acceptance.rs` can build a `ModelRunner` on the `"cuda"` backend, and the
 # library's device-resident decode path (`runner.rs`, cfg(cuda)) compiles. Without
 # the feature those paths compile out entirely, keeping cpu-only CI (no GPU, no CUDA

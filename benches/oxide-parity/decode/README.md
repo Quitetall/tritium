@@ -11,18 +11,20 @@ and other model families need their own checks.
 
 ## Reproduce
 
-Use the [pinned NVIDIA toolchain](../README.md) through backend installation.
-Set CUDA_RUST to the checkout and OUT to an empty external scratch directory.
-Build the kernel crate separately from the host. The batch and hybrid kernels share
-the standalone GEMV source. The target decode kernels in compact.rs use
-a five-trit layout with a separate residual epilogue. Reusing an old output directory risks
-stale PTX. The host build refuses a bundle whose BLAKE3 digest differs from
-the pinned image. Verify any compiler or kernel change before updating it.
+Use a complete [Rust kernel bundle](../../../crates/tritium-cuda-kernels/README.md#build-and-install-a-target-bundle)
+from the same checkout. Set IMAGES to the unpacked directory containing
+SHA256SUMS, OUT to an empty external directory and MODEL to the BitNet
+2B4T GGUF file. Use a build slot and a free Ada device. The five-trit
+kernels in compact.rs use a separate residual epilogue. The control
+graph, fused projections and packed decode all run Rust kernels.
+The benchmark compares the general graph (base), combined dispatch and
+fusion (both), full vocabulary scan (exhaustive) and screened head (rust).
+The build checks every image against the pinned digest. Remove any
+legacy per-module PTX overrides before building.
 
 ```sh
-CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/decode/build.sh "$CUDA_RUST" "$OUT"
 export CARGO_TARGET_DIR="$OUT/host"
-export TRITIUM_GEMV_PILOT_PTX="$OUT/ptx/decode.ptx"
+export TRITIUM_CUDA_IMAGES="$IMAGES" TRITIUM_OXIDE_TARGET=sm_89
 unset RUSTUP_TOOLCHAIN RUSTC_BOOTSTRAP
 cargo build --release --locked -p tritium-benches --example gemv_decode --features cuda
 mkdir "$OUT/results"
@@ -274,36 +276,27 @@ cargo test --locked -p tritium-cuda --features cuda --lib -- head_screen_ --test
 
 ## QTEA V1
 
-A separate, optional Ada module supplies the three QTEA V1 kernels. It uses
+The bundled QTEA module supplies the three QTEA V1 kernels. It uses
 the checked layout and the existing Rust launchers. The ordered product
 uses four warps per block with 32 shared products per warp. The row gather
 and SwiGLU kernels use 1D launches. The latter reports non-finite values
 to device status and retains its tolerance-based contract.
 
 ```sh
-mkdir "$OUT/qtea"
-CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/qtea" qtea "$PWD/benches/oxide-parity/decode/qtea.rs"
-export TRITIUM_QTEA_OXIDE_PTX="$OUT/qtea/ptx/qtea.ptx"
 export TRITIUM_QTEA_CUDA_CASES_DIR="$CASES"
-cargo test --locked -p tritium-cuda --features cuda --test qtea -- --ignored --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --test qtea -- --ignored --nocapture --test-threads=1
 ```
 
 CASES must hold the eight admitted case-000.qtea through case-007.qtea
-files. Only builds with the pinned Oxide QTEA image bypass NVCC for this
-module. Other modules remain independently selectable.
+files. Check the ignored test log for evidence of device execution.
 
 ## Qwen4 mixture of experts
 
-For the fast-tier router, expert SwiGLU and combine kernels use the
-same device-only compiler. Keep the existing MoE geometry checks and SALT
-projection implementations. This covers the three symbols in qwen4_moe.cu.
-For the separate resident module and the combined Rust build see
-[resident parity](../resident/README.md).
+The bundled qwen4_moe module covers fast-tier routing, expert SwiGLU
+and combination. For the separate resident module and SALT projections
+see [resident parity](../resident/README.md).
 
 ```sh
-mkdir "$OUT/moe"
-CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/moe" qwen4_moe "$PWD/benches/oxide-parity/decode/qwen4_moe.rs"
-export TRITIUM_QWEN4_MOE_OXIDE_PTX="$OUT/moe/ptx/qwen4_moe.ptx"
 cargo test --locked -p tritium-cuda --features cuda --test qwen4_moe -- --nocapture --test-threads=1
 ```
 
@@ -346,6 +339,7 @@ five image digests and their driver signatures without loading CUDA.
 The driver uses CUDA 13.2 parameter introspection for mixed buffers.
 The suite rejects identical controls. The QKV check compares two different
 algorithms in the same bundle when using an archive without packed decode.
+See the [Ada comparison results and control provenance](../../../docs/experiments/cuda/rust-controls-20261223/README.md).
 Only the optional historical comparison needs archived data. Replace
 `--control "$CONTROL" --control-target sm_80` with
 `--archive "$ARCHIVE" --control-target sm_75` to read the original
@@ -393,7 +387,7 @@ partial warps, grouped heads, padded inputs and speculative reads. This
 module covers the recurrence only. Qwen projection and convolution code
 live in separate modules.
 
-## Portable training pilot (Linux, 64-bit)
+## Portable training (Linux, 64-bit)
 
 The pinned training image supplies all 78 kernels used by the portable
 CUDA training backend. It covers the
@@ -409,15 +403,15 @@ and the optional Sherry blend). The compact SALT
 packer, embedding gather, scalar and tiled contractions also use Oxide.
 Exact forward and input gradients reuse a 64-deep reconstructed tile
 across 16 rows. Fast kernels use four rows and preserve the group and
-plane order of the corresponding NVCC kernels. Grouped SALT uses
+plane order of the archived implementation. Grouped SALT uses
 128 threads per group and 384 shared floats. Both iterative fitting and
 the geometric ladder support rotated groups and ragged tails. The ladder
 uses the host's quarter-octave constants and tie order. Grouped 1D and 2D
 convolution and grouped-query attention include forward and backward passes.
-The same opt-in image now provides all 13 external Linear entry points,
-two shared with portable training. Its 89 symbols replace train_grad.cu
-as a unit. Without the image the build still uses NVCC. Other CUDA modules
-remain separate. Functional parity does not qualify training performance.
+The training image also provides 13 external Linear entry points.
+It shares two with portable training for a total of 89 symbols.
+A missing or stale module fails the build. Throughput requires
+a separate training workload.
 
 The Rust comparison packs rows with the tritium-format encoder.
 It checks packing, both forward geometries with and without bias, input
@@ -438,7 +432,7 @@ logits dump so the trace covers the greedy workload alone.
 ```sh
 TRITIUM_GEMV_PILOT=rust nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none --output="$OUT/graph" "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
 nsys stats --report cuda_gpu_kern_sum --format csv "$OUT/graph.nsys-rep" > "$OUT/graph.csv"
-python3 benches/oxide-parity/decode/check_trace.py "$TRITIUM_GEMV_PILOT_PTX" "$OUT/graph.csv"
+python3 benches/oxide-parity/decode/check_trace.py "$IMAGES/decode/ptx/decode.ptx" "$OUT/graph.csv"
 ```
 
 The inventory catches missing launches and unexpected symbols. Shared kernel
@@ -454,7 +448,7 @@ widths. After four warmup pairs it alternates launch order for 40 pairs of
 Measure generation separately with run.sh.
 
 ```sh
-"$PARITY" check head "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX" > "$OUT/head.csv"
+"$PARITY" check head "$PRIOR_PTX" "$IMAGES/decode/ptx/decode.ptx" > "$OUT/head.csv"
 ```
 
 ## Fused attention parity
