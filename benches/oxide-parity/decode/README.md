@@ -3,10 +3,11 @@
 This opt-in benchmark covers all kernels executed by the captured M=1
 BitNet 2B4T forward graph, the two greedy argmax launches and prompt prefill.
 Rust prefill uses the batched dp4a kernel for every prompt length and the
-ordered, warp-per-head attention route. The host still builds and initializes
-NVCC modules. Rust mode skips IMMA shadows and IMMA tuning. Concurrent
-sequences, speculative verification, other KV formats, training and other
-model families remain separate. No change to the default backend.
+ordered, warp-per-head attention route. The original pilot settings below
+describe the development benchmark. For the normal Rust image selection,
+see the [kernel crate](../../../crates/tritium-cuda-kernels/README.md).
+Concurrent sequences, speculative verification, other KV formats, training
+and other model families need their own checks.
 
 ## Reproduce
 
@@ -322,6 +323,61 @@ TRITIUM_DECODE_SMOKE=1 TRITIUM_IMMA_TUNE=off TRITIUM_GEMV_PILOT=rust \
   "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL"
 ```
 
+## Decode and training comparisons
+
+Use a release build of the [Rust driver](../README.md) from the checkout
+under test. It loads trusted prebuilt PTX through the CUDA driver. The
+input directories below are **unpacked distribution archives** with their
+own SHA256SUMS. Set PARITY to the absolute path to the oxide_parity binary.
+A control from a different architecture is useful for comparison on a
+compatible GPU. A run on Ada cannot qualify an Ampere or Turing device.
+
+```bash
+suite=(python3 -B benches/oxide-parity/decode/checks.py "$PARITY" "$IMAGES"
+       --target sm_89 --control "$CONTROL" --control-target sm_80)
+"${suite[@]}" --preflight
+"${suite[@]}" --tool memcheck
+"${suite[@]}" --tool synccheck
+"${suite[@]}"
+```
+
+Run each device command only on a free device. The preflight checks the
+five image digests and their driver signatures without loading CUDA.
+The driver uses CUDA 13.2 parameter introspection for mixed buffers.
+The suite rejects identical controls. The QKV check compares two different
+algorithms in the same bundle when using an archive without packed decode.
+Only the optional historical comparison needs archived data. Replace
+`--control "$CONTROL" --control-target sm_80` with
+`--archive "$ARCHIVE" --control-target sm_75` to read the original
+`ref/{decode,train_grad,semantic_additive,qwen35_deltanet}.ptx` files and
+their manifest.sha256. Verify the producer and the manifest independently.
+
+The Rust checks evaluate all six former C++ fixtures with scalar CPU
+references. For the 110 general operations the Python driver supplies
+the same inputs to an independent CPU Rust interpreter and both device
+images. All three outputs must agree byte for byte, including scratch
+and padding. The signed zero in an empty logit shard matters. Keep the
+original seeded fixtures and the two-image differential even if the
+interpreter fails.
+
+Run the following offline to check every fixture without a device. The
+composition tests independently check grouped attention with a dense
+FP64 softmax, paged addressing, inactive rows, fused versus separate
+normalization and quantization, cache formats, vocabulary tiling, tied
+maxima, stop handling and one-byte mutations. The numerical tolerance
+in this high-precision cross-check does not change the bitwise gate.
+
+```bash
+python3 -B benches/oxide-parity/decode/verify_cpu.py "$PARITY"
+python3 -B benches/oxide-parity/decode/general_check.py --oracle "$PARITY" --cpu-only \
+  "$CONTROL/general/ptx/general.ptx" "$IMAGES/general/ptx/general.ptx"
+```
+
+Timings from instrumented runs are diagnostic only.
+Use the plain run for CUDA events and the generation harness for tokens/s.
+Pass `--only` more than once to select a subset. Run the full suite for
+a migration decision.
+
 ## DeltaNet recurrence
 
 The two Qwen3.5/3.6 recurrence entry points accept host-normalized keys
@@ -329,15 +385,10 @@ and queries. The multi-token path holds a 128-element column per lane
 and only commits the final state when requested. Use the same Ada setup.
 
 ```sh
-mkdir "$OUT/delta"
-CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/delta" deltanet "$PWD/benches/oxide-parity/decode/deltanet.rs"
-export TRITIUM_DELTANET_OXIDE_PTX="$OUT/delta/ptx/deltanet.ptx"
-nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/qwen35_deltanet.cu -o "$OUT/delta/ref.ptx"
-g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/delta_check.cpp -lcuda -o "$OUT/delta/check"
-compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/delta/check" "$OUT/delta/ref.ptx" "$TRITIUM_DELTANET_OXIDE_PTX"
+"${suite[@]}" --only delta --tool memcheck
 ```
 
-Tests compare every state and output bit across both compilers, including
+Tests compare every state and output bit against the CPU and both images, including
 partial warps, grouped heads, padded inputs and speculative reads. This
 module covers the recurrence only. Qwen projection and convolution code
 live in separate modules.
@@ -368,17 +419,12 @@ two shared with portable training. Its 89 symbols replace train_grad.cu
 as a unit. Without the image the build still uses NVCC. Other CUDA modules
 remain separate. Functional parity does not qualify training performance.
 
-The external comparison uses a C++20 compiler with _Float16 support.
+The Rust comparison packs rows with the tritium-format encoder.
 It checks packing, both forward geometries with and without bias, input
 and master gradients, autocast and bias gradients at five widths.
 
 ```sh
-mkdir "$OUT/train"
-CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/train" train "$PWD/benches/oxide-parity/decode/train.rs"
-export TRITIUM_TRAIN_OXIDE_PTX="$OUT/train/ptx/train.ptx"
-nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/train_grad.cu -o "$OUT/train/ref.ptx"
-g++ -std=c++20 -Wall -Wextra -Werror -O3 -I"$CUDA_HOME/include" benches/oxide-parity/decode/external_check.cpp -lcuda -o "$OUT/train/external_check"
-compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/train/external_check" "$OUT/train/ref.ptx" "$TRITIUM_TRAIN_OXIDE_PTX"
+"${suite[@]}" --only external --tool memcheck
 cargo test --locked -p tritium-cuda --features cuda --lib -- external_linear_tiled_matches external_linear_tiled_f16_matches --nocapture --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --test portable_training -- --nocapture --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --lib -- adamw_step_8bit adamw_step_bf16 stochastic_grid packed_projected_vjp device_tape_hestia salt_quantize_grouped_matches_cpu_oracle salt_quantize_geometric_matches_cpu_oracle device_trainer_grouped_fitter device_trainer_geometric_ladder packed_training_salt_grouped packed_training_salt_matches packed_training_salt_exact --nocapture --test-threads=1
@@ -408,21 +454,19 @@ widths. After four warmup pairs it alternates launch order for 40 pairs of
 Measure generation separately with run.sh.
 
 ```sh
-g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/head_check.cpp -lcuda -o "$OUT/head_check"
-"$OUT/head_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX" > "$OUT/head.csv"
+"$PARITY" check head "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX" > "$OUT/head.csv"
 ```
 
 ## Fused attention parity
 
-Build the split reference from bebfd92d with the same Oxide compiler and
-set PRIOR_PTX to its decode.ptx. Compare the two head widths at sequence
+Use the general Rust score and reduce operations as the split reference. Compare the two head widths at sequence
 lengths through 4096, including tails and block boundaries. Append `time`
 to measure 512 repeated launches per short target length using CUDA events.
 These repeated reads are cache-resident and exclude graph replay.
 
 ```sh
-g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/attention_check.cpp -lcuda -o "$OUT/attention_check"
-"$OUT/attention_check" "$PRIOR_PTX" "$TRITIUM_GEMV_PILOT_PTX"
+"${suite[@]}" --only attention --only tiled
+"$PARITY" check attention "$CONTROL/general/ptx/general.ptx" "$IMAGES/decode/ptx/decode.ptx" long
 cargo test --locked -p tritium-cuda --features cuda --lib -- pack_five_ --test-threads=1
 ```
 
@@ -437,15 +481,10 @@ keeps the original column order even for skipped compact tiles.
 The image also provides the mixer, convolution, causal attention, attention
 gate and SwiGLU. The driver harness checks the original primitives bitwise
 and compares the five operations using device transcendental functions
-against NVCC with a 1e-5 absolute bound, including recurrent state.
+against the CPU and the second image with a 1e-5 absolute bound, including recurrent state.
 
 ```sh
-mkdir "$OUT/semantic"
-CARGO_TARGET_DIR="$OUT/device" bash benches/oxide-parity/device.sh "$CUDA_RUST" "$OUT/semantic" semantic "$PWD/benches/oxide-parity/decode/semantic.rs"
-export TRITIUM_SEMANTIC_OXIDE_PTX="$OUT/semantic/ptx/semantic.ptx"
-nvcc -ptx -O3 --fmad=false -arch=compute_75 crates/tritium-cuda/kernels/semantic_additive.cu -o "$OUT/semantic/ref.ptx"
-g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/semantic_check.cpp -lcuda -o "$OUT/semantic/check"
-compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/semantic/check" "$OUT/semantic/ref.ptx" "$TRITIUM_SEMANTIC_OXIDE_PTX"
+"${suite[@]}" --only semantic --tool memcheck
 cargo test --locked -p tritium-cuda --features cuda --test semantic_basis --test semantic_dense --test semantic_packed --test semantic_additive -- --nocapture --test-threads=1
 ```
 
@@ -459,6 +498,5 @@ cost of duplicating the reduction. The drafter keeps its separate launches.
 Leave the variable unset for the adaptive attention control.
 
 ```sh
-g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" benches/oxide-parity/decode/qkv_check.cpp -lcuda -o "$OUT/qkv_check"
-compute-sanitizer --tool memcheck --error-exitcode 42 "$OUT/qkv_check" "$TRITIUM_GEMV_PILOT_PTX"
+"${suite[@]}" --only qkv --only coop --tool memcheck
 ```
