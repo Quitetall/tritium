@@ -152,6 +152,15 @@ compiler fallback, a runtime compiler library and CUDA source reads fail
 the gate. Test rejection paths with `bash tools/nvcc_free_rejections.sh`
 and `bash tools/ada_policy.sh` against a matching Ada bundle.
 
+The static source check also runs in CI. The
+[SHA-256 inventory](../../scripts/tests/legacy_cuda.sha256) pins the
+historical comparison files at `2462e1ab`. No other files belong under
+the excluded kernel directory. The check rejects any change to their
+bytes, new helpers, links and other tracked CUDA C++ sources. Remove an
+entry together with its control only after meeting the
+[verification requirements](../../docs/adr/0204-rust-cuda-consumer.md#verification-and-rollback).
+These files are absent from consumer packages and are never build inputs.
+
 For the default packed graph
 Tritium checks the actual Ada context, supported BitNet target or drafter
 shape, TQ2 storage, FP32 KV, FP16 head and context capacity at load.
