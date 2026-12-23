@@ -2185,7 +2185,7 @@ fn tq1_0_upload_accepted_host_mpgemm_rejected() {
 //
 // Tolerance: the conformance default (`relative = 1e-4`, ADR 0002). The IMMA
 // kernel contracts in **int32**, which is *exact* for int8×ternary (no overflow
-// for any BitNet K — see `kernels/tq2_0_imma.cu`), so the only float rounding is
+// for any BitNet K — see `device/imma.rs`), so the only float rounding is
 // the single per-output `act_scale·weight_scale·acc`. The 1e-4 band is therefore
 // the *reference's* own f32-accumulate rounding, not a defect of this kernel —
 // no widened reduction bar is needed (cf. the tiled add-only kernel, which sums
@@ -2737,10 +2737,6 @@ fn assert_imma_oracle(cuda: &CudaBackend, m: usize, n: usize, k: usize) {
         .load_module(Ptx::from_src(TQ2_0_IMMA_PTX))
         .expect("load IMMA");
     for (tile, name) in crate::autotune::native_tiles() {
-        if !cfg!(oxide_imma) && tile != TileConfig::AOT_EQUIVALENT {
-            assert!(cuda.imma_function_for_tile(tile).is_err());
-            continue;
-        }
         for func in [
             fresh.load_function(name).unwrap(),
             cuda.imma_function_for_tile(tile).unwrap(),
@@ -3152,8 +3148,8 @@ fn gqa_attention_batch_v3_matches_rev1_bitwise() {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        // v3 geometry comes from the pinned consts (they mirror the decode.cu
-        // defines by test) — a hardcoded block_dim here silently under-runs
+        // v3 geometry comes from the pinned consts (they mirror the Rust device
+        // geometry by test) — a hardcoded block_dim here silently under-runs
         // the kernel's compile-time thread-count strides if the tune changes.
         let cfg3 = LaunchConfig {
             grid_dim: (
@@ -6887,7 +6883,7 @@ fn sparse_kernel_partial_block() {
 /// one query to each warp in v3. Check the actual bodies of both twins.
 #[test]
 fn attn_dispatch_matches_rust_storage_and_warps() {
-    let src = include_str!("../../../tritium-cuda-kernels/device/general.rs");
+    let src = tritium_cuda_kernels::GENERAL_SOURCE;
     let body = |prefix: &str, suffix: &str| {
         let needle = format!("pub unsafe fn {prefix}_{suffix}(");
         let (_, rest) = src.split_once(&needle).expect("missing attention twin");
@@ -6907,35 +6903,11 @@ fn attn_dispatch_matches_rust_storage_and_warps() {
     }
 }
 
-/// Review-98ab046 nit N2 guardrail: the host-side v2 attention dispatch
-/// bounds (consts.rs) must equal the kernel's shared-sizing `#define`s in
-/// decode.cu — a Rust-side value drifting LARGER than the kernel's would send
-/// out-of-bounds shared indices to production that the (ctx <= 3584) bitwise
-/// gates cannot catch. Parsed from source, no GPU needed.
-#[cfg(not(oxide_general))]
-#[test]
-fn attn_v2_consts_match_decode_cu_defines() {
-    let src = include_str!("../../kernels/decode.cu");
-    let get = |name: &str| -> usize {
-        src.lines()
-            .find_map(|l| l.strip_prefix(&format!("#define {name} ")))
-            .unwrap_or_else(|| panic!("#define {name} missing from decode.cu"))
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| panic!("#define {name} is not a bare number"))
-    };
-    assert_eq!(get("ATTN_V2_HDMAX"), ATTN_V2_HDMAX);
-    assert_eq!(get("ATTN_V2_MAX_CTX"), ATTN_V2_MAX_CTX);
-    assert_eq!(get("ATTN_V2_THREADS"), ATTN_V2_THREADS as usize);
-    assert_eq!(get("ATTN_V3_BQ"), ATTN_V3_BQ);
-    assert_eq!(get("ATTN_V3_THREADS"), ATTN_V3_THREADS as usize);
-}
-
 /// The general Rust implementation always includes the gated normalization
 /// entry. The default ABI consists of the other 109 symbols.
 #[test]
 fn adr_0022_twin_family_table_matches_rust() {
-    let src = include_str!("../../../tritium-cuda-kernels/device/general.rs");
+    let src = tritium_cuda_kernels::GENERAL_SOURCE;
     let pilot: Vec<_> = src
         .lines()
         .filter_map(|s| s.strip_prefix("pub unsafe fn "))
@@ -6948,58 +6920,6 @@ fn adr_0022_twin_family_table_matches_rust() {
     let names: Vec<_> = pilot
         .into_iter()
         .filter(|&n| n != "gate_norm_quant_i8")
-        .collect();
-    assert_decode_families(&names);
-}
-
-/// ADR 0022 guardrail with teeth: the twin-kernel family table must match
-/// decode.cu. Drift — a new variant (the revisit trigger: a 4th KV rung or a
-/// new attention family) or a removed one — fails here mechanically instead
-/// of relying on reviewer memory. No GPU needed: this parses the source.
-#[cfg(not(oxide_general))]
-#[test]
-fn adr_0022_twin_family_table_matches_decode_cu() {
-    let src = include_str!("../../kernels/decode.cu");
-    // Count each build configuration independently. The pilot replaces
-    // rmsnorm_quant_i8 and adds gate_norm_quant_i8. A raw grep double
-    // counts the former and incorrectly treats the latter as default.
-    let declarations = |pilot: bool| {
-        let mut active = true;
-        let mut conditional = false;
-        src.lines().filter_map(move |line| {
-            match line.trim() {
-                "#ifdef TRITIUM_GEMV_PILOT" => {
-                    conditional = true;
-                    active = pilot;
-                }
-                "#else" if conditional => active = !pilot,
-                "#endif" if conditional => {
-                    conditional = false;
-                    active = true;
-                }
-                _ if active => return line.strip_prefix("__global__ void "),
-                _ => {}
-            }
-            None
-        })
-    };
-    let pilot: Vec<_> = declarations(true).collect();
-    assert_eq!(pilot.len(), 110);
-    for symbol in ["rmsnorm_quant_i8(", "gate_norm_quant_i8("] {
-        assert_eq!(pilot.iter().filter(|s| s.starts_with(symbol)).count(), 1);
-    }
-    let names: Vec<&str> = declarations(false)
-        .map(|l| {
-            // Skip an optional `__launch_bounds__(N)` qualifier before the name
-            // (the v2 attention twins carry one).
-            let l = l.trim_start();
-            let l = l.strip_prefix("__launch_bounds__").map_or(l, |rest| {
-                rest.split_once(')')
-                    .map_or(rest, |(_, after)| after)
-                    .trim_start()
-            });
-            l.split('(').next().unwrap_or(l).trim()
-        })
         .collect();
     assert_decode_families(&names);
 }
@@ -7275,27 +7195,19 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
 /// Exercise the same launches as the greedy graph on a small table.
 /// The threshold kernel always reads 128256 slots. Pad unused slots
 /// with negative infinity so they can never displace the test rows.
-#[cfg(gemv_pilot)]
 #[test]
 fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
     check_head_screen(false);
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn grouped_head_matches_fp16_on_ties_outliers_and_fallbacks() {
-    if TRIO {
-        check_head_screen(true);
-    }
+    check_head_screen(true);
 }
 
-#[cfg(gemv_pilot)]
 fn check_head_screen(grouped: bool) {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
-    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
-        return;
-    }
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.default_stream();
     let module = ctx
@@ -7435,14 +7347,10 @@ fn check_head_screen(grouped: bool) {
     }
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn pack_five_gpu_matches_integer_dots() {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
-    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
-        return;
-    }
     let ctx = CudaContext::new(0).expect("CUDA device");
     let stream = ctx.default_stream();
     let module = ctx
@@ -8820,7 +8728,6 @@ fn rmsnorm_quant_i8_bit_matches_host() {
     }
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn gate_norm_quant_matches_cpu() {
     use cudarc::driver::CudaContext;
@@ -8916,7 +8823,6 @@ fn check_norm_quant(
     }
 }
 
-#[cfg(oxide_imma)]
 #[test]
 fn native_imma_specializations_match_anchor_and_cache() {
     let cuda = CudaBackend::new(0).expect("requires CUDA");
@@ -8946,12 +8852,8 @@ fn native_imma_specializations_match_anchor_and_cache() {
     eprintln!("Native IMMA winner {winner:?}");
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn rust_argmax_preserves_ties_and_ignores_nan() {
-    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
-        return;
-    }
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
     let module = ctx
@@ -8982,12 +8884,8 @@ fn rust_argmax_preserves_ties_and_ignores_nan() {
     }
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn feedback_honors_boundaries_eos_and_cursor() {
-    if !FEEDBACK {
-        return;
-    }
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
     let module = ctx

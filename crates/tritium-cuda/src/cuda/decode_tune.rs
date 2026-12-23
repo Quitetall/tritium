@@ -653,7 +653,7 @@ impl CudaDecodeModel {
         }
 
         let mut chain_scores: Vec<f32> = Vec::new();
-        if greedy && FEEDBACK {
+        if greedy {
             // Run only after the fixed KV comparisons. Each chain initializes
             // row zero, never references the sparse probe prefix, and stops
             // well before the end of the uncommitted arena.

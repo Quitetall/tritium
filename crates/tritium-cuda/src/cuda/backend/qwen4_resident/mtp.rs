@@ -21,7 +21,6 @@ pub(super) struct Draft {
     _keys: CudaSlice<f32>,
     _values: CudaSlice<f32>,
     _functions: Vec<CudaFunction>,
-    _modules: Vec<Arc<CudaModule>>,
     ptr: HashMap<String, Addr>,
     fun: HashMap<&'static str, sys::CUfunction>,
     ctrl: CudaSlice<i32>,
@@ -182,64 +181,34 @@ impl Draft {
         }
         let mut fun = HashMap::new();
         let mut functions = Vec::new();
-        let modules = vec![
-            target._kernels._module.clone(),
-            device.qwen35_decode_module.clone(),
-            device.qwen4_moe_module.clone(),
-        ];
-        #[cfg(all(oxide_resident, not(oxide_qwen4)))]
-        let modules = {
-            let mut modules = modules;
-            modules.push(
-                stream
-                    .context()
-                    .load_module(Ptx::from_src(include_str!(concat!(
-                        env!("OUT_DIR"),
-                        "/qwen4_draft.ptx"
-                    ))))
-                    .map_err(|e| driver_err("load draft PTX", &e))?,
-            );
-            modules
-        };
-        for (module, names) in [
-            (
-                0,
-                &[
-                    "q4m_norm",
-                    "q4m_add",
-                    "q4m_experts",
-                    "q4r_hc_prep_rows",
-                    "q4r_hc_dots_rows",
-                    "q4r_hc_combine_rows",
-                    "q4r_hc_up_combine_rows",
-                    "q4r_gemv_bf16_warp_rows",
-                    "q4r_gemv_bf16_warp",
-                    "q4r_hc_down",
-                    "q4r_hc_up",
-                    "q4r_moe_combine",
-                ][..],
-            ),
-            (
-                1,
-                &["q35_attn_prep_rows", "q35_attention", "q35_sigmoid_mul"][..],
-            ),
-            (2, &["q4_router_topk", "q4_expert_swiglu"][..]),
+        // All draft and shared primitives are in the same Rust overlay.
+        // The retained CudaFunction handles own the module.
+        for name in [
+            "q4m_norm",
+            "q4m_add",
+            "q4m_experts",
+            "q4r_hc_prep_rows",
+            "q4r_hc_dots_rows",
+            "q4r_hc_combine_rows",
+            "q4r_hc_up_combine_rows",
+            "q4r_gemv_bf16_warp_rows",
+            "q4r_gemv_bf16_warp",
+            "q4r_hc_down",
+            "q4r_hc_up",
+            "q4r_moe_combine",
+            "q35_attn_prep_rows",
+            "q35_attention",
+            "q35_sigmoid_mul",
+            "q4_router_topk",
+            "q4_expert_swiglu",
         ] {
-            for &name in names {
-                #[cfg(oxide_qwen4)]
-                let image = &target._kernels.oxide;
-                #[cfg(oxide_qwen4)]
-                let _ = module;
-                #[cfg(all(oxide_resident, not(oxide_qwen4)))]
-                let module = if name.starts_with("q4m_") { 3 } else { module };
-                #[cfg(not(oxide_qwen4))]
-                let image = &modules[module];
-                let f = image
-                    .load_function(name)
-                    .map_err(|e| driver_err("draft kernel", &e))?;
-                fun.insert(name, f.cu_function());
-                functions.push(f);
-            }
+            let f = target
+                ._kernels
+                .oxide
+                .load_function(name)
+                .map_err(|e| driver_err("draft kernel", &e))?;
+            fun.insert(name, f.cu_function());
+            functions.push(f);
         }
         let emb = stream
             .clone_htod(embedding)
@@ -261,7 +230,6 @@ impl Draft {
             _keys: keys,
             _values: values,
             _functions: functions,
-            _modules: modules,
             ptr,
             fun,
             ctrl,
@@ -695,7 +663,6 @@ impl Draft {
         // Shared target vocabulary projection and exact resident argmax.
         // Skip its two HC launches; draft has its own final mixer.
         let head = &target.head;
-        #[cfg(oxide_qwen4)]
         let head = target.screen.as_ref().map_or(head, |s| &s.ops);
         ops.extend(head.iter().skip(2).cloned());
         Ok(ops)
@@ -717,7 +684,6 @@ impl Qwen4Resident {
             return Err(invalid("draft already attached"));
         }
         self.draft = Some(Draft::new(self, device, embedding, packed, read)?);
-        #[cfg(oxide_qwen4)]
         eprintln!("Qwen4 Oxide MTP active; packed={packed}");
         Ok(())
     }

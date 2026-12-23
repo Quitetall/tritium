@@ -1,6 +1,6 @@
 //! GPU QAT training step + tiny-model pretrain smoke (plan 0013).
 //!
-//! This is the first real consumer of the `train_grad.cu` kernels (`ternary_matmul_forward` +
+//! This is the first real consumer of the `train.rs` kernels (`ternary_matmul_forward` +
 //! `grad_a`/`grad_w`/`grad_s`): it composes them — together with the reused `tritium-train` CPU ops
 //! (STE-quantize, squared-ReLU, MSE) and `AdamW` + the [`LrSchedule`](tritium_train::LrSchedule) —
 //! into a converging GPU training step for a tiny from-scratch ternary MLP.
@@ -42,10 +42,8 @@ use tritium_train::{AdamState, AdamW, LrSchedule, Optimizer, TrainGemm};
 
 use crate::cuda::{CudaBackend, EmbedSegments, TrainingSaltLinear};
 
-#[cfg(oxide_eat)]
 mod eat;
 mod portable;
-#[cfg(oxide_eat)]
 pub use eat::ResidentTrits;
 
 pub use portable::{CudaTrainBackendV1, CudaTrainBackendV2};
@@ -76,7 +74,7 @@ pub(crate) trait GemmEngine {
     ) -> Result<GradTriple, BackendError>;
 }
 
-/// The GPU engine: the `train_grad.cu` kernels via [`CudaBackend`].
+/// The GPU engine: the `train.rs` kernels via [`CudaBackend`].
 pub(crate) struct GpuEngine<'a>(pub(crate) &'a CudaBackend);
 
 impl GemmEngine for GpuEngine<'_> {
@@ -112,7 +110,7 @@ impl GemmEngine for GpuEngine<'_> {
 
 /// Owned GPU GEMM engine for injecting into a [`tritium_train::Tape`] via `Tape::with_gemm`
 /// (plan 0043): it holds the [`CudaBackend`] (so it is `'static` for `Rc<dyn TrainGemm>`) and
-/// delegates each matmul to the borrowed [`GpuEngine`] (the `train_grad.cu` kernels). A device error
+/// delegates each matmul to the borrowed [`GpuEngine`] (the `train.rs` kernels). A device error
 /// is fatal to a training step, so the `TrainGemm` methods (which cannot return `Result` — the tape
 /// builds the graph eagerly) surface it as a panic.
 pub struct GpuGemm(Rc<CudaBackend>);

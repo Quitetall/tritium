@@ -54,7 +54,7 @@ impl KvDtype {
     }
 }
 
-/// Keep in sync with `KV_QGROUP` in decode.cu (i8 rung group size).
+/// Keep in sync with the KV group width in general.rs (i8 rung group size).
 pub(super) const KV_QGROUP: usize = 64;
 
 /// LM-head table dtype (ADR 0036 L2). Selected by `TRITIUM_LM_HEAD=f16|i8`,
@@ -71,7 +71,7 @@ pub(super) enum LmHeadDtype {
 }
 
 /// LM-head i8 rung group width along the embedding dim. Keep in sync with
-/// `LMHEAD_QGROUP` in decode.cu.
+/// the head group width in general.rs.
 pub(super) const LM_HEAD_QGROUP: usize = 64;
 
 pub(super) fn lm_head_dtype_from_env() -> Result<LmHeadDtype, BackendError> {

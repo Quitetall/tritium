@@ -13,7 +13,7 @@ while read -r k _; do
 done <crates/tritium-cuda-kernels/modules.txt
 python3 -B crates/tritium-cuda-kernels/launch_abi.py "$tmp/images" --target "${TRITIUM_OXIDE_TARGET:-sm_89}"
 # Validate the optional qualification image too, without launching it.
-export TRITIUM_CUDA_IMAGES="$tmp/images" TRITIUM_CUDA_BACKEND=rust
+export TRITIUM_OXIDE_TARGET="$arch" TRITIUM_CUDA_IMAGES="$tmp/images" TRITIUM_CUDA_BACKEND=rust
 if compgen -e | grep -E '^TRITIUM_.*_PTX$|^TRITIUM_(CHECK_ONLY|NVCC_FREE)$' >/dev/null; then
   echo "unset explicit image and check-only overrides before installing" >&2
   exit 2

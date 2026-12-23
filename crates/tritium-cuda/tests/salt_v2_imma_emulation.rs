@@ -1,5 +1,5 @@
 //! Bit-exact CPU emulation of the small-m int8 tensor-core SALT V2 GEMMs in
-//! `kernels/salt_v2_mma.cu`: v1 (`salt_v2_imma_rows16_f32`, the default for
+//! `tritium-cuda-kernels/device/salt_mma.rs`: v1 (`salt_v2_imma_rows16_f32`, the default for
 //! `m <= 16`) and v2 (`salt_v2_imma2_split_act`, then
 //! `salt_v2_imma2_rows{8,16}_f32`; `TRITIUM_SALT_MMA_SMALL=imma2`).
 //!

@@ -831,7 +831,7 @@ pub struct CudaBackend {
     /// Qwen3.5/3.6 resident decode kernels; the executor resolves functions from
     /// it when it is built, so backends that never serve Qwen pay nothing more.
     pub(super) qwen35_decode_module: Arc<CudaModule>,
-    /// Qwen4 MoE routing, expert SwiGLU and combine kernels (`qwen4_moe.cu`),
+    /// Qwen4 MoE routing, expert SwiGLU and combine kernels (`qwen4_moe.rs`),
     /// resolved by whoever drives a Qwen4 MoE layer.
     pub(super) qwen4_moe_module: Arc<CudaModule>,
     pub(super) func_semantic_additive_matmul: CudaFunction,
@@ -882,9 +882,9 @@ pub struct CudaBackend {
     pub(super) func_salt_v2_stream_i8_multi: CudaFunction,
     /// Exact selected-row reconstruction for SALT V2 token embeddings.
     pub(super) func_salt_v2_gather: CudaFunction,
-    /// Tensor-core SALT V2 GEMM (`salt_v2_mma.cu`).
+    /// Tensor-core SALT V2 GEMM (`salt_mma.rs`).
     pub(super) salt_v2_mma: SaltMmaKernels,
-    /// DFlash drafter kernels (`dflash.cu`).
+    /// DFlash drafter kernels (`dflash.rs`).
     pub(super) dflash_module: Arc<CudaModule>,
     /// Device trap used only by destructive release qualification.
     #[cfg(feature = "device-loss-qualification")]
@@ -1186,7 +1186,7 @@ impl CudaBackend {
         let capability = ctx
             .compute_capability()
             .map_err(|e| driver_err("query device capability", &e))?;
-        let floor = if cfg!(oxide_sm75) { (7, 5) } else { (8, 0) };
+        let floor = super::image_floor();
         if capability < floor {
             return Err(BackendError::InvalidInput(format!(
                 "SM {}{} cannot load Tritium's SM {}{} kernels",
@@ -1563,15 +1563,12 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_SALT_V2_GATHER)
             .map_err(|e| driver_err("resolve salt_v2_gather_rows kernel", &e))?;
         #[cfg(feature = "device-loss-qualification")]
-        #[cfg(oxide_qualification)]
         let fault_module = ctx
             .load_module(Ptx::from_src(include_str!(concat!(
                 env!("OUT_DIR"),
                 "/qualification.ptx"
             ))))
             .map_err(|e| driver_err("load qualification PTX", &e))?;
-        #[cfg(all(feature = "device-loss-qualification", not(oxide_qualification)))]
-        let fault_module = &salt_v2_module;
         #[cfg(feature = "device-loss-qualification")]
         let func_qualification_poison = fault_module
             .load_function(KERNEL_NAME_QUALIFICATION_POISON)
@@ -2162,7 +2159,7 @@ impl CudaBackend {
     // The methods above round-trip host↔device per call (Phase 1). For the device-resident tape,
     // activations and gradients live in VRAM across the whole fwd+bwd step: upload the leaves ONCE,
     // chain the kernels below on the resident buffers (no per-op copies), download only the final
-    // result. Each kernel is the SAME `train_grad.cu` code as its host-slice sibling, so the resident
+    // result. Each kernel is the SAME `train.rs` code as its host-slice sibling, so the resident
     // path stays bit-exact vs the CPU tape.
 
     /// Upload a host slice to a resident device buffer (htod). Leaves of the device tape.
@@ -7181,7 +7178,6 @@ impl CudaBackend {
         // ADR 0036 L2: opt-in int8 LM-head rung (TRITIUM_LM_HEAD=i8, parsed once,
         // loud-reject on typos). Default f16 stays byte-for-byte the shipped path.
         let head_dtype = lm_head_dtype_from_env()?;
-        #[cfg(gemv_pilot)]
         let graph_mode = graph_mode(
             spec,
             kv_dtype,
@@ -7255,7 +7251,6 @@ impl CudaBackend {
         } && imma_tune_policy != ImmaTunePolicy::Off;
         // Rust prefill only dispatches dp4a. Avoid allocating unused weight
         // shadows or tuning unused tiles during model construction.
-        #[cfg(gemv_pilot)]
         let enable_imma = enable_imma && graph_mode != "rust";
         if kv_dtype != KvDtype::F32 && !head_dim.is_multiple_of(4) {
             return Err(BackendError::InvalidInput(format!(
@@ -7351,15 +7346,12 @@ impl CudaBackend {
         let d_token_embd_f16 = s
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
-        #[cfg(gemv_pilot)]
         let graph_mode_is_packed = graph_mode == "rust";
-        #[cfg(gemv_pilot)]
         let experiments = if n_embd == 2560 && graph_mode_is_packed {
             Experiments::read()?
         } else {
             Experiments::default()
         };
-        #[cfg(gemv_pilot)]
         let head_filter = if graph_mode == "rust"
             && n_embd == 2560
             && vocab == 128256
@@ -7939,24 +7931,15 @@ impl CudaBackend {
                 .new_stream()
                 .map_err(|e| driver_err("decode capture stream", &e))?,
             graph: None,
-            #[cfg(gemv_pilot)]
             graph_mode,
-            #[cfg(gemv_pilot)]
             greedy_graph: None,
-            #[cfg(gemv_pilot)]
             head_filter,
             raw: None,
-            #[cfg(gemv_pilot)]
             five_rows: Vec::new(),
-            #[cfg(gemv_pilot)]
             experiments,
-            #[cfg(gemv_pilot)]
             tiled_keys: Vec::new(),
-            #[cfg(gemv_pilot)]
             mirrored: 0,
-            #[cfg(gemv_pilot)]
             decode_config: decode_tune::Config::default(),
-            #[cfg(gemv_pilot)]
             decode_weights: (n_embd == 2560
                 && vocab == 128256
                 && graph_mode_is_packed
@@ -9124,11 +9107,6 @@ impl CudaBackend {
     /// it, so correctness is never at risk — only performance. Because every tile is
     /// numerically identical, the resolved tile choice never affects the result.
     pub(super) fn resolve_imma_tile(&self, shape: GemmShape) -> TileConfig {
-        // The reference image has one entry. Never open an old runtime
-        // compiler cache or construct an expensive probe for a single tile.
-        if !cfg!(oxide_imma) {
-            return TileConfig::AOT_EQUIVALENT;
-        }
         let key = self.imma_cache_key(shape);
         if let Some(t) = self
             .tuned_tiles
@@ -9380,7 +9358,7 @@ impl CudaBackend {
             return Ok(self.func_imma.clone());
         }
         let name = crate::autotune::native_tiles()
-            .find(|(t, _)| cfg!(oxide_imma) && *t == tile)
+            .find(|(t, _)| *t == tile)
             .map(|(_, name)| name)
             .ok_or_else(|| BackendError::InvalidInput(format!("unsupported IMMA tile {tile:?}")))?;
         let mut cache = self.imma_tiles.lock().expect("imma_tiles poisoned");
@@ -9396,9 +9374,6 @@ impl CudaBackend {
     }
 }
 
-#[cfg(not(oxide_imma))]
-const IMMA_DTYPE_TAG: &str = "reference-anchor";
-#[cfg(oxide_imma)]
 const IMMA_DTYPE_TAG: &str = concat!("oxide-", env!("TRITIUM_IMMA_IMAGE"));
 
 const CUDARC_BINDING_CUDA_MAJOR: u32 = 13;
@@ -9498,7 +9473,7 @@ impl SaltMmaKernels {
 
 /// Dynamic shared memory of the tensor-core GEMM variant that serves `rows`
 /// activation rows: one staged activation tile of 16 or 64 rows. Mirrors
-/// `mma_rows` in `salt_v2_mma.cu`.
+/// `mma_rows` in `salt_mma.rs`.
 pub(super) const fn salt_v2_mma_shared_bytes(rows: u32) -> u32 {
     // kActStride halves per staged row, hi and lo, two bytes each.
     let row_bytes = (256 + 16) * 2 * 2;
