@@ -7346,7 +7346,8 @@ impl CudaBackend {
         let d_token_embd_f16 = s
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
-        let experiments = if n_embd == 2560 && graph_mode == "rust" {
+        let graph_mode_is_packed = graph_mode == "rust";
+        let experiments = if n_embd == 2560 && graph_mode_is_packed {
             Experiments::read()?
         } else {
             Experiments::default()
@@ -7939,6 +7940,11 @@ impl CudaBackend {
             tiled_keys: Vec::new(),
             mirrored: 0,
             decode_config: decode_tune::Config::default(),
+            decode_weights: (n_embd == 2560
+                && vocab == 128256
+                && graph_mode_is_packed
+                && decode_tune::needs_identity())
+            .then(|| decode_tune::weights(spec)),
             batch_raw: None,
             imma_funcs,
             imma_min_m,

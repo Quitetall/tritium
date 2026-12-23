@@ -39,9 +39,13 @@ pilot oxide
 cmp "$TRITIUM_QWEN4_SERVING_PTX" "$out/qwen4_oxide.ptx"
 python3 "$here/check_abi.py" "$out"
 python3 -m unittest discover -s scripts/tests -p test_qwen4_oxide.py
+timeout 90 rustc --edition 2024 -C opt-level=3 -C target-cpu=native -Dwarnings "$here/host_reference.rs" -o "$out/host-reference"
+timeout 75 rustc --edition 2024 --test -Dwarnings "$here/host_reference.rs" -o "$out/test-reference"
+timeout 30 "$out/test-reference"
+timeout 120 python3 -B "$here/check_reference.py" "$out/host-reference"
 for check in memcheck synccheck; do
     timeout 180 compute-sanitizer --error-exitcode 42 --tool "$check" \
-        python3 "$here/device_checks.py" "$out" --tile "$out/tile.cubin" 2>&1 | tee "$out/$check.log"
+        python3 "$here/device_checks.py" "$out" --tile "$out/tile.cubin" --oracle "$out/host-reference" 2>&1 | tee "$out/$check.log"
 done
 timeout 120 python3 "$here/q8_timing.py" "$out" --check
 TRITIUM_QWEN4_VERIFY=1 cargo test --locked --release -p tritium-nn --features cuda,tokenizer \
@@ -49,4 +53,4 @@ TRITIUM_QWEN4_VERIFY=1 cargo test --locked --release -p tritium-nn --features cu
     verify_chain_preserves_continuation_on_every_reject resident_matches_the_host_reference \
     batched_prefill_is_bit_identical_to_token_by_token 2>&1 | tee "$out/resident.log"
 grep -Eq '^test result: ok\. [1-9][0-9]+ passed;' "$out/resident.log"
-sha256sum "$out"/{baseline,oxide,*.ptx,tile.cubin} | tee "$out/SHA256SUMS"
+sha256sum "$out"/{baseline,oxide,*.ptx,tile.cubin,host-reference} | tee "$out/SHA256SUMS"
