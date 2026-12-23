@@ -18,6 +18,10 @@ trait Field {
     const SIGN: u32 = 1 << (Self::BITS - 1);
     fn magnitude(code: i32) -> i32;
     fn quantize(value: i32) -> i32;
+    #[inline]
+    fn store(value: i32, _counter: u64) -> u32 {
+        Self::encode(value)
+    }
 
     #[inline]
     fn decode(bits: u32) -> i32 {
@@ -79,6 +83,62 @@ impl Field for Tapered {
 }
 
 type Exact = Linear<16, 0>;
+
+// Counter-based SplitMix64 finalizer. The step, edge and plane select the
+// draw independently of sparsity, traversal order or checkpoint boundaries.
+#[inline]
+fn draw(counter: u64) -> u32 {
+    let mut x = counter.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ (x >> 31)) >> 32) as u32
+}
+
+#[inline]
+fn sample_key(seed: u64, step: u64) -> u64 {
+    const { assert!(COUNT <= 1 << 17) };
+    debug_assert!(seed < 1 << 16 && step < 1 << 30);
+    (seed << 48) | (step << 18)
+}
+
+struct Stochastic<F>(std::marker::PhantomData<F>);
+
+impl<F: Field> Stochastic<F> {
+    #[inline]
+    fn round(value: i32, random: u32) -> u32 {
+        // Adjacent codes are separated by powers of two. Clip the two
+        // endpoints of the neutral region and the two storage extremes.
+        let a = value.abs();
+        let limit = F::SIGN as i32 - 1;
+        let near = F::quantize(a).min(limit);
+        let lo = near - i32::from(F::magnitude(near) > a);
+        let base = F::magnitude(lo);
+        let code = if a == base || lo == limit || (a < 256 && F::magnitude(lo + 1) >= 256) {
+            lo
+        } else {
+            let span = (F::magnitude(lo + 1) - base) as u32;
+            debug_assert!(span.is_power_of_two());
+            lo + i32::from((random & (span - 1)) < (a - base) as u32)
+        };
+        (value.signum() * code) as u32 & F::MASK
+    }
+}
+
+impl<F: Field> Field for Stochastic<F> {
+    const BITS: u32 = F::BITS;
+    #[inline]
+    fn magnitude(code: i32) -> i32 {
+        F::magnitude(code)
+    }
+    #[inline]
+    fn quantize(a: i32) -> i32 {
+        F::quantize(a)
+    }
+    #[inline]
+    fn store(value: i32, counter: u64) -> u32 {
+        Self::round(value, draw(counter))
+    }
+}
 
 #[derive(Debug)]
 struct Diagnostics {
@@ -170,14 +230,22 @@ impl<A: Field, B: Field, const N: usize> Packed<A, B, N> {
         })
     }
     #[inline]
-    fn update(edge: &mut [u8; N], i: usize, from: u32, to: u32, stats: &mut [Diagnostics; 2]) {
+    fn update(
+        edge: &mut [u8; N],
+        i: usize,
+        from: u32,
+        to: u32,
+        stats: &mut [Diagnostics; 2],
+        key: u64,
+    ) {
         if from == to {
             return;
         }
         let lo = to as i16 as i32;
         let hi = (to as i32) >> 16;
-        let a = A::encode(lo);
-        let b = B::encode(hi);
+        let counter = key | ((i as u64) << 1);
+        let a = A::store(lo, counter);
+        let b = B::store(hi, counter | 1);
         stats[0].record::<A>(i, from as i16 as i32, lo, a);
         stats[1].record::<B>(i, (from as i32) >> 16, hi, b);
         *edge = Self::encode_codes(a, b);
@@ -204,7 +272,7 @@ impl<A: Field, B: Field, const N: usize> Packed<A, B, N> {
         (raw, logits)
     }
 
-    fn step(&mut self, x: &Example, stats: &mut [Diagnostics; 2]) {
+    fn step(&mut self, x: &Example, stats: &mut [Diagnostics; 2], key: u64) {
         let (raw, mut err) = self.forward(x);
         err[x.label] -= 1536;
         let (first, second) = self.edges.split_at_mut(SPLIT);
@@ -228,6 +296,7 @@ impl<A: Field, B: Field, const N: usize> Packed<A, B, N> {
                         from,
                         bank::hidden(from, pixel, raw[j], linear, square),
                         stats,
+                        key,
                     );
                 }
             }
@@ -241,6 +310,7 @@ impl<A: Field, B: Field, const N: usize> Packed<A, B, N> {
                     from,
                     bank::output(from, raw[j], err[k]),
                     stats,
+                    key,
                 );
             }
         }
@@ -292,6 +362,7 @@ fn trial<A: Field, B: Field, const N: usize>(
                 net.step(
                     &train[training_index(seed, step, train.len())],
                     &mut diagnostics,
+                    sample_key(seed, step),
                 );
             }
             elapsed += start.elapsed();
@@ -341,6 +412,18 @@ pub(super) fn run(root: &str, arm: &str, seed: &str) -> Result<(), String> {
         "linear8" => trial::<Linear<8, 4>, Linear<8, 4>, 2>(&data, arm, seed),
         "wide8" => trial::<Linear<8, 6>, Linear<8, 6>, 2>(&data, arm, seed),
         "tapered8" => trial::<Tapered, Tapered, 2>(&data, arm, seed),
+        "sr-fine" => trial::<Stochastic<Tapered>, Exact, 3>(&data, arm, seed),
+        "sr-coarse" => trial::<Exact, Stochastic<Tapered>, 3>(&data, arm, seed),
+        "sr-tapered8" => trial::<Stochastic<Tapered>, Stochastic<Tapered>, 2>(&data, arm, seed),
+        "sr-linear8" => {
+            trial::<Stochastic<Linear<8, 4>>, Stochastic<Linear<8, 4>>, 2>(&data, arm, seed)
+        }
+        "sr-wide8" => {
+            trial::<Stochastic<Linear<8, 6>>, Stochastic<Linear<8, 6>>, 2>(&data, arm, seed)
+        }
+        "sr-linear12" => {
+            trial::<Stochastic<Linear<12, 2>>, Stochastic<Linear<12, 2>>, 3>(&data, arm, seed)
+        }
         _ => Err("unknown P2 precision".into()),
     }
 }
@@ -349,6 +432,93 @@ pub(super) fn run(root: &str, arm: &str, seed: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::{planes::Planes, signal::Scale};
+
+    fn stochastic_field<F: Field>() {
+        type S<F> = Stochastic<F>;
+        for code in 0..F::SIGN as i32 - 1 {
+            let base = F::magnitude(code);
+            let next = F::magnitude(code + 1);
+            let span = next - base;
+            assert!(span > 0 && (span as u32).is_power_of_two());
+            for v in base..next {
+                // The random integer is uniform on the low log2(span) bits.
+                // The expected value is exact apart from the neutral boundary.
+                let mut sum = 0i64;
+                for r in 0..span as u32 {
+                    let encoded = S::<F>::round(v, r);
+                    let x = F::decode(encoded);
+                    assert_ne!(encoded, F::SIGN);
+                    assert!(x == base || x == next);
+                    assert_eq!(digit(x), digit(v));
+                    assert_eq!(F::decode(S::<F>::round(-v, r)), -x);
+                    sum += i64::from(x);
+                }
+                let mean = if v < 256 && next == 256 { base } else { v };
+                assert_eq!(sum, i64::from(mean) * i64::from(span));
+            }
+        }
+        let last = F::magnitude(F::SIGN as i32 - 1);
+        for value in last..=32767 {
+            for r in [0, u32::MAX] {
+                assert_eq!(F::decode(S::<F>::round(value, r)), last);
+                assert_eq!(F::decode(S::<F>::round(-value, r)), -last);
+            }
+        }
+    }
+
+    #[test]
+    fn stochastic_rounding_keeps_the_region_and_interpolates_each_gap() {
+        stochastic_field::<Linear<8, 6>>();
+        stochastic_field::<Linear<8, 4>>();
+        stochastic_field::<Linear<12, 2>>();
+        stochastic_field::<Tapered>();
+        assert_eq!(draw(0), 0xe220_a839);
+        assert_eq!(draw(1), 0x910a_2dec);
+        assert_ne!(sample_key(1, 2), sample_key(2, 1));
+    }
+
+    #[test]
+    fn stochastic_replay_needs_no_per_edge_random_state() {
+        type TestBank = Packed<Stochastic<Tapered>, Stochastic<Linear<8, 4>>, 2>;
+        let mut rng = Rng(714);
+        let model = Model::new(INPUTS, HIDDEN, OUTPUTS, &mut rng);
+        let mut full = TestBank::from_trits(&model.trits);
+        let mut resumed = TestBank::from_trits(&model.trits);
+        let mut stats = std::array::from_fn(|_| Diagnostics::new());
+        let mut fresh = std::array::from_fn(|_| Diagnostics::new());
+        for step in 0..8 {
+            let sample = Example {
+                label: step as usize % OUTPUTS,
+                pixels: (0..INPUTS).map(|_| rng.below(256) as u8).collect(),
+            };
+            let key = sample_key(3, step);
+            if step == 4 {
+                resumed = TestBank::restore(resumed.edges.as_flattened()).unwrap();
+                fresh = std::array::from_fn(|_| Diagnostics::new());
+            }
+            full.step(&sample, &mut stats, key);
+            resumed.step(&sample, &mut fresh, key);
+            assert_eq!(full.edges, resumed.edges);
+        }
+        assert_ne!(full.edges, TestBank::from_trits(&model.trits).edges);
+        // Skipped updates must never advance another edge's random draw.
+        let key = sample_key(5, 19_999);
+        let mut forward = TestBank::from_trits(&model.trits);
+        let mut reverse = TestBank::from_trits(&model.trits);
+        let update = |net: &mut TestBank, i: usize, diag: &mut [Diagnostics; 2]| {
+            let edge = &mut net.edges[i];
+            let from = TestBank::recover(*edge);
+            TestBank::update(edge, i, from, 37 | (39 << 16), diag, key);
+        };
+        for i in 0..COUNT {
+            update(&mut forward, i, &mut stats);
+        }
+        for i in (0..COUNT).rev() {
+            update(&mut reverse, i, &mut fresh);
+        }
+        assert_eq!(forward.edges, reverse.edges);
+        assert!(forward.edges.windows(2).any(|w| w[0] != w[1]));
+    }
 
     fn check_field<F: Field>() {
         let mut previous = i32::MIN;
@@ -424,7 +594,7 @@ mod tests {
                 pixels: (0..INPUTS).map(|_| rng.below(256) as u8).collect(),
             };
             control.step(&x, step);
-            packed.step(&x, &mut diagnostics);
+            packed.step(&x, &mut diagnostics, sample_key(1, step));
             let expected = control.pairs().unwrap();
             assert!(
                 packed

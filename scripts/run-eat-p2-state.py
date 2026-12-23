@@ -6,10 +6,10 @@ import csv
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import subprocess
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STUDIES = ROOT / "docs/experiments/eat-o"
@@ -23,6 +23,9 @@ ARMS = {
     "wide8": [8, 8],
     "tapered8": [8, 8],
 }
+# Leave the original suite and command order intact for reproduction.
+ROUNDING = {arm: bits for arm, bits in ARMS.items() if arm != "wide12"}
+ROUNDING.update({"sr-" + arm: bits for arm, bits in ROUNDING.items() if arm != "exact"})
 COUNT = 101632
 
 
@@ -55,13 +58,13 @@ def controls():
     return exact, curve
 
 
-def check(row, dataset, seed, arm, references):
+def check(row, dataset, seed, arm, references, *, arms=ARMS):
     exact, curve = references
     if (
         row["arm"] != arm
         or row["seed"] != seed
-        or row["bits"] != ARMS[arm]
-        or row["state_bytes"] != COUNT * sum(ARMS[arm]) // 8
+        or row["bits"] != arms[arm]
+        or row["state_bytes"] != COUNT * sum(arms[arm]) // 8
         or row["direction_bytes"] != COUNT * 2
         or [r["at"] for r in row["curve"]] != list(range(0, 20001, 5000))
     ):
@@ -104,7 +107,9 @@ def main():
     for arg in ("executable", "datasets", "output"):
         cli.add_argument(arg, type=Path)
     cli.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    cli.add_argument("--rounding", action="store_true", help="paired nearest and stochastic storage")
     args = cli.parse_args()
+    arms = ROUNDING if args.rounding else ARMS
     out, data, exe = (p.resolve() for p in (args.output, args.datasets, args.executable))
     refs = controls()
     inputs = {}
@@ -126,7 +131,7 @@ def main():
             "runner": digest(__file__),
             "data": inputs,
             "workers": args.workers,
-            "bits": ARMS,
+            "bits": arms,
             "cpu": Path("/proc/cpuinfo").read_text().split("model name")[1]
             .splitlines()[0].strip(": \t"),
             "platform": platform.platform(),
@@ -144,7 +149,7 @@ def main():
             p = subprocess.run(cmd, text=True, timeout=450, check=True, capture_output=True)
             row = json.loads(p.stdout)
             meta.update(result=row, finish=time.time(), stderr=p.stderr, end_load=os.getloadavg())
-            check(row, dataset, seed, arm, refs)
+            check(row, dataset, seed, arm, refs, arms=arms)
             write(out / f"{name}.json", meta)
         except Exception as exc:
             meta.update(error=str(exc), stderr=str(getattr(exc, "stderr", None)))
@@ -156,7 +161,7 @@ def main():
         for dataset in ("mnist", "fashion"):
             tasks = []
             for i in range(5):
-                order = list(ARMS)
+                order = list(arms)
                 order = order[i:] + order[:i]
                 tasks.extend((dataset, i + 1, arm) for arm in (order[::-1] if i % 2 else order))
             for _ in pool.map(run, tasks):
