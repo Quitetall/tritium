@@ -1073,6 +1073,8 @@ pub struct CudaDecodeModel {
     mirrored: usize,
     #[cfg(gemv_pilot)]
     decode_config: decode_tune::Config,
+    #[cfg(gemv_pilot)]
+    decode_weights: Option<Box<blake3::Hasher>>,
     /// Raw batch (M=N) kernels for the graph-captured `decode_batch_graph`. A second JIT
     /// of the batch entry points, loaded lazily on first batched-graph decode. The per-N
     /// graph itself lives on the [`BatchKv`] (its buffers are N-specific). Held behind an
@@ -4016,12 +4018,17 @@ impl CudaDecodeModel {
                         })
                         .collect::<Result<_, _>>()?;
                 }
-                let pack = |l: &ResidentLinear| -> Result<_, BackendError> {
+                // Publish a complete fingerprint only after every upload succeeds.
+                let mut weights = self.decode_weights.clone();
+                let mut pack = |l: &ResidentLinear| -> Result<_, BackendError> {
                     let src = self
                         .cap_stream
                         .clone_dtoh(l.device.as_ref())
                         .map_err(|e| driver_err("read fused TQ2 rows", &e))?;
                     let packed = pack_five(&src, l.n, l.k)?;
+                    if let Some(weights) = &mut weights {
+                        weights.update(&packed);
+                    }
                     self.cap_stream
                         .clone_htod(&packed)
                         .map_err(|e| driver_err("upload five-trit rows", &e))
@@ -4038,6 +4045,7 @@ impl CudaDecodeModel {
                         })
                     })
                     .collect::<Result<Vec<_>, BackendError>>()?;
+                self.decode_weights = weights;
             }
             #[cfg(gemv_pilot)]
             if !self.five_rows.is_empty() {
@@ -4197,55 +4205,59 @@ impl CudaDecodeModel {
                 self.g_layer(&p, lp, mirror)?;
             }
             if trunk_only {
-                // The vocabulary head is invariant across decode configurations.
+                // Use the cheaper transformer trunk only in the first search stages.
                 return Ok(());
             }
             self.g_rmsnorm(p.d_x, p.d_output_norm, self.n_embd, p.d_normed)?;
             #[cfg(gemv_pilot)]
             if let Some((bytes, scales, estimates)) = filter {
-                let [bound, threshold, refine] =
-                    self.raw().head_filter.expect("checked Rust module");
-                let grid = (self.vocab as u32 / 8, 1, 1);
                 let stream = s.cu_stream();
-                raw_launch(
-                    if self.experiments.head {
-                        self.extra().bounds
-                    } else {
-                        bound
-                    },
-                    grid,
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut [
-                        pp(&p.d_normed),
-                        pp(&bytes),
-                        pp(&scales),
-                        pp(&estimates),
-                        pp(&p.d_logits),
-                    ],
-                )?;
-                raw_launch(
-                    threshold,
-                    (1, 1, 1),
-                    (512, 1, 1),
-                    0,
-                    stream,
-                    &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
-                )?;
-                raw_launch(
-                    refine,
-                    grid,
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut [
-                        pp(&p.d_normed),
-                        pp(&p.d_token_embd_f16),
-                        pp(&estimates),
-                        pp(&p.d_logits),
-                    ],
-                )?;
+                if self.decode_config.exhaustive {
+                    self.g_lm_head(p.d_normed, p.d_token_embd_f16, p.d_logits)?;
+                } else {
+                    let [bound, threshold, refine] =
+                        self.raw().head_filter.expect("checked Rust module");
+                    let grid = (self.vocab as u32 / 8, 1, 1);
+                    raw_launch(
+                        if self.experiments.head {
+                            self.extra().bounds
+                        } else {
+                            bound
+                        },
+                        grid,
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut [
+                            pp(&p.d_normed),
+                            pp(&bytes),
+                            pp(&scales),
+                            pp(&estimates),
+                            pp(&p.d_logits),
+                        ],
+                    )?;
+                    raw_launch(
+                        threshold,
+                        (1, 1, 1),
+                        (512, 1, 1),
+                        0,
+                        stream,
+                        &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
+                    )?;
+                    raw_launch(
+                        refine,
+                        grid,
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut [
+                            pp(&p.d_normed),
+                            pp(&p.d_token_embd_f16),
+                            pp(&estimates),
+                            pp(&p.d_logits),
+                        ],
+                    )?;
+                }
                 let (vals, ids, out) = greedy_out.expect("argmax scratch allocated before capture");
                 // These handles belong to the graph's raw module. The scratch
                 // allocated before capture stays on the same stream for replay.
