@@ -65,8 +65,6 @@ use tritium_spec::{
 use crate::autotune::{
     CacheKey, CandidateResult, ShapeBucket, TileConfig, cache_dir, tune_or_load,
 };
-#[cfg(any(not(oxide_imma), test))]
-use crate::codegen::{JIT_KERNEL_NAME, compile_imma};
 
 mod consts;
 // The feedback graph extends the four input words with a cursor, EOS,

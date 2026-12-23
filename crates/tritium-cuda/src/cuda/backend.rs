@@ -1077,15 +1077,8 @@ pub struct CudaBackend {
     /// invalidation axis — a driver bump can change the JIT'd SASS, so a stale tuned
     /// entry keyed under the old version is ignored.
     pub(super) cuda_version: u32,
-    /// Process-lifetime cache of resolved IMMA functions, keyed by the exact
-    /// [`TileConfig`] they were rendered for. Compiling a kernel via nvrtc is
-    /// expensive, so each distinct tile is compiled at most once per process; the
-    /// owning [`CudaModule`] is held alongside so the [`CudaFunction`] stays valid.
-    /// A `Mutex` makes the backend `Sync` (the spec trait does not require it, but
-    /// the runtime may share a backend across threads). Determinism is unaffected:
-    /// the same tile always renders the same source → the same SASS → the same
-    /// numerics, whether read from this cache or freshly compiled.
-    pub(super) imma_jit: Mutex<HashMap<TileConfig, (Arc<CudaModule>, CudaFunction)>>,
+    /// Module-owned handles for the precompiled tile functions.
+    pub(super) imma_tiles: Mutex<HashMap<TileConfig, CudaFunction>>,
     /// Per-(arch,dtype,shape-bucket,version) resolved winning tile, memoised in
     /// memory so a repeated shape does not re-hit the on-disk cache / re-tune. Seeded
     /// from the on-disk cache via [`tune_or_load`] on first use of a bucket.
@@ -1829,7 +1822,7 @@ impl CudaBackend {
             device_name,
             sm_arch,
             cuda_version,
-            imma_jit: Mutex::new(HashMap::new()),
+            imma_tiles: Mutex::new(HashMap::new()),
             tuned_tiles: Mutex::new(HashMap::new()),
             salt_v2_workspace: Mutex::new(SaltV2Workspace::default()),
             qtea_kernels: Mutex::new(None),
@@ -7255,7 +7248,7 @@ impl CudaBackend {
             }
         } && imma_tune_policy != ImmaTunePolicy::Off;
         // Rust prefill only dispatches dp4a. Avoid allocating unused weight
-        // shadows or running NVRTC tuning kernels during model construction.
+        // shadows or tuning unused tiles during model construction.
         #[cfg(gemv_pilot)]
         let enable_imma = enable_imma && graph_mode != "rust";
         if kv_dtype != KvDtype::F32 && !head_dim.is_multiple_of(4) {
@@ -7668,7 +7661,7 @@ impl CudaBackend {
 
         // ADR 0026 Track P step 3: resolve the IMMA tile functions at BUILD
         // time for every shadowed (N, K) shape × the prefill M buckets, so
-        // the serving path never touches nvrtc or the tune sweep. Policy:
+        // the serving path never touches the tune sweep. Policy:
         //   TRITIUM_IMMA_TUNE=tune (default) — sweep on a cold disk cache
         //     (one-time, printed notice; winners persist on disk);
         //   load — disk-cache-or-AOT, never sweeps;
@@ -8975,8 +8968,7 @@ impl CudaBackend {
         }
 
         // --- Step 2: IMMA int8 contraction, folding both scales into `out`. ---
-        // Rust images resolve precompiled tile symbols. The default backend
-        // compiles non-anchor tiles with NVRTC. Both use the same launch ABI.
+        // Both images use the same ABI. Reference builds have only the anchor.
         let tile = self.resolve_imma_tile(shape);
         let func = self.imma_function_for_tile(tile)?;
         self.launch_imma_tile(
@@ -9004,7 +8996,7 @@ impl CudaBackend {
     /// the launch geometry `tile` dictates: a grid of `ceil(N/tile_n) ×
     /// ceil(M/tile_m)` blocks of `tile.warps · 32` threads. The kernel's staging is
     /// static `__shared__`, so `shared_mem_bytes` stays 0. Argument order/types are
-    /// identical for the AOT and every JIT tile (the codegen pins the signature).
+    /// identical for the AOT and every specialized tile.
     ///
     /// # Errors
     /// The cudarc launch error, mapped to [`BackendError::Backend`].
@@ -9078,7 +9070,7 @@ pub(super) fn launch_imma_tile_on(
             .arg(&k_i)
             .arg(&num_ktiles_i);
         // SAFETY: `launch` is `unsafe`. Both the AOT `tq2_0_imma_mpgemm` and every
-        // JIT-rendered tile declare the identical signature `(const signed char*,
+        // precompiled tile declare the identical signature `(const signed char*,
         // const unsigned char*, const float*, const float*, float*, int, int, int,
         // int)` (the codegen pins it), fed here in that exact order/type: `d_qact`
         // (i8 [M,K]), `d_weights` (I2sInt8 tile bytes, validated to the packed length
@@ -9118,6 +9110,11 @@ impl CudaBackend {
     /// it, so correctness is never at risk — only performance. Because every tile is
     /// numerically identical, the resolved tile choice never affects the result.
     pub(super) fn resolve_imma_tile(&self, shape: GemmShape) -> TileConfig {
+        // The reference image has one entry. Never open an old runtime
+        // compiler cache or construct an expensive probe for a single tile.
+        if !cfg!(oxide_imma) {
+            return TileConfig::AOT_EQUIVALENT;
+        }
         let key = self.imma_cache_key(shape);
         if let Some(t) = self
             .tuned_tiles
@@ -9310,7 +9307,7 @@ impl CudaBackend {
             .map_err(|e| driver_err("autotune sync", &e))?;
 
         // Bit-strict since the epilogue unification (ADR 0026 Track P step 1):
-        // every rendered tile computes the exact i32 contraction + the one
+        // every precompiled tile computes the exact i32 contraction + the one
         // canonical float fold, so a correct candidate matches the host
         // reference to the bit — imma_close's tolerance band retired here.
         let correct = got
@@ -9360,94 +9357,36 @@ impl CudaBackend {
         })
     }
 
-    /// Resolve the IMMA kernel [`CudaFunction`] for `tile`.
-    ///
-    /// The anchor is always embedded. Oxide builds look up the other
-    /// precompiled Rust specializations in the same module. The default
-    /// backend compiles those tiles with NVRTC on first use. Both cache
-    /// the resolved function for the lifetime of this backend.
-    ///
-    /// The returned [`CudaFunction`] is `Arc`-backed and holds its owning
-    /// [`CudaModule`] alive internally, so it stays valid after the cache lock is
-    /// dropped.
-    ///
-    /// # Errors
-    /// [`BackendError::InvalidInput`] for an invalid tile; [`BackendError::Backend`]
-    /// on an nvrtc compile or module-load failure.
+    /// Resolve only launch geometries for which this image contains an entry.
     pub(super) fn imma_function_for_tile(
         &self,
         tile: TileConfig,
     ) -> Result<CudaFunction, BackendError> {
-        // Common-shape fast path: the AOT-equivalent tile is the embedded cubin.
         if tile == TileConfig::AOT_EQUIVALENT {
             return Ok(self.func_imma.clone());
         }
-        if let Some((_, f)) = self.imma_jit.lock().expect("imma_jit poisoned").get(&tile) {
-            return Ok(f.clone());
+        let name = crate::autotune::native_tiles()
+            .find(|(t, _)| cfg!(oxide_imma) && *t == tile)
+            .map(|(_, name)| name)
+            .ok_or_else(|| BackendError::InvalidInput(format!("unsupported IMMA tile {tile:?}")))?;
+        let mut cache = self.imma_tiles.lock().expect("imma_tiles poisoned");
+        if let Some(function) = cache.get(&tile) {
+            return Ok(function.clone());
         }
-        #[cfg(oxide_imma)]
-        let (module, func) = {
-            let (_, name) = crate::autotune::native_tiles()
-                .find(|(t, _)| *t == tile)
-                .ok_or_else(|| {
-                    BackendError::InvalidInput(format!("unsupported Oxide IMMA tile {tile:?}"))
-                })?;
-            let func = self
-                ._imma_module
-                .load_function(name)
-                .map_err(|e| driver_err("resolve specialized Oxide IMMA", &e))?;
-            (Arc::clone(&self._imma_module), func)
-        };
-        #[cfg(not(oxide_imma))]
-        let (module, func) = self.imma_jit_function(tile)?;
-        let mut guard = self.imma_jit.lock().expect("imma_jit poisoned");
-        // Another thread may have raced us between the unlock above and here; keep
-        // whichever entry is present (both are numerically identical), and return its
-        // function so every caller observes the same handle.
-        let (_, f) = guard.entry(tile).or_insert((module, func));
-        Ok(f.clone())
-    }
-
-    /// JIT-compile + load the IMMA kernel for `tile` (no process cache); returns the
-    /// owning module plus the freshly resolved [`CudaFunction`]. Used by
-    /// [`imma_function_for_tile`] and, directly, by the cold-vs-warm determinism test.
-    ///
-    /// # Errors
-    /// [`BackendError::InvalidInput`] / [`BackendError::Backend`] as
-    /// [`compile_imma`] / module load report.
-    #[cfg(any(not(oxide_imma), test))]
-    pub(super) fn imma_jit_function(
-        &self,
-        tile: TileConfig,
-    ) -> Result<(Arc<CudaModule>, CudaFunction), BackendError> {
-        let ptx = compile_imma(tile, IMMA_JIT_ARCH)?;
-        let module = self
-            .stream
-            .context()
-            .load_module(ptx)
-            .map_err(|e| driver_err("load JIT IMMA module", &e))?;
-        let func = module
-            .load_function(JIT_KERNEL_NAME)
-            .map_err(|e| driver_err("resolve JIT IMMA kernel", &e))?;
-        Ok((module, func))
+        let function = self
+            ._imma_module
+            .load_function(name)
+            .map_err(|e| driver_err("resolve specialized IMMA", &e))?;
+        cache.insert(tile, function.clone());
+        Ok(function)
     }
 }
 
-/// The weight-dtype tag the IMMA path keys its autotune cache under (the I2sInt8
-/// packing). Distinct from the add-only `tq2_0` path so the two never share a tuned
-/// tile (they have different kernels entirely).
 #[cfg(not(oxide_imma))]
-const IMMA_DTYPE_TAG: &str = "i2sint8";
+const IMMA_DTYPE_TAG: &str = "reference-anchor";
 #[cfg(oxide_imma)]
 const IMMA_DTYPE_TAG: &str = concat!("oxide-", env!("TRITIUM_IMMA_IMAGE"));
 
-/// The virtual arch the JIT path renders for: `compute_80`, matching the AOT IMMA
-/// PTX target (`build.rs`'s `IMMA_MIN_ARCH`). nvrtc emits forward-compatible PTX
-/// that the driver JITs to the present device, exactly as the AOT PTX is loaded —
-/// so a JIT'd tile and the AOT cubin for the *same* tile go through the identical
-/// driver back-end and produce bit-identical SASS/output (the cold==warm gate).
-#[cfg(any(not(oxide_imma), test))]
-const IMMA_JIT_ARCH: &str = "compute_80";
 const CUDARC_BINDING_CUDA_MAJOR: u32 = 13;
 
 /// Format CUDA's 16-byte driver UUID exactly like `nvidia-smi` so receipts from
