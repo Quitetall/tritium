@@ -4,7 +4,10 @@ use tritium_cuda as _;
 use tritium_nn::ModelRunner;
 
 fn main() {
+    let start_read = Instant::now();
     let bytes = std::fs::read(std::env::args().nth(1).expect("GGUF")).unwrap();
+    let read = start_read.elapsed();
+    let start_load = Instant::now();
     let init = tritium_runtime::BACKENDS
         .iter()
         .find(|e| e.name == "cuda")
@@ -12,6 +15,11 @@ fn main() {
         .init;
     let file = tritium_format::read_gguf(&bytes).unwrap();
     let mut runner = ModelRunner::load(&file, &bytes, init().unwrap()).unwrap();
+    eprintln!(
+        "BitNet GGUF read_us={} runner_setup_us={}",
+        read.as_micros(),
+        start_load.elapsed().as_micros()
+    );
     let reference: serde_json::Value =
         serde_json::from_str(include_str!("../../tools/reference/bitnet_accept.json")).unwrap();
     let ids = |key: &str| -> Vec<u32> { serde_json::from_value(reference[key].clone()).unwrap() };

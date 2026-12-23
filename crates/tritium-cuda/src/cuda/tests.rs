@@ -7197,15 +7197,20 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
 /// with negative infinity so they can never displace the test rows.
 #[test]
 fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
-    check_head_screen(false);
+    check_head_screen(false, false);
 }
 
 #[test]
 fn grouped_head_matches_fp16_on_ties_outliers_and_fallbacks() {
-    check_head_screen(true);
+    check_head_screen(true, false);
 }
 
-fn check_head_screen(grouped: bool) {
+#[test]
+fn cascade_matches_fp16_on_ties_outliers_and_fallbacks() {
+    check_head_screen(false, true);
+}
+
+fn check_head_screen(grouped: bool, cascade: bool) {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
     let ctx = CudaContext::new(0).unwrap();
@@ -7217,12 +7222,15 @@ fn check_head_screen(grouped: bool) {
         ))))
         .unwrap();
     let bounds = module
-        .load_function(if grouped {
+        .load_function(if cascade {
+            "head_bounds3"
+        } else if grouped {
             "head_bounds4"
         } else {
             "head_bounds"
         })
         .unwrap();
+    let correction = module.load_function("head_sign1_refine").unwrap();
     let threshold = module.load_function("head_threshold").unwrap();
     let refine = module.load_function("head_refine").unwrap();
     let full = module.load_function("lm_head_warp_f16").unwrap();
@@ -7246,14 +7254,20 @@ fn check_head_screen(grouped: bool) {
     for (i, x) in table[3 * width..12 * width].iter_mut().enumerate() {
         *x = f16::from_f32(((i * 61) % 101) as f32 / 128.0 - 0.4).to_bits();
     }
-    let (bytes, scale) = if grouped {
-        pack_head4(&table)
-    } else {
-        pack_head(&table)
-    };
     let weights = stream.clone_htod(&table).unwrap();
-    let bytes = stream.clone_htod(&bytes).unwrap();
-    let scale = stream.clone_htod(&scale).unwrap();
+    let (bytes, scale) = if cascade {
+        pack_cascade(&stream, &weights, rows).unwrap()
+    } else {
+        let (bytes, scale) = if grouped {
+            pack_head4(&table)
+        } else {
+            pack_head(&table)
+        };
+        (
+            stream.clone_htod(&bytes).unwrap(),
+            stream.clone_htod(&scale).unwrap(),
+        )
+    };
     let mut estimates = stream.clone_htod(&vec![f32::NEG_INFINITY; 128256]).unwrap();
     let mut upper = stream.alloc_zeros::<f32>(rows).unwrap();
     let mut exact = stream.alloc_zeros::<f32>(rows).unwrap();
@@ -7315,14 +7329,27 @@ fn check_head_screen(grouped: bool) {
                 .arg(&weights)
                 .launch(one)
                 .unwrap();
-            stream
-                .launch_builder(&refine)
-                .arg(&h)
-                .arg(&weights)
-                .arg(&estimates)
-                .arg(&mut upper)
-                .launch(cfg)
-                .unwrap();
+            if cascade {
+                stream
+                    .launch_builder(&correction)
+                    .arg(&h)
+                    .arg(&bytes)
+                    .arg(&scale)
+                    .arg(&estimates)
+                    .arg(&weights)
+                    .arg(&mut upper)
+                    .launch(cfg)
+                    .unwrap();
+            } else {
+                stream
+                    .launch_builder(&refine)
+                    .arg(&h)
+                    .arg(&weights)
+                    .arg(&estimates)
+                    .arg(&mut upper)
+                    .launch(cfg)
+                    .unwrap();
+            }
         }
         let cutoff = stream.clone_dtoh(&estimates).unwrap()[0];
         assert!(cutoff == f32::NEG_INFINITY || scores.contains(&cutoff));
@@ -7332,12 +7359,12 @@ fn check_head_screen(grouped: bool) {
             if got[r] != f32::NEG_INFINITY {
                 assert_eq!(got[r].to_bits(), score.to_bits());
             }
-            if score == best {
-                assert_eq!(got[r], score);
+            if score == best || score >= cutoff {
+                assert_eq!(got[r].to_bits(), score.to_bits());
             }
         }
         if case == 0 {
-            if !grouped {
+            if !grouped && !cascade {
                 assert!(estimate[12] > estimate[0]);
             }
             assert_eq!(got[0], 1.25);
