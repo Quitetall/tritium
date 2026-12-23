@@ -391,46 +391,101 @@ fn pack_b3_into(trits: &[Trit], packed: &mut [u8]) -> Result<(), SaltV2CodecErro
 /// Returns a typed error for an overflowing count, a non-exact byte length, a
 /// byte code at or above `3^5`, or a tail radix digit that is not semantic zero.
 pub fn unpack_b3(packed: &[u8], logical_trits: usize) -> Result<Vec<Trit>, SaltV2CodecError> {
-    let mut trits = Vec::with_capacity(logical_trits);
+    let mut trits = Vec::new();
     unpack_b3_into(packed, logical_trits, &mut trits)?;
     Ok(trits)
 }
+
+const B3_DIGITS: [[Trit; B3_TRITS_PER_BYTE]; B3_CODE_COUNT as usize] = {
+    let mut table = [[Trit::ZERO; B3_TRITS_PER_BYTE]; B3_CODE_COUNT as usize];
+    let mut code = 0;
+    while code < table.len() {
+        let mut rest = code;
+        let mut digit = 0;
+        while digit < B3_TRITS_PER_BYTE {
+            table[code][digit] = Trit::from_sign((rest % 3) as i8 - 1);
+            rest /= 3;
+            digit += 1;
+        }
+        code += 1;
+    }
+    table
+};
 
 pub(crate) fn unpack_b3_into(
     packed: &[u8],
     logical_trits: usize,
     trits: &mut Vec<Trit>,
 ) -> Result<(), SaltV2CodecError> {
-    let ledger = SaltV2Codec::B3.ledger(logical_trits)?;
-    require_exact_length(SaltV2Codec::B3, packed, ledger.physical_bytes)?;
-
+    check_b3_size(packed, logical_trits)?;
     trits.clear();
-    for (byte_index, &byte) in packed.iter().enumerate() {
-        if u16::from(byte) >= B3_CODE_COUNT {
-            return Err(SaltV2CodecError::InvalidB3Code {
-                byte_index,
-                code: byte,
-            });
-        }
-        let mut code = byte;
-        for slot in 0..B3_TRITS_PER_BYTE {
-            let digit = code % 3;
-            code /= 3;
-            let trit_index = byte_index * B3_TRITS_PER_BYTE + slot;
-            if trit_index >= logical_trits {
-                if digit != 1 {
-                    return Err(SaltV2CodecError::NonCanonicalTritPadding {
-                        codec: SaltV2Codec::B3,
-                        trit_index,
-                        code: digit,
-                    });
-                }
-                continue;
+    trits.reserve(logical_trits);
+    // Expand complete bytes in groups of five. Only the terminal byte
+    // can have transport padding.
+    let full = logical_trits / B3_TRITS_PER_BYTE;
+    for (byte_index, &code) in packed[..full].iter().enumerate() {
+        trits.extend_from_slice(b3_digits(byte_index, code)?);
+    }
+    check_b3_tail(packed, logical_trits, |tail| trits.extend_from_slice(tail))
+}
+
+fn check_b3_size(packed: &[u8], logical_trits: usize) -> Result<(), SaltV2CodecError> {
+    let ledger = SaltV2Codec::B3.ledger(logical_trits)?;
+    require_exact_length(SaltV2Codec::B3, packed, ledger.physical_bytes)
+}
+
+fn b3_digits(
+    index: usize,
+    code: u8,
+) -> Result<&'static [Trit; B3_TRITS_PER_BYTE], SaltV2CodecError> {
+    B3_DIGITS
+        .get(usize::from(code))
+        .ok_or(SaltV2CodecError::InvalidB3Code {
+            byte_index: index,
+            code,
+        })
+}
+
+fn check_b3_tail(
+    packed: &[u8],
+    logical_trits: usize,
+    emit: impl FnOnce(&[Trit]),
+) -> Result<(), SaltV2CodecError> {
+    let full = logical_trits / B3_TRITS_PER_BYTE;
+    if let Some(&code) = packed.get(full) {
+        let digits = b3_digits(full, code)?;
+        let n = logical_trits % B3_TRITS_PER_BYTE;
+        emit(&digits[..n]);
+        for (offset, digit) in digits[n..].iter().enumerate() {
+            if !digit.is_zero() {
+                return Err(SaltV2CodecError::NonCanonicalTritPadding {
+                    codec: SaltV2Codec::B3,
+                    trit_index: logical_trits + offset,
+                    code: (digit.get() + 1) as u8,
+                });
             }
-            trits.push(Trit::from_i8(digit as i8 - 1).expect("validated B3 digit"));
         }
     }
     Ok(())
+}
+
+// Packed visitors consume bytes directly. Complete bytes need only a
+// range check once decoded trits are unnecessary for scale validation.
+pub(crate) fn validate_b3(packed: &[u8], logical_trits: usize) -> Result<(), SaltV2CodecError> {
+    check_b3_size(packed, logical_trits)?;
+    let full = &packed[..logical_trits / B3_TRITS_PER_BYTE];
+    if full
+        .iter()
+        .copied()
+        .max()
+        .is_some_and(|x| u16::from(x) >= B3_CODE_COUNT)
+    {
+        // Recover the precise first invalid index on the cold error path.
+        for (index, &code) in full.iter().enumerate() {
+            b3_digits(index, code)?;
+        }
+    }
+    check_b3_tail(packed, logical_trits, |_| {})
 }
 
 /// Pack structured 3:4 trits as one five-bit code per four-trit group.
@@ -752,6 +807,75 @@ mod tests {
             let decoded = unpack_b3(&[code], B3_TRITS_PER_BYTE).expect("valid B3 code");
             assert_eq!(pack_b3(&decoded).expect("repack B3"), [code]);
         }
+    }
+
+    #[test]
+    fn validate_b3_retains_first_error_and_checks_size_before_allocating() {
+        for len in 0usize..=256 {
+            let mut bytes = vec![121u8; len.div_ceil(5)];
+            assert!(validate_b3(&bytes, len).is_ok());
+            for i in (0..bytes.len()).rev() {
+                bytes[i] = 243 + (i % 13) as u8;
+                assert_eq!(
+                    validate_b3(&bytes, len),
+                    Err(SaltV2CodecError::InvalidB3Code {
+                        byte_index: i,
+                        code: bytes[i]
+                    })
+                );
+                assert_eq!(validate_b3(&bytes, len).err(), unpack_b3(&bytes, len).err());
+            }
+        }
+        assert!(unpack_b3(&[], usize::MAX).is_err());
+        assert!(unpack_b3(&[0], usize::MAX / 4).is_err());
+        assert!(validate_b3(&[], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn every_b3_tail_preserves_index_and_padding_diagnostics() {
+        // A nonempty leading run always puts a bad terminal code after
+        // several successful lookups. Verify every physical byte, even
+        // the 13 invalid codes, using a separate scalar radix expansion.
+        let mut scratch = Vec::new();
+        for n in 1..=5 {
+            for byte in 0..=u8::MAX {
+                let mut expected = vec![Trit::ZERO; 15];
+                let mut error = None;
+                if u16::from(byte) >= B3_CODE_COUNT {
+                    error = Some(SaltV2CodecError::InvalidB3Code {
+                        byte_index: 3,
+                        code: byte,
+                    });
+                } else {
+                    for (i, power) in [1, 3, 9, 27, 81].into_iter().enumerate() {
+                        let code = byte / power % 3;
+                        if i < n {
+                            expected.push(Trit::from_i8(code as i8 - 1).unwrap());
+                        } else if code != 1 {
+                            error = Some(SaltV2CodecError::NonCanonicalTritPadding {
+                                codec: SaltV2Codec::B3,
+                                trit_index: 15 + i,
+                                code,
+                            });
+                            break;
+                        }
+                    }
+                }
+                let result = unpack_b3_into(&[121, 121, 121, byte], 15 + n, &mut scratch);
+                assert_eq!(validate_b3(&[121, 121, 121, byte], 15 + n).err(), error);
+                assert_eq!(result.err(), error);
+                assert_eq!(scratch, expected);
+            }
+        }
+        assert_eq!(unpack_b3_into(&[], 0, &mut scratch), Ok(()));
+        assert!(scratch.is_empty());
+        assert_eq!(
+            unpack_b3(&[243, 255], 10),
+            Err(SaltV2CodecError::InvalidB3Code {
+                byte_index: 0,
+                code: 243
+            })
+        );
     }
 
     #[test]
