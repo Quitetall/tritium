@@ -152,6 +152,25 @@ compiler fallback, a runtime compiler library and CUDA source reads fail
 the gate. Test rejection paths with `bash tools/nvcc_free_rejections.sh`
 and `bash tools/ada_policy.sh` against a matching Ada bundle.
 
+### Trace execution on hardware
+
+On a free Linux GPU with a matching Rust bundle, run `just cuda-runtime`
+in a build slot after the build gate. The manual GPU workflow runs both.
+Use `python3 -B tools/cuda_runtime.py --build-only` to prepare the test
+binary without executing it. The script prints its SHA-256. A build-only
+run supplies no hardware evidence.
+
+The runtime check selects the Cargo-reported release unit test binary.
+It runs 11 named tests for residuals, embedding, logits, quantization,
+normalization, RoPE, split attention, graphs, SALT, training gradients
+and EAT-O state, resume and device tape. The trace must show a real
+driver library open. A skipped or missing case, a second executable,
+a CUDA C++ source read or a runtime compiler library open fails the
+check. It inspects requested filenames and resolved file descriptors.
+The temporary traces are deleted after the check. This is a Linux
+development check on those paths. Retain the separate full CUDA suite,
+sanitizer runs, model comparisons and architecture qualification.
+
 The static source check also runs in CI. The
 [SHA-256 inventory](../../scripts/tests/legacy_cuda.sha256) pins the
 historical comparison files at `2462e1ab`. No other files belong under
