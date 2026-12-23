@@ -158,3 +158,10 @@ can control the aggregate here. For a hard cap on each request the
 selection must account for the request's own routes or use a tighter
 worst-case bound. Silently dropping planes from a fitted model at
 inference would change its output.
+
+## Follow-up
+
+[Fixed budgets for every expert](../experiments/salt/expert-cap-20261223/README.md)
+bound the extra trit and scale payload under arbitrary routing. The follow-up
+measures the quality cost on two new panels and compares the serialized
+D2 and B3 sizes using the canonical Rust writer and strict reader.
