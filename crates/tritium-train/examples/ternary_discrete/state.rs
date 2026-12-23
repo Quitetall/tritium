@@ -1,7 +1,7 @@
 //! Experimental state encodings. One frozen credit vector, then a simultaneous update.
 use super::{Credit, Model, Rng};
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub(super) struct Stats {
     pub(super) last: Vec<i8>,
     pub(super) changes: u64,

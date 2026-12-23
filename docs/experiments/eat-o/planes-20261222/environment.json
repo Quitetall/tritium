@@ -1,0 +1,62 @@
+{
+  "arms": {
+    "raw-edge/linear9": [
+      4
+    ],
+    "salt/cost": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/grow": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/one": [
+      4
+    ],
+    "salt/output": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/two": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "ste/carry": [
+      4
+    ]
+  },
+  "binary": "7ab99f9d0441287d524151faae28c48bee1bded32265ad54f7f15a5ac98fcf45",
+  "commit": "02289adfcfb551861453afc5bcecd143adadef4b",
+  "cpu": "\t: Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "machine": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "paired_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+  "script": "670bfa7501bc8cf2781b55615b36177dc2e97ddaa17cffd8abf95129ff7ef4e6",
+  "selection": "min(loss_sum, param)",
+  "status": "",
+  "tune_seed": 101,
+  "workers": 4
+}
