@@ -436,3 +436,11 @@ representation removes three cached bytes per edge, reducing persistent
 model and optimizer storage by 42.9%. CPU timing favored different
 implementations on the two datasets. The reconstruction only applies
 to the fixed, zero-hysteresis research rule.
+
+## 2026-12-23 · CUDA Rust finite P2 replay
+
+[All ten 20,000-step runs and ten midpoint resumes](experiments/eat-o/compact-20261222/README.md#rtx-4090-replay-on-2026-12-23-utc)
+matched the frozen CPU checkpoints. Both datasets passed short memcheck
+and synccheck runs. The event median was 142.346 ms for a full replay,
+excluding setup, transfers and validation. This result covers a research
+rule with two i16 counters per edge and zero hysteresis.

@@ -91,3 +91,38 @@ signed halfwords and integer nearest rounding verified every terminal
 model hash. The input SHA-256 covers the concatenation of sampled pixels
 and labels. Keep these data and snapshots out of the repository.
 Local experiment identifiers are bankHost2, bankProof1 and bankProofAudit.
+
+## RTX 4090 replay on 2026-12-23 UTC
+
+[Device commands and memory layout](../../../../benches/oxide-parity/eat/finite.md)
+use the same CPU fixtures and inputs. The [24 traces](ada.jsonl) contain
+the input, fixture, PTX and log hashes, checkpoint indices, cumulative
+CUDA event times, replay wall times and evidence comparisons. Verify the
+complete matrix and rederive the medians with `python3 -B check_ada.py`
+in this directory. The data came from clean Tritium
+`e62aedeb760dc95962d56deaa94b2f9d09777920`, NVIDIA CUDA Oxide
+`6450374d9b346a46c0de11f283ebd4d8db036622`, Rust 1.99.1 for the device,
+CUDA 13.5, driver 620.85.02 and one RTX 4090. No other compute job was
+observed in the admitted samples. Subsecond jobs can fall between samples,
+so a zero in peak_sampled_mib means no observed allocation.
+
+| Start → end | Runs | Checkpoints | Event ms, median (range) | Median wall ms |
+| --- | ---: | ---: | ---: | ---: |
+| 0 → 20,000 | 10 | 190 | 142.346 (138.379–149.621) | 142.864 |
+| 10,000 → 20,000 | 10 | 30 | 70.965 (64.822–73.893) | 71.634 |
+
+Each dataset used seeds 1 through 5. All 22,359,040 evidence words
+compared at these checkpoints matched CPU Rust. The driver also checked
+the cursor, raw hidden sums, errors and buffer guards. For each dataset,
+seed 1 passed Compute Sanitizer memcheck and synccheck through step 64
+(seven checkpoints per tool). These are extra checks outside the table.
+The initial analysis script read the metadata header as a checkpoint.
+The corrected reader verified separate headers on all reruns. Local
+experiment identifiers are eatDeviceA, eatDeviceB, eatDeviceC and
+bankVerify23.
+
+The device observations cover checkpoints. The CPU replay above checks
+every step. The timings exclude graph construction, file I/O, transfers
+and verification and include the first graph launch. They measure the
+compact fixed-rule training replay only. They cannot establish an
+end-to-end training advantage or qualify the public optimizer.
