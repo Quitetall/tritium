@@ -1295,6 +1295,11 @@ fn scan_tensor<R: Read + Seek>(
     let mut scales = Vec::new();
     let mut trits = Vec::new();
     try_reserve_exact::<Trit>(&mut trits, SALT_V2_ALLOCATION_TILE_SIZE)?;
+    // Feed whole batches of canonical bytes to the hash function.
+    // The scratch space is independent of tensor size and the bytes
+    // are exactly those of update_tile followed by update_plane.
+    let mut canonical = [0u8; 8192];
+    let mut used = 0;
     let mut payload_hasher = blake3::Hasher::new();
     let mut scale_hasher = blake3::Hasher::new();
     let mut tile_index = 0usize;
@@ -1375,7 +1380,6 @@ fn scan_tensor<R: Read + Seek>(
                 .checked_add(descriptor.packed_len)
                 .ok_or(SaltV2PackageError::LengthOverflow)?;
             let packed = &payload[descriptor.packed_start..packed_end];
-            unpack_semantic_plane_into(codec, packed, descriptor.logical_len, &mut trits)?;
             let scale_end = descriptor
                 .scale_start
                 .checked_add(descriptor.scale_len)
@@ -1386,23 +1390,45 @@ fn scan_tensor<R: Read + Seek>(
                 decoded_scales[index] = f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]]));
             }
             let scale_count = scale_bytes.len() / 2;
-            validate_scales(
-                &trits,
-                &decoded_scales[..scale_count],
-                tensor.info.scale_group_size(),
-            )?;
+            let plane_scales = &decoded_scales[..scale_count];
+            // Only strictly positive finite scales make validation independent
+            // of the trits. All other cases keep the full decode and its
+            // original diagnostic order, including zero-scale group checks.
+            let group = tensor.info.scale_group_size();
+            if semantic_hasher.is_none()
+                && codec == SaltV2Codec::B3
+                && scale_count == descriptor.logical_len.div_ceil(group)
+                && plane_scales
+                    .iter()
+                    .all(|s| matches!(s.to_bits(), 1..=0x7bff))
+            {
+                crate::salt_v2::validate_b3(packed, descriptor.logical_len)
+                    .map_err(SaltV2PackageError::from)?;
+            } else {
+                unpack_semantic_plane_into(codec, packed, descriptor.logical_len, &mut trits)?;
+                validate_scales(&trits, plane_scales, group)?;
+            }
             if let Some(hasher) = &mut semantic_hasher {
+                const MAX_RECORD: usize = SaltV2SemanticTensorHasher::TILE_BYTES
+                    + SaltV2SemanticTensorHasher::MAX_PLANE_BYTES;
+                if canonical.len() - used < MAX_RECORD {
+                    hasher.inner.update(&canonical[..used]);
+                    used = 0;
+                }
                 if descriptor.plane_index == 0 {
-                    hasher.update_tile(
+                    SaltV2SemanticTensorHasher::encode_tile(
+                        &mut canonical[used..],
                         descriptor.tile_index,
                         descriptor.logical_len,
                         descriptor.plane_count,
                     );
+                    used += SaltV2SemanticTensorHasher::TILE_BYTES;
                 }
-                hasher.update_plane(
+                used += SaltV2SemanticTensorHasher::encode_plane(
+                    &mut canonical[used..],
                     descriptor.plane_index,
                     &trits,
-                    &decoded_scales[..scale_count],
+                    plane_scales,
                 );
             }
             if visitor(PackedSaltV2PlaneRef {
@@ -1411,13 +1437,17 @@ fn scan_tensor<R: Read + Seek>(
                 plane_count: descriptor.plane_count,
                 logical_len: descriptor.logical_len,
                 packed,
-                scales: &decoded_scales[..scale_count],
+                scales: plane_scales,
             })
             .is_break()
             {
                 return Ok(None);
             }
         }
+    }
+
+    if let Some(hasher) = semantic_hasher {
+        hasher.inner.update(&canonical[..used]);
     }
 
     let expected_payload_end = tensor
