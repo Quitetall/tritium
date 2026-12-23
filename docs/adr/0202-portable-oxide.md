@@ -19,3 +19,10 @@ Validate the full image inventory with ptxas on each target. Run numerical,
 memory, synchronization and representative model checks on real devices
 before enabling another default. Roll back by clearing TRITIUM_OXIDE_TARGET
 and TRITIUM_CUDA_IMAGES, then rebuilding for the original device.
+
+## Amendment of 2026-12-23
+
+[ADR 0205](0205-ada-migration-criteria.md) supersedes the requirement
+to keep the CUDA C++ controls in the checkout until physical testing.
+After verification on the RTX 4090, preserve them in Git history.
+Physical Ampere qualification still requires a matching device.

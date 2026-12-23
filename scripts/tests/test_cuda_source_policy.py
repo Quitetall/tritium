@@ -1,11 +1,14 @@
 """Static CUDA migration checks supplement the traced build and execution gates."""
 
 import hashlib
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / "crates/tritium-cuda"
@@ -40,7 +43,92 @@ def archived_sources(root):
     }
 
 
+def require_source_free(root):
+    """Milestone A has no historical source exemption, even for pinned files."""
+    if not (root / ".git").exists():
+        raise ValueError("source retirement requires a Git checkout")
+    # Inspect both HEAD and the worktree. A staged deletion alone cannot
+    # qualify a revision that still ships a CUDA C++ file.
+    names = set()
+    for args in (
+        ["ls-tree", "-r", "-z", "--name-only", "HEAD"],
+        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    ):
+        raw = subprocess.check_output(["git", *args], cwd=root, timeout=15)
+        names.update(raw.decode(errors="surrogateescape").split("\0"))
+    remaining = {n for n in names if n.lower().endswith((".cu", ".cuh"))}
+    remaining.update(archived_sources(root))
+    prefix = ARCHIVE.relative_to(ROOT).as_posix() + "/"
+    remaining.update(n for n in names if n.startswith(prefix))
+    if remaining:
+        raise ValueError(
+            "CUDA C++ sources or archive files remain:\n" + "\n".join(sorted(remaining))
+        )
+    inventory = root / INVENTORY.relative_to(ROOT)
+    if (
+        inventory.exists()
+        or inventory.is_symlink()
+        or INVENTORY.relative_to(ROOT).as_posix() in names
+    ):
+        raise ValueError("retire the historical CUDA source inventory")
+
+
 class CudaSourcePolicy(unittest.TestCase):
+    def test_completion_requires_a_checkout_and_zero_sources(self):
+        # Do not inherit a caller's Git index or working directory.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, env, clear=True),
+        ):
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "Git checkout"):
+                require_source_free(root)
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True, timeout=10)
+
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("commit", "--allow-empty", "-qm", "clean fixture")
+            require_source_free(root)
+            archive = root / ARCHIVE.relative_to(ROOT)
+            archive.mkdir(parents=True)
+            old = archive / "prior.cu"
+            old.write_bytes(b"previous")
+            inventory = root / INVENTORY.relative_to(ROOT)
+            inventory.parent.mkdir(parents=True)
+            inventory.write_text(
+                f"{hashlib.sha256(old.read_bytes()).hexdigest()}  {old.relative_to(root)}\n"
+            )
+            with self.assertRaisesRegex(ValueError, "prior.cu"):
+                require_source_free(root)
+            old.unlink()
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                require_source_free(root)
+            inventory.unlink()
+            helper = archive / "extra.py"
+            helper.touch()
+            with self.assertRaisesRegex(ValueError, "extra.py"):
+                require_source_free(root)
+            helper.unlink()
+            extra = root / "example.CuH"
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "example.CuH"):
+                require_source_free(root)
+            git("add", "-f", "--", extra.name)
+            extra.unlink()
+            with self.assertRaisesRegex(ValueError, "example.CuH"):
+                require_source_free(root)
+            git("commit", "-qm", "tracked source")
+            git("rm", "--cached", "-q", "--", extra.name)
+            with self.assertRaisesRegex(ValueError, "example.CuH"):
+                require_source_free(root)
+            git("commit", "-qm", "retire fixture")
+            require_source_free(root)
+
     def test_only_pinned_historical_controls_remain(self):
         entries = [line.split() for line in INVENTORY.read_text().splitlines()]
         expected = {name: digest for digest, name in entries}
@@ -136,4 +224,11 @@ class CudaSourcePolicy(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--source-free"]:
+        try:
+            require_source_free(ROOT)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        print("No CUDA C++ source files or historical inventory remain")
+    else:
+        unittest.main()

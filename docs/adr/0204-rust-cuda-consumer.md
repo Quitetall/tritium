@@ -54,3 +54,12 @@ together. Never reuse a cache after changing device images.
 
 This decision does not clear a release, an empirical claim, a change to
 the supported hardware list or the existing Qwen4 paired performance gate.
+
+## Amendment of 2026-12-23
+
+Under [ADR 0205](0205-ada-migration-criteria.md), the required
+replacement checks for source deletion run on the RTX 4090, including
+compatibility runs of the portable images. Complete source removal
+belongs to milestone A. Physical Turing and Ampere qualification remains
+a separate gate and blocks neither A nor B. See the
+[retirement checklist](../plans/0062-cuda-rust-milestones.md#milestone-a).

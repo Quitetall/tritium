@@ -4,7 +4,8 @@
 
 Use a checkout containing the Foundation commands on Linux x86-64. Install
 with Cargo and put Cargo's bin directory on PATH. The default CLI runs BitNet
-on CPU. For NVIDIA, add `--features cuda` to the install command (requires nvcc).
+on CPU. For NVIDIA, [install the matching kernel bundle](#enabling-a-gpu-backend)
+first, then add `--features cuda` to the install command.
 
 ```sh
 cargo install --locked --path crates/tritium-cli
@@ -296,13 +297,14 @@ Compressed bytes must not be used for VRAM, bpw, or kernel-throughput claims.
 
 ## Enabling a GPU backend
 
-The CUDA backend is feature-gated and built from source: `build.rs` shells
-`nvcc` to compile the `.cu` kernel, and the host side loads the PTX/cubin at
-runtime via `cudarc`. Build it where a CUDA toolkit and an NVIDIA GPU are
-present:
+Follow the [CUDA Rust bundle guide](https://github.com/Quitetall/tritium/blob/yellow/crates/tritium-cuda-kernels/README.md)
+for your checkout. Install the matching bundle or set
+`TRITIUM_CUDA_IMAGES` to its absolute images directory before building
+the CLI. The consumer checks the pinned images and needs no NVCC.
+Run the device tests on a free, compatible NVIDIA GPU with its driver.
 
 ```sh
-cargo test -p tritium-cuda --features cuda
+cargo test --locked -p tritium-cuda --features cuda --lib -- --test-threads=1
 ```
 
 The cross-platform `tritium-wgpu` backend (WGSL over Vulkan) and the

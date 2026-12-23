@@ -49,9 +49,13 @@ malformed probe response fails closed. An explicit `TRITIUM_OXIDE_TARGET`
 takes precedence over `CUDA_COMPUTE_CAP` and automatic detection. Detection
 runs when Cargo executes the build script. Pin the target on shared caches.
 The runtime refuses a device below the embedded image floor. Selection
-and cross-assembly alone cannot qualify a physical GPU. See
-[ADR 0204](../../docs/adr/0204-rust-cuda-consumer.md) for migration,
-verification and rollback.
+and cross-assembly alone cannot qualify a physical GPU. Record the
+bundle target and actual device separately. The RTX 4090 can run the
+SM 75 and SM 80 compatibility checks for migration. Physical Turing
+and Ampere qualification each require matching hardware. See
+[ADR 0204](../../docs/adr/0204-rust-cuda-consumer.md) for bundle selection
+and [ADR 0205](../../docs/adr/0205-ada-migration-criteria.md) for retirement
+and rollback.
 
 ## Build and install a target bundle
 
@@ -180,10 +184,24 @@ The static source check also runs in CI. The
 [SHA-256 inventory](../../scripts/tests/legacy_cuda.sha256) pins the
 historical comparison files at `2462e1ab`. No other files belong under
 the excluded kernel directory. The check rejects any change to their
-bytes, new helpers, links and other tracked CUDA C++ sources. Remove an
-entry together with its control only after meeting the
-[verification requirements](../../docs/adr/0204-rust-cuda-consumer.md#verification-and-rollback).
-These files are absent from consumer packages and are never build inputs.
+bytes, new helpers, links and other tracked CUDA C++ sources. These
+controls are excluded from consumer packages and are never build inputs.
+
+### Complete source removal
+
+Run `just cuda-source-free` at the root of a clean Git checkout. This
+stricter check must fail while any historical control remains, even if
+`just nvcc-free` passes. It checks HEAD, the index and non-ignored
+untracked paths for `.cu` and `.cuh`, plus the archive and its inventory.
+Keep the compiler traces and package checks alongside this filename check.
+
+Follow the [milestone A checklist](../../docs/plans/0062-cuda-rust-milestones.md#milestone-a)
+before removing each control and its inventory entry together. Retire
+the inventory and the package exclusion with the last control, then
+enforce the empty source set in CI. Preserve the baseline in Git history.
+Physical Turing and Ampere runs are separate from milestones A and B.
+
+### Packed graph selection
 
 For the default packed graph
 Tritium checks the actual Ada context, supported BitNet target or drafter
