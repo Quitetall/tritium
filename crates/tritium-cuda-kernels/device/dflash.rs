@@ -117,7 +117,10 @@ unsafe fn project<const FOUR: bool>(
             } else {
                 warp
             };
-            let end = if FOUR {
+            // The packer accepts multiples of 64. Keep every prior split
+            // boundary for complete 256-column groups, then assign the
+            // remaining one to three scale blocks to the final split.
+            let end = if FOUR && split + 1 < splits {
                 k / 256 * (split + 1) / splits * 4
             } else {
                 k / 64

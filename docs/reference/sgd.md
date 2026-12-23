@@ -41,5 +41,5 @@ Each step takes linear time. The optimizer stores no per-weight state.
 
 ## Limitations
 
-Weights can move outside the ternary set. Use Eat for weights that
+Weights can move outside the ternary set. Use EAT-O for weights that
 must remain ternary.

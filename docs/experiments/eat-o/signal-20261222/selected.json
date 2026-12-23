@@ -1,0 +1,16 @@
+{
+  "salt/a4": 5,
+  "salt/a4e4": 5,
+  "salt/a8": 4,
+  "salt/a8e8": 5,
+  "salt/cost": 4,
+  "salt/e4": 4,
+  "salt/e8": 5,
+  "salt/hyst": 4,
+  "salt/hyst8": 4,
+  "salt/master": 4,
+  "salt/scale": 4,
+  "salt/scale8": 4,
+  "salt/ste16": 5,
+  "ste/carry": 4
+}

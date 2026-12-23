@@ -22,6 +22,7 @@ from tritium.torch.qwen4_ptq import (  # noqa: E402
 )
 from tritium.torch.ternary_corrections import (  # noqa: E402
     exact_linear_scales, fit_lowrank_correction, normalized_gram, relative_output_error,
+    linear_normal_equations,
 )
 
 DATA = {
@@ -139,7 +140,140 @@ def payload(t, s):
     return d2.numel() + s.nbytes, b3_tile_bytes(t).numel() + s.nbytes
 
 
-def evaluate(weight, stored, x, held, routed, tag):
+def anchored(weight, trits, scales, x, prior):
+    """Solve a damped correction centered on the stored scales, round and retest."""
+    if not 0 < prior < float("inf"):
+        raise ValueError("expected finite positive prior")
+    a, b, _ = linear_normal_equations(weight, trits, normalized_gram(x))
+    dim = a.shape[1]
+    s0 = scales.permute(1, 0, 2).reshape(len(weight), dim).double()
+    strength = a.diagonal(dim1=-1, dim2=-2).mean(-1).clamp_min(1e-20) * (prior / len(x))
+    eye = torch.eye(dim, dtype=a.dtype, device=a.device)
+    rhs = b - (a @ s0[..., None]).squeeze(-1)
+    step = torch.linalg.solve(a + strength[:, None, None] * eye, rhs[..., None]).squeeze(-1)
+    proposed = (s0 + step).clamp_min(0.).half().reshape(len(weight), 2, -1).permute(1, 0, 2)
+    old = weight - dequantize_planes(trits, scales)
+    new = weight - dequantize_planes(trits, proposed)
+    # A conservative trust region measured without validation samples.
+    def energy(e):
+        return (e.double() @ x.double().T).square().sum(1)
+
+    keep = ((energy(new) < energy(old)) &
+            (new.double().square().sum(1) <= old.double().square().sum(1) * 1.01))
+    return trits, torch.where(keep[None, :, None], proposed, scales)
+
+
+def row_costs(weight, base, candidate, x):
+    """Squared output error of every P2/P3 assignment for each row."""
+    n, width = weight.shape
+    tiles = width // 256
+    if width % 256 or not 1 <= tiles <= 8:
+        raise ValueError("requires one through eight whole tiles")
+    flags = (torch.arange(1 << tiles)[:, None] >> torch.arange(tiles)) & 1
+    activations = x.double().reshape(-1, tiles, 256)
+    delta = (candidate.double() - base.double()).reshape(n, tiles, 256)
+    change = torch.einsum("ntk,rtk->rtn", activations, delta)
+    initial = (weight.double() - base.double()) @ x.double().T
+    # Expand the squared norm to include cross-tile terms, without creating
+    # a dense [rows, assignments, calibration tokens] tensor.
+    c = initial.square().sum(1, keepdim=True)
+    b = (change * initial[:, None, :]).sum(-1)
+    a = change @ change.transpose(-1, -2)
+    z = flags.double()
+    losses = c - 2 * (b @ z.T) + ((z @ a) * z[None, :, :]).sum(-1)
+    return losses, flags
+
+
+def optimal_rows(losses, flags):
+    """Minimum whole-row objective for every global tile budget."""
+    rows = losses.shape[0]
+    tiles = flags.shape[1]
+    levels = torch.arange(tiles + 1)
+    group = flags.sum(1)
+    indices = [torch.where(group == i)[0] for i in levels]
+    winners = torch.stack([ids[losses[:, ids].argmin(1)] for ids in indices], dim=1)
+    costs = losses.gather(1, winners)
+    prev = torch.zeros(1, dtype=losses.dtype)
+    back = []
+    for r in range(rows):
+        candidates = torch.full((tiles + 1, prev.numel() + tiles), torch.inf, dtype=losses.dtype)
+        for i in range(tiles + 1):
+            candidates[i, i:i+len(prev)] = costs[r, i] + prev
+        prev, chosen = candidates.min(0)
+        back.append(chosen)
+
+    def solution(budget):
+        if not 0 <= budget <= tiles * rows:
+            raise ValueError("invalid budget")
+        mask = torch.zeros(rows, tiles, dtype=torch.bool)
+        for r in reversed(range(rows)):
+            k = int(back[r][budget])
+            mask[r] = flags[winners[r, k]].bool()
+            budget -= k
+        assert budget == 0
+        return mask
+
+    return prev, solution
+
+
+def upgrades(weight, stored, extra, x, metric):
+    """Select a fixed budget of tiles by calibration data only."""
+    base, candidate = [dequantize_planes(*pair) for pair in (stored, extra)]
+    width = weight.shape[1] // 256
+    n = weight.numel() // 256
+    a = (weight - base).reshape(-1, width, 256).double()
+    b = (weight - candidate).reshape_as(a).double()
+    if metric == "row":
+        losses, flags = row_costs(weight, base, candidate, x)
+        _, select = optimal_rows(losses, flags)
+    else:
+        def score(e):
+            if metric == "weight":
+                return e.square().sum(-1)
+            if metric == "output":
+                return torch.einsum("ntk,rtk->rtn", x.double().reshape(-1, width, 256), e).square().mean(-1)
+            raise ValueError(metric)
+
+        order = torch.argsort((score(a) - score(b)).flatten(), stable=True, descending=True)
+
+        def select(k):
+            mask = torch.zeros(n, dtype=torch.bool)
+            mask[order[:k]] = True
+            return mask
+
+    for eighths in (1, 2, 4, 6, 7):
+        budget = n * eighths // 8
+        mask = select(budget).flatten()
+        assert int(mask.sum()) == budget
+        bits = 1 << torch.arange(8)
+        selectors = (mask.reshape(-1, 8) * bits).sum(-1).byte()
+        assert torch.equal(((selectors[:, None] & bits) != 0).flatten(), mask)
+        d2 = b3 = selectors.nbytes
+        dense = torch.empty_like(weight).reshape(-1, 256)
+        for active, (t, s) in ((~mask, stored), (mask, extra)):
+            p = len(t)
+            tiles = t.reshape(p,-1,256)[:,active]
+            scales = s.reshape(p,-1,2)[:,active]
+            dense[active] = dequantize_planes(tiles, scales)
+            cost = payload(tiles, scales)
+            d2 += cost[0]
+            b3 += cost[1]
+        yield (eighths, dense.reshape_as(weight), (d2,b3),
+               {"tiles":[0, n-budget, budget], "selector_bits":1, "selector_hash":digest(selectors)})
+
+
+def followup(w, stored, x, measured, record):
+    measured("stored-gptq", stored)
+    for prior in (32, 128, 512, 2048):
+        measured(f"anchor-{prior}", anchored(w, *stored, x, prior))
+    third = measured("geometric-p3", geometric(w, x.double().square().mean(0).clamp_min(1e-12), 3))
+    for metric in ("weight", "output", "row"):
+        for k, approx, sizes, info in upgrades(w, stored, third, x, metric):
+            record(f"upgrade-{metric}-{k}", approx, sizes, info)
+
+
+
+def evaluate(weight, stored, x, held, routed, tag, study="initial"):
     records = []
     diagonal = x.double().square().mean(0).clamp_min(1e-12)
     w = weight.float()
@@ -166,45 +300,48 @@ def evaluate(weight, stored, x, held, routed, tag):
         f = fit_planes_diagonal(w, d, planes=planes, max_iterations=6, em_restarts=2)
         return f.trits, f.scales
 
-    measured("stored-gptq", stored)
-    measured("stored-refit", refit(w, *stored, x))
-    for planes in range(1, 5):
-        measured(f"geometric-p{planes}", geometric(w, diagonal, planes))
-    measured("identity-p2", fit(w, torch.ones_like(diagonal), 2))
-    alternatives = []
-    for planes in range(1, 4):
-        pair = measured(f"diagonal-p{planes}", fit(w, diagonal, planes))
-        alternatives.append(pair)
-    measured("diagonal-refit", refit(w, *alternatives[1], x))
-    base = dequantize_planes(*stored)
-    residual = fit(w-base, diagonal, 1)
-    measured("residual-p3", tuple(torch.cat([a, b]) for a, b in zip(stored, residual)))
-    for rank in (2, 8):
-        c = fit_lowrank_correction(w - base, rank, diagonal=diagonal)
-        extra = c.u.nbytes + c.v.nbytes
-        record(f"rank-{rank}", base + c.dense(), tuple(v + extra for v in payload(*stored)),
-               {"factor_bytes": extra})
-    tiles = w.numel() // 256
-    for metric in ("weight", "output"):
-        for quarter in (5, 6, 7, 8, 9, 10, 11):
-            budget = tiles*quarter//4
-            dense, counts = variable(w, alternatives, x, budget, metric)
-            histogram = torch.bincount(counts, minlength=4)[1:].tolist()
-            assert int(counts.sum()) == budget
-            # Include an actual two-bit count stream. The example excludes the
-            # package envelope, rank directory and allocation alignment.
-            tags = pack_trits_d2((counts-2).to(torch.int8))
-            assert torch.equal(unpack_trits_d2(tags) + 2, counts)
-            d2, b3 = tags.nbytes, tags.nbytes
-            for i,(t,s) in enumerate(alternatives, 1):
-                mask = counts==i
-                if mask.any():
-                    t = t.reshape(i,-1,256)[:,mask]
-                    s = s.reshape(i,-1,2)[:,mask]
-                    a,b = payload(t,s)
-                    d2 += a
-                    b3 += b
-            record(f"{metric}-mix-{quarter}", dense, (d2,b3), {"tiles":histogram})
+    if study == "anchored":
+        followup(w, stored, x, measured, record)
+    else:
+        measured("stored-gptq", stored)
+        measured("stored-refit", refit(w, *stored, x))
+        for planes in range(1, 5):
+            measured(f"geometric-p{planes}", geometric(w, diagonal, planes))
+        measured("identity-p2", fit(w, torch.ones_like(diagonal), 2))
+        alternatives = []
+        for planes in range(1, 4):
+            pair = measured(f"diagonal-p{planes}", fit(w, diagonal, planes))
+            alternatives.append(pair)
+        measured("diagonal-refit", refit(w, *alternatives[1], x))
+        base = dequantize_planes(*stored)
+        residual = fit(w-base, diagonal, 1)
+        measured("residual-p3", tuple(torch.cat([a, b]) for a, b in zip(stored, residual)))
+        for rank in (2, 8):
+            c = fit_lowrank_correction(w - base, rank, diagonal=diagonal)
+            extra = c.u.nbytes + c.v.nbytes
+            record(f"rank-{rank}", base + c.dense(), tuple(v + extra for v in payload(*stored)),
+                   {"factor_bytes": extra})
+        tiles = w.numel() // 256
+        for metric in ("weight", "output"):
+            for quarter in (5, 6, 7, 8, 9, 10, 11):
+                budget = tiles*quarter//4
+                dense, counts = variable(w, alternatives, x, budget, metric)
+                histogram = torch.bincount(counts, minlength=4)[1:].tolist()
+                assert int(counts.sum()) == budget
+                # Include an actual two-bit count stream. The example excludes the
+                # package envelope, rank directory and allocation alignment.
+                tags = pack_trits_d2((counts-2).to(torch.int8))
+                assert torch.equal(unpack_trits_d2(tags) + 2, counts)
+                d2, b3 = tags.nbytes, tags.nbytes
+                for i,(t,s) in enumerate(alternatives, 1):
+                    mask = counts==i
+                    if mask.any():
+                        t = t.reshape(i,-1,256)[:,mask]
+                        s = s.reshape(i,-1,2)[:,mask]
+                        a,b = payload(t,s)
+                        d2 += a
+                        b3 += b
+                record(f"{metric}-mix-{quarter}", dense, (d2,b3), {"tiles":histogram})
     return dict(tensor=tag, shape=list(weight.shape), source=digest(weight),
                 calibration_rows=len(x), held_rows=len(held), calibration_digest=digest(x),
                 held_digest=digest(held), held_routing_digest=digest(routed), records=records)
@@ -301,7 +438,7 @@ def analyze(args):
             t, s = unpack_trits_d2(t[:, ::8].contiguous()), s[:, ::8].contiguous()
             if t.shape != (2, 64, 2048) or s.shape != (2, 64, 16):
                 raise ValueError("expected P2 G128")
-            result = evaluate(w[::8].contiguous(), (t,s), x, held, routes, tag)
+            result = evaluate(w[::8].contiguous(), (t,s), x, held, routes, tag, args.study)
             result.update(seconds=time.monotonic() - start, train_route_energy=train_routes.square().sum().item(),
                           held_route_energy=routes.square().sum().item(),
                           peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
@@ -314,6 +451,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("model", "ternary", "data", "output"):
         parser.add_argument("--" + field, type=Path, required=True)
+    parser.add_argument("--study", choices=("initial", "anchored"), default="initial")
     args = parser.parse_args()
     torch.set_grad_enabled(False)
     torch.set_num_threads(4)
