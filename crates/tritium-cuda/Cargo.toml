@@ -130,5 +130,10 @@ name = "stage7_native_matrix"
 path = "examples/stage7_native_matrix.rs"
 required-features = ["cuda"]
 
+[[example]]
+name = "oxide_parity"
+path = "examples/oxide_parity/main.rs"
+required-features = ["cuda"]
+
 [lints]
 workspace = true

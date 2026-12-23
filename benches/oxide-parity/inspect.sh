@@ -2,7 +2,7 @@
 # Offline assembly is a diagnostic. The benchmark loads PTX directly.
 set -euo pipefail
 cd "${1:?build directory}"
-for file in decode.ptx ada.ptx ptx/residual.ptx; do
+for file in controls/general.ptx controls/decode.ptx residual/ptx/residual.ptx; do
     name=$(basename "$file" .ptx)
     timeout 40 ptxas -arch=sm_89 -O3 -e residual_add_f32 "$file" -o "$name.cubin"
     timeout 20 cuobjdump --dump-sass "$name.cubin" |
