@@ -101,6 +101,7 @@ stay local. The measured table output digest is in every timing row.
 | Input | SHA-256 |
 | --- | --- |
 | Qwen4 checkpoint manifest | `442fab5f1eefafce1d9005c89ec7b4483d1ea166df7b3e348917fd82de319e1c` |
+| T2/B3 PLE table | `f8ac607e2fa4283ff98e5131cec9733aae8701b204ccb0f41ffcdd8f9b531f8c` |
 | Rendered workload source | `186762d33ce6f5832204f0127988e945f50d8003601b23ffc58b9c3792fa6f14` |
 | Reference responses | `d763971db2b981b4f7d61ac67fb3217cd37981b9aa4eaa5b31918fc0933d0e67` |
 | Serial token trace | `bfcb6b3f5f94468f07317acddea7f8df305e06d6a29365a051197b0e23aac6ff` |
