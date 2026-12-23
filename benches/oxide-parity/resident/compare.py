@@ -1,4 +1,4 @@
-"""Launch the same CUDA ABI against NVCC and Oxide. Requires numpy and libcuda."""
+"""Resident CUDA fixtures and driver calls, shared with the CPU Rust checks."""
 
 import ctypes as ct
 from pathlib import Path
@@ -6,12 +6,15 @@ import sys
 
 import numpy as np
 
-lib = ct.CDLL("libcuda.so.1")
+lib = None
 ptr = ct.c_void_p
 rng = np.random.default_rng(700)
 
 
 def call(name, *args):
+    global lib
+    if lib is None:
+        lib = ct.CDLL("libcuda.so.1")
     status = getattr(lib, name)(*args)
     if status:
         raise RuntimeError(f"{name} failed with CUDA status {status}")
@@ -76,8 +79,7 @@ def compare(name, grid, args, outputs, threads=256, shared=0):
     print(name, grid, "PASS", flush=True)
 
 
-def qwen35():
-    c = compare
+def qwen35(c=compare):
     for m in [1, 5]:
         suffix = "" if m == 1 else "_rows"
         h, kv, d = 4, 2, 128
@@ -200,8 +202,7 @@ def qwen35():
     )
 
 
-def dflash():
-    c = compare
+def dflash(c=compare):
     for m in [9, 33]:
         n, k = 32, 512
         padded = (m + 7) // 8 * 8
@@ -303,7 +304,7 @@ def dflash():
         "dflash_grouped_conv",
         (2, 1),
         [floats(512), floats(96), 24, 0, floats(384), output(512), 4, 128, 16, 3],
-        [4],
+        [5],
     )
     c(
         "dflash_topk",
@@ -338,11 +339,14 @@ if __name__ == "__main__":
     call("cuCtxSetCurrent", context)
     modules = []
     try:
+        if len(sys.argv) != 4 or Path(sys.argv[2]).read_bytes() == Path(sys.argv[3]).read_bytes():
+            raise ValueError("two different comparison images required")
         for image in sys.argv[2:]:
             mod = ptr()
             call("cuModuleLoad", ct.byref(mod), str(Path(image).resolve()).encode())
             modules.append(mod)
-        assert len(modules) == 2
+        if len(modules) != 2:
+            raise ValueError("incomplete pair")
         {"qwen35_decode": qwen35, "dflash": dflash}[sys.argv[1]]()
     finally:
         for module in modules:

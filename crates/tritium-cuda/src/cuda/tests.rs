@@ -2185,7 +2185,7 @@ fn tq1_0_upload_accepted_host_mpgemm_rejected() {
 //
 // Tolerance: the conformance default (`relative = 1e-4`, ADR 0002). The IMMA
 // kernel contracts in **int32**, which is *exact* for int8×ternary (no overflow
-// for any BitNet K — see `kernels/tq2_0_imma.cu`), so the only float rounding is
+// for any BitNet K — see `device/imma.rs`), so the only float rounding is
 // the single per-output `act_scale·weight_scale·acc`. The 1e-4 band is therefore
 // the *reference's* own f32-accumulate rounding, not a defect of this kernel —
 // no widened reduction bar is needed (cf. the tiled add-only kernel, which sums
@@ -2652,16 +2652,10 @@ fn imma_matches_dp4a_tiled_scaled_bit_exact() {
     }
 }
 
-// ---- WF-B: autotune + nvrtc JIT determinism (ADR 0005) ---------------------
-//
-// These gate the WF-B contract: a JIT-compiled tile is BIT-IDENTICAL to the AOT
-// cubin for the same tile (cold-cache == warm-cache), and any tuned tile matches
-// the reference within the IMMA tolerance. Both are guaranteed by construction —
-// every tile does the same exact int32 mma accumulate + one f32 scale fold — but
-// these tests prove it on-device across tile shapes.
+// IMMA specialization equivalence and independent CPU oracle (ADR 0201).
 
 /// Deterministic int8 activations / ternary weights / scales for a WF-B probe.
-fn jit_probe_inputs(m: usize, n: usize, k: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>, Vec<i8>) {
+fn imma_probe_inputs(m: usize, n: usize, k: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>, Vec<i8>) {
     let qact: Vec<i8> = (0..m * k).map(|i| ((i % 7) as i8) - 3).collect();
     let act_scale: Vec<f32> = (0..m).map(|i| 0.5 + (i % 3) as f32 * 0.25).collect();
     let wscale: Vec<f32> = (0..n).map(|j| 1.0 + (j % 4) as f32 * 0.5).collect();
@@ -2672,7 +2666,7 @@ fn jit_probe_inputs(m: usize, n: usize, k: usize) -> (Vec<i8>, Vec<f32>, Vec<f32
 /// Run one IMMA contraction with an explicit `func`/`tile` (host-quantised int8
 /// inputs already supplied), returning the `[M, N]` f32 output. Drives
 /// `launch_imma_tile` directly so a test can force a specific tile + kernel image
-/// (AOT cubin vs a freshly JIT-compiled module).
+/// (freshly loaded PTX vs cached handles).
 #[allow(clippy::too_many_arguments)] // a test driver mirroring the kernel's operands
 fn run_imma_tile(
     cuda: &CudaBackend,
@@ -2715,150 +2709,81 @@ fn run_imma_tile(
     out
 }
 
-/// COLD-CACHE (JIT) == WARM-CACHE (AOT) BIT-IDENTICAL for a fixed tile.
-///
-/// The AOT-equivalent tile has two realisations: the embedded AOT cubin
-/// (`func_imma`, the warm/default path) and a fresh nvrtc JIT compile of the
-/// rendered source (the cold path). For a range of shapes their outputs must be
-/// **bit-for-bit equal** (`==` on the raw `f32`, not a tolerance) — the load-bearing
-/// WF-B determinism gate. If they ever diverge, JIT and AOT are not interchangeable
-/// and the autotune cache could change numerics, which ADR 0005 forbids.
-#[test]
-fn jit_aot_equivalent_is_bit_identical() {
-    let cuda = match CudaBackend::new(0) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skipping JIT==AOT bit-identity: no device ({e})");
-            return;
+/// Independent, literal signed contraction. Compare the uncompressed rows
+/// as well as the cached handle and a fresh driver load of the pinned PTX.
+fn assert_imma_oracle(cuda: &CudaBackend, m: usize, n: usize, k: usize) {
+    let (mut a, sa, sw, mut trits) = imma_probe_inputs(m, n, k);
+    for (i, v) in a.iter_mut().enumerate() {
+        *v = (((i * 31 + k) % 255) as i32 - 127) as i8;
+    }
+    for (i, v) in trits.iter_mut().enumerate() {
+        *v = ((i * 7 + m + i / k) % 3) as i8 - 1;
+    }
+    let packed = pack_i2s_int8_tiles(&trits, n, k);
+    let mut expected = Vec::with_capacity(m * n);
+    for (i, activation) in a.chunks_exact(k).enumerate() {
+        for (j, row) in trits.chunks_exact(k).enumerate() {
+            let dot: i64 = activation
+                .iter()
+                .zip(row)
+                .map(|(&x, &w)| i64::from(x) * i64::from(w))
+                .sum();
+            expected.push((dot as f32 * sw[j] * sa[i]).to_bits());
         }
-    };
-
-    // Freshly JIT-compile the AOT-equivalent tile (the cold path). The AOT side
-    // is the embedded cubin resolved by `imma_function_for_tile`.
-    let tile = TileConfig::AOT_EQUIVALENT;
-    let (_jit_mod, jit_func) = cuda
-        .imma_jit_function(tile)
-        .expect("JIT-compile AOT-equivalent tile");
-    let aot_func = cuda
-        .imma_function_for_tile(tile)
-        .expect("resolve AOT cubin");
-
-    // Tail + clean shapes; K a 32-multiple (one whole k-tile minimum).
-    let shapes = [
-        (1usize, 1usize, 32usize),
-        (3, 5, 64),
-        (16, 8, 256),
-        (17, 9, 96),
-        (33, 13, 512),
-        (64, 40, 2560), // a realistic-ish K (a 32-multiple, below the tiled cap)
-    ];
-    for (m, n, k) in shapes {
-        let k = k.max(IMMA_K); // never zero k-tiles
-        let k = k.div_ceil(IMMA_K) * IMMA_K; // snap to a whole k-tile
-        let (qact, act_scale, wscale, trits) = jit_probe_inputs(m, n, k);
-        let packed = pack_i2s_int8_tiles(&trits, n, k);
-
-        let aot = run_imma_tile(
-            &cuda, &aot_func, tile, &qact, &packed, &act_scale, &wscale, m, n, k,
-        );
-        let jit = run_imma_tile(
-            &cuda, &jit_func, tile, &qact, &packed, &act_scale, &wscale, m, n, k,
-        );
-
-        assert_eq!(aot.len(), jit.len(), "shape ({m},{n},{k}): len");
-        for (i, (&a, &j)) in aot.iter().zip(&jit).enumerate() {
-            // Bit-identical: compare the raw IEEE-754 bit patterns so even a
-            // signed-zero or NaN-payload difference would fail (none expected).
-            assert_eq!(
-                a.to_bits(),
-                j.to_bits(),
-                "shape ({m},{n},{k}): JIT vs AOT diverge at [{i}] aot={a} jit={j}"
-            );
+    }
+    let fresh = cuda
+        .stream
+        .context()
+        .load_module(Ptx::from_src(TQ2_0_IMMA_PTX))
+        .expect("load IMMA");
+    for (tile, name) in crate::autotune::native_tiles() {
+        for func in [
+            fresh.load_function(name).unwrap(),
+            cuda.imma_function_for_tile(tile).unwrap(),
+            cuda.imma_function_for_tile(tile).unwrap(),
+        ] {
+            let got = run_imma_tile(cuda, &func, tile, &a, &packed, &sa, &sw, m, n, k);
+            assert_eq!(got.len(), expected.len());
+            for (idx, (actual, &bits)) in got.iter().zip(&expected).enumerate() {
+                assert_eq!(actual.to_bits(), bits, "{name} {m}x{n}x{k} at {idx}");
+            }
         }
     }
 }
 
-/// A NON-TRIVIAL JIT tile (wider M/N, deeper K, multi-warp) is ALSO bit-identical
-/// to the AOT cubin. This proves the determinism guarantee holds across the tile
-/// shapes the autotune search actually considers, not just the AOT-equivalent
-/// anchor — the int32 accumulate is order-independent, so a 32×16/4-warp tile that
-/// splits the work differently still lands on the same bits.
 #[test]
-fn jit_wide_tile_matches_aot_bit_identical() {
-    let cuda = match CudaBackend::new(0) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skipping wide-tile JIT==AOT: no device ({e})");
-            return;
-        }
-    };
-    let aot_func = cuda
-        .imma_function_for_tile(TileConfig::AOT_EQUIVALENT)
-        .expect("AOT cubin");
+fn imma_cold_and_warm_match_independent_integer_oracle() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for (m, n, k) in [
+        (1, 1, 32),
+        (3, 5, 64),
+        (16, 8, 256),
+        (17, 9, 96),
+        (33, 13, 512),
+        (64, 40, 2560),
+        (40, 24, 256),
+    ] {
+        assert_imma_oracle(&cuda, m, n, k);
+    }
+}
 
-    // A representative spread of the search's candidate tiles.
-    let tiles = [
+#[test]
+fn imma_refuses_unavailable_geometry() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for tile in [
         TileConfig {
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 128,
-            warps: 1,
-            stages: 2,
+            warps: 0,
+            ..TileConfig::AOT_EQUIVALENT
         },
         TileConfig {
-            tile_m: 16,
-            tile_n: 16,
             tile_k: 64,
-            warps: 2,
-            stages: 2,
+            ..TileConfig::AOT_EQUIVALENT
         },
-        TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 4,
-            stages: 2,
-        },
-        TileConfig {
-            tile_m: 64,
-            tile_n: 16,
-            tile_k: 32,
-            warps: 8,
-            stages: 3,
-        },
-    ];
-    let (m, n, k) = (40usize, 24usize, 256usize);
-    let (qact, act_scale, wscale, trits) = jit_probe_inputs(m, n, k);
-    let packed = pack_i2s_int8_tiles(&trits, n, k);
-
-    let aot = run_imma_tile(
-        &cuda,
-        &aot_func,
-        TileConfig::AOT_EQUIVALENT,
-        &qact,
-        &packed,
-        &act_scale,
-        &wscale,
-        m,
-        n,
-        k,
-    );
-
-    for tile in tiles {
-        assert!(tile.is_valid(), "test tile {tile:?} invalid");
-        let (_m, jit_func) = cuda
-            .imma_jit_function(tile)
-            .unwrap_or_else(|e| panic!("JIT-compile {tile:?}: {e:?}"));
-        let jit = run_imma_tile(
-            &cuda, &jit_func, tile, &qact, &packed, &act_scale, &wscale, m, n, k,
-        );
-        for (i, (&a, &j)) in aot.iter().zip(&jit).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                j.to_bits(),
-                "tile {tile:?}: JIT vs AOT diverge at [{i}] aot={a} jit={j}"
-            );
-        }
+    ] {
+        assert!(matches!(
+            cuda.imma_function_for_tile(tile),
+            Err(BackendError::InvalidInput(_))
+        ));
     }
 }
 
@@ -2949,132 +2874,20 @@ fn tuned_config_matches_reference_and_is_stable() {
     }
 }
 
-/// rev-4 staging coverage: JIT tiles must match the AOT anchor **bit-for-bit**
-/// on shapes the sweep never visits — `k % 16 != 0` (the cp.async fast path is
-/// invalid there; the per-byte staging fallback must produce the identical
-/// shared bytes) and `k % 32 != 0` with `k % 16 == 0` (a full zero-filled
-/// cp.async tail chunk inside the last k-tile). Tiles are chosen to exercise
-/// every rev-4 geometry regime: multi-subtile warp rectangles (WM_PER and
-/// WN_PER above 1), deep pipelines (stages 3/4), and oversubscribed warps
-/// (stage-only warps). The AOT kernel (`kernels/tq2_0_imma.cu`) is the
-/// unchanged pinned anchor, so `to_bits` equality here proves the rev-4
-/// staging rewrite is a pure perf change.
+/// Preserve the original byte and zero tail probes across every available
+/// tile and compare to an independent uncompressed host oracle.
 #[test]
-fn imma_jit_staging_matches_aot_bitwise_at_unaligned_k() {
-    let cuda = match CudaBackend::new(0) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skipping rev-4 staging gate: no device ({e})");
-            return;
-        }
-    };
-
-    let tiles = [
-        // 2x2 warp grid, one sub-tile each.
-        TileConfig {
-            tile_m: 32,
-            tile_n: 16,
-            tile_k: 64,
-            warps: 4,
-            stages: 2,
-        },
-        // 1x8 warp grid, WM_PER=8, triple-buffered.
-        TileConfig {
-            tile_m: 128,
-            tile_n: 64,
-            tile_k: 64,
-            warps: 8,
-            stages: 3,
-        },
-        // WN_PER=2, quad-buffered.
-        TileConfig {
-            tile_m: 128,
-            tile_n: 128,
-            tile_k: 32,
-            warps: 8,
-            stages: 4,
-        },
-        // Oversubscribed: 4 warps, single sub-tile (3 warps stage-only).
-        TileConfig::BASELINE,
-        // tile_k=128 (CH=8, swizzle shift 0 — all three row bits in the XOR):
-        // the rev-5 review found this CH was bit-gated only on the aligned
-        // cp.async fast path; this tile runs it through the byte-fallback and
-        // zero-tail regimes below too.
-        TileConfig {
-            tile_m: 64,
-            tile_n: 32,
-            tile_k: 128,
-            warps: 4,
-            stages: 2,
-        },
-    ];
-
-    // k=40/88: k%16 != 0 (byte-staging fallback); k=48: k%16 == 0 but
-    // k%32 != 0 (cp.async path with a zero-filled tail chunk in k-tile 1);
-    // k=96: k%32 == 0 with num_ktiles=3, odd against tile_k=64 — a WHOLE
-    // out-of-range k-tile on the cp.async path (B zfill annihilated by zero
-    // A; review nit N1). n*k stays a 128-multiple (the I2_S packer's grain).
-    for &(m, n, k) in &[
-        (33usize, 32usize, 40usize),
+fn imma_specializations_match_at_unaligned_k() {
+    let cuda = CudaBackend::new(0).expect("requires CUDA");
+    for (m, n, k) in [
+        (33, 32, 40),
         (16, 16, 88),
         (20, 24, 48),
         (20, 24, 96),
+        (7, 13, 33),
+        (35, 17, 63),
     ] {
-        let shape = GemmShape::new(m, n, k);
-        let raw: Vec<i8> = (0..n * k).map(|i| ((i * 7 + m) % 3) as i8 - 1).collect();
-        let qact: Vec<i8> = (0..m * k)
-            .map(|i| (((i * 31 + k) % 255) as i32 - 127) as i8)
-            .collect();
-        let act_scale: Vec<f32> = (0..m).map(|i| 0.01 + (i % 5) as f32 * 0.007).collect();
-        let wscale: Vec<f32> = (0..n).map(|j| 1.0 + (j % 3) as f32 * 0.25).collect();
-        let num_ktiles = k.div_ceil(32);
-
-        let d_qact = cuda.stream.clone_htod(&qact).expect("qact htod");
-        let d_weights = cuda
-            .stream
-            .clone_htod(&pack_i2s_int8(&raw, shape))
-            .expect("weights htod");
-        let d_as = cuda.stream.clone_htod(&act_scale).expect("as htod");
-        let d_ws = cuda.stream.clone_htod(&wscale).expect("ws htod");
-
-        let run = |tile: TileConfig| -> Vec<f32> {
-            let func = if tile == TileConfig::AOT_EQUIVALENT {
-                cuda.imma_function_for_tile(tile).expect("anchor")
-            } else {
-                cuda.imma_jit_function(tile).expect("JIT staging probe").1
-            };
-            let mut d_out: cudarc::driver::CudaSlice<f32> =
-                cuda.stream.alloc_zeros(m * n).expect("out alloc");
-            launch_imma_tile_on(
-                &cuda.stream,
-                &func,
-                tile,
-                &d_qact,
-                &d_weights,
-                &d_as,
-                &d_ws,
-                &mut d_out,
-                m as i32,
-                n as i32,
-                k as i32,
-                num_ktiles as i32,
-            )
-            .expect("launch");
-            cuda.stream.clone_dtoh(&d_out).expect("out dtoh")
-        };
-
-        let anchor = run(TileConfig::AOT_EQUIVALENT);
-        for tile in tiles {
-            let got = run(tile);
-            for (i, (&g, &a)) in got.iter().zip(&anchor).enumerate() {
-                assert_eq!(
-                    g.to_bits(),
-                    a.to_bits(),
-                    "tile {tile:?} diverges from AOT anchor at ({m},{n},{k})[{i}]: \
-                     jit={g} aot={a}"
-                );
-            }
-        }
+        assert_imma_oracle(&cuda, m, n, k);
     }
 }
 
@@ -3335,8 +3148,8 @@ fn gqa_attention_batch_v3_matches_rev1_bitwise() {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        // v3 geometry comes from the pinned consts (they mirror the decode.cu
-        // defines by test) — a hardcoded block_dim here silently under-runs
+        // v3 geometry comes from the pinned consts (they mirror the Rust device
+        // geometry by test) — a hardcoded block_dim here silently under-runs
         // the kernel's compile-time thread-count strides if the tune changes.
         let cfg3 = LaunchConfig {
             grid_dim: (
@@ -7070,7 +6883,7 @@ fn sparse_kernel_partial_block() {
 /// one query to each warp in v3. Check the actual bodies of both twins.
 #[test]
 fn attn_dispatch_matches_rust_storage_and_warps() {
-    let src = include_str!("../../../tritium-cuda-kernels/device/general.rs");
+    let src = tritium_cuda_kernels::GENERAL_SOURCE;
     let body = |prefix: &str, suffix: &str| {
         let needle = format!("pub unsafe fn {prefix}_{suffix}(");
         let (_, rest) = src.split_once(&needle).expect("missing attention twin");
@@ -7090,35 +6903,11 @@ fn attn_dispatch_matches_rust_storage_and_warps() {
     }
 }
 
-/// Review-98ab046 nit N2 guardrail: the host-side v2 attention dispatch
-/// bounds (consts.rs) must equal the kernel's shared-sizing `#define`s in
-/// decode.cu — a Rust-side value drifting LARGER than the kernel's would send
-/// out-of-bounds shared indices to production that the (ctx <= 3584) bitwise
-/// gates cannot catch. Parsed from source, no GPU needed.
-#[cfg(not(oxide_general))]
-#[test]
-fn attn_v2_consts_match_decode_cu_defines() {
-    let src = include_str!("../../kernels/decode.cu");
-    let get = |name: &str| -> usize {
-        src.lines()
-            .find_map(|l| l.strip_prefix(&format!("#define {name} ")))
-            .unwrap_or_else(|| panic!("#define {name} missing from decode.cu"))
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| panic!("#define {name} is not a bare number"))
-    };
-    assert_eq!(get("ATTN_V2_HDMAX"), ATTN_V2_HDMAX);
-    assert_eq!(get("ATTN_V2_MAX_CTX"), ATTN_V2_MAX_CTX);
-    assert_eq!(get("ATTN_V2_THREADS"), ATTN_V2_THREADS as usize);
-    assert_eq!(get("ATTN_V3_BQ"), ATTN_V3_BQ);
-    assert_eq!(get("ATTN_V3_THREADS"), ATTN_V3_THREADS as usize);
-}
-
 /// The general Rust implementation always includes the gated normalization
 /// entry. The default ABI consists of the other 109 symbols.
 #[test]
 fn adr_0022_twin_family_table_matches_rust() {
-    let src = include_str!("../../../tritium-cuda-kernels/device/general.rs");
+    let src = tritium_cuda_kernels::GENERAL_SOURCE;
     let pilot: Vec<_> = src
         .lines()
         .filter_map(|s| s.strip_prefix("pub unsafe fn "))
@@ -7131,58 +6920,6 @@ fn adr_0022_twin_family_table_matches_rust() {
     let names: Vec<_> = pilot
         .into_iter()
         .filter(|&n| n != "gate_norm_quant_i8")
-        .collect();
-    assert_decode_families(&names);
-}
-
-/// ADR 0022 guardrail with teeth: the twin-kernel family table must match
-/// decode.cu. Drift — a new variant (the revisit trigger: a 4th KV rung or a
-/// new attention family) or a removed one — fails here mechanically instead
-/// of relying on reviewer memory. No GPU needed: this parses the source.
-#[cfg(not(oxide_general))]
-#[test]
-fn adr_0022_twin_family_table_matches_decode_cu() {
-    let src = include_str!("../../kernels/decode.cu");
-    // Count each build configuration independently. The pilot replaces
-    // rmsnorm_quant_i8 and adds gate_norm_quant_i8. A raw grep double
-    // counts the former and incorrectly treats the latter as default.
-    let declarations = |pilot: bool| {
-        let mut active = true;
-        let mut conditional = false;
-        src.lines().filter_map(move |line| {
-            match line.trim() {
-                "#ifdef TRITIUM_GEMV_PILOT" => {
-                    conditional = true;
-                    active = pilot;
-                }
-                "#else" if conditional => active = !pilot,
-                "#endif" if conditional => {
-                    conditional = false;
-                    active = true;
-                }
-                _ if active => return line.strip_prefix("__global__ void "),
-                _ => {}
-            }
-            None
-        })
-    };
-    let pilot: Vec<_> = declarations(true).collect();
-    assert_eq!(pilot.len(), 110);
-    for symbol in ["rmsnorm_quant_i8(", "gate_norm_quant_i8("] {
-        assert_eq!(pilot.iter().filter(|s| s.starts_with(symbol)).count(), 1);
-    }
-    let names: Vec<&str> = declarations(false)
-        .map(|l| {
-            // Skip an optional `__launch_bounds__(N)` qualifier before the name
-            // (the v2 attention twins carry one).
-            let l = l.trim_start();
-            let l = l.strip_prefix("__launch_bounds__").map_or(l, |rest| {
-                rest.split_once(')')
-                    .map_or(rest, |(_, after)| after)
-                    .trim_start()
-            });
-            l.split('(').next().unwrap_or(l).trim()
-        })
         .collect();
     assert_decode_families(&names);
 }
@@ -7458,27 +7195,19 @@ fn mixed_trits(n: usize, k: usize, seed: u64) -> Vec<tritium_core::Trit> {
 /// Exercise the same launches as the greedy graph on a small table.
 /// The threshold kernel always reads 128256 slots. Pad unused slots
 /// with negative infinity so they can never displace the test rows.
-#[cfg(gemv_pilot)]
 #[test]
 fn head_screen_matches_fp16_on_ties_outliers_and_fallbacks() {
     check_head_screen(false);
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn grouped_head_matches_fp16_on_ties_outliers_and_fallbacks() {
-    if TRIO {
-        check_head_screen(true);
-    }
+    check_head_screen(true);
 }
 
-#[cfg(gemv_pilot)]
 fn check_head_screen(grouped: bool) {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
-    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
-        return;
-    }
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.default_stream();
     let module = ctx
@@ -7618,14 +7347,10 @@ fn check_head_screen(grouped: bool) {
     }
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn pack_five_gpu_matches_integer_dots() {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
-    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
-        return;
-    }
     let ctx = CudaContext::new(0).expect("CUDA device");
     let stream = ctx.default_stream();
     let module = ctx
@@ -9003,7 +8728,6 @@ fn rmsnorm_quant_i8_bit_matches_host() {
     }
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn gate_norm_quant_matches_cpu() {
     use cudarc::driver::CudaContext;
@@ -9099,13 +8823,12 @@ fn check_norm_quant(
     }
 }
 
-#[cfg(oxide_imma)]
 #[test]
 fn native_imma_specializations_match_anchor_and_cache() {
     let cuda = CudaBackend::new(0).expect("requires CUDA");
     for (m, n, k) in [(33, 32, 40), (20, 24, 96), (64, 128, 256)] {
         let shape = GemmShape::new(m, n, k);
-        let (a, sa, sw, trits) = jit_probe_inputs(m, n, k);
+        let (a, sa, sw, trits) = imma_probe_inputs(m, n, k);
         let w = pack_i2s_int8_tiles(&trits, n, k);
         let run = |tile| {
             let f = cuda.imma_function_for_tile(tile).unwrap();
@@ -9129,12 +8852,8 @@ fn native_imma_specializations_match_anchor_and_cache() {
     eprintln!("Native IMMA winner {winner:?}");
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn rust_argmax_preserves_ties_and_ignores_nan() {
-    if env!("TRITIUM_DECODE_BUNDLE") != "1" {
-        return;
-    }
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
     let module = ctx
@@ -9165,12 +8884,8 @@ fn rust_argmax_preserves_ties_and_ignores_nan() {
     }
 }
 
-#[cfg(gemv_pilot)]
 #[test]
 fn feedback_honors_boundaries_eos_and_cursor() {
-    if !FEEDBACK {
-        return;
-    }
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
     let module = ctx

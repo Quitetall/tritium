@@ -1,0 +1,17 @@
+{
+  "layer-00.safetensors": {
+    "down_sha256": "544af982c278fd81d26e0f5b681eeda4e1a0b72ec841e137233e592320871651",
+    "gate_up_sha256": "e84a78128086a21bba8c4610533431936b324f83144c527dfbf733a97d0466d1",
+    "header_sha256": "d4b85d472282c0eb9c52f27d3d385795de61804dbe57db2ff7a9598d3e64cc34"
+  },
+  "layer-17.safetensors": {
+    "down_sha256": "3f557ee13303f06becb1baf835dbb2f12c5a617ce2e7af3fce9c9ede4e0ef233",
+    "gate_up_sha256": "a659ebea01b89efbee74003fdf65f666588dcef2641583ab0a138f15e347ae96",
+    "header_sha256": "c86549561f7df3a8896d0af584d8c46c15e12a4e12b30a5574da75f939dcaf00"
+  },
+  "layer-39.safetensors": {
+    "down_sha256": "a60995cc5b091ed0031c9bbb568f7de7a2e4fcac2ed00aba03d126e7443df6ae",
+    "gate_up_sha256": "11c4f17ca8257bd24f9e33bcaab9d1a64937bc79a6c619be5d1173aa85a458c2",
+    "header_sha256": "4c363d701ea218cc8bfcd2850531ffcf34c6ede85352fc2693e9642599a1b010"
+  }
+}

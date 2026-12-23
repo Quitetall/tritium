@@ -120,20 +120,19 @@ projection sizes. The standard commands below still exercise the baseline.
 
 Build the current decode image, select the Rust graph and set
 `TRITIUM_DECODE_TUNE=on` to tune once on an idle Ada GPU. Use `load`
-for a cache-only lookup, `refresh` for a new sweep or `off` (default)
+(default) for a cache-only lookup, `refresh` for a new sweep or `off`
 for the original geometry. Use `split` for a fixed split prefetch
 schedule. Attention issues ten 128 KiB output requests followed by
 38 gate/up requests. The following FFN normalization requests the
 remaining 64 chunks of 32 KiB, starting at the first untouched byte.
 The tuner also compares other partitions with early-only plans.
-Its v3 cache rejects overlapping or out-of-range requests.
+Its v5 cache rejects overlapping or out-of-range requests.
 This setting is independent of IMMA tuning.
 The drafter and older pinned images keep their existing geometry.
 
 The cold sweep uses an empty KV arena and a synthetic token before graph
 capture for serving. It replays the 30 transformer layers at several prefix
-lengths. The vocabulary head does not depend on the configuration and is
-excluded from tuning. Candidate hidden vectors must match the untuned
+lengths. The early search runs the trunk only. Candidate hidden vectors must match the untuned
 graph bit for bit. CUDA events measure the median of three batches of
 three replays. The search starts with complete projection schedules, then
 crosses the attention weight and KV prefetch budgets, then explores packed
@@ -141,12 +140,41 @@ GEMV warp counts and pairs of QKV and down budgets. Every plan is measured
 with adaptive, 32-, 64- and 128-column attention. It keeps one graph-wide
 projection schedule and selects the fastest width within that schedule
 for lengths 1–64, 65–127, 128–255 and 256 or more. The last bucket uses a
-384-token probe when capacity permits. This is a short-context heuristic.
-The finalists, including the original and previous Ada schedules, run in
-both orders and must match the same reference before saving. Cache entries in
-`$XDG_CACHE_HOME/tritium` (default `~/.cache/tritium`) are keyed by GPU UUID,
-driver, image digest, capacity and graph options. A malformed entry is a miss.
-Tuning is skipped on nonempty caches or capacities below 256.
+384-token probe when capacity permits.
+
+Finalists replay the full graph in forward and reverse order at the
+bucket edges and at 1024, 2048, 4096 and the actual capacity where
+available. With the bounded greedy head, each plan competes with an
+exhaustive FP16 alternative through the same argmax pair. Fixed-position timing sets the
+feedback cursor to -1 so repeated launches never advance the prefix.
+Compare all hidden-state bits, every retained logit, all maximal ties and
+the selected ID with the baseline exhaustive graph. Reject nonfinite
+references and invalid times. A failed driver operation propagates. When
+there is no verified winner the fixed schedule remains in effect.
+
+After the fixed checks, feedback-capable finalists also generate 24
+tokens each from three independent single-token seeds. An exhaustive
+reference forward selects the greatest index on ties and supplies every
+expected token. Each graph gets a fresh position-zero control block for
+every chain. CUDA events time the three repeated chains per seed, and
+the tuner uses their median. The cursor and all generated IDs must match
+on every repetition, in both orders. The final score adds those chain
+times to the sum of the fixed-position timings. An exhaustive head must
+win both overall and on the chains to replace a verified screened head.
+If no screened schedule validates, retain the fixed path. This avoids
+learning the head choice from one repeated synthetic activation. The
+older v4 cache cannot be reused.
+
+The default lookup never starts a sweep. A fresh cache needs no model
+hashing. A populated cache or explicit calibration hashes model parameters
+while host copies are available, including the packed projection bytes.
+Keys also cover source identity, driver, GPU UUID, compute capability,
+image digest, geometry, capacity, numerical tier and options. Entries
+under `$XDG_CACHE_HOME/tritium/bitnet-joint-v5` (or `~/.cache/tritium/bitnet-joint-v5`)
+are disposable. A malformed, oversized or modified entry is a miss.
+Calibration is skipped on nonempty caches or capacities below 256.
+Verify first-load cost and steady-state throughput separately on a free
+device. A cache hit alone supplies no performance evidence.
 
 ## Launch contracts
 

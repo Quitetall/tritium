@@ -24,4 +24,4 @@ with (out/"qwen4.rs").open("x") as bundle:
 PY
 bash "$root/device.sh" "$1" "$out" qwen4 "$out/qwen4.rs"
 test -s "$out/ptx/qwen4.ptx"
-ptxas -arch=sm_89 "$out/ptx/qwen4.ptx" -o "$out/qwen4.cubin"
+ptxas -arch="${TRITIUM_OXIDE_TARGET:-sm_89}" "$out/ptx/qwen4.ptx" -o "$out/qwen4.cubin"

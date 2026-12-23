@@ -1,11 +1,13 @@
 [package]
 name = "tritium-cuda"
-description = "CUDA execution backend with pinned CUDA Rust images and an NVCC reference path."
+description = "CUDA execution backend with digest-checked native Rust device images."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
+# Historical differential fixtures stay outside the consumer package.
+exclude = ["/kernels/**"]
 repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
@@ -35,7 +37,7 @@ tritium-train = { workspace = true, optional = true }
 # symbols (`cuCtxCreate`, `cuMemAlloc`, `cuModuleLoadData`, `cuLaunchKernel`, …) on
 # the machine's 13.3 runtime driver — only the driver API subset this crate uses
 # (context/stream/memcpy/module/launch), all unchanged across 13.x. We still load
-# embedded PTX. Native Rust IMMA tiles avoid the reference NVRTC compiler.
+# embedded PTX. All IMMA dispatch uses precompiled tiles.
 #
 # UPPER BOUND: this pin is valid for CUDA 13.x runtimes ONLY. On a CUDA 14.x host
 # the ABI may shift and the dlopen'd driver could fail at first launch with a
@@ -48,7 +50,7 @@ tritium-train = { workspace = true, optional = true }
 #
 # Features: `driver` (the only CUDA library we touch), `nvrtc` (gates the `Ptx`
 # type and `CudaContext::load_module` — pure-Rust flag, no runtime `libnvrtc`
-# dlopen unless you call `compile_ptx`, used by the reference IMMA tuner), and `std` (gates
+# dlopen since Tritium never compiles CUDA source at runtime), and `std` (gates
 # `DriverError`'s `Display`/`Error` impls). cublas/curand/runtime are left off.
 cudarc = { version = "0.19", optional = true, default-features = false, features = [
     "driver",
@@ -74,6 +76,9 @@ linkme = { workspace = true, optional = true }
 # but `serde` itself is a thin dep and these are workspace-pinned.
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+# Identify model contents during the existing host packing pass.
+blake3 = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
 # `half::f16` is the GGUF's native `token_embd` precision; the cuda-graph decode (v0.3.4)
 # uploads an f16 copy of the embedding table for the LM head (bit-identical, half the
 # read). Only the `cuda` feature uses it, so it is optional + pulled in by that feature.
@@ -83,7 +88,7 @@ half = { workspace = true, optional = true }
 # a CUDA toolkit, so cpu-only CI stays green.
 [features]
 default = []
-cuda = ["dep:cudarc", "dep:tritium-format", "dep:tritium-train", "dep:linkme", "dep:serde", "dep:serde_json", "dep:half"]
+cuda = ["dep:cudarc", "dep:blake3", "dep:bytemuck", "dep:tritium-format", "dep:tritium-train", "dep:linkme", "dep:serde", "dep:serde_json", "dep:half"]
 # Explicitly opt-in destructive release gate. Normal CUDA consumers cannot arm
 # or resolve the context-poison API.
 device-loss-qualification = ["cuda"]
@@ -97,6 +102,7 @@ nccl = ["cuda", "cudarc/nccl"]
 # are referenced solely from `#[cfg(feature = "cuda")]` test code. `tritium-cpu`
 # is the reference for the CPU↔CUDA parity gate (ADR 0002 U2).
 [dev-dependencies]
+tritium-cuda-kernels.workspace = true
 blake3 = { workspace = true }
 anyhow = { workspace = true }
 tritium-testkit = { workspace = true }

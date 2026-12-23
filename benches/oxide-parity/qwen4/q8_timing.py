@@ -58,7 +58,7 @@ def timing(out, check, prior):
     ]
     graphs, outputs = {}, []
     modules = [
-        ("nvcc", "qwen4_resident.ptx"),
+        ("scalar_rust", "qwen4_resident.ptx"),
         ("oxide", "qwen4_oxide.ptx"),
         ("tile", "tile.cubin"),
     ]

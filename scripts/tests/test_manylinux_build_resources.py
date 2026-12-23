@@ -25,6 +25,7 @@ class ManylinuxBuildResourceTests(unittest.TestCase):
                         executable = sysroot / "bin" / name
                         executable.write_text("#!/bin/sh\nexit 0\n")
                         executable.chmod(0o755)
+                    (root / "images").mkdir()
                     tools = {
                         "git": """#!/bin/sh
 case "$*" in
@@ -36,7 +37,6 @@ case "$*" in
 esac
 """,
                         "rustup": '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_SYSROOT"\n',
-                        "nvcc": '#!/bin/sh\nprintf "Cuda compilation tools, release 13.4\\n"\n',
                         "python": """#!/bin/sh
 case "$1" in
   */_qualification_git.py) exec /usr/bin/python3 "$@" ;;
@@ -57,7 +57,7 @@ pathlib.Path(os.environ["FIXTURE_DOCKER_ARGS"]).write_text(json.dumps(sys.argv[1
                     environment.update({
                         "PATH": f"{binary}:/usr/bin:/bin",
                         "FIXTURE_ROOT": str(root),
-                        "FIXTURE_SYSROOT": str(sysroot),
+                        "TRITIUM_CUDA_IMAGES": str(root / "images"), "FIXTURE_SYSROOT": str(sysroot),
                         "FIXTURE_DOCKER_ARGS": str(root / "docker.json"),
                         f"TRITIUM_{backend.upper()}_MANYLINUX_CACHE": str(root / "cache"),
                     })
@@ -76,6 +76,12 @@ pathlib.Path(os.environ["FIXTURE_DOCKER_ARGS"]).write_text(json.dumps(sys.argv[1
                     ]
                     expected = f"CARGO_BUILD_JOBS={jobs if jobs is not None else '2'}"
                     self.assertIn(expected, container_environment)
+                    if backend == "cuda":
+                        self.assertIn(f"{root.resolve()}/images:/cuda-images:ro", arguments)
+                        self.assertIn("TRITIUM_CUDA_IMAGES=/cuda-images", container_environment)
+                        self.assertIn("TRITIUM_OXIDE_TARGET=sm_89", container_environment)
+                        self.assertFalse(any("NVCC" in s or "CUDA_HOME" in s
+                                             for s in container_environment))
 
 
 if __name__ == "__main__":

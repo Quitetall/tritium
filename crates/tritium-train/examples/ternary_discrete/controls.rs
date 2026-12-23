@@ -235,8 +235,9 @@ pub(super) fn run(
     arm: &str,
     param: u32,
     seed: u64,
-    steps: u64,
+    schedule: super::Schedule,
 ) -> Value {
+    let steps = schedule.steps;
     let int = arm == "int8/shift";
     let (mut w, mut f): (Vec<i8>, Vec<f32>) = if int {
         (m.trits.into_iter().map(|a| a * 32).collect(), Vec::new())
@@ -252,7 +253,10 @@ pub(super) fn run(
             evaluate(f, eval)
         }
     };
-    let mut curve = vec![json!({"at":0,"eval":score(&w,&f)})];
+    let mut curve = Vec::new();
+    if schedule.at(0) {
+        curve.push(json!({"at":0,"eval":score(&w,&f)}));
+    }
     let mut start = Instant::now();
     let mut elapsed = std::time::Duration::ZERO;
     let lr = 2f32.powi(-5 - param as i32);
@@ -263,7 +267,7 @@ pub(super) fn run(
         } else {
             continuous_step(&mut f, x, lr);
         }
-        if (step + 1) % 5000 == 0 {
+        if schedule.at(step + 1) {
             elapsed += start.elapsed();
             curve.push(json!({"at":step+1,"eval":score(&w,&f),"changes":stats.changes,"reversals":stats.reversals,"train_us":elapsed.as_micros()}));
             start = Instant::now();

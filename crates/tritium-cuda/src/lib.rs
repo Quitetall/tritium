@@ -1,8 +1,8 @@
 //! # tritium-cuda
 //!
 //! CUDA execution backend for Tritium. The host uses cudarc to load
-//! embedded PTX. Ada builds select digest-checked CUDA Rust images by
-//! default. The portable reference build compiles the CUDA C++ sources.
+//! embedded CUDA Rust PTX with build-time digest checks. Each build
+//! selects a complete set of images for one virtual architecture.
 //!
 //! See tritium-cuda-kernels/README.md for pinned images and the NVCC-free build gate.
 //!
@@ -13,11 +13,9 @@
 //! `cudarc`, runs no `nvcc`, and registers no backend. This is what cpu-only CI
 //! lanes (and developer machines without a GPU) build.
 //!
-//! The reference build with `--features cuda` requires a full CUDA toolkit (so `build.rs`
-//! can find `nvcc` to emit PTX) and a working **NVIDIA GPU + driver** at runtime
-//! (so the backend's `init` can open device 0). Neither is present on cpu-only
-//! lanes, so the feature is validated on a **separate GPU CI lane (Wave D)**, never
-//! in the default build matrix.
+//! With `--features cuda`, install the matching kernel images or set
+//! `TRITIUM_CUDA_IMAGES`. Only runtime execution requires an NVIDIA
+//! driver and compatible hardware. Check-only builds embed empty images.
 //!
 //! ## What it computes
 //!
@@ -124,18 +122,11 @@ pub use cuda::{
     SaltV2ResidentAllocationReceipt, SaltV2ResidentTensor,
 };
 
-// v0.30 (ADR 0005) skeletons. `autotune` is pure Rust (tile config + on-disk
-// cache keying) so it builds and tests on cpu-only lanes; `codegen` links
-// cudarc's nvrtc path, so it is gated behind `cuda`. WF-B implements both and the
-// IMMA kernel (WF-A) selects a tuned tile through them.
+// Candidate selection, validation and cache identity for precompiled IMMA tiles.
 mod autotune;
 
-#[cfg(feature = "cuda")]
-#[cfg(any(not(oxide_imma), test))]
-mod codegen;
-
 // v0.60 / plan 0013: the GPU QAT training step + tiny-model pretrain smoke — the first real
-// consumer of the `train_grad.cu` forward + gradient kernels.
+// consumer of the `train.rs` forward + gradient kernels.
 #[cfg(feature = "cuda")]
 pub mod train;
 

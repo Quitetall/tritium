@@ -15,11 +15,11 @@ man -l /tmp/tritium-manual/man/man7/tritium-salt.7
 
 | Topic | What it covers |
 |---|---|
-| [Eat](reference/eat.md) | Accumulating small updates while keeping ternary weights |
+| [EAT-O](reference/eat.md) | Ternary residual updates, device state and checkpoint recovery |
 | [SGD](reference/sgd.md) | Training without per-weight optimizer state |
 | [AdamW](reference/adamw.md) | Adaptive steps and decoupled weight decay |
 | [Muon](reference/muon.md) | Momentum updates for matrices |
-| [SALT](reference/salt.md) | Choosing a quantization ladder and budget |
+| [SALT](reference/salt.md) | Quantization budgets, plane storage and execution layouts |
 
 ## The reference/1 convention
 

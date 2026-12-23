@@ -13,8 +13,7 @@ struct Leaf {
     residual: CudaSlice<i32>,
 }
 
-/// Ternary parameters and EAT-O carry on one CUDA backend. Build with
-/// `TRITIUM_EAT_OXIDE_PTX`. Use the same leaf order for the tape and TOPT.
+/// Ternary parameters and EAT-O carry on one CUDA backend. Use the same leaf order for the tape and TOPT.
 /// A failed device update invalidates this collection until restored.
 pub struct ResidentTrits<'a> {
     backend: &'a CudaBackend,
@@ -36,9 +35,10 @@ impl<'a> ResidentTrits<'a> {
         state: &Checkpoint<Vec<i32>>,
     ) -> Result<Self, BackendError> {
         let stream = backend.stream();
-        if stream.context().compute_capability().map_err(driver)? < (8, 9) {
+        let floor = crate::cuda::image_floor();
+        if stream.context().compute_capability().map_err(driver)? < floor {
             return Err(BackendError::InvalidInput(
-                "EAT-O requires SM 89 or newer".into(),
+                "EAT-O requires a device compatible with its kernel image".into(),
             ));
         }
         if state.leaves.is_empty()

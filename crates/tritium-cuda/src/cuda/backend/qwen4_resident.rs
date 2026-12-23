@@ -58,7 +58,6 @@ pub use lowrank::{
 };
 mod mtp;
 mod qsa_probe;
-#[cfg(oxide_qwen4)]
 mod screen;
 mod verify;
 
@@ -752,7 +751,6 @@ fn blocks(n: usize, threads: u32) -> Result<u32, BackendError> {
 
 // The device fast path derives per-row scale offsets from the geometry.
 // A mean of two planes is not proof that each tile has two.
-#[cfg(oxide_qwen4)]
 fn uniform_b3(t: &SaltV2ResidentTensor) -> bool {
     let tiles = t.tile_count;
     if tiles == 0 || tiles != t.rows * (t.columns / 256) || !t.plane_count.is_multiple_of(tiles) {
@@ -773,7 +771,6 @@ fn uniform_b3(t: &SaltV2ResidentTensor) -> bool {
 /// The kernels the plan launches, held so their modules stay loaded.
 struct Kernels {
     _module: Arc<CudaModule>,
-    #[cfg(oxide_qwen4)]
     oxide: Arc<CudaModule>,
     functions: Vec<CudaFunction>,
 }
@@ -810,7 +807,6 @@ pub struct Qwen4Resident {
     resettable: Vec<(sys::CUdeviceptr, usize)>,
     body: Vec<Op>,
     head: Vec<Op>,
-    #[cfg(oxide_qwen4)]
     screen: Option<screen::Screen>,
     /// The batched prefill; `None` when the model needs token-by-token prefill.
     prefill: Option<Prefill>,
@@ -1152,10 +1148,13 @@ impl CudaBackend {
             .context()
             .load_module(Ptx::from_src(QWEN4_RESIDENT_PTX))
             .map_err(|error| driver_err("load qwen4_resident ptx", &error))?;
-        #[cfg(oxide_qwen4)]
         let oxide = {
-            if !matches!(stream.context().compute_capability(), Ok((8, 9))) {
-                return Err(invalid("Qwen4 Oxide requires Ada"));
+            let cc = stream
+                .context()
+                .compute_capability()
+                .map_err(|e| driver_err("query Qwen4 capability", &e))?;
+            if cc < crate::cuda::image_floor() {
+                return Err(invalid("incompatible Qwen4 Oxide image"));
             }
             stream
                 .context()
@@ -1166,13 +1165,11 @@ impl CudaBackend {
                 .map_err(|e| driver_err("load Qwen4 Oxide", &e))?
         };
         let mut kernels = Kernels {
-            #[cfg(oxide_qwen4)]
             oxide: Arc::clone(&oxide),
             _module: Arc::clone(&module),
             functions: Vec::new(),
         };
         let resolve = |module: &Arc<CudaModule>, name: &str| {
-            #[cfg(oxide_qwen4)]
             let module = if name.starts_with("q4r_lowrank_") || name.starts_with("q4r_qsa_") {
                 module
             } else {
@@ -1223,11 +1220,7 @@ impl CudaBackend {
         let k_experts = kernels.raw(self.func_salt_v2_stream_experts.clone());
         let k_stream_rows = kernels.raw(self.func_salt_v2_stream_rows.clone());
         let k_experts_rows = kernels.raw(self.func_salt_v2_stream_rows_experts.clone());
-        #[cfg(not(oxide_qwen4))]
-        let k_recurrent_rows = kernels.raw(self.func_deltanet_rows128.clone());
-        #[cfg(oxide_qwen4)]
         let k_recurrent_rows = kernels.raw(resolve(&oxide, "qwen35_deltanet_recurrent_rows128")?);
-        #[cfg(oxide_qwen4)]
         let uniform_kernels = [
             kernels.raw(resolve(&oxide, KERNEL_NAME_SALT_V2_STREAM_MULTI)?),
             kernels.raw(resolve(&oxide, KERNEL_NAME_SALT_V2_STREAM_ROWS)?),
@@ -1541,7 +1534,6 @@ impl CudaBackend {
                 .map_err(|error| driver_err("upload Qwen4 fused descriptors", &error))?;
             let table = salt_v2_stream_dispatch(k, 128, 1)
                 .ok_or_else(|| invalid("fused group width is not row-stream"))?;
-            #[cfg(oxide_qwen4)]
             let k_stream_multi = if members.iter().all(|(t, _)| uniform_b3(t)) {
                 uniform_kernels[0]
             } else {
@@ -1824,7 +1816,6 @@ impl CudaBackend {
             let table = salt_v2_stream_dispatch(k, 128, 1)
                 .ok_or_else(|| invalid("fused group width is not row-stream"))?;
             let blocks_x = first_row.div_ceil(SALT_V2_STREAM_WARPS);
-            #[cfg(oxide_qwen4)]
             let k_stream_rows = if members.iter().all(|(t, _)| uniform_b3(t)) {
                 uniform_kernels[1]
             } else {
@@ -3155,7 +3146,6 @@ impl CudaBackend {
                 "expert gate_up",
             )?;
             let down_table = check(&layer.experts_down, stacked * h, inter, "expert down")?;
-            #[cfg(oxide_qwen4)]
             let (k_experts, k_experts_rows) =
                 if uniform_b3(&layer.experts_gate_up) && uniform_b3(&layer.experts_down) {
                     (uniform_kernels[2], uniform_kernels[3])
@@ -3721,7 +3711,6 @@ impl CudaBackend {
             Qwen4ResidentPhase::Argmax,
         );
         let head = std::mem::take(&mut planner.ops);
-        #[cfg(oxide_qwen4)]
         let screen = if std::env::var_os("TRITIUM_QWEN4_SCREEN").as_deref()
             == Some(std::ffi::OsStr::new("1"))
         {
@@ -3819,7 +3808,6 @@ impl CudaBackend {
             verification,
             body,
             head,
-            #[cfg(oxide_qwen4)]
             screen,
             prefill: rows_buffers.map(|buffers| Prefill {
                 buffers,
@@ -3841,7 +3829,6 @@ impl CudaBackend {
             position: 0,
         };
         resident.reset()?;
-        #[cfg(oxide_qwen4)]
         eprintln!(
             "Qwen4 Oxide resident active; uniform expert layers {}/{}",
             spec.layers
@@ -4190,7 +4177,6 @@ impl Qwen4Resident {
     pub fn step(&mut self, embedding: &[f32], ple: Option<&[f32]>) -> Result<u32, BackendError> {
         self.upload_inputs(embedding, ple)?;
         self.run_body()?;
-        #[cfg(oxide_qwen4)]
         if let Some(screen) = &self.screen {
             if self.use_graph && screen.graph.is_none() {
                 let graph = self.capture_graph(&screen.ops)?;
@@ -4212,8 +4198,6 @@ impl Qwen4Resident {
         } else {
             self.run_head()?;
         }
-        #[cfg(not(oxide_qwen4))]
-        self.run_head()?;
         self.position += 1;
         let mut token = [0u32; 1];
         self.stream

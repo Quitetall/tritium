@@ -65,29 +65,25 @@ use tritium_spec::{
 use crate::autotune::{
     CacheKey, CandidateResult, ShapeBucket, TileConfig, cache_dir, tune_or_load,
 };
-#[cfg(any(not(oxide_imma), test))]
-use crate::codegen::{JIT_KERNEL_NAME, compile_imma};
 
 mod consts;
+pub(crate) fn image_floor() -> (i32, i32) {
+    match env!("TRITIUM_IMAGE_FLOOR") {
+        "75" => (7, 5),
+        "80" => (8, 0),
+        "89" => (8, 9),
+        _ => unreachable!("invalid compile-time target"),
+    }
+}
+
 // The feedback graph extends the four input words with a cursor, EOS,
 // halt, four stripe widths, and a bounded output buffer (one chain).
-#[cfg(gemv_pilot)]
-const FEEDBACK: bool = matches!(env!("TRITIUM_FEEDBACK").as_bytes(), b"1");
-#[cfg(not(gemv_pilot))]
-const FEEDBACK: bool = false;
 const CHAIN_START: usize = 11;
-const CTRL_WORDS: usize = if FEEDBACK {
-    CHAIN_START + DRAFT_CHAIN_MAX
-} else {
-    4
-};
+const CTRL_WORDS: usize = CHAIN_START + DRAFT_CHAIN_MAX;
 const _: () = assert!(DRAFT_CHAIN_MAX == 64);
-#[cfg(gemv_pilot)]
 mod decode_tune;
-#[cfg(gemv_pilot)]
 mod experiments;
 pub use consts::KV_PAGE_TOKENS;
-#[cfg(gemv_pilot)]
 use experiments::*;
 mod kv;
 
@@ -323,7 +319,7 @@ pub use telemetry::{CudaDeviceIdentity, CudaMemorySnapshot, CudaMemoryTelemetry}
 // host-orchestrated forward did ~210 synchronous round-trips/token; this does ~1.
 //
 // Every kernel it launches is the same bit-matching decode kernel the goldens pin
-// (`decode.cu`, `--fmad=false`), so moving the math onto the GPU does not change a
+// (ordered arithmetic in `general.rs`), so moving the math onto the GPU does not change a
 // rounding — greedy parity with the host (hence transformers) is preserved, modulo
 // the softmax/attention `expf` (≤3 ULP, the documented fallback-gated op).
 // ===========================================================================
@@ -487,7 +483,6 @@ fn imma_shadow_bytes(
 
 /// Decode-only buffers. Preserve the TQ2 originals for prompt and batch
 /// launches. The graph must be destroyed before these buffers are freed.
-#[cfg(gemv_pilot)]
 struct PackedLayer {
     qkv: CudaSlice<u8>,
     gateup: CudaSlice<u8>,
@@ -498,7 +493,6 @@ struct PackedLayer {
 // The target's fused QKV and gate/up use four sets of 128 bytes per
 // row. Five columns 128 positions apart share a byte. Rounding up maps
 // the 243 base-three words into bytes decoded by repeated high multiplies.
-#[cfg(any(test, gemv_pilot))]
 fn pack_five(src: &[u8], rows: usize, k: usize) -> Result<Vec<u8>, BackendError> {
     let (input, output) = match k {
         2560 => (660, 512),
@@ -812,7 +806,6 @@ struct TreeGraphs {
     raw_keepalive: Option<Arc<BatchRawKernels>>,
 }
 
-#[cfg(gemv_pilot)]
 struct HeadFilter {
     bytes: CudaSlice<i8>,
     scale: CudaSlice<f32>,
@@ -820,7 +813,6 @@ struct HeadFilter {
     audit: bool,
 }
 
-#[cfg(gemv_pilot)]
 fn pack_head(table: &[u16]) -> (Vec<i8>, Vec<f32>) {
     let mut bytes = vec![0i8; table.len() / 8 * 5];
     let mut scales = Vec::with_capacity(table.len() / 2560);
@@ -1056,25 +1048,18 @@ pub struct CudaDecodeModel {
     /// The captured decode graph, built lazily on first graph step. Declared **before**
     /// `raw` so it drops (graph-exec destroyed) before the modules it references unload.
     graph: Option<SendGraph>,
-    #[cfg(gemv_pilot)]
     graph_mode: String,
-    #[cfg(gemv_pilot)]
     greedy_graph: Option<SendGraph>,
-    #[cfg(gemv_pilot)]
     head_filter: Option<HeadFilter>,
     /// Raw-loaded PTX modules + `CUfunction` handles for the captured raw launches
     /// (the safe `CudaFunction` hides `cu_function`). `None` until the graph path is used.
     raw: Option<RawGraphKernels>,
-    #[cfg(gemv_pilot)]
     five_rows: Vec<PackedLayer>,
-    #[cfg(gemv_pilot)]
     experiments: Experiments,
-    #[cfg(gemv_pilot)]
     tiled_keys: Vec<CudaSlice<f32>>,
-    #[cfg(gemv_pilot)]
     mirrored: usize,
-    #[cfg(gemv_pilot)]
     decode_config: decode_tune::Config,
+    decode_weights: Option<Box<blake3::Hasher>>,
     /// Raw batch (M=N) kernels for the graph-captured `decode_batch_graph`. A second JIT
     /// of the batch entry points, loaded lazily on first batched-graph decode. The per-N
     /// graph itself lives on the [`BatchKv`] (its buffers are N-specific). Held behind an
@@ -1117,7 +1102,6 @@ impl CudaDecodeModel {
     /// only the watermark moves, exactly like [`crate`]'s host `KvCache::reset`.
     pub fn reset(&mut self) {
         self.pending_tree = None;
-        #[cfg(gemv_pilot)]
         {
             self.mirrored = 0;
         }
@@ -1144,7 +1128,6 @@ impl CudaDecodeModel {
             )));
         }
         self.pending_tree = None;
-        #[cfg(gemv_pilot)]
         {
             self.mirrored = self.mirrored.min(new_len);
         }
@@ -1764,7 +1747,7 @@ impl CudaDecodeModel {
             head_dim as i32,
         );
         if head_dim.is_multiple_of(4) {
-            // v1.x split pair (bit-identical, ctx-parallel — see decode.cu).
+            // v1.x split pair (bit-identical, ctx-parallel — see general.rs).
             // 1) scores fan-out: grid (n_head, ceil(max_ctx/SCORE_CHUNK)); blocks
             //    past the live ctx early-exit via ctrl, so the static grid replays
             //    at every context length.
@@ -1980,7 +1963,6 @@ impl CudaDecodeModel {
             .memcpy_dtoh(&self.d_logits, &mut logits)
             .map_err(|e| driver_err("decode graph logits dtoh", &e))?;
         self.cache_len += 1;
-        #[cfg(gemv_pilot)]
         {
             self.mirrored = self.cache_len;
         }
@@ -1989,7 +1971,6 @@ impl CudaDecodeModel {
 
     /// Untimed diagnostic. Compare the selected token and every retained
     /// score with an exhaustive read of the same hidden vector.
-    #[cfg(gemv_pilot)]
     fn audit_greedy_head(&mut self, id: i32) -> Result<(), BackendError> {
         let screened = self
             .cap_stream
@@ -2071,10 +2052,7 @@ impl CudaDecodeModel {
         }
         self.ensure_am_scratch()?;
         let (pvals, pidx, out) = self.am_scratch.as_mut().expect("just seeded");
-        #[cfg(gemv_pilot)]
         let captured = self.greedy_graph.is_some();
-        #[cfg(not(gemv_pilot))]
-        let captured = false;
         if !captured {
             // Same stream as the graph replay, so ordering needs no sync.
             Self::bl_argmax_rows_chunked(
@@ -2099,12 +2077,10 @@ impl CudaDecodeModel {
         if is_cancelled() {
             return Ok(None); // dtoh already settled the producing stream
         }
-        #[cfg(gemv_pilot)]
         if self.greedy_graph.is_some() && self.head_filter.as_ref().is_some_and(|f| f.audit) {
             self.audit_greedy_head(id[0])?;
         }
         self.cache_len += 1;
-        #[cfg(gemv_pilot)]
         {
             self.mirrored = self.cache_len;
         }
@@ -2159,7 +2135,6 @@ impl CudaDecodeModel {
             .synchronize()
             .map_err(|e| driver_err("decode pre-graph default sync", &e))?;
 
-        #[cfg(gemv_pilot)]
         self.refresh_tiled_prefix()?;
         Ok(())
     }
@@ -2173,25 +2148,20 @@ impl CudaDecodeModel {
     ) -> Result<(), BackendError> {
         // Rewrite the control block, then replay. Both are on `cap_stream`, so the H2D
         // is ordered before the graph reads `d_ctrl`.
-        #[cfg(gemv_pilot)]
         let columns = self.decode_config.columns(self.cache_len + 1);
-        #[cfg(not(gemv_pilot))]
-        let columns = 0;
         let mut ctrl = [0i32; CHAIN_START];
         ctrl[..4].copy_from_slice(&[token as i32, pos as i32, self.cache_len as i32, columns]);
         ctrl[4] = -1;
-        #[cfg(gemv_pilot)]
         if let Some(eos) = _eos {
             ctrl[4] = 0;
             ctrl[5] = eos as i32;
             ctrl[7..].copy_from_slice(&self.decode_config.stripes);
         }
-        let header = if FEEDBACK { &ctrl[..] } else { &ctrl[..4] };
+        let header = &ctrl[..];
         self.cap_stream
             .memcpy_htod(header, &mut self.d_ctrl)
             .map_err(|e| driver_err("decode ctrl htod", &e))?;
         let graph = self.graph.as_ref();
-        #[cfg(gemv_pilot)]
         let graph = if _greedy {
             self.greedy_graph.as_ref().or(graph)
         } else {
@@ -2262,11 +2232,7 @@ impl CudaDecodeModel {
         }
         // Validate the watermark and settle eager work before either replay path.
         self.prepare_replay(token, pos)?;
-        #[cfg(gemv_pilot)]
-        if FEEDBACK
-            && self.greedy_graph.is_some()
-            && !self.head_filter.as_ref().is_some_and(|f| f.audit)
-        {
+        if self.greedy_graph.is_some() && !self.head_filter.as_ref().is_some_and(|f| f.audit) {
             self.launch_first(token, pos, true, Some(eos))?;
             for _ in 1..k {
                 if is_cancelled() {
@@ -2299,7 +2265,6 @@ impl CudaDecodeModel {
                 .map(|id| id as u32)
                 .collect();
             self.cache_len += out.len();
-            #[cfg(gemv_pilot)]
             {
                 self.mirrored = self.cache_len;
             }
@@ -2410,7 +2375,6 @@ impl CudaDecodeModel {
             .collect();
         checkpoint!();
         self.cache_len += out.len();
-        #[cfg(gemv_pilot)]
         {
             self.mirrored = self.cache_len;
         }
@@ -2526,7 +2490,6 @@ impl CudaDecodeModel {
 
         // Resolve the pilot before the first prefill so the prompt and
         // subsequent graph launches use the same checked model geometry.
-        #[cfg(gemv_pilot)]
         if self.graph.is_none() && self.graph_mode == "rust" {
             self.capture_graph()?;
         }
@@ -3025,7 +2988,7 @@ impl CudaDecodeModel {
         prefix_len: usize,
         m: usize,
     ) -> Result<(), BackendError> {
-        // Keep in sync with `#define TREE_SCORE_CHUNK` in decode.cu.
+        // Keep in sync with the tree score chunk size in general.rs.
         const TREE_SCORE_CHUNK: usize = 128;
         let (cm_i, nh_i, nhkv_i, hd_i) = (
             ctx_max as i32,
@@ -3910,13 +3873,7 @@ impl CudaDecodeModel {
     fn capture_graph(&mut self) -> Result<(), BackendError> {
         if self.raw.is_none() {
             let ctx = self.cap_stream.context().clone();
-            let raw = RawGraphKernels::load(
-                &ctx,
-                self.kv_dtype,
-                #[cfg(gemv_pilot)]
-                &self.graph_mode,
-            )?;
-            #[cfg(gemv_pilot)]
+            let raw = RawGraphKernels::load(&ctx, self.kv_dtype, &self.graph_mode)?;
             if raw.rust_decode {
                 let geometry = (
                     self.n_embd,
@@ -4006,7 +3963,6 @@ impl CudaDecodeModel {
             }
             // Prepare every replacement before publishing any of them.
             // A failed upload must leave the original rows usable on retry.
-            #[cfg(gemv_pilot)]
             if raw.rust_decode && self.n_embd == 2560 {
                 if self.experiments.keys {
                     let n = self.max_ctx.next_multiple_of(32) * self.kv_width;
@@ -4018,12 +3974,17 @@ impl CudaDecodeModel {
                         })
                         .collect::<Result<_, _>>()?;
                 }
-                let pack = |l: &ResidentLinear| -> Result<_, BackendError> {
+                // Publish a complete fingerprint only after every upload succeeds.
+                let mut weights = self.decode_weights.clone();
+                let mut pack = |l: &ResidentLinear| -> Result<_, BackendError> {
                     let src = self
                         .cap_stream
                         .clone_dtoh(l.device.as_ref())
                         .map_err(|e| driver_err("read fused TQ2 rows", &e))?;
                     let packed = pack_five(&src, l.n, l.k)?;
+                    if let Some(weights) = &mut weights {
+                        weights.update(&packed);
+                    }
                     self.cap_stream
                         .clone_htod(&packed)
                         .map_err(|e| driver_err("upload five-trit rows", &e))
@@ -4040,19 +4001,17 @@ impl CudaDecodeModel {
                         })
                     })
                     .collect::<Result<Vec<_>, BackendError>>()?;
+                self.decode_weights = weights;
             }
-            #[cfg(gemv_pilot)]
             if !self.five_rows.is_empty() {
                 eprintln!("Oxide five-trit projections active");
             }
             self.raw = Some(raw);
         }
-        #[cfg(gemv_pilot)]
-        if !self.five_rows.is_empty() && option_env!("TRITIUM_DECODE_TUNABLE").is_some() {
+        if !self.five_rows.is_empty() {
             self.configure_decode()?;
         }
         let graph = self.record_graph(false)?;
-        #[cfg(gemv_pilot)]
         if self.raw().rust_decode && self.head_filter.is_some() {
             self.ensure_am_scratch()?;
             self.greedy_graph = Some(SendGraph(self.record_graph(true)?));
@@ -4112,7 +4071,6 @@ impl CudaDecodeModel {
                         0
                     },
                 };
-                #[cfg(gemv_pilot)]
                 if let Some(packed) = self.five_rows.get(li) {
                     let mut ptrs = ptrs;
                     for (linear, bytes) in [
@@ -4130,10 +4088,7 @@ impl CudaDecodeModel {
                 ptrs
             })
             .collect();
-        #[cfg(gemv_pilot)]
         let mirrors: Vec<_> = self.tiled_keys.iter().map(|k| dptr(k, s)).collect();
-        #[cfg(not(gemv_pilot))]
-        let mirrors: [sys::CUdeviceptr; 0] = [];
         let p = GraphPtrs {
             d_x: dptr(&self.d_x, s),
             d_normed: dptr(&self.d_normed, s),
@@ -4156,7 +4111,6 @@ impl CudaDecodeModel {
             d_lm_head_scales: self.d_lm_head_scales.as_ref().map_or(0, |b| dptr(b, s)),
             d_output_norm: dptr(&self.d_output_norm, s),
         };
-        #[cfg(gemv_pilot)]
         if !trunk_only && let Some(l) = layers.first() {
             eprintln!(
                 "pilot oxide={} fusion={} qkv={:?} gateup={:?} subnorm={} layers={}",
@@ -4168,13 +4122,11 @@ impl CudaDecodeModel {
                 layers.len()
             );
         }
-        #[cfg(gemv_pilot)]
         let filter = self
             .head_filter
             .as_ref()
             .filter(|_| _greedy)
             .map(|f| (dptr(&f.bytes, s), dptr(&f.scale, s), dptr(&f.estimates, s)));
-        #[cfg(gemv_pilot)]
         let greedy_out = self
             .am_scratch
             .as_ref()
@@ -4199,55 +4151,58 @@ impl CudaDecodeModel {
                 self.g_layer(&p, lp, mirror)?;
             }
             if trunk_only {
-                // The vocabulary head is invariant across decode configurations.
+                // Use the cheaper transformer trunk only in the first search stages.
                 return Ok(());
             }
             self.g_rmsnorm(p.d_x, p.d_output_norm, self.n_embd, p.d_normed)?;
-            #[cfg(gemv_pilot)]
             if let Some((bytes, scales, estimates)) = filter {
-                let [bound, threshold, refine] =
-                    self.raw().head_filter.expect("checked Rust module");
-                let grid = (self.vocab as u32 / 8, 1, 1);
                 let stream = s.cu_stream();
-                raw_launch(
-                    if self.experiments.head {
-                        self.extra().bounds
-                    } else {
-                        bound
-                    },
-                    grid,
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut [
-                        pp(&p.d_normed),
-                        pp(&bytes),
-                        pp(&scales),
-                        pp(&estimates),
-                        pp(&p.d_logits),
-                    ],
-                )?;
-                raw_launch(
-                    threshold,
-                    (1, 1, 1),
-                    (512, 1, 1),
-                    0,
-                    stream,
-                    &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
-                )?;
-                raw_launch(
-                    refine,
-                    grid,
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut [
-                        pp(&p.d_normed),
-                        pp(&p.d_token_embd_f16),
-                        pp(&estimates),
-                        pp(&p.d_logits),
-                    ],
-                )?;
+                if self.decode_config.exhaustive {
+                    self.g_lm_head(p.d_normed, p.d_token_embd_f16, p.d_logits)?;
+                } else {
+                    let [bound, threshold, refine] =
+                        self.raw().head_filter.expect("checked Rust module");
+                    let grid = (self.vocab as u32 / 8, 1, 1);
+                    raw_launch(
+                        if self.experiments.head {
+                            self.extra().bounds
+                        } else {
+                            bound
+                        },
+                        grid,
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut [
+                            pp(&p.d_normed),
+                            pp(&bytes),
+                            pp(&scales),
+                            pp(&estimates),
+                            pp(&p.d_logits),
+                        ],
+                    )?;
+                    raw_launch(
+                        threshold,
+                        (1, 1, 1),
+                        (512, 1, 1),
+                        0,
+                        stream,
+                        &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
+                    )?;
+                    raw_launch(
+                        refine,
+                        grid,
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut [
+                            pp(&p.d_normed),
+                            pp(&p.d_token_embd_f16),
+                            pp(&estimates),
+                            pp(&p.d_logits),
+                        ],
+                    )?;
+                }
                 let (vals, ids, out) = greedy_out.expect("argmax scratch allocated before capture");
                 // These handles belong to the graph's raw module. The scratch
                 // allocated before capture stays on the same stream for replay.
@@ -4262,23 +4217,13 @@ impl CudaDecodeModel {
                     stream,
                     &mut [pp(&p.d_logits), pp(&vocab), pp(&rows), pp(&vals), pp(&ids)],
                 )?;
-                if FEEDBACK {
-                    return raw_launch(
-                        combine,
-                        (1, 1, 1),
-                        (32, 1, 1),
-                        0,
-                        stream,
-                        &mut [pp(&vals), pp(&ids), pp(&out), pp(&p.d_ctrl)],
-                    );
-                }
                 return raw_launch(
                     combine,
                     (1, 1, 1),
                     (32, 1, 1),
                     0,
                     stream,
-                    &mut [pp(&vals), pp(&ids), pp(&rows), pp(&out)],
+                    &mut [pp(&vals), pp(&ids), pp(&out), pp(&p.d_ctrl)],
                 );
             }
             // Head dispatch (ADR 0036 L2): f16 warp head by default; the opt-in
@@ -4321,10 +4266,7 @@ impl CudaDecodeModel {
 
         // pre-norm attention. q/k/v are FUSED into one GEMM over `d_normed`; q/k/v are then
         // offset slices of the `[q_width + 2·kv_width]` output `d_qkv` (f32 → 4 bytes/elt).
-        #[cfg(gemv_pilot)]
         let fused = self.raw().norm_qkv.filter(|_| !self.five_rows.is_empty());
-        #[cfg(not(gemv_pilot))]
-        let fused: Option<sys::CUfunction> = None;
         if let Some(func) = fused {
             // The packed target has exactly 3840 rows of 512 bytes. Each
             // CTA owns 32 rows and reads x without overwriting it.
@@ -4376,13 +4318,10 @@ impl CudaDecodeModel {
         self.norm_project(p, l.ffn_norm, &l.gateup, p.d_gateup)?;
         let gate_ptr = p.d_gateup;
         let up_ptr = p.d_gateup + (n_ff * 4) as sys::CUdeviceptr;
-        #[cfg(gemv_pilot)]
         let gate_norm = self
             .raw()
             .gate_norm
             .filter(|_| self.raw().rust_decode || n_ff == 6912);
-        #[cfg(not(gemv_pilot))]
-        let gate_norm: Option<sys::CUfunction> = None;
         if let (Some(func), Some(sn)) = (gate_norm, l.ffn_sub_norm) {
             // gate and up are consecutive n_ff vectors in the same allocation.
             self.g_norm_quant_kernel(func, gate_ptr, sn, n_ff, p.d_qact, p.d_act_scale, &l.down)?;
@@ -4410,7 +4349,6 @@ impl CudaDecodeModel {
         lin: &LinPtrs,
         out: sys::CUdeviceptr,
     ) -> Result<(), BackendError> {
-        #[cfg(gemv_pilot)]
         if self.experiments.fuse && !self.five_rows.is_empty() {
             return self.cooperative_projection(p, gain, lin, out);
         }
@@ -4508,13 +4446,11 @@ impl CudaDecodeModel {
             pp(&d_act_scale),
         ];
         let threads = RMSNORM_QUANT_THREADS;
-        #[cfg(gemv_pilot)]
         let threads = if self.raw().rust_decode && matches!(n, 2560 | 6912) {
             256
         } else {
             threads
         };
-        #[cfg(gemv_pilot)]
         if self.raw().rust_decode {
             let mut weights = _next.w;
             let blocks = if self.five_rows.is_empty() {
@@ -4573,7 +4509,6 @@ impl CudaDecodeModel {
     ) -> Result<(), BackendError> {
         let cs = self.cap_stream.cu_stream();
         let (n_i, k_i, m_i, rb_i) = (lin.n as i32, lin.k as i32, 1i32, lin.rb as i32);
-        #[cfg(gemv_pilot)]
         if let Some(func) = self.raw().oxide {
             // Exact dense TQ2 rows. A skip bitmap only skips encoded all-zero
             // blocks, so evaluating every block preserves the integer sum.
@@ -4683,7 +4618,6 @@ impl CudaDecodeModel {
         let cs = self.cap_stream.cu_stream();
         let (n_i, k_i, m_i, rb_i) = (lin.n as i32, lin.k as i32, 1i32, lin.rb as i32);
         let warps = WARPS_PER_BLOCK;
-        #[cfg(gemv_pilot)]
         let warps = if self.five_rows.is_empty() {
             warps
         } else {
@@ -4709,7 +4643,6 @@ impl CudaDecodeModel {
         } else {
             self.raw().tiled_scaled_residual
         };
-        #[cfg(gemv_pilot)]
         let func = if self.five_rows.is_empty() {
             func
         } else {
@@ -4751,7 +4684,6 @@ impl CudaDecodeModel {
         } else {
             ((total.div_ceil(256), 1, 1), 0u32)
         };
-        #[cfg(gemv_pilot)]
         let grid = if self.raw().rust_decode && self.head_dim == 128 {
             (9 + self.decode_config.kv, 1, 1)
         } else {
@@ -4775,7 +4707,6 @@ impl CudaDecodeModel {
             params.push(pp(&kv_k_sc));
             params.push(pp(&kv_v_sc));
         }
-        #[cfg(gemv_pilot)]
         if _mirror != 0 {
             params.push(pp(&_mirror));
             return raw_launch(
@@ -4879,7 +4810,6 @@ impl CudaDecodeModel {
         );
         let scale = self.attn_scale;
         let cs = self.cap_stream.cu_stream();
-        #[cfg(gemv_pilot)]
         if self.raw().rust_decode {
             let mut params = [
                 pp(&q),
