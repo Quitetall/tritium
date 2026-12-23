@@ -80,3 +80,6 @@ for tool in memcheck synccheck; do
 done
 python3 -B "$src/timing.py" "$OUT/reference" "$OUT/ptx/layouts.ptx" "$MODEL" >"$OUT/time.jsonl"
 ```
+
+For the December 23 measurements see the
+[paired Ada results and input digests](../../../docs/experiments/salt/layouts-20261223/README.md).
