@@ -14,6 +14,8 @@ mod model;
 mod numeric;
 #[path = "ternary_discrete/planes.rs"]
 mod planes;
+#[path = "ternary_discrete/precision.rs"]
+mod precision;
 #[path = "ternary_discrete/replay.rs"]
 mod replay;
 #[path = "ternary_discrete/signal.rs"]
@@ -115,6 +117,11 @@ fn main() -> Result<(), String> {
         && mode == "--finite-replay"
     {
         return replay::export(root, out, seed, steps);
+    }
+    if let [mode, root, arm, seed] = args.as_slice()
+        && mode == "--p2-state"
+    {
+        return precision::run(root, arm, seed);
     }
     let [dir, arm, param, seed, stage] = &args[..] else {
         return Err("usage: ternary_discrete IDX_DIR ARM PARAM SEED tune|paired|frozen".into());
