@@ -45,6 +45,17 @@ class TestBundle(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             bundle.package(self.root, a)
 
+    def test_explicit_portable_target(self):
+        output = self.root / "sm_80.tar"
+        for path in self.paths:
+            path.write_bytes(b".target sm_80\n")
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            bundle.package(self.root, output, "sm_81")
+        with self.assertRaisesRegex(ValueError, "sm_89"):
+            bundle.package(self.root, output)
+        bundle.package(self.root, output, "sm_80")
+        self.assertTrue(output.is_file())
+
     def test_incomplete_or_wrong_target_never_publishes(self):
         output = self.root / "bad.tar"
         self.paths[-1].write_bytes(b".target sm_80\n")
