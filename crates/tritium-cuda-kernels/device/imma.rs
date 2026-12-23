@@ -102,10 +102,17 @@ unsafe fn tile<const WM: usize, const WN: usize>(
             let ptr = w.add((nt * tiles as usize + tile) * 64 + g * 8 + l);
             let b0 = unpack(*ptr);
             let b1 = unpack(*ptr.add(4));
-            let (d0, d1, d2, d3): (i32, i32, i32, i32);
-            ptx_asm!("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};",
+            #[cfg(tritium_sm75)]
+            {
+                c = turing_i8(x, [b0, b1], c);
+            }
+            #[cfg(not(tritium_sm75))]
+            {
+                let (d0, d1, d2, d3): (i32, i32, i32, i32);
+                ptx_asm!("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};",
  out("=r") d0,out("=r") d1,out("=r") d2,out("=r") d3,in("r") x[0],in("r") x[1],in("r") x[2],in("r") x[3],in("r") b0,in("r") b1,in("r") c[0],in("r") c[1],in("r") c[2],in("r") c[3]);
-            c = [d0, d1, d2, d3];
+                c = [d0, d1, d2, d3];
+            }
         }
         let mut i = 0;
         #[unroll]

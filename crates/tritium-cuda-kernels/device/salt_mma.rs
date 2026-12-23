@@ -145,6 +145,11 @@ unsafe fn group_scale(a: *const f32) -> (f32, f32) {
             peak = peak.max((*a.add(lane * 4 + j)).to_bits() & 0x7fffffff);
         }
         let bits: u32;
+        #[cfg(tritium_sm75)]
+        {
+            bits = turing_reduce::<false>(peak);
+        }
+        #[cfg(not(tritium_sm75))]
         ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") peak);
         let e = (148 - (bits >> 23) as i32).min(126);
         (
@@ -197,6 +202,7 @@ pub unsafe fn salt_v2_imma2_split_act(
         }
     }
 }
+#[cfg(not(tritium_sm75))]
 #[inline(always)]
 fn mma_i(a: [u32; 4], b: [u32; 2], c: [i32; 4]) -> [i32; 4] {
     let (x, y, z, w): (i32, i32, i32, i32);
@@ -206,6 +212,12 @@ fn mma_i(a: [u32; 4], b: [u32; 2], c: [i32; 4]) -> [i32; 4] {
     }
     [x, y, z, w]
 }
+#[cfg(tritium_sm75)]
+#[inline(always)]
+fn mma_i(a: [u32; 4], b: [u32; 2], c: [i32; 4]) -> [i32; 4] {
+    turing_i8(a, b, c)
+}
+#[cfg(not(tritium_sm75))]
 #[inline(always)]
 fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
     let (x, y, z, w): (f32, f32, f32, f32);
@@ -214,6 +226,11 @@ fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
  out("=f") x,out("=f") y,out("=f") z,out("=f") w,in("r") a[0],in("r") a[1],in("r") a[2],in("r") a[3],in("r") b[0],in("r") b[1],in("r") c[0],in("r") c[1],in("r") c[2],in("r") c[3]);
     }
     [x, y, z, w]
+}
+#[cfg(tritium_sm75)]
+#[inline(always)]
+fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
+    turing_half(a, b, c)
 }
 
 // Pack the activation fragments in register order. The v2 path uses the

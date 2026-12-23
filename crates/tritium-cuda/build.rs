@@ -60,20 +60,25 @@ fn ada_target() -> bool {
     out.status.success() && !caps.trim().is_empty() && caps.lines().all(|s| s.trim() == "8.9")
 }
 
-fn sm80_pin(key: &str) -> &'static str {
+fn portable_pin(key: &str, target: &str) -> &'static str {
     let module = images()
         .find(|(k, _)| *k == key)
         .expect("unknown portable module")
         .1;
-    tritium_cuda_kernels::SM80_PINS
-        .lines()
+    let pins = match target {
+        "sm_75" => tritium_cuda_kernels::SM75_PINS,
+        "sm_80" => tritium_cuda_kernels::SM80_PINS,
+        _ => unreachable!(),
+    };
+    pins.lines()
         .filter_map(|l| l.split_once(' '))
         .find(|(name, _)| *name == module)
         .expect("missing portable module pin")
         .1
 }
 
-fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>, portable: bool) -> Option<PathBuf> {
+fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>, target: &str) -> Option<PathBuf> {
+    let portable = target != "sm_89";
     for key in [
         "TRITIUM_CUDA_BACKEND",
         "TRITIUM_OXIDE_TARGET",
@@ -120,7 +125,6 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>, portable: bool) -> 
         }
         _ => panic!("TRITIUM_CUDA_BACKEND expects auto, rust or nvcc"),
     }
-    let target = if portable { "sm_80" } else { "sm_89" };
     let root = std::env::var_os("TRITIUM_CUDA_IMAGES")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -150,6 +154,7 @@ fn installed_bundle(explicit_mode: Option<&std::ffi::OsStr>, portable: bool) -> 
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_sm75)");
     println!("cargo:rustc-check-cfg=cfg(oxide_sm80)");
     println!("cargo:rustc-check-cfg=cfg(oxide_imma)");
     println!("cargo:rustc-check-cfg=cfg(oxide_general)");
@@ -229,18 +234,24 @@ fn main() {
         return;
     }
 
-    let portable = match std::env::var("TRITIUM_OXIDE_TARGET").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("sm_89") => false,
-        Ok("sm_80") => true,
-        _ => panic!("TRITIUM_OXIDE_TARGET expects sm_80 or sm_89"),
+    let target = match std::env::var("TRITIUM_OXIDE_TARGET").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("sm_89") => "sm_89",
+        Ok("sm_80") => "sm_80",
+        Ok("sm_75") => "sm_75",
+        _ => panic!("TRITIUM_OXIDE_TARGET expects sm_75, sm_80 or sm_89"),
     };
-    let bundle = installed_bundle(mode.as_deref(), portable);
+    let portable = target != "sm_89";
+    let bundle = installed_bundle(mode.as_deref(), target);
     if portable {
         assert!(
             bundle.is_some(),
             "portable builds require a complete pinned Rust bundle"
         );
-        println!("cargo:rustc-cfg=oxide_sm80");
+        if target == "sm_75" {
+            println!("cargo:rustc-cfg=oxide_sm75");
+        } else {
+            println!("cargo:rustc-cfg=oxide_sm80");
+        }
     }
     let image_path = |key: &str| {
         println!("cargo:rerun-if-env-changed={key}");
@@ -264,7 +275,7 @@ fn main() {
         };
         // Older ABI-compatible images are for explicit comparisons only.
         let pin = if portable {
-            sm80_pin(key)
+            portable_pin(key, target)
         } else if bundle.is_some() && key == "TRITIUM_QWEN4_SERVING_PTX" {
             digest.split('|').next().expect("image digest")
         } else {
@@ -314,7 +325,7 @@ fn main() {
     // gets a SECOND PTX target at compute_80 (the sm_75 floor cannot assemble it).
     // PTX is forward-compatible, so this image still JITs up to Ada/Hopper/etc.
     let imma_digest = if portable {
-        sm80_pin("TRITIUM_IMMA_OXIDE_PTX")
+        portable_pin("TRITIUM_IMMA_OXIDE_PTX", target)
     } else {
         "544e102f16a8d89d74869251bcd304d2ee2f4c7f1aafea856366535d293f3931"
     };
@@ -351,7 +362,7 @@ fn main() {
         // Only pinned feedback images accept the extended control block.
         let vector = digest.as_str()
             == if portable {
-                sm80_pin("TRITIUM_GEMV_PILOT_PTX")
+                portable_pin("TRITIUM_GEMV_PILOT_PTX", target)
             } else {
                 "2850b4860953260a1075532f3e1b55750bb9a75de9a51b872fce633e0ee08738"
             };

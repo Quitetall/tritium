@@ -3,7 +3,7 @@
 set -euo pipefail
 src=${1:?path to images containing NAME/ptx/NAME.ptx, including qwen4}
 arch=${TRITIUM_OXIDE_TARGET:-sm_89}
-case "$arch" in sm_80|sm_89) ;; *) echo "unsupported image target" >&2; exit 2 ;; esac
+case "$arch" in sm_75|sm_80|sm_89) ;; *) echo "unsupported image target" >&2; exit 2 ;; esac
 root=${XDG_DATA_HOME:-"$HOME/.local/share"}/tritium
 mkdir -p "$root"
 tmp=$(mktemp -d "$root/.install.XXXXXXXX")

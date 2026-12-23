@@ -1158,7 +1158,10 @@ impl CudaBackend {
                 .context()
                 .compute_capability()
                 .map_err(|e| driver_err("query Qwen4 capability", &e))?;
-            if !(cc == (8, 9) || (cfg!(oxide_sm80) && cc >= (8, 0))) {
+            if !(cc == (8, 9)
+                || (cfg!(oxide_sm80) && cc >= (8, 0))
+                || (cfg!(oxide_sm75) && cc >= (7, 5)))
+            {
                 return Err(invalid("incompatible Qwen4 Oxide image"));
             }
             stream

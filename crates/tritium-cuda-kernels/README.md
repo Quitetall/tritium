@@ -49,8 +49,8 @@ The standalone device toolchain and parity producers still use CUDA tools.
 
 ## Portable PTX for explicit device testing
 
-`TRITIUM_OXIDE_TARGET=sm_80` selects a separate development bundle with
-the same host ABI. The default for SM 89 remains the Ada bundle. Other
+`TRITIUM_OXIDE_TARGET=sm_80` or `sm_75` selects a separate development
+bundle with the same host ABI. The default for SM 89 remains the Ada bundle. Other
 architectures retain the reference path unless explicitly selected.
 Run inside a build slot with the producer toolchain below.
 
@@ -64,8 +64,11 @@ just nvcc-free
 Use the complete bundle or extract `tritium-sm_80.tar` to a fresh directory.
 Do not source the Ada per-module environment in this mode. The host checks
 the portable digests, including the image identity for the tuning cache.
-The backend refuses devices below SM 80. Only the general BitNet graph is
-selected by default outside Ada. Successful assembly or driver JIT on a
+The backend refuses devices below the selected target. For SM 75 use the
+same commands with `TRITIUM_OXIDE_TARGET=sm_75` and `tritium-sm_75.tar`.
+The Turing kernels split matrix fragments and replace Ampere warp reductions.
+See [ADR 0203](../../docs/adr/0203-turing-oxide.md) for validation scope.
+Only the general BitNet graph is selected by default outside Ada. Successful assembly or driver JIT on a
 4090 cannot qualify a different device. See [ADR 0202](../../docs/adr/0202-portable-oxide.md).
 
 ## Build the Ada bundle

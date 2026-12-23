@@ -18,6 +18,7 @@ fn from_half(h: u16) -> f32 {
 fn pair(a: u16, b: u16) -> u32 {
     a as u32 | ((b as u32) << 16)
 }
+#[cfg(not(tritium_sm75))]
 #[inline(always)]
 fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
     let (x, y, z, w): (f32, f32, f32, f32);
@@ -26,6 +27,11 @@ fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
  out("=f") x,out("=f") y,out("=f") z,out("=f") w,in("r") a[0],in("r") a[1],in("r") a[2],in("r") a[3],in("r") b[0],in("r") b[1],in("r") c[0],in("r") c[1],in("r") c[2],in("r") c[3]);
     }
     [x, y, z, w]
+}
+#[cfg(tritium_sm75)]
+#[inline(always)]
+fn mma_h(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
+    turing_half(a, b, c)
 }
 
 #[kernel]

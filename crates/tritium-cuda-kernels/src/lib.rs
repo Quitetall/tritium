@@ -7,6 +7,10 @@ use std::path::Path;
 #[doc(hidden)]
 pub const MODULES: &str = include_str!("../modules.txt");
 
+/// Digests for the opt-in Turing distribution with split MMA fragments.
+#[doc(hidden)]
+pub const SM75_PINS: &str = include_str!("../sm_75.b3");
+
 /// Digests for the opt-in, forward-compatible Ampere PTX distribution.
 #[doc(hidden)]
 pub const SM80_PINS: &str = include_str!("../sm_80.b3");
@@ -62,12 +66,15 @@ mod tests {
             assert!(keys.insert(key) && modules.insert(name));
         }
         assert_eq!(keys.len(), 17);
-        for line in super::SM80_PINS.lines() {
-            let (name, digest) = line.split_once(' ').unwrap();
-            assert!(modules.remove(name), "duplicate or unknown module {name}");
-            assert!(blake3::Hash::from_hex(digest).is_ok());
+        for pins in [super::SM75_PINS, super::SM80_PINS] {
+            let mut modules = modules.clone();
+            for line in pins.lines() {
+                let (name, digest) = line.split_once(' ').unwrap();
+                assert!(modules.remove(name), "duplicate or unknown module {name}");
+                assert!(blake3::Hash::from_hex(digest).is_ok());
+            }
+            assert!(modules.is_empty());
         }
-        assert!(modules.is_empty());
     }
 
     #[test]

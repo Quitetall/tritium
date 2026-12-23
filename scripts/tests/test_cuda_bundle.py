@@ -56,6 +56,15 @@ class TestBundle(unittest.TestCase):
         bundle.package(self.root, output, "sm_80")
         self.assertTrue(output.is_file())
 
+    def test_turing_and_ampere_bundles_cannot_mix(self):
+        out = self.root / "turing.tar"
+        for path in self.paths:
+            path.write_bytes(b".target sm_75\n")
+        with self.assertRaisesRegex(ValueError, "sm_80"):
+            bundle.package(self.root, out, "sm_80")
+        bundle.package(self.root, out, "sm_75")
+        self.assertTrue(out.is_file())
+
     def test_incomplete_or_wrong_target_never_publishes(self):
         output = self.root / "bad.tar"
         self.paths[-1].write_bytes(b".target sm_80\n")

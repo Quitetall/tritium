@@ -123,5 +123,5 @@ def verify(images, target):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path)
-    parser.add_argument("--target", default="sm_89", choices=["sm_80", "sm_89"])
+    parser.add_argument("--target", default="sm_89", choices=["sm_75", "sm_80", "sm_89"])
     verify(**vars(parser.parse_args()))
