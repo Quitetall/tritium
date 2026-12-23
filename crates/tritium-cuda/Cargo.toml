@@ -35,7 +35,7 @@ tritium-train = { workspace = true, optional = true }
 # symbols (`cuCtxCreate`, `cuMemAlloc`, `cuModuleLoadData`, `cuLaunchKernel`, …) on
 # the machine's 13.3 runtime driver — only the driver API subset this crate uses
 # (context/stream/memcpy/module/launch), all unchanged across 13.x. We still load
-# embedded PTX. Native Rust IMMA tiles avoid the reference NVRTC compiler.
+# embedded PTX. All IMMA dispatch uses precompiled tiles.
 #
 # UPPER BOUND: this pin is valid for CUDA 13.x runtimes ONLY. On a CUDA 14.x host
 # the ABI may shift and the dlopen'd driver could fail at first launch with a
@@ -48,7 +48,7 @@ tritium-train = { workspace = true, optional = true }
 #
 # Features: `driver` (the only CUDA library we touch), `nvrtc` (gates the `Ptx`
 # type and `CudaContext::load_module` — pure-Rust flag, no runtime `libnvrtc`
-# dlopen unless you call `compile_ptx`, used by the reference IMMA tuner), and `std` (gates
+# dlopen since Tritium never compiles CUDA source at runtime), and `std` (gates
 # `DriverError`'s `Display`/`Error` impls). cublas/curand/runtime are left off.
 cudarc = { version = "0.19", optional = true, default-features = false, features = [
     "driver",

@@ -47,6 +47,27 @@ an immutable directory under `$XDG_DATA_HOME/tritium` (default
 installation. Rust-only builds require no nvcc on the consumer.
 The standalone device toolchain and parity producers still use CUDA tools.
 
+## Portable PTX for explicit device testing
+
+`TRITIUM_OXIDE_TARGET=sm_80` selects a separate development bundle with
+the same host ABI. The default for SM 89 remains the Ada bundle. Other
+architectures retain the reference path unless explicitly selected.
+Run inside a build slot with the producer toolchain below.
+
+```bash
+export TRITIUM_OXIDE_TARGET=sm_80
+bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$OUT"
+export TRITIUM_CUDA_IMAGES="$OUT/images"
+just nvcc-free
+```
+
+Use the complete bundle or extract `tritium-sm_80.tar` to a fresh directory.
+Do not source the Ada per-module environment in this mode. The host checks
+the portable digests, including the image identity for the tuning cache.
+The backend refuses devices below SM 80. Only the general BitNet graph is
+selected by default outside Ada. Successful assembly or driver JIT on a
+4090 cannot qualify a different device. See [ADR 0202](../../docs/adr/0202-portable-oxide.md).
+
 ## Build the Ada bundle
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at

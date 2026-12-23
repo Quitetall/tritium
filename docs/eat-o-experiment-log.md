@@ -391,3 +391,48 @@ teacher hints, output-only growth and a NITI-style int8 update.
 Full P2 finite and FP32 STE matched mean accuracy on this split. Same-state
 STE was faster with fewer reversals. The NITI-style int8 control and
 continuous SGD reached higher accuracy.
+
+## 2026-12-22 · Integer signal precision
+
+[Protocol](experiments/eat-o/signal-20261222/protocol.md) for saturation
+and binning in the forward activation, quantizing the output error,
+adaptive scale learning and direction-sensitive transition thresholds.
+Hold all use of the evaluation records outside training.
+
+[All 114 trials](experiments/eat-o/signal-20261222/results.md) show a
+large gain from reducing the output denominator. Each learned denominator
+ended at the lower limit. The original STE comparisons used fixed scale,
+so a matched scale test is needed before drawing an optimizer conclusion.
+
+## 2026-12-22 · Matched output scale
+
+[Protocol](experiments/eat-o/scale-20261222/protocol.md) for equal
+learning-rate and scale searches under finite credit, same-bank STE
+and FP32-master STE. Select both the rate and scale before reporting
+paired validation results.
+
+[Results and counterexamples](experiments/eat-o/scale-20261222/results.md)
+cover all 237 trials. Finite P2 at divisor 6 led the matched validation
+comparison. Same-bank STE was faster, made fewer reversals at 6, and
+led on accuracy at 18. Freeze the selected configurations before testing.
+
+## 2026-12-22 · Frozen scale evaluation
+
+[Protocol](experiments/eat-o/transfer-20261222/protocol.md) for terminal
+MNIST test evaluation and transfer to Fashion-MNIST. Lock settings to the
+preceding validation runs. Do not use test data to change the methods.
+
+[Terminal results](experiments/eat-o/transfer-20261222/results.md) include
+70 independent test evaluations and all validation model hashes. Finite
+P2 beat the two selected STE configurations on MNIST. The Fashion-MNIST
+interval against the i16 STE control included zero. Keep the test scores
+out of tuning.
+
+## 2026-12-22 · Compact finite P2 replay
+
+[Ten frozen training replays](experiments/eat-o/compact-20261222/README.md)
+matched all 20,326,400,000 evidence-word comparisons. The compact
+representation removes three cached bytes per edge, reducing persistent
+model and optimizer storage by 42.9%. CPU timing favored different
+implementations on the two datasets. The reconstruction only applies
+to the fixed, zero-hysteresis research rule.
