@@ -329,3 +329,89 @@ fn semantic_digest_binds_values_scales_transform_geometry_and_plane_structure() 
         assert_ne!(changed, base_digest, "{label} must affect semantic digest");
     }
 }
+
+#[test]
+fn seek_hash_crosses_multiple_staging_and_tile_boundaries() {
+    let n = 1103;
+    for group in [64usize, 128, 256] {
+        // More than one descriptor batch, partial rank chunks, ragged
+        // final tile and a different number of scales in its last plane.
+        let tiles = (0..n)
+            .map(|i| {
+                let len = if i + 1 == n { 131usize } else { 256 };
+                SaltV2Tile::new(
+                    (0..=i % 3)
+                        .map(|j| {
+                            let digits = (0..len)
+                                .map(|col| match (i + j + col) % 4 {
+                                    0 => 0,
+                                    1 => -1,
+                                    _ => 1,
+                                })
+                                .collect();
+                            let scales = (0..len.div_ceil(group))
+                                .map(|k| {
+                                    f16::from_bits(0x2100 + ((i + 3 * j + 11 * k) % 251) as u16)
+                                })
+                                .collect();
+                            SaltV2Plane::new_with_scale_group_size(digits, scales, group).unwrap()
+                        })
+                        .collect(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let tensor = SaltV2Tensor::new_with_layout(
+            "probe",
+            vec![((n - 1) * 256 + 131) as u64],
+            SaltV2Transform::None,
+            group,
+            tiles,
+        )
+        .unwrap();
+        // Construct a complete canonical stream without the production
+        // encoder, so a common defect cannot agree across all three paths.
+        let mut bytes = b"tritium.salt-v2.semantic-tensor.v1\0\0".to_vec();
+        if group != 128 {
+            bytes.push(2);
+            bytes.extend((group as u64).to_le_bytes());
+        }
+        let logical = tensor.dims()[0];
+        for field in [1, logical, logical, n as u64] {
+            bytes.extend(field.to_le_bytes());
+        }
+        let mut stream = SaltV2SemanticTensorStream::new_with_layout(
+            "probe",
+            tensor.dims().to_vec(),
+            SaltV2Transform::None,
+            group,
+        )
+        .unwrap();
+        for (i, tile) in tensor.tiles().iter().enumerate() {
+            stream.push_tile(tile.planes()).unwrap();
+            for field in [i, tile.logical_len(), tile.planes().len()] {
+                bytes.extend((field as u64).to_le_bytes());
+            }
+            for (j, plane) in tile.planes().iter().enumerate() {
+                bytes.extend((j as u64).to_le_bytes());
+                bytes.extend((plane.trits().len() as u64).to_le_bytes());
+                bytes.extend(plane.trits().iter().map(|trit| (trit.get() + 1) as u8));
+                bytes.extend((plane.scales().len() as u64).to_le_bytes());
+                for scale in plane.scales() {
+                    bytes.extend(scale.to_bits().to_le_bytes());
+                }
+            }
+        }
+        let expected = tritium_format::SemanticTensor::new("probe", vec![logical], &bytes).unwrap();
+        assert_eq!(tensor.semantic_tensor(), expected);
+        assert_eq!(stream.finish().unwrap(), expected);
+        for codec in [SaltV2Codec::B3, SaltV2Codec::D2, SaltV2Codec::S34] {
+            let package = SaltV2Package::new(codec, vec![tensor.clone()]).unwrap();
+            assert_eq!(
+                seek_identity(&package, "probe"),
+                expected,
+                "{codec:?} group={group}"
+            );
+        }
+    }
+}

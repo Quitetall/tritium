@@ -4,7 +4,8 @@ For the opt-in Qwen4 resident, adaptive MTP and cuTile tests, see
 [Ada Qwen4 qualification](qwen4/README.md). The residual experiment below
 is independent of that backend.
 
-One Rust driver exercises residual addition, [EAT-O](eat/README.md)
+The [decode and training checks](decode/README.md#decode-and-training-comparisons)
+use the same Rust driver as residual addition, [EAT-O](eat/README.md)
 and [packed GEMV](gemv/README.md). Each compares two trusted PTX images
 with independent CPU Rust arithmetic. The residual controls are the general
 and packed decode modules. The candidate is the standalone residual kernel.
