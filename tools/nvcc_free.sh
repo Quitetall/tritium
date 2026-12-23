@@ -22,20 +22,8 @@ chmod +x "$work/bin/nvcc"
 export PATH="$work/bin:$PATH"
 # A new marker forces the CUDA build script to rerun on warm builds.
 export TRITIUM_NVCC_GATE_RUN="$work"
-timeout 480 strace -f -qq -e trace=execve,execveat,open,openat,openat2 -s 256 -o "$work/trace" \
+timeout 480 strace -ff -qq -y -s 4096 -e signal=none \
+  -e trace=execve,execveat,open,openat,openat2 -o "$work/syscalls" \
   cargo build --locked --release -p tritium-cuda --features cuda
-if grep -Eq 'execve(at)?\([^"]*"([^"]*/)?nvcc(\.exe)?"' "$work/trace"; then
-  echo "NVCC invocation during CUDA build" >&2
-  exit 1
-fi
-grep -Eq 'execve(at)?\([^"]*"[^"]*/tritium-cuda-[^/]+/build-script-build"' "$work/trace" ||
-  { echo "missing CUDA build-script execution" >&2; exit 1; }
-if grep -Eq 'open(at2?)?\([^"]*"[^"]+\.cuh?"[^)]*\) += [0-9]+' "$work/trace"; then
-  echo "CUDA C++ source opened during the Rust-only build" >&2
-  exit 1
-fi
-if grep -Eq 'open(at2?)?\([^"]*"([^"]*/)?libnvrtc[^"]*"[^)]*\) += [0-9]+' "$work/trace"; then
-    echo "runtime compiler library opened during the Rust build" >&2
-    exit 1
-fi
+timeout 90 python3 -B tools/cuda_runtime.py --verify-build-trace "$work"
 echo "NVCC-free build passed ($TRITIUM_NVCC_FREE)"

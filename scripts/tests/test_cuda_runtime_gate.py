@@ -1,9 +1,9 @@
 """Compiler-free runtime gate, including driver, harness, and link evidence."""
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from tools import cuda_runtime as gate
 
@@ -81,6 +81,85 @@ class RuntimeGate(unittest.TestCase):
         ]:
             with self.subTest(report=report[-70:]), self.assertRaises(ValueError):
                 gate.tests_passed(report)
+
+    def build_records(self):
+        return [
+            'execve("/usr/bin/cargo", ["cargo", "build"], 0x12) = 0',
+            'execve("/a/build/tritium-cuda-12ab34/build-script-build", [], 0x1) = 0',
+        ] + [
+            f'openat(AT_FDCWD</a>, "/images/{m}/ptx/{m}.ptx", O_RDONLY|O_CLOEXEC) = 3</cache/{m}>'
+            for line in (gate.ROOT / "crates/tritium-cuda-kernels/modules.txt")
+            .read_text()
+            .splitlines()
+            if (m := line.split()[0]) != "qualification"
+        ]
+
+    def build_trace(self, *traces):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for i, lines in enumerate(traces):
+                (directory / f"syscalls.{i + 1}").write_text("\n".join(lines) + "\n")
+            return gate.trace_build(directory)
+
+    def test_build_requires_the_consumer_and_its_image_reads(self):
+        rows = self.build_records()
+        self.assertEqual(self.build_trace(rows), 16)
+        for streams in [
+            [],
+            [rows[1:2], rows[2:]],
+            [rows[2:] + rows[:2]],
+            [rows, rows],
+            [rows[:1] + rows[2:]],
+            [rows[:-1]],
+            [rows[:1] + [rows[1].replace(" = 0", " = -1 ENOENT")] + rows[2:]],
+            [rows[:1] + [rows[1].replace("cuda-", "cuda-kernels-")] + rows[2:]],
+            [rows[:-1] + [rows[-1].replace("O_RDONLY", "O_WRONLY")]],
+            [rows[:-1] + [rows[-1].replace("O_RDONLY", "O_WRONLY").replace("/cache", "/O_RDONLY")]],
+            [rows[:-1] + [rows[-1].split(" = ")[0] + " = -1 ENOENT"]],
+            [rows[:-1] + [rows[-1].replace("/ptx/", "/other/")]],
+            [rows[:-1] + [rows[-1].replace("/images/", "/other/")]],
+            [rows + ['open("qualification/ptx/qualification.ptx", O_RDONLY) = 7</x>']],
+            [rows[:5] + rows[:1] + rows[5:]],
+        ]:
+            with self.subTest(streams=streams), self.assertRaises(ValueError):
+                self.build_trace(*streams)
+
+    def test_build_path_checks_apply_to_every_process(self):
+        rows = self.build_records()
+        self.assertEqual(
+            self.build_trace(
+                rows,
+                [
+                    'open("libnvrtc.so", O_RDONLY) = -1 ENOENT',
+                    'execve("/usr/local/bin/cc", [], 0x1) = -1 ENOENT',
+                ],
+            ),
+            16,
+        )
+        for event in [
+            'openat(AT_FDCWD, "alias", O_RDONLY) = 3</lib/libnvrtc-builtins.so.13>',
+            'openat2(5</mnt>, "other", {flags=O_RDONLY}, 24) = 3</tmp/test.cuh>',
+            'open("foo.CU", O_RDONLY) = 3</tmp/file>',
+            'execve("/toolkit/bin/nvcc", [], 0x1) = -1 ENOENT',
+            'execveat(8</tmp>, "nvcc.exe", [], 0x1, 0) = 0',
+            'execveat(8</bin/compiler>, "", [], 0x1, AT_EMPTY_PATH) = 0',
+            'open("test"..., O_RDONLY) = 7</tmp/test>',
+            'open("test", O_RDONLY) = 7',
+            'open("trick) = -1 ENOENT", O_RDONLY) = 7</lib/libnvrtc.so>',
+            'open("test", O_RDONLY) = -1 ',
+            'open("bad.CU", O_RDONLY) = 7</other>',
+            'openat(5</mnt>, "" <unfinished ...>',
+        ]:
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                self.build_trace(rows, [event])
+
+    def test_linked_compiler_is_not_an_allowed_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alias = Path(tmp) / "compiler"
+            alias.symlink_to(Path(tmp) / "nvcc")
+            event = f'execve("{alias}", [], 0x1) = 0'
+            with self.assertRaisesRegex(ValueError, "compiler"):
+                self.build_trace(self.build_records(), [event])
 
     def test_cargo_artifact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:

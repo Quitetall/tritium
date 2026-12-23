@@ -147,7 +147,12 @@ low-rank operations. Each image has a separate digest check.
 ## Rust-only migration gate
 
 Run `just nvcc-free` inside a build slot on Linux with strace. It forces
-the build script to run and traces the release build. Check-only stubs,
+the build script to run and traces the release build. Verify that one
+CUDA consumer build script opened every normal Rust module under one
+image root. The build script itself checks the digest pins. The trace
+checker inspects requested and resolved filenames in each process,
+including helpers. It rejects incomplete records and excludes the
+qualification-only image from the expected set. Check-only stubs,
 compiler fallback, a runtime compiler library and CUDA source reads fail
 the gate. Test rejection paths with `bash tools/nvcc_free_rejections.sh`
 and `bash tools/ada_policy.sh` against a matching Ada bundle.

@@ -1,4 +1,4 @@
-"""Trace an audited subset of real CUDA execution, without compiler fallback."""
+"""Verify Rust-only CUDA builds and an audited subset of device execution."""
 
 import argparse
 import ast
@@ -6,10 +6,10 @@ import collections
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # Keep this list explicit. An empty match or a skipped hardware test fails.
@@ -28,6 +28,7 @@ CASES = (
 )
 CALL = re.compile(r"^(execveat|execve|openat2|openat|open)\(")
 PATH = re.compile(r'"(?:[^"\\]|\\.)*"')
+FAILED = re.compile(r"\)\s+= -1 [A-Z0-9_]+(?: \(.*\))?\s*$")
 DRIVER = re.compile(r"libcuda\.so(?:\.[0-9]+)*$")
 
 
@@ -64,13 +65,13 @@ def executable(lines):
 
 def tests_passed(text):
     require("skipping" not in text.lower(), "device test skipped")
-    names = re.findall(r"^test ([a-zA-Z_0-9:]+) \.\.\. ok$", text, re.M)
+    names = re.findall(r"^test ([a-zA-Z_0-9:]+) \.\.\. ok$", text, re.MULTILINE)
     require(
         collections.Counter(names) == collections.Counter(CASES),
         "missing or duplicate CUDA test results",
     )
     require(
-        len(re.findall(r"^test result:", text, re.M)) == 1
+        len(re.findall(r"^test result:", text, re.MULTILINE)) == 1
         and f"test result: ok. {len(CASES)} passed; 0 failed; 0 ignored;" in text,
         "failed or incomplete CUDA test run",
     )
@@ -84,36 +85,98 @@ def classify(path):
     return bool(DRIVER.fullmatch(leaf))
 
 
+def event(line):
+    """Parse one complete record from a per-thread strace -ff -y trace."""
+    call = CALL.match(line)
+    require(call is not None, "unexpected or incomplete strace record")
+    match = PATH.search(line)
+    require(
+        match is not None and not line.startswith("...", match.end()),
+        "missing or truncated traced path",
+    )
+    name = ast.literal_eval(match[0])
+    if call[1].startswith("exec"):
+        classify(name)
+        if call[1] == "execveat":
+            # Reject fd-only execution. No such call is needed to compile the
+            # consumer, and the descriptor need not have a resolved filename.
+            require(bool(name), "unidentified execveat input")
+        if os.path.isabs(name):
+            classify(os.path.realpath(name))
+        if FAILED.search(line):
+            return None
+        require(re.search(r"\)\s+= 0\s*$", line), "unsuccessful execution")
+        return call[1], name, None
+    opened = re.search(r"\)\s+= [0-9]+<(.+)>\s*$", line)
+    if opened is None and FAILED.search(line):
+        return None
+    require(opened is not None, "missing resolved path for opened file")
+    # A loader may reach a compiler library or a source via a link.
+    classify(name)
+    classify(opened[1])
+    return call[1], name, opened[1]
+
+
 def trace_execution(lines, binary):
     driver = False
     launched = 0
     for line in lines:
-        call = CALL.match(line)
-        require(call is not None, "unexpected or incomplete strace record")
-        match = PATH.search(line)
-        require(
-            match is not None and not line.startswith("...", match.end()),
-            "missing or truncated traced path",
-        )
-        name = ast.literal_eval(match[0])
-        if call[1].startswith("exec"):
-            classify(name)
-            # This gate directly executes one Rust binary. No shell,
-            # helper, execveat-by-fd or second image is expected.
-            require(call[1] == "execve" and name == str(binary), "unexpected execution")
-            require(re.search(r"\)\s+= 0\s*$", line), "unsuccessful execution")
+        parsed = event(line)
+        if parsed is None:
+            # Only a failed file probe may be ignored by the runtime gate.
+            require(not line.startswith("exec"), "unsuccessful execution")
+            continue
+        call, name, resolved = parsed
+        if call.startswith("exec"):
+            require(call == "execve" and name == str(binary), "unexpected execution")
             launched += 1
-            continue
-        if re.search(r"\)\s+= -1 ", line):
-            continue
-        opened = re.search(r"\)\s+= [0-9]+<(.+)>\s*$", line)
-        require(opened is not None, "missing resolved path for opened file")
-        # Check both the filename requested by the loader and the actual
-        # file descriptor. A versioned library can be reached through a link.
-        classify(name)
-        driver |= classify(opened[1])
+        else:
+            driver |= classify(resolved)
     require(launched == 1, "expected exactly one CUDA test binary execution")
     require(driver, "no CUDA driver library opened")
+
+
+def trace_build(directory):
+    """Check every process and attribute the image reads to the CUDA build script."""
+    manifest = ROOT / "crates/tritium-cuda-kernels/modules.txt"
+    modules = {line.split()[0] for line in manifest.read_text().splitlines()}
+    modules.remove("qualification")
+    require(bool(modules), "no expected Rust modules")
+    builders = 0
+    loaded = set()
+    roots = set()
+    for path in directory.glob("syscalls.*"):
+        in_build = False
+        with path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            for line in stream:
+                parsed = event(line)
+                if parsed is None:
+                    continue
+                call, name, _ = parsed
+                if call.startswith("exec"):
+                    exe = Path(name)
+                    in_build = exe.name == "build-script-build" and bool(
+                        re.fullmatch(r"tritium-cuda-[0-9a-f]+", exe.parent.name)
+                    )
+                    builders += int(in_build)
+                    continue
+                if not in_build or not re.search(r"(?:, |flags=)O_RDONLY(?:[|,)])", line):
+                    continue
+                source = Path(name)
+                if source.suffix != ".ptx":
+                    continue
+                module = source.stem
+                require(
+                    module in modules
+                    and source.parts[-3:] == (module, "ptx", source.name),
+                    "unexpected CUDA build input",
+                )
+                loaded.add(module)
+                roots.add(source.parents[2])
+    require(builders == 1, "expected one CUDA build-script execution")
+    require(loaded == modules, f"missing Rust image reads {sorted(modules - loaded)}")
+    require(len(roots) == 1, "mixed image roots")
+    return len(loaded)
 
 
 def records(directory):
@@ -124,11 +187,20 @@ def records(directory):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument(
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--verify-build-trace", type=Path,
+        help="check per-process strace files from tools/nvcc_free.sh",
+    )
+    modes.add_argument(
         "--build-only", action="store_true", help="prepare the binary without running tests"
     )
     args = cli.parse_args()
     require(os.getenv("TRITIUM_CHECK_ONLY", "0") == "0", "check-only is ineligible")
+    if args.verify_build_trace is not None:
+        n = trace_build(args.verify_build_trace)
+        print(f"Verified CUDA build execution and {n} Rust image reads")
+        return
     env = dict(os.environ, TRITIUM_NVCC_FREE="rust")
     with tempfile.TemporaryDirectory(prefix="tritium-runtime-") as tmp:
         work = Path(tmp)
