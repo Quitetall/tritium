@@ -24,12 +24,12 @@ PTX = """.version 7.8
 
 
 class LaunchAbi(unittest.TestCase):
-    def test_all_420_exports_are_bound(self):
-        self.assertEqual(abi.verify_source(), 420)
+    def test_all_423_exports_are_bound(self):
+        self.assertEqual(abi.verify_source(), 423)
         self.assertEqual(len(abi.signatures("qwen4")), 49)
         self.assertEqual(len(abi.signatures("general")), 110)
         decode = abi.signatures("decode")
-        self.assertEqual(len(decode), 32)
+        self.assertEqual(len(decode), 35)
         self.assertEqual(decode["gemv"], decode["gemv_batch"])
         self.assertEqual(decode["gemv_add"][4], ("residual", "*const f32"))
 

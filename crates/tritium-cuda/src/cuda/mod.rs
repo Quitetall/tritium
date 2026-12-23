@@ -4164,10 +4164,10 @@ impl CudaDecodeModel {
                         self.raw().head_filter.expect("checked Rust module");
                     let grid = (self.vocab as u32 / 8, 1, 1);
                     raw_launch(
-                        if self.experiments.head {
-                            self.extra().bounds
-                        } else {
-                            bound
+                        match self.experiments.head {
+                            HeadLayout::Cascade => self.extra().primary,
+                            HeadLayout::Grouped => self.extra().bounds,
+                            HeadLayout::FiveBit => bound,
                         },
                         grid,
                         (256, 1, 1),
@@ -4189,19 +4189,37 @@ impl CudaDecodeModel {
                         stream,
                         &mut [pp(&estimates), pp(&p.d_normed), pp(&p.d_token_embd_f16)],
                     )?;
-                    raw_launch(
-                        refine,
-                        grid,
-                        (256, 1, 1),
-                        0,
-                        stream,
-                        &mut [
-                            pp(&p.d_normed),
-                            pp(&p.d_token_embd_f16),
-                            pp(&estimates),
-                            pp(&p.d_logits),
-                        ],
-                    )?;
+                    if self.experiments.head == HeadLayout::Cascade {
+                        raw_launch(
+                            self.extra().correction,
+                            grid,
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut [
+                                pp(&p.d_normed),
+                                pp(&bytes),
+                                pp(&scales),
+                                pp(&estimates),
+                                pp(&p.d_token_embd_f16),
+                                pp(&p.d_logits),
+                            ],
+                        )?;
+                    } else {
+                        raw_launch(
+                            refine,
+                            grid,
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut [
+                                pp(&p.d_normed),
+                                pp(&p.d_token_embd_f16),
+                                pp(&estimates),
+                                pp(&p.d_logits),
+                            ],
+                        )?;
+                    }
                 }
                 let (vals, ids, out) = greedy_out.expect("argmax scratch allocated before capture");
                 // These handles belong to the graph's raw module. The scratch

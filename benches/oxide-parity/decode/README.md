@@ -62,8 +62,10 @@ The serving generator keeps its existing streaming chunk limits.
 ## Packed target experiments
 
 Use the current pinned Rust image and set `TRITIUM_DECODE_EXPERIMENTS` to
-one or more of `fuse,keys,head4` separated by commas. Unset it for the
-baseline. These options apply to the 2560-wide target. Each combination
+one or more of `fuse,keys,head4,head5,cascade` separated by commas.
+Unset it for automatic selection. Pick at most one head. All explicit
+head choices conflict with `TRITIUM_FULL_HEAD`. These options apply to the
+2560-wide target. Each combination
 has a separate tuning cache. Use `TRITIUM_DECODE_TUNE=off` for fixed
 launch geometry when comparing the options.
 
@@ -80,13 +82,13 @@ launch geometry when comparing the options.
   RoPE writes both key layouts. After prefill or other canonical writes
   the next graph step refreshes missing rows. The mirror costs 300 MiB
   for 30 layers at capacity 4096. Rollback truncates its valid prefix.
+* `cascade` selects the [two-stage filter](#bounded-greedy-fp16-head)
+  used on the desktop RTX 4090. `head5` selects the previous five-bit
+  filter, still the default for other eligible devices.
 * `head4` uses 40 groups of 64 FP16 weights per row. The current
   image stores the FP16 minimum and maximum in each metadata word,
-  with two unsigned codes per byte. The vector image packs four
-  consecutive groups into one u32 per lane. The host selects this
-  layout by the image digest and retains byte loads for older images.
-  The oldest grouped image uses symmetric scale and offset codes.
-  All grouped versions read 1440 bytes per row.
+  with two unsigned codes per byte. Four consecutive groups form
+  one u32 per lane. This layout reads 1440 bytes per row.
   For the new image let s = (max - min)/15 and M = max(abs(min), abs(max)).
   The radius is the sum of (0.501 s + 0.00005 M) times each group
   activation L1 norm, plus 1e-25. Nearest rounding costs half a step.
@@ -234,13 +236,49 @@ greedy traces. The stored Transformers reference is a separate comparison.
 
 ## Bounded greedy FP16 head
 
-Only single-step greedy selection on the 2560-wide Rust target uses the
-screen. Prefill, full logits, the drafter and draft chains retain the
-exhaustive FP16 head. Set TRITIUM_FULL_HEAD=1 to disable screening. The
-extra graph and five-bit copy are built before warm timing. The copy,
-scale and estimate buffers cost 128256 × (1600 + 8) bytes. Each lane
-packs 16 offset codes into five 16-bit words. The words are interleaved
-across the warp so that each load reads consecutive addresses. The existing
+The 2560-wide packed target screens greedy steps and device feedback
+chains. Prefill, full logits and the drafter retain the exhaustive FP16
+head. Set `TRITIUM_FULL_HEAD=1` for exhaustive greedy selection. The
+tuner checks the hidden states, every retained logit, the winning ID and
+seeded feedback chains before caching a schedule. The layout identity
+is part of its key. See the [paired measurements](../../../docs/experiments/bitnet/ada-head-20261223/README.md).
+
+### Desktop RTX 4090
+
+One 160-thread block per row builds both stages on the GPU from the
+existing FP16 table. A row stores 960 bytes of three-bit codes and
+320 bytes of residual signs. The 52 metadata bytes hold twenty FP16
+scales, two FP32 bounds and a row correction. One extra FP32 estimate
+per row gives 128256 × 1336 bytes. The FP16 table remains authoritative.
+
+The first estimate uses 128-column groups with half-integer levels
+from −3.5 to +3.5. The second adds the fitted row correction times
+the sign of each residual. The warp considers the second stage only
+when the first bound could still beat or tie an **exact** cutoff.
+The cutoff is the best finite FP16 dot among 16 estimated candidates.
+A poor estimate can increase work. It cannot raise this cutoff above
+the true maximum. The first estimate slot now holds that cutoff, so
+row zero bypasses sign correction. Every surviving row is scored with
+the original ordered FP16 dot. Selection retains the highest tied ID.
+
+For the stored fit q and original row w, the scalar error is bounded
+by ‖h‖₂ ‖w − q‖₂. The packer measures this residual again after the
+sign correction. It adds 8e-5 times the sum of the two operand norms
+and, for stage two, 8e-5 times 51 times the correction magnitude
+(√2560 < 51). Both dots and the squared-norm reductions have fewer
+than 100 roundings per dependency path, giving a normal FP32 error
+factor below 6e-6 per path. The padding covers reduction and subtraction
+errors, scale reconstruction and endpoint rounding. The kernel adds
+1e-25 for underflow. A nonfinite row, invalid estimate or squared hidden
+norm outside [1e-24, 1e36) forces an exact read for the uncertain row.
+The audit reports final survivors. Exact intermediate traffic requires
+a separate trace of the first-stage survivor count.
+
+### Five-bit control
+
+The copy, scale and estimate buffers cost 128256 × (1600 + 8) bytes.
+Each lane packs 16 offset codes into five 16-bit words. The words are
+interleaved across the warp for consecutive addresses. The existing
 logits buffer holds upper bounds and then the retained exact scores.
 
 For a row with scale s = max(abs(w)) / 15, the host rounds w/s to
@@ -264,6 +302,8 @@ The absolute term covers subnormal rounding. A nonfinite weight forces
 its row to be read in full. A nonfinite or excessively large hidden L1
 norm (at least 1e28) forces the entire table to be read in full.
 
+### Audit
+
 Check decisions outside timing. The audit recomputes the exhaustive
 head on each hidden vector, checks every retained logit bit and the
 winning index, and reports the number of retained rows for finite inputs.
@@ -271,7 +311,7 @@ winning index, and reports the number of retained rows for finite inputs.
 ```sh
 TRITIUM_GEMV_PILOT=rust TRITIUM_AUDIT_HEAD=1 "$CARGO_TARGET_DIR/release/examples/gemv_decode" "$MODEL" > "$OUT/audit.jsonl" 2> "$OUT/audit.log"
 python3 benches/oxide-parity/decode/audit_head.py "$OUT/audit.log" "$OUT/results/base.jsonl"
-cargo test --locked -p tritium-cuda --features cuda --lib -- head_screen_ --test-threads=1
+cargo test --locked -p tritium-cuda --features cuda --lib -- head_screen_ grouped_head_matches cascade_matches_fp16 cascade_tests --test-threads=1
 ```
 
 ## QTEA V1

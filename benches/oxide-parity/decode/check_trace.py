@@ -31,10 +31,15 @@ if os.environ.get("TRITIUM_FUSE_QKV") == "1":
 else:
     entries.discard("packed5_norm_qkv")
 experiments = set(os.getenv("TRITIUM_DECODE_EXPERIMENTS", "").split(","))
+# The setup kernel runs once in the production cascade. The capture
+# includes model loading, so its absence or presence is part of the check.
+if "head_pack3" in names and not experiments & {"head4", "head5"}:
+    experiments.add("cascade")
 for option, regular, replacement in [
     ("keys", {"rope_kv_fused_g", "attention_exact"}, {"rope_tiled", "attention_tiled", "refresh_keys"}),
     ("fuse", {"packed5_gemv"}, {"cooperative_projection"}),
     ("head4", {"head_bounds"}, {"head_bounds4"}),
+    ("cascade", {"head_bounds", "head_refine"}, {"head_bounds3", "head_sign1_refine", "head_pack3"}),
 ]:
     if option in experiments:
         if not replacement <= entries:

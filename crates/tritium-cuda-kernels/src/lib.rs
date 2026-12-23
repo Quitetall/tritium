@@ -84,7 +84,7 @@ mod tests {
             ),
             ("qwen4", include_str!("../device/qwen4.rs"), 40),
             ("qwen4_screen", include_str!("../device/qwen4_screen.rs"), 4),
-            ("decode", include_str!("../device/decode.rs"), 19),
+            ("decode", include_str!("../device/decode.rs"), 22),
             ("compact", include_str!("../device/compact.rs"), 2),
             ("prefill", include_str!("../device/prefill.rs"), 7),
             ("gemv", include_str!("../device/gemv.rs"), 1),

@@ -350,8 +350,11 @@ decode gemv_batch a:*consti8 w:*constu8 scale:*constf32 act:*constf32 out:*mutf3
 decode gqa_attention_batch_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 max_ctx:i32 nh:i32 nkv:i32 dim:i32 scale:f32 offset:i32 m:i32
 decode greedy_feedback values:*constf32 indices:*consti32 out:*muti32 ctrl:*muti32
 decode head_bounds h:*constf32 bytes:*consti8 meta:*constf32 estimates:*mutf32 upper:*mutf32
+decode head_bounds3 h:*constf32 bytes:*consti8 meta:*constu32 estimates:*mutf32 upper:*mutf32
 decode head_bounds4 h:*constf32 bytes:*consti8 meta:*constu32 estimates:*mutf32 upper:*mutf32
+decode head_pack3 table:*constu16 bytes:*muti8 meta:*mutf32
 decode head_refine h:*constf32 table:*constu16 estimates:*constf32 upper:*mutf32
+decode head_sign1_refine h:*constf32 bytes:*consti8 meta:*constu32 estimates:*constf32 table:*constu16 upper:*mutf32
 decode head_threshold estimates:*mutf32 h:*constf32 table:*constu16
 decode kv_append_batch_f32 src:*constf32 dst:*mutf32 offset:i32 width:i32 m:i32
 decode lm_head_warp_f16 h:*constf32 table:*constu16 width:i32 vocab:i32 out:*mutf32

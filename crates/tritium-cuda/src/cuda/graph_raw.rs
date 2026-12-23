@@ -350,6 +350,8 @@ impl RawGraphKernels {
                 attention: get(module, "attention_tiled")?,
                 projection: get(module, "cooperative_projection")?,
                 bounds: get(module, "head_bounds4")?,
+                primary: get(module, "head_bounds3")?,
+                correction: get(module, "head_sign1_refine")?,
             });
             kernels.head_filter = Some([
                 get(module, "head_bounds")?,

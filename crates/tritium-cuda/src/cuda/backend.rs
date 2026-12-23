@@ -7178,12 +7178,8 @@ impl CudaBackend {
         // ADR 0036 L2: opt-in int8 LM-head rung (TRITIUM_LM_HEAD=i8, parsed once,
         // loud-reject on typos). Default f16 stays byte-for-byte the shipped path.
         let head_dtype = lm_head_dtype_from_env()?;
-        let graph_mode = graph_mode(
-            spec,
-            kv_dtype,
-            head_dtype,
-            matches!(s.context().compute_capability(), Ok((8, 9))),
-        )?;
+        let ada = matches!(s.context().compute_capability(), Ok((8, 9)));
+        let graph_mode = graph_mode(spec, kv_dtype, head_dtype, ada)?;
         // RFC 0001: kernel numerics tier (TRITIUM_KERNEL_TIER=exact|fast),
         // parsed once at model build — graphs bake the picked symbols at
         // capture, so this is the tier the whole process serves.
@@ -7348,7 +7344,7 @@ impl CudaBackend {
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
         let graph_mode_is_packed = graph_mode == "rust";
         let experiments = if n_embd == 2560 && graph_mode_is_packed {
-            Experiments::read()?
+            Experiments::read(&self.device_name, ada)?
         } else {
             Experiments::default()
         };
@@ -7357,17 +7353,24 @@ impl CudaBackend {
             && vocab == 128256
             && std::env::var_os("TRITIUM_FULL_HEAD").is_none()
         {
-            let (bytes, scale) = if experiments.head {
-                pack_head4(&embd_f16)
+            let (bytes, scale) = if experiments.head == HeadLayout::Cascade {
+                pack_cascade(s, &d_token_embd_f16, vocab)?
             } else {
-                pack_head(&embd_f16)
+                let (bytes, scale) = if experiments.head == HeadLayout::Grouped {
+                    pack_head4(&embd_f16)
+                } else {
+                    pack_head(&embd_f16)
+                };
+                (
+                    s.clone_htod(&bytes)
+                        .map_err(|e| driver_err("head bytes", &e))?,
+                    upload(&scale, "head scales")?,
+                )
             };
             Some(HeadFilter {
                 audit: std::env::var_os("TRITIUM_AUDIT_HEAD").is_some(),
-                bytes: s
-                    .clone_htod(&bytes)
-                    .map_err(|e| driver_err("head bytes", &e))?,
-                scale: upload(&scale, "head scales")?,
+                bytes,
+                scale,
                 estimates: alloc(vocab, "head bounds")?,
             })
         } else {
