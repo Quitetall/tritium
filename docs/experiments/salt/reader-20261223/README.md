@@ -77,3 +77,31 @@ fresh measurements against the recorded inputs. Invalid packed bytes
 must be rejected before a visitor sees them. A valid same-length
 mutation remains detectable at the end of a visit. Preserve the final
 `verify_unchanged` step for package consumers.
+
+## Full checkpoint
+
+The Qwen3.6 27B compact-v1 B3 package at model revision
+`6a9e13bd6fc8f0983b9b99948120bc37f49c13e9` has SHA-256
+`3ef23b9a1b67abce4f1d4f5d063ad8b471f9f3ac72c2bfa7f0d545cfb9515b67`.
+The three runs below matched the manifest package ID, 17,954,200,544
+bytes, 506 tensors, 320,133,120 visited planes, and both summary fields.
+Every run reopened the file, visited the full ordered inventory and
+completed the final package verification. The package did not change.
+
+| Visit order | Strict (s) | Packed visit (s) | Recheck (s) | User CPU (s) | System CPU (s) | Max RSS (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Staged | 212.324 | 98.747 | 62.630 | 132.364 | 41.831 | 28,072 |
+| Baseline | 297.422 | 110.990 | 46.779 | 253.209 | 34.588 | 28,128 |
+| Packed | 148.777 | 68.909 | 32.671 | 110.447 | 27.366 | 27,876 |
+
+These are individual process measurements at different times and host
+loads. File-cache residency and I/O contention differed. Even the final
+recheck, whose implementation was unchanged, varied substantially.
+Use these observations for compatibility and profiling, and the mirrored
+fixtures above for relative comparisons. The probe omits CUDA uploads
+and preserved tensors. To repeat the disk check, use a storage slot.
+
+```bash
+"$OUT/probe" "$BUNDLE/compact.tsalt2" >"$OUT/disk"
+python3 -B "$SRC/verify.py" "$OUT/disk"
+```
