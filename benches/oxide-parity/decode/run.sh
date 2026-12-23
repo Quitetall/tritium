@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare full Rust single-token graph to matched NVCC and mixed implementations.
+# Compare general, fused and packed single-token graphs from one Rust bundle.
 set -euo pipefail
 exe=$(realpath "$1")
 model=$(realpath "$2")

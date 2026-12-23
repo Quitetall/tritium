@@ -158,12 +158,22 @@ compiler fallback, a runtime compiler library and CUDA source reads fail
 the gate. Test rejection paths with `bash tools/nvcc_free_rejections.sh`
 and `bash tools/ada_policy.sh` against a matching Ada bundle.
 
+The static source check also runs in CI. The
+[SHA-256 inventory](../../scripts/tests/legacy_cuda.sha256) pins the
+historical comparison files at `2462e1ab`. No other files belong under
+the excluded kernel directory. The check rejects any change to their
+bytes, new helpers, links and other tracked CUDA C++ sources. Remove an
+entry together with its control only after meeting the
+[verification requirements](../../docs/adr/0204-rust-cuda-consumer.md#verification-and-rollback).
+These files are absent from consumer packages and are never build inputs.
+
 For the default packed graph
 Tritium checks the actual Ada context, supported BitNet target or drafter
 shape, TQ2 storage, FP32 KV, FP16 head and context capacity at load.
 Other shapes use general Rust kernels. `TRITIUM_GEMV_PILOT=base` selects
 that route explicitly, including for differential testing.
 
+Set PARITY to the [Rust comparison driver](../../benches/oxide-parity/decode/README.md#decode-and-training-comparisons).
 For differential testing, pass the matching reference and candidate to
 the checker on a free GPU inside a build slot. It compares entry names,
 parameter widths and mutable buffer contents. The fixtures include page
@@ -174,7 +184,7 @@ launch interface and arithmetic but use simpler row scheduling. Performance
 equivalence across these paths has not been established.
 
 ```bash
-python3 -B benches/oxide-parity/decode/general_check.py "$REFERENCE" "$IMAGES/general/ptx/general.ptx"
+python3 -B benches/oxide-parity/decode/general_check.py --oracle "$PARITY" "$REFERENCE" "$IMAGES/general/ptx/general.ptx"
 ```
 
 Use a separately retained reference with verified provenance. The
