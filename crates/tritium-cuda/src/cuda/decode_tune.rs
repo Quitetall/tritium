@@ -4,7 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, path::Path};
 
-const CACHE: &str = "bitnet-joint-v4";
+const CACHE: &str = "bitnet-joint-v5";
 
 /// No large hashing pass on a cold default or disabled run.
 pub(super) fn needs_identity() -> bool {
@@ -69,6 +69,92 @@ fn ctrl_at(pos: usize, columns: i32) -> [i32; CHAIN_START] {
     let mut ctrl = [0; CHAIN_START];
     ctrl[..5].copy_from_slice(&[1, pos as i32, pos as i32, columns, -1]);
     ctrl
+}
+
+// A single fixed activation does not predict refinement work on generated
+// histories. Start each replay from position zero, and never read a user
+// prompt or an expected continuation from a benchmark. Keep control words
+// identical to launch_first with no early stop.
+const CHAIN_PROBES: [i32; 3] = [32, 1024, 65536];
+const STEPS: usize = 24;
+const _: () = assert!(STEPS > 0 && STEPS <= DRAFT_CHAIN_MAX);
+
+fn chain_header(token: i32, config: Config) -> [i32; CHAIN_START] {
+    let mut header = ctrl_at(0, config.columns(1));
+    header[0] = token;
+    header[4] = 0;
+    header[5] = -1;
+    header[7..].copy_from_slice(&config.stripes);
+    header
+}
+
+fn matches_chain(ctrl: &[i32], expected: &[i32]) -> bool {
+    expected.len() == STEPS
+        && ctrl.len() >= CHAIN_START + STEPS
+        && ctrl[0] == expected[STEPS - 1]
+        && ctrl[1] == STEPS as i32
+        && ctrl[2] == STEPS as i32
+        && ctrl[4] == STEPS as i32
+        && ctrl[6] == 0
+        && &ctrl[CHAIN_START..CHAIN_START + STEPS] == expected
+}
+
+fn exact_winner(logits: &[f32]) -> Option<i32> {
+    let mut winner = None;
+    let mut best = f32::NEG_INFINITY;
+    for (i, &score) in logits.iter().enumerate() {
+        if !score.is_finite() {
+            return None;
+        }
+        if score >= best {
+            winner = i32::try_from(i).ok();
+            best = score;
+        }
+    }
+    winner
+}
+
+// v4 could select exhaustive FP16 from an unrepresentative distribution.
+// An exhaustive head must also improve on the best verified screened
+// trajectory. The fixed-position score remains part of the objective.
+fn choose_finalist(candidates: &[Config], static_ms: &[f32], chain_ms: &[f32]) -> Option<Config> {
+    if candidates.is_empty()
+        || candidates.len() != static_ms.len()
+        || (!chain_ms.is_empty() && candidates.len() != chain_ms.len())
+    {
+        return None;
+    }
+    let valid = |v: f32| v.is_finite() && v > 0.;
+    let mut best = [None; 2];
+    let mut costs = [f32::INFINITY; 2];
+    for (i, &config) in candidates.iter().enumerate() {
+        if !valid(static_ms[i]) {
+            continue;
+        }
+        let chain = if chain_ms.is_empty() {
+            0.
+        } else {
+            if !valid(chain_ms[i]) {
+                continue;
+            }
+            chain_ms[i]
+        };
+        let total = static_ms[i] + chain;
+        let h = usize::from(config.exhaustive);
+        if valid(total) && total < costs[h] {
+            best[h] = Some((config, chain));
+            costs[h] = total;
+        }
+    }
+    let (screened, screened_ms) = best[0]?;
+    if let Some((exhaustive, exhaustive_ms)) = best[1]
+        && !chain_ms.is_empty()
+        && costs[1] < costs[0]
+        && exhaustive_ms < screened_ms
+    {
+        return Some(exhaustive);
+    }
+    Some(screened)
 }
 
 /// A retained logit must have exactly the exhaustive FP16 dot bits.
@@ -362,7 +448,7 @@ impl CudaDecodeModel {
             self.max_ctx,
         ];
         let identity = format!(
-            "joint-v4-{id:032x}-{major}.{minor}-{driver}-{}-{}-{}-{geometry:?}-{:?}-{}-{}-{}",
+            "joint-v5-{id:032x}-{major}.{minor}-{driver}-{}-{}-{}-{geometry:?}-{:?}-{}-{}-{}",
             env!("TRITIUM_SOURCE_ID"),
             env!("TRITIUM_DECODE_IMAGE"),
             weights.finalize(),
@@ -518,6 +604,7 @@ impl CudaDecodeModel {
             }
             self.decode_config = finalists[index];
             let graph = self.record_graph(greedy)?;
+            let mut retained = 0usize;
             for (&pos, (hidden, expected)) in positions.iter().zip(&reference) {
                 let observed = self.probe(&graph, pos)?;
                 let logits = self.probe_logits()?;
@@ -551,6 +638,7 @@ impl CudaDecodeModel {
                     }
                     break;
                 }
+                retained += logits.iter().filter(|&&v| v != f32::NEG_INFINITY).count();
                 let ms = self.time_graph(&graph)?;
                 if !ms.is_finite() || ms <= 0.0 {
                     scores[index] = f32::INFINITY;
@@ -558,17 +646,123 @@ impl CudaDecodeModel {
                 }
                 scores[index] += ms;
             }
+            eprintln!(
+                "decode probe index={index} retained={retained} of {}",
+                positions.len() * self.vocab
+            );
         }
-        let mut winner = None;
-        let mut fastest = f32::INFINITY;
-        for (candidate, score) in finalists.into_iter().zip(scores) {
-            eprintln!("decode finalist {candidate:?} total_ms={score}");
-            if score > 0.0 && score < fastest {
-                winner = Some(candidate);
-                fastest = score;
+
+        let mut chain_scores: Vec<f32> = Vec::new();
+        if greedy && FEEDBACK {
+            // Run only after the fixed KV comparisons. Each chain initializes
+            // row zero, never references the sparse probe prefix, and stops
+            // well before the end of the uncommitted arena.
+            self.decode_config = Config::default();
+            let Some(oracle) = self.chain_reference(&baseline)? else {
+                return Ok(None);
+            };
+            chain_scores = vec![0.; finalists.len()];
+            for index in (0..finalists.len()).chain((0..finalists.len()).rev()) {
+                if !scores[index].is_finite() || !chain_scores[index].is_finite() {
+                    continue;
+                }
+                self.decode_config = finalists[index];
+                let graph = self.record_graph(true)?;
+                for (&seed, wanted) in CHAIN_PROBES.iter().zip(&oracle) {
+                    let Some(elapsed) = self.chain_time(&graph, seed, wanted)? else {
+                        eprintln!("decode chain rejected at finalist {index} seed {seed}");
+                        chain_scores[index] = f32::INFINITY;
+                        break;
+                    };
+                    chain_scores[index] += elapsed;
+                }
             }
         }
-        Ok(winner)
+        for (i, c) in finalists.iter().enumerate() {
+            eprintln!(
+                "decode finalist {c:?} static_ms={} chain_ms={}",
+                scores[i],
+                chain_scores.get(i).copied().unwrap_or(0.)
+            );
+        }
+        Ok(choose_finalist(&finalists, &scores, &chain_scores))
+    }
+
+    fn chain_reference(
+        &mut self,
+        graph: &CudaGraph,
+    ) -> Result<Option<Vec<Vec<i32>>>, BackendError> {
+        if self.max_ctx < STEPS
+            || self.d_ctrl.len() < CHAIN_START + STEPS
+            || CHAIN_PROBES
+                .iter()
+                .any(|&v| v < 0 || v as usize >= self.vocab)
+        {
+            return Ok(None);
+        }
+        let mut reference = Vec::new();
+        for seed in CHAIN_PROBES {
+            let mut token = seed;
+            let mut ids = Vec::with_capacity(STEPS);
+            for pos in 0..STEPS {
+                let mut header = ctrl_at(pos, self.decode_config.columns(pos + 1));
+                header[0] = token;
+                self.cap_stream
+                    .memcpy_htod(&header, &mut self.d_ctrl)
+                    .map_err(|e| driver_err("decode oracle control", &e))?;
+                graph
+                    .launch()
+                    .map_err(|e| driver_err("decode oracle graph", &e))?;
+                let Some(next) = exact_winner(&self.probe_logits()?) else {
+                    return Ok(None);
+                };
+                token = next;
+                ids.push(token);
+            }
+            reference.push(ids);
+        }
+        Ok(Some(reference))
+    }
+
+    fn chain_time(
+        &mut self,
+        graph: &CudaGraph,
+        seed: i32,
+        expected: &[i32],
+    ) -> Result<Option<f32>, BackendError> {
+        let header = chain_header(seed, self.decode_config);
+        let event = || {
+            self.cap_stream
+                .record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
+                .map_err(|e| driver_err("decode feedback event", &e))
+        };
+        let mut samples = [0f32; 3];
+        for sample in &mut samples {
+            self.cap_stream
+                .memcpy_htod(&header, &mut self.d_ctrl)
+                .map_err(|e| driver_err("decode feedback control", &e))?;
+            let start = event()?;
+            for _ in 0..STEPS {
+                graph
+                    .launch()
+                    .map_err(|e| driver_err("decode feedback timing", &e))?;
+            }
+            *sample = start
+                .elapsed_ms(&event()?)
+                .map_err(|e| driver_err("decode feedback elapsed", &e))?;
+            let ctrl = self
+                .cap_stream
+                .clone_dtoh(&self.d_ctrl)
+                .map_err(|e| driver_err("decode feedback verification", &e))?;
+            self.cap_stream
+                .synchronize()
+                .map_err(|e| driver_err("decode feedback sync", &e))?;
+            if !sample.is_finite() || *sample <= 0. || !matches_chain(&ctrl, expected) {
+                return Ok(None);
+            }
+        }
+        samples.sort_by(f32::total_cmp);
+        Ok(Some(samples[1]))
     }
 
     fn probe_logits(&self) -> Result<Vec<f32>, BackendError> {
@@ -630,6 +824,70 @@ impl CudaDecodeModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn real_trajectory_must_confirm_an_exhaustive_head_win() {
+        let screened = Config::default();
+        let other = Config { qkv: 0, ..screened };
+        let full = Config {
+            exhaustive: true,
+            ..other
+        };
+        let plans = [screened, other, full];
+        let fixed = [57.9, 57.6, 56.9];
+        assert_eq!(
+            choose_finalist(&plans, &fixed, &[174., 172., 238.]),
+            Some(other)
+        );
+        assert_eq!(
+            choose_finalist(&plans, &fixed, &[174., 172., 171.]),
+            Some(full)
+        );
+        assert_eq!(
+            choose_finalist(&plans, &fixed, &[174., 172., 172.]),
+            Some(other)
+        );
+        assert_eq!(choose_finalist(&plans, &fixed, &[]), Some(other));
+        assert_eq!(choose_finalist(&plans, &fixed, &[2.]), None);
+        for bad in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(choose_finalist(&plans, &fixed, &[bad, bad, 1.]), None);
+            assert_eq!(
+                choose_finalist(&plans, &[bad, 2., 1.], &[1., 2., bad]),
+                Some(other)
+            );
+        }
+    }
+
+    #[test]
+    fn chain_replay_proves_progress_and_every_decision() {
+        let ids = (1..=STEPS as i32).collect::<Vec<_>>();
+        let mut ctrl = chain_header(
+            32,
+            Config {
+                stripes: [64, 0, 32, 128],
+                ..Config::default()
+            },
+        )
+        .to_vec();
+        assert_eq!(ctrl, [32, 0, 0, 64, 0, -1, 0, 64, 0, 32, 128]);
+        assert!(!matches_chain(&ctrl, &ids));
+        ctrl.extend_from_slice(&ids);
+        for i in [0, 1, 2, 4] {
+            ctrl[i] = STEPS as i32;
+        }
+        assert!(matches_chain(&ctrl, &ids));
+        for i in [0, 1, 2, 4, 6]
+            .into_iter()
+            .chain(CHAIN_START..CHAIN_START + STEPS)
+        {
+            ctrl[i] ^= 1;
+            assert!(!matches_chain(&ctrl, &ids));
+            ctrl[i] ^= 1;
+        }
+        assert_eq!(exact_winner(&[1., 3., -2., 3.]), Some(3));
+        assert_eq!(exact_winner(&[1., f32::NAN]), None);
+        assert_eq!(exact_winner(&[]), None);
+    }
+
     #[test]
     fn joint_search_keeps_projection_and_stripe_scores_together() {
         let base = Config::default();
