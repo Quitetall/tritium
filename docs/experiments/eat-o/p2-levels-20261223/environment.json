@@ -1,0 +1,16 @@
+{
+  "commit": "b0391f1396c1929f6f324b8cf8de52ec63fbe3ad",
+  "cpu": "Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "fashion/train-images-idx3-ubyte": "c59f468a2f672dc815687fe0f83887768d799fd8a3f3276145d20f83aa44d888",
+    "fashion/train-labels-idx1-ubyte": "bad3541b69d912435c50bb6ba87bec294ff4f6a2e1246121d8633921760443d9",
+    "mnist/train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "mnist/train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "executable": "057ef8282c54ccab51a0eecf12591e1b580fea7c3f5d5f3e1694e76dcc7b3836",
+  "host": "Linux-7.3.9-1-cachyos-x86_64-with-glibc2.44",
+  "runner": "1ae0a566096c7f8a4b5979b373eede2964b1b0795a654841df65da19f45ab8aa",
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+  "status": "",
+  "workers": 2
+}
