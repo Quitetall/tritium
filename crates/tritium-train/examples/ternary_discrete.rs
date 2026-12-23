@@ -6,6 +6,8 @@ mod bank;
 mod controls;
 #[path = "ternary_discrete/credit.rs"]
 mod credit;
+#[path = "ternary_discrete/levels.rs"]
+mod levels;
 #[allow(dead_code)]
 #[path = "ternary_lab/model.rs"]
 mod model;
@@ -117,6 +119,11 @@ fn main() -> Result<(), String> {
         && mode == "--finite-replay"
     {
         return replay::export(root, out, seed, steps);
+    }
+    if let [mode, root, arm, shift, seed] = args.as_slice()
+        && mode == "--levels"
+    {
+        return levels::run(root, arm, shift, seed);
     }
     if let [mode, root, arm, seed] = args.as_slice()
         && mode == "--p2-state"
