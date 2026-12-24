@@ -1,8 +1,10 @@
 """Static CUDA migration checks supplement the traced build and execution gates."""
 
 import hashlib
+import io
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -43,23 +45,8 @@ def archived_sources(root):
     }
 
 
-# Complement the filename policy with checks for kernel declarations,
-# launch expressions and source compiler calls inside generators and data.
-# Exclude the two HIP kernels and the negative fixtures by exact path.
-EMBEDDED = re.compile(
-    rb"\b(?:__global__|__device__|__CUDACC__|__launch_bounds__)\b"
-    rb"|\b__shared__\s+\w+\s+\w+\s*\["
-    rb"|\b(?:nvrtc(?:Create|Compile)Program|compile_ptx(?:_with_opts)?)\s*\("
-    rb"|#\s*include\s*[\"<]cuda(?:_runtime(?:_api)?|_fp16|_bf16)?\.h"
-    rb"|<<<[^<>\n]+>>>\s*\("
-    rb"""|\b(?:Command::new|subprocess\.(?:run|call|Popen|check_call))\s*\(\s*\[?\s*["'](?:[^"'\n]*/)?nvcc(?:\.exe)?["']"""
-)
-NVCC_COMMAND = re.compile(rb"^[ \t]*(?:exec[ \t]+)?nvcc(?:[ \t]|$)", re.MULTILINE)
-NON_CUDA = {
-    "crates/tritium-rocm/kernels/tq2_0_add.hip",
-    "crates/tritium-rocm/kernels/gqa_attention_v3.hip",
-    "scripts/tests/test_cuda_source_policy.py",
-}
+SOURCE = runpy.run_path(ROOT / "scripts/_cuda_source.py")
+HIP_KERNELS = {"crates/tritium-rocm/" + name for name in SOURCE["HIP_KERNELS"]}
 
 
 def embedded_sources(root, names):
@@ -81,23 +68,17 @@ def embedded_sources(root, names):
             ):
                 bad.add(name)
                 continue
-        if name in NON_CUDA or not path.is_file():
+        if name == "scripts/tests/test_cuda_source_policy.py" or not path.is_file():
+            continue
+        if name in HIP_KERNELS:
+            with path.open("rb") as stream:
+                if SOURCE["crate_has_cuda_source"](
+                    "tritium-rocm", name.removeprefix("crates/tritium-rocm/"), stream
+                ):
+                    bad.add(name)
             continue
         data = path.read_bytes()
-        if path.suffix.lower() == ".md":
-            # Historical ADRs quote diagnostics and declaration fragments inline.
-            # Keep code blocks, including unlabeled examples, in the scan.
-            data = re.sub(
-                rb"`(?:Invalid __global__ read|__global__|__global__ void \.\.\. \w+\()`",
-                b"",
-                data,
-            )
-        elif b"nvcc" in data and NVCC_COMMAND.search(data):
-            bad.add(name)
-        if any(
-            tag in data
-            for tag in (b"__", b"cuda", b"nvrtc", b"compile_ptx", b"<<<", b"nvcc")
-        ) and EMBEDDED.search(data):
+        if SOURCE["has_cuda_source"](data, markdown=path.suffix.lower() == ".md"):
             bad.add(name)
     return bad
 
@@ -226,6 +207,22 @@ class CudaSourcePolicy(unittest.TestCase):
                 self.skipTest("symlinks unavailable")
             self.assertEqual(embedded_sources(root, ["link.md"]), {"link.md"})
 
+    def test_archive_scan_handles_chunk_boundaries_and_hip(self):
+        inspect = SOURCE["crate_has_cuda_source"]
+        source = b"x" * (1024 * 1024 - 6) + b" __global__ void k()"
+        self.assertTrue(inspect("demo", "src/lib.rs", io.BytesIO(source)))
+        hip = b"#include <hip/hip_runtime.h>\n__global__ void k()"
+        name = "kernels/tq2_0_add.hip"
+        self.assertFalse(inspect("tritium-rocm", name, io.BytesIO(hip)))
+        self.assertTrue(inspect("demo", name, io.BytesIO(hip)))
+        self.assertTrue(inspect("tritium-rocm", "kernels/extra.hip", io.BytesIO(hip)))
+        self.assertTrue(
+            inspect("tritium-rocm", name, io.BytesIO(hip + b"\n#include <cuda.h>"))
+        )
+        self.assertTrue(
+            inspect("tritium-rocm", name, io.BytesIO(hip + b"\ncompile_ptx(s)"))
+        )
+
     def test_scan_distinguishes_renamed_kernels_from_rust_ptx_loading(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -236,6 +233,7 @@ class CudaSourcePolicy(unittest.TestCase):
                 ("helper.sh", b"  exec nvcc -ptx generated"),
                 ("tool.py", b'subprocess.run(["/usr/bin/nvcc", src])'),
                 ("build.rs", b'Command::new("nvcc")'),
+                ("code.py", rb'program = "\n__global__ void embedded() {}"'),
                 ("kernel.inc", b"__global__ void surprise(int* v) {}"),
                 (
                     "nested/run.rs",
