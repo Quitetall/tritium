@@ -1680,8 +1680,9 @@ async fn oversized_body_rejected() {
 #[tokio::test]
 async fn dropped_sse_body_records_client_disconnect() {
     let emitted = Arc::new(AtomicUsize::new(0));
+    const STEP_MS: u64 = 100;
     let mock = MockGenerator {
-        step_delay_ms: 100,
+        step_delay_ms: STEP_MS,
         emitted: Some(emitted.clone()),
         ..MockGenerator::new(vec![1, 2, 3, 4, 5, 6, 7, 8])
     };
@@ -1730,20 +1731,24 @@ async fn dropped_sse_body_records_client_disconnect() {
 
     // The stream-side active gauge drops before the synchronous worker sees
     // the closed receiver, so one in-flight token may still be counted. Wait
-    // for the producer counter itself to stabilize after the disconnect.
+    // for the producer counter itself to stabilize after the disconnect. The
+    // quiet window is several steps long: on a loaded runner one 100 ms step
+    // can take well over 150 ms, and a shorter window then mistakes that
+    // in-flight token for generation continuing.
     let text = metrics(&router).await;
     assert!(
         text.contains("tritium_stream_disconnects_total 1\n"),
         "disconnect was not recorded: {text}"
     );
-    let settled = tokio::time::timeout(Duration::from_secs(3), async {
+    let quiet = Duration::from_millis(5 * STEP_MS);
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
         let mut previous = emitted.load(Ordering::SeqCst);
         let mut stable_for = Duration::ZERO;
         loop {
             let current = emitted.load(Ordering::SeqCst);
             if current == previous {
                 stable_for += Duration::from_millis(10);
-                if stable_for >= Duration::from_millis(150) {
+                if stable_for >= quiet {
                     break current;
                 }
             } else {
@@ -1759,7 +1764,7 @@ async fn dropped_sse_body_records_client_disconnect() {
         emitted_after_settle < 8,
         "worker emitted all tokens after disconnect"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(quiet).await;
     assert_eq!(
         emitted.load(Ordering::SeqCst),
         emitted_after_settle,
