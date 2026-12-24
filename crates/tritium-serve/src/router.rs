@@ -1662,20 +1662,22 @@ async fn chat_completions(
             Some("messages"),
         );
     }
-    let mut contents = Vec::with_capacity(req.messages.len());
-    for message in &req.messages {
-        match message.content.text() {
-            Ok(text) => contents.push(text),
-            Err(message) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    message,
-                    Some("messages"),
-                );
-            }
+    let contents = match req
+        .messages
+        .iter()
+        .map(|message| message.content.text())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(contents) => contents,
+        Err(message) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                Some("messages"),
+            );
         }
-    }
+    };
     let prompt_bytes =
         req.messages
             .iter()
