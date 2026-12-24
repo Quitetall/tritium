@@ -7,7 +7,9 @@
 //!
 //! Engine contract v1 (ADR 0200 §4): every OpenAI chat request field is
 //! honoured, ignored, or refused with 400. [`REQUEST_FIELDS`] is the one
-//! classification table; [`ChatRequest::refused_field`] enforces it.
+//! classification table; [`ChatRequest::refused_field`] enforces it. A
+//! greedy-only route (Qwen4) reclassifies the sampling fields with
+//! [`GREEDY_ONLY_FIELDS`], enforced by [`ChatRequest::refused_field_greedy_only`].
 
 use std::borrow::Cow;
 
@@ -217,6 +219,26 @@ pub const REQUEST_FIELDS: &[(&str, FieldClass, &str)] = &[
         FieldClass::NeutralOnly,
         "none (only null)",
     ),
+];
+
+/// How a greedy-only route treats the fields whose class differs from
+/// [`REQUEST_FIELDS`]; every other field is treated as there. The Qwen4 route
+/// (`ServeConfig::qwen4_greedy`) is greedy-only: an omitted `temperature` is 0,
+/// any other value is refused, and the controls that only shape sampling have
+/// no effect. Mirrored in `docs/serving/engine-contract.md`; a contract test
+/// keeps the two equal.
+pub const GREEDY_ONLY_FIELDS: &[(&str, FieldClass, &str)] = &[
+    (
+        "temperature",
+        FieldClass::NeutralOnly,
+        "0 (greedy); default 0",
+    ),
+    ("top_p", FieldClass::Ignored, "no effect on greedy decoding"),
+    ("top_k", FieldClass::Ignored, "no effect on greedy decoding"),
+    ("min_p", FieldClass::Ignored, "no effect on greedy decoding"),
+    ("seed", FieldClass::Ignored, "no effect on greedy decoding"),
+    ("logprobs", FieldClass::NeutralOnly, "`false`"),
+    ("top_logprobs", FieldClass::NeutralOnly, "none (only null)"),
 ];
 
 /// `stop`: either a single string or up to four strings (OpenAI allows both).
@@ -497,6 +519,37 @@ impl ChatRequest {
             }
         }
         None
+    }
+    /// [`refused_field`](Self::refused_field) for a greedy-only route, with
+    /// [`GREEDY_ONLY_FIELDS`] applied over [`REQUEST_FIELDS`], in table order.
+    /// `temperature` must hold the request's own value, or 0 when the request
+    /// omitted it (the route's default); the wire default of 1 would be
+    /// refused.
+    #[must_use]
+    pub fn refused_field_greedy_only(&self) -> Option<(&'static str, String)> {
+        if self.temperature != 0.0 {
+            return Some((
+                "temperature",
+                format!(
+                    "temperature {} is not supported: this model decodes greedily only; \
+                     send temperature 0 or omit it",
+                    self.temperature
+                ),
+            ));
+        }
+        if self.logprobs {
+            return Some((
+                "logprobs",
+                "logprobs is not supported: this model does not return logprobs".into(),
+            ));
+        }
+        if self.top_logprobs.is_some() {
+            return Some((
+                "top_logprobs",
+                "top_logprobs is not supported: this model does not return logprobs".into(),
+            ));
+        }
+        self.refused_field()
     }
 }
 

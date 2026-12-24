@@ -353,118 +353,27 @@ impl Artifact {
     }
 
     fn qwen(mut loc: Location) -> Result<Self> {
-        use tritium_nn::{
-            Qwen4PleEmbeddingTable, Qwen4PleInt8Residency, Qwen4PleInt8Table, Qwen4PleNgramHasher,
-        };
-        let manifest = loc.path.join("tritium-ternary.json");
-        let data: serde_json::Value = serde_json::from_slice(&read(&manifest, 4 << 20)?)?;
-        let checkpoint = Qwen4TernaryCheckpoint::open(&loc.path, loc.source.as_deref())?;
-        let source = checkpoint.source().canonicalize()?;
-        loc.source = Some(source.clone());
-        let cfg = checkpoint.text();
-        if !tritium_serve::identify::qwen4_is_flagship(&checkpoint, &data) {
-            return Err(Error::invalid(
-                "expected a complete Qwen4-35B-A3B two-plane checkpoint (40 layers)",
-            ));
-        }
-        let dir = source.join("tokenizer-compat");
-        let tok = HfJsonTokenizer::from_chat_files(&dir, cfg.vocab_size as usize)?;
-        let preview = tok
-            .render_chat_prompt_with_options(
-                &[("user", "Hello")],
-                tritium_nn::ChatRenderOptions::default().with_thinking(false),
-                1 << 20,
-            )?
-            .ok_or_else(|| Error::invalid("Qwen4 source chat template missing"))?;
-        if tok.encode(&preview)?.is_empty() {
-            return Err(Error::invalid("empty Qwen4 chat prompt"));
-        }
-        let generation: serde_json::Value =
-            serde_json::from_slice(&read(&source.join("generation_config.json"), 1 << 20)?)?;
-        let stop_ids: Vec<u32> = serde_json::from_value(generation["eos_token_id"].clone())?;
-        if !stop_ids.contains(&tok.eos())
-            || !stop_ids.contains(&cfg.eos_token_id)
-            || !stop_ids.contains(&248046)
-            || !stop_ids.contains(&248044)
-            || stop_ids.iter().any(|&id| id >= cfg.vocab_size)
-            || stop_ids.len() != 2
-            || stop_ids[0] == stop_ids[1]
-        {
-            return Err(Error::invalid(
-                "Qwen4 stop IDs disagree with the tokenizer or vocabulary",
-            ));
-        }
-        let ple = cfg
-            .ple
-            .as_ref()
-            .ok_or_else(|| Error::invalid("Qwen4 PLE configuration missing"))?;
-        if ple.layer_ids.len() != 1 || ple.layer_ids[0] == 0 {
-            return Err(Error::invalid("expected one Qwen4 PLE layer"));
-        }
-        let b3 = data["extensions"].as_array().is_some_and(|ext| {
-            ext.iter()
-                .any(|v| v == tritium_nn::QWEN4_PLE_T2_B3_EXTENSION)
-        });
-        let t2 = b3
-            || data["extensions"]
-                .as_array()
-                .is_some_and(|ext| ext.iter().any(|v| v == tritium_nn::QWEN4_PLE_T2_EXTENSION));
-        let table: Box<dyn Qwen4PleEmbeddingTable> = if let Some(dir) = &loc.ple_int8 {
-            if t2 {
-                return Err(Error::invalid(
-                    "cannot override a T2 checkpoint with an INT8 table",
-                ));
-            }
-            let metadata: serde_json::Value =
-                serde_json::from_slice(&read(&dir.join("ple-int8.json"), 1 << 20)?)?;
-            if metadata["file"] != "ple-int8.safetensors"
-                || metadata["layer"].as_u64() != Some(u64::from(ple.layer_ids[0] - 1))
-            {
-                return Err(Error::invalid("invalid Qwen4 INT8 PLE file or layer"));
-            }
-            Box::new(Qwen4PleInt8Table::open(dir, Qwen4PleInt8Residency::File)?)
-        } else {
-            Box::new(checkpoint.ple_table(ple.layer_ids[0] as usize - 1, 0)?)
-        };
-        let hasher = Qwen4PleNgramHasher::new(ple, cfg.vocab_size, 0)?;
-        if table.rows() != hasher.padded_rows() || table.row_dim() != ple.head_dim() as usize {
-            return Err(Error::invalid("PLE table geometry mismatch"));
-        }
-        let embedding_bytes = table.rows()
-            * if b3 {
-                56
-            } else if t2 {
-                68
-            } else if loc.ple_int8.is_some() {
-                table.row_dim() as u64 + 2
-            } else {
-                table.row_dim() as u64 * 2
-            };
-        let mut checkpoint_bytes =
-            manifest.metadata()?.len() + loc.path.join("preserved.safetensors").metadata()?.len();
-        for index in 0..cfg.num_hidden_layers {
-            checkpoint_bytes += loc
-                .path
-                .join(format!("layer-{index:02}.safetensors"))
-                .metadata()?
-                .len();
-        }
+        // The checks and the opened assets are the engine's, shared with the
+        // `tritium-serve` binary (`--source`).
+        let assets =
+            tritium_serve::qwen4::open(&loc.path, loc.source.as_deref(), loc.ple_int8.as_deref())?;
+        loc.source = Some(assets.source.clone());
         let info = ModelInfo {
-            local_id: fingerprint(&loc, cfg.num_hidden_layers)?,
+            local_id: fingerprint(&loc, assets.layers)?,
             location: loc,
             architecture: "Qwen4-35B-A3B".into(),
-            format: tritium_serve::identify::qwen4_quant_label(&data).into(),
-            layers: cfg.num_hidden_layers,
-            context_limit: tritium_serve::identify::qwen4_served_context(cfg),
-            checkpoint_bytes,
-            embedding_bytes,
-            stop_ids,
+            format: assets.quant.into(),
+            layers: assets.layers,
+            context_limit: assets.context_limit,
+            checkpoint_bytes: assets.checkpoint_bytes,
+            embedding_bytes: assets.embedding_bytes,
+            stop_ids: assets.stop_ids,
             cuda_required: true,
             greedy_only: true,
         };
         Ok(Self {
             info,
-            data: Data::Qwen(Box::new(checkpoint), tok, table),
+            data: Data::Qwen(assets.checkpoint, assets.tokenizer, assets.table),
         })
     }
 }

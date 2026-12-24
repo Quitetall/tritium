@@ -6,6 +6,12 @@
 //! KB in all); no model weights are involved. Paths are normalised to
 //! `<fixtures>`. Regenerate the goldens with
 //! `TRITIUM_BLESS_CONTRACT=1 cargo test -p tritium-serve --features serve --test identify_contract`.
+//!
+//! Build flavours: `identify-*.json` and `probe-*.json` are what a CPU-only
+//! build prints. `identify-*-cuda.json` are what a cuda build prints for the
+//! cases where the flavour changes the answer ([`CUDA_IDENTIFY_CASES`]); every
+//! other case must identify the same on both, which a test checks. Both sets
+//! are compared whatever features the test runs with.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +76,11 @@ impl Fixtures {
             &serde_json::json!({"eos_token_id": [248046, 248044]}),
         );
         self.write("qwen4-source/tokenizer-compat/tokenizer.json", b"{}");
+        self.write("qwen4-source/tokenizer-compat/tokenizer_config.json", b"{}");
+        self.write(
+            "qwen4-source/tokenizer-compat/chat_template.jinja",
+            b"{{ messages }}",
+        );
         let manifest = serde_json::json!({
             "format": "tritium.qwen4-ternary-ptq-safetensors-v2",
             "source": self.path("qwen4-source"),
@@ -334,11 +345,108 @@ fn identify_goldens() {
     }
 }
 
+/// The cases whose identity depends on the build flavour, with the golden a
+/// cuda build prints: it serves Qwen4 (`--source`) and launches the gpu tier.
+const CUDA_IDENTIFY_CASES: &[(&str, &str)] = &[
+    ("qwen4", "identify-qwen4-ternary-cuda.json"),
+    ("bitnet.gguf", "identify-bitnet-gguf-cuda.json"),
+    ("bundle", "identify-salt-bundle-v3-cuda.json"),
+];
+
+/// Goldens for a cuda build, whatever features this test runs with.
+#[test]
+fn identify_goldens_for_a_cuda_build() {
+    let fixtures = Fixtures::build("identify-cuda");
+    let identity = |input: &str, cuda: bool| {
+        let mut value = identify_for(&fixtures.path(input), Binary { cuda })
+            .unwrap_or_else(|e| panic!("{input}: {e}"))
+            .to_json();
+        if input == "qwen4" {
+            normalise_qwen4_bytes(&fixtures, &mut value);
+        }
+        normalise(
+            &(serde_json::to_string_pretty(&value).unwrap() + "\n"),
+            &fixtures.0,
+        )
+    };
+    for (input, _) in IDENTIFY_CASES {
+        let (cpu, cuda) = (identity(input, false), identity(input, true));
+        match CUDA_IDENTIFY_CASES.iter().find(|(case, _)| case == input) {
+            Some((_, golden)) => {
+                assert_ne!(
+                    cpu, cuda,
+                    "{input}: same on both flavours; drop its cuda golden"
+                );
+                check(golden, &cuda);
+            }
+            None => assert_eq!(
+                cpu, cuda,
+                "{input}: depends on the flavour; add a cuda golden"
+            ),
+        }
+    }
+}
+
+/// A cuda build serves Qwen4 through `--source`, greedy only, at the served
+/// 2,048-token tier; a CPU build refuses it with the reason.
+#[test]
+fn qwen4_is_served_only_by_a_cuda_build() {
+    let fixtures = Fixtures::build("qwen4-flavours");
+    let path = fixtures.path("qwen4");
+    let cpu = identify_for(&path, Binary { cuda: false })
+        .unwrap()
+        .to_json();
+    assert_eq!(cpu["supported"], false);
+    assert!(
+        cpu["reason"]
+            .as_str()
+            .unwrap()
+            .contains("needs a cuda build")
+    );
+    assert_eq!(cpu["launch"], serde_json::json!({}));
+    let cuda = identify_for(&path, Binary { cuda: true })
+        .unwrap()
+        .to_json();
+    assert_eq!(cuda["supported"], true);
+    assert_eq!(cuda["reason"], serde_json::Value::Null);
+    assert_eq!(
+        cuda["launch"],
+        serde_json::json!({"gpu": ["--source", path, "--backend", "cuda", "--ctx", "2048"]})
+    );
+    for json in [&cpu, &cuda] {
+        assert_eq!(
+            json["capabilities"]["sampling"],
+            serde_json::json!(["greedy"])
+        );
+        assert_eq!(json["capabilities"]["tools"], false);
+        assert_eq!(json["capabilities"]["logprobs"], false);
+        assert_eq!(json["context"]["tiers"][0]["name"], "gpu");
+        assert_eq!(json["context"]["tiers"][0]["max_ctx"], 2048);
+    }
+    // A checkpoint whose source lacks the chat template cannot be served.
+    std::fs::remove_file(fixtures.path("qwen4-source/tokenizer-compat/chat_template.jinja"))
+        .unwrap();
+    let missing = identify_for(&path, Binary { cuda: true })
+        .unwrap()
+        .to_json();
+    assert_eq!(missing["supported"], false);
+    assert!(
+        missing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("chat_template.jinja"),
+        "{missing}"
+    );
+}
+
 #[test]
 fn identify_reports_the_contract_shape() {
     let fixtures = Fixtures::build("shape");
-    for (input, _) in IDENTIFY_CASES {
-        let json = identify_for(&fixtures.path(input), Binary { cuda: false })
+    for (input, cuda) in IDENTIFY_CASES
+        .iter()
+        .flat_map(|(input, _)| [(*input, false), (*input, true)])
+    {
+        let json = identify_for(&fixtures.path(input), Binary { cuda })
             .unwrap()
             .to_json();
         assert_eq!(json["schema"], "tritium-identify/1");
@@ -421,7 +529,8 @@ mod binary {
         let bundle = fixtures.path("bundle");
         let bitnet = fixtures.path("bitnet.gguf");
         let cache = fixtures.path("calibration-cache.trit");
-        let cases: [(&str, Vec<&std::ffi::OsStr>); 4] = [
+        let qwen4 = fixtures.path("qwen4");
+        let cases: [(&str, Vec<&std::ffi::OsStr>); 5] = [
             ("probe-plain.json", vec!["--probe".as_ref()]),
             (
                 "probe-bundle.json",
@@ -435,9 +544,19 @@ mod binary {
                 "probe-source-refuse-calibration-cache.json",
                 vec!["--probe".as_ref(), "--source".as_ref(), cache.as_os_str()],
             ),
+            (
+                "probe-source-qwen4-ternary.json",
+                vec!["--probe".as_ref(), "--source".as_ref(), qwen4.as_os_str()],
+            ),
         ];
         for (golden, args) in cases {
-            check(golden, &probe_text(&run(&args), &fixtures.0));
+            let mut text = probe_text(&run(&args), &fixtures.0);
+            if golden == "probe-source-qwen4-ternary.json" {
+                let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                normalise_qwen4_bytes(&fixtures, &mut json["identify"]);
+                text = serde_json::to_string_pretty(&json).unwrap() + "\n";
+            }
+            check(golden, &text);
         }
     }
 
@@ -462,12 +581,149 @@ mod binary {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
     }
 
+    fn stderr(output: &std::process::Output) -> String {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    /// `--source` refuses what this build cannot serve with the `--identify`
+    /// reason, before any model or device work: Qwen4 as `backend_unavailable`
+    /// (a cuda build serves it), the rest as `model_invalid`.
     #[test]
-    fn source_is_probe_only_in_this_build() {
-        let output = run(&["--source".as_ref(), "model.gguf".as_ref()]);
+    fn source_refuses_what_this_build_cannot_serve() {
+        let fixtures = Fixtures::build("source");
+        for (input, code, needle) in [
+            ("qwen4", 3, "fatal[backend_unavailable]: --source"),
+            ("qwen4", 3, "Qwen4 needs a cuda build"),
+            ("qwen4-incomplete", 5, "fatal[model_invalid]: --source"),
+            (
+                "qwen35.gguf",
+                5,
+                "qwen35 GGUF: not yet served by this binary",
+            ),
+            ("calibration-cache.trit", 5, "calibration cache"),
+            ("random.bin", 5, "not a recognised model file"),
+            ("converted", 5, "serve it with --converted"),
+        ] {
+            let path = fixtures.path(input);
+            let output = run(&["--source".as_ref(), path.as_os_str()]);
+            assert_eq!(output.status.code(), Some(code), "{input}: {output:?}");
+            assert!(stderr(&output).contains(needle), "{input}: {output:?}");
+        }
+        let output = run(&["--source".as_ref(), "/nonexistent/tritium-model".as_ref()]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+    }
+
+    /// `--source` is one of the exclusive model sources, loopback only, and
+    /// serves a BitNet GGUF exactly as `--model` would.
+    #[test]
+    fn source_dispatches_like_the_matching_flag() {
+        let fixtures = Fixtures::build("source-dispatch");
+        let bitnet = fixtures.path("bitnet.gguf");
+        let output = run(&[
+            "--source".as_ref(),
+            bitnet.as_os_str(),
+            "--model".as_ref(),
+            bitnet.as_os_str(),
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("provide exactly one of --source <path>"));
+        let output = run(&[
+            "--source".as_ref(),
+            bitnet.as_os_str(),
+            "--host".as_ref(),
+            "0.0.0.0".as_ref(),
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("--source requires loopback --host"));
+        // The header-only fixture has no weights, so the `--model` loader
+        // refuses it: the same failure `--model` gives, before any listener.
+        let by_source = run(&["--source".as_ref(), bitnet.as_os_str()]);
+        let by_model = run(&["--model".as_ref(), bitnet.as_os_str()]);
+        assert_eq!(by_source.status.code(), Some(5), "{by_source:?}");
+        assert_eq!(by_source.status.code(), by_model.status.code());
+        assert_eq!(stderr(&by_source), stderr(&by_model));
+    }
+}
+
+/// A cuda build serves Qwen4 through `--source`. These run the real binary
+/// with no device visible: identification and launch validation happen
+/// before any device work, so they need no GPU.
+#[cfg(feature = "cuda")]
+mod cuda_binary {
+    use super::*;
+    use std::process::Command;
+
+    fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tritium-serve"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("TRITIUM_") {
+                command.env_remove(name);
+            }
+        }
+        command.env("CUDA_VISIBLE_DEVICES", "");
+        command.args(args).output().expect("run tritium-serve")
+    }
+
+    #[test]
+    fn identify_flag_reports_qwen4_served() {
+        let fixtures = Fixtures::build("cuda-flag");
+        let path = fixtures.path("qwen4");
+        let output = run(&["--identify".as_ref(), path.as_os_str()]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["supported"], true, "{json}");
+        assert_eq!(
+            json["launch"]["gpu"],
+            serde_json::json!(["--source", path, "--backend", "cuda", "--ctx", "2048"])
+        );
+        assert_eq!(
+            json,
+            identify_for(&path, Binary { cuda: true })
+                .unwrap()
+                .to_json()
+        );
+    }
+
+    #[test]
+    fn qwen4_source_validates_the_launch_before_loading() {
+        let fixtures = Fixtures::build("cuda-launch");
+        let path = fixtures.path("qwen4");
+        for (extra, needle) in [
+            (&["--backend", "cpu"][..], "Qwen4 needs --backend cuda"),
+            (
+                &["--backend", "cuda", "--ctx", "4096"],
+                "--ctx must be in 1..=2048",
+            ),
+            (&["--backend", "cuda", "--spec", "lookup"], "Qwen4 forbids"),
+            (
+                &["--backend", "cuda", "--batch-slots", "2"],
+                "Qwen4 forbids",
+            ),
+            (
+                &["--backend", "cuda", "--host", "0.0.0.0"],
+                "--source requires loopback",
+            ),
+        ] {
+            let mut args = vec!["--source".as_ref(), path.as_os_str()];
+            args.extend(extra.iter().map(std::ffi::OsStr::new));
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(1), "{extra:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(needle),
+                "{extra:?}: {output:?}"
+            );
+        }
+        // The header-only fixture passes --identify but has no real tokenizer:
+        // the shared loader (`qwen4::open`) refuses it before any device work.
+        let output = run(&[
+            "--source".as_ref(),
+            path.as_os_str(),
+            "--backend".as_ref(),
+            "cuda".as_ref(),
+        ]);
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("only with --probe"),
+            String::from_utf8_lossy(&output.stderr).contains("fatal[model_invalid]: --source"),
             "{output:?}"
         );
     }

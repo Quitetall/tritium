@@ -21,7 +21,10 @@ the number; a removal or a change in meaning increments it, with an ADR. Golden
 `--identify` and `--probe` outputs for small synthetic fixtures are checked in
 under [`contract-v1/`](contract-v1/) (paths normalised to `<fixtures>`, version
 fields to `<version>`); `crates/tritium-serve/tests/identify_contract.rs`
-regenerates and compares them.
+regenerates and compares them. `identify-*.json` and `probe-*.json` are what a
+CPU-only build prints; `identify-*-cuda.json` are what a cuda build prints for
+the formats whose answer depends on the build (Qwen4, BitNet GGUF, bundle).
+Every other fixture identifies the same on both builds, which the test checks.
 
 ## Identify
 
@@ -54,7 +57,7 @@ What is detected today:
 
 | `format` | Detected by | `supported` in this release |
 |---|---|---|
-| `qwen4-ternary` | directory with `tritium-ternary.json`; the layer and preserved safetensors headers and the source `config.json` are opened | no: `tritium serve` (tritium-cli, CUDA build) serves it; `tritium-serve` gains it in a later contract PR |
+| `qwen4-ternary` | directory with `tritium-ternary.json`; the layer and preserved safetensors headers and the source `config.json` are opened, and the source `generation_config.json` and `tokenizer-compat/` tokenizer, tokenizer config and chat template must exist | cuda build: yes, `--source <dir> --backend cuda`. CPU build: no, "Qwen4 needs a cuda build" |
 | `bitnet-gguf` | `GGUF` magic, `general.architecture` `bitnet` or `bitnet-b1.58`, I2_S, TQ1_0, TQ2_0 or Q2_0 tensors | yes, `--model` |
 | `salt-bundle-v3` | directory with `tritium.json` `schema_version: 3` (the same reading as `--probe --bundle`) | yes, `--bundle`, if the `compact-v1` profile file is present |
 | `converted`, `typed-trit`, `qtea` | `model.tslb`; `.trit` manifest with `levels` + `architecture`; `.trit` manifest profile `tritium.qtea-*` | no: not yet described by `--identify`; they still load through `--converted`, `--typed` and `--qtea` |
@@ -74,8 +77,9 @@ it a measured research bundle and `experimental`; `qwen4-ternary` is
 `capabilities.sampling` lists the request controls that change the output.
 The shared route lists `greedy`, `temperature`, `top_k`, `top_p`, `min_p` and
 `seed`: `temperature` 0 is greedy, any other value samples, shaped by the
-others (see "HTTP requests (v1)" below). The Qwen4 route is greedy only and
-refuses `logprobs`. No format serves `tools`, `vision` or `embeddings` yet.
+others (see "HTTP requests (v1)" below). Qwen4 lists `greedy` only: its route
+refuses `temperature > 0` and `logprobs` (see "Greedy-only route (Qwen4)"
+below). No format serves `tools`, `vision` or `embeddings` yet.
 
 `memory` and `context`:
 
@@ -126,9 +130,7 @@ without loading a model or touching a device. It keeps every
 | `bundle` | present with `--bundle`: see below |
 | `identify` | present with `--source <path>`: the `--identify` object for that path |
 
-`--source` is accepted only together with `--probe` in this release; serving
-from `--source` is a later contract PR. A `--source` path that cannot be read
-exits 1.
+With `--probe`, a `--source` path that cannot be read exits 1.
 
 `bundle` (read from the bundle's `tritium.json` and `config.json`):
 
@@ -146,11 +148,42 @@ exits 1.
 Device memory for a fast-tier launch is about `resident_bytes + fast_state_bytes
 + ctx * fast_kv_bytes_per_token`, plus a few hundred MB of CUDA context and scratch.
 
+## Source
+
+    tritium-serve --source <path> [options]
+
+`--source` (ADR 0200 §3) identifies `<path>` exactly as `--identify` does, then
+serves it as the flag for its format would:
+
+| `format` | Served as |
+|---|---|
+| `qwen4-ternary` | the Qwen4 resident path; cuda builds only, with `--backend cuda` |
+| `bitnet-gguf` | `--model <file>` (a directory holding one `.gguf` serves that file) |
+| `salt-bundle-v3` | `--bundle <dir>` |
+
+`--source` is the only way to serve Qwen4 from `tritium-serve`; `--bundle`,
+`--model`, `--converted`, `--typed` and `--qtea` keep their meaning. `--source`
+binds loopback only and has no `--config` or `TRITIUM_*` form. A path this
+build cannot serve exits before loading anything, with `--identify`'s `reason`:
+`fatal[backend_unavailable]` (3) when a cuda build would serve it (Qwen4 on a
+CPU build), `fatal[model_invalid]` (5) otherwise. An unreadable path exits 1.
+
+For Qwen4, `--ctx` sets the context the resident executor allocates, at most
+the `gpu` tier's `max_ctx` (2,048 today) and that by default; `--raw-tokens`,
+`--spec`, `--draft-model`, `--batch-slots` above 1 and `--kv-pool-tokens` are
+refused. The model loads on `cuda:0` of the visible devices
+(`CUDA_VISIBLE_DEVICES`). Loading fails as `backend_init` (4) when the device
+cannot be opened, `out_of_memory` (6) below the loader's free-memory floor
+(18 GiB), and `model_invalid` (5) otherwise. Requests are served by the
+greedy-only route below. `tritium serve` (tritium-cli) runs the same loader,
+generator and route.
+
 ## Launch flags an engine manager needs
 
 | Flag | Meaning |
 |---|---|
-| `--bundle <dir>` / `--model <gguf>` / `--converted <dir>` | model source, exactly one |
+| `--source <path>` | model source detected from the path (above); loopback only |
+| `--bundle <dir>` / `--model <gguf>` / `--converted <dir>` | model source, exactly one of these or `--source` |
 | `--profile <name>` | bundle profile (default `compact-v1`) |
 | `--backend cpu\|cuda` | must be one of the probe's `backends` |
 | `--numerics exact\|fast` | bundle numerics tier. `exact` (default): bit-identical host forward. `fast`: the device-resident CUDA executor, gated on relative error and greedy agreement against `exact` (`qwen36_resident_parity`); falls back to `exact` where it cannot run (a non-bundle source, the CPU backend, a bundle it does not serve, a request longer than its context); the fallback is noted on stderr, never an error. Must be one of the probe's `numerics`. |
@@ -189,7 +222,8 @@ timeout, and read the exit status and stderr if the process exits first.
 ## HTTP requests (v1)
 
 Engine contract v1 (ADR 0200 §4) for `POST /v1/chat/completions` on the shared
-route. The Qwen4 route keeps its own stricter rules until its own change lands.
+route. The Qwen4 route applies the same table with its sampling fields
+reclassified ("Greedy-only route (Qwen4)" below).
 `GET /health` is an alias of `GET /healthz`: same handler, same status codes,
 same body.
 
@@ -275,6 +309,32 @@ on the same build and decode path (the plain, batched and speculative paths
 draw differently). An absent `seed` uses a fixed default, so
 unseeded requests are reproducible too. Defaults are unchanged: `temperature`
 1 on the shared route.
+
+### Greedy-only route (Qwen4)
+
+Qwen4 decodes greedily only (`capabilities.sampling: ["greedy"]`). Its route
+accepts the full request shape above, with these fields reclassified; every
+other field is treated as in the shared table, including its refusals (non-empty
+`tools`, non-neutral penalties, JSON `response_format`, ...). The table is
+`GREEDY_ONLY_FIELDS` in `crates/tritium-serve/src/dto.rs`; a contract test keeps
+the two identical.
+
+| Field | Class | Rule or neutral value |
+|---|---|---|
+| `temperature` | neutral only | 0 (greedy); default 0 |
+| `top_p` | ignored | no effect on greedy decoding |
+| `top_k` | ignored | no effect on greedy decoding |
+| `min_p` | ignored | no effect on greedy decoding |
+| `seed` | ignored | no effect on greedy decoding |
+| `logprobs` | neutral only | `false` |
+| `top_logprobs` | neutral only | none (only null) |
+
+An omitted `temperature` is 0 on this route, so a request that sets only
+`top_p`, `top_k`, `min_p` or `seed` is greedy and those fields have no effect,
+as on the shared route at `temperature: 0`. Any other `temperature` is refused
+with 400, `param: "temperature"`. `chat_template_kwargs.enable_thinking`
+defaults to `false` here. The route serves the context the model was launched
+with (`--ctx`, at most 2,048 tokens today).
 
 ## Exit codes
 

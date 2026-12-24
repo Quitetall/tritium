@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use tritium_nn::Tokenizer;
-use tritium_serve::dto::REQUEST_FIELDS;
+use tritium_serve::dto::{FieldClass, GREEDY_ONLY_FIELDS, REQUEST_FIELDS};
 use tritium_serve::{
     AdmissionPolicy, FinishReason, GenError, GenRequest, Generator, IdPassthroughTokenizer,
     MockGenerator, PrincipalRateLimit, RequestLimits, Sampling, ServeConfig, Step, build_router,
@@ -3151,29 +3151,306 @@ async fn health_is_an_alias_of_healthz() {
     }
 }
 
-/// The table in `docs/serving/engine-contract.md` is `REQUEST_FIELDS`.
-#[test]
-fn documented_field_table_matches_code() {
+/// The `| `field` | class | rule |` rows of the engine contract between the
+/// `start` heading and the next heading.
+fn documented_fields(start: &str) -> Vec<(String, String)> {
     let doc = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../docs/serving/engine-contract.md"),
     )
     .unwrap();
     let section = doc
-        .split("## HTTP requests (v1)")
+        .split(&format!("\n{start}\n"))
         .nth(1)
-        .expect("HTTP requests (v1) section");
-    let rows: Vec<(String, String)> = section
+        .unwrap_or_else(|| panic!("{start} section"));
+    section
         .lines()
+        .take_while(|line| !line.starts_with('#'))
         .filter_map(|line| {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
             let field = cells.get(1)?.strip_prefix('`')?.strip_suffix('`')?;
             Some((field.to_owned(), (*cells.get(2)?).to_owned()))
         })
-        .collect();
-    let code: Vec<(String, String)> = REQUEST_FIELDS
+        .collect()
+}
+
+fn coded(table: &[(&str, FieldClass, &str)]) -> Vec<(String, String)> {
+    table
         .iter()
         .map(|(f, class, _)| ((*f).to_owned(), class.as_str().to_owned()))
-        .collect();
-    assert_eq!(rows, code);
+        .collect()
+}
+
+/// The table in `docs/serving/engine-contract.md` is `REQUEST_FIELDS`.
+#[test]
+fn documented_field_table_matches_code() {
+    assert_eq!(
+        documented_fields("## HTTP requests (v1)"),
+        coded(REQUEST_FIELDS)
+    );
+}
+
+/// The greedy-only table in the engine contract is `GREEDY_ONLY_FIELDS`, and
+/// it only reclassifies fields the shared table knows.
+#[test]
+fn documented_greedy_only_table_matches_code() {
+    assert_eq!(
+        documented_fields("### Greedy-only route (Qwen4)"),
+        coded(GREEDY_ONLY_FIELDS)
+    );
+    for (field, class, _) in GREEDY_ONLY_FIELDS {
+        let shared = REQUEST_FIELDS.iter().find(|(f, _, _)| f == field);
+        assert!(
+            shared.is_some_and(|(_, c, _)| c != class),
+            "{field}: not a reclassified shared field"
+        );
+    }
+}
+
+// ---- The Qwen4 route (ADR 0200 §4): greedy only, the shared tolerance table ----
+
+/// A source-template tokenizer over the passthrough ids: it renders a chat as
+/// its contents joined by spaces and records the `enable_thinking` input.
+struct RenderingTokenizer {
+    thinking: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
+    inner: IdPassthroughTokenizer,
+}
+
+impl Tokenizer for RenderingTokenizer {
+    fn render_chat_prompt(
+        &self,
+        messages: &[(&str, &str)],
+        _: usize,
+    ) -> Result<Option<String>, tritium_nn::NnError> {
+        Ok(Some(
+            messages
+                .iter()
+                .map(|(_, content)| content.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ))
+    }
+    fn render_chat_prompt_with_options(
+        &self,
+        messages: &[(&str, &str)],
+        options: tritium_nn::ChatRenderOptions,
+        max_output_bytes: usize,
+    ) -> Result<Option<String>, tritium_nn::NnError> {
+        self.thinking
+            .lock()
+            .unwrap()
+            .push(options.enable_thinking());
+        self.render_chat_prompt(messages, max_output_bytes)
+    }
+    fn encode(&self, text: &str) -> Result<Vec<u32>, tritium_nn::NnError> {
+        self.inner.encode(text)
+    }
+    fn decode(&self, tokens: &[u32]) -> Result<String, tritium_nn::NnError> {
+        self.inner.decode(tokens)
+    }
+    fn bos(&self) -> u32 {
+        self.inner.bos()
+    }
+    fn eos(&self) -> u32 {
+        self.inner.eos()
+    }
+}
+
+/// The resident Qwen4 generator's request contract without a GPU: it fails
+/// anything but greedy decoding without logprobs, as `Qwen4Resident` does.
+struct GreedyOnly {
+    seen: Seen,
+    inner: MockGenerator,
+}
+
+impl Generator for GreedyOnly {
+    fn generate(
+        &mut self,
+        req: &GenRequest,
+        on_step: &mut dyn FnMut(Step) -> bool,
+    ) -> Result<(), GenError> {
+        self.seen.lock().unwrap().push(req.clone());
+        if req.sampling != Sampling::Greedy || req.logprobs.is_some() {
+            return Err(GenError::Backend(
+                "Qwen4 requires greedy decoding without logprobs".into(),
+            ));
+        }
+        self.inner.generate(req, on_step)
+    }
+    fn n_ctx(&self) -> usize {
+        2048
+    }
+    fn vocab(&self) -> usize {
+        self.inner.vocab()
+    }
+}
+
+type Thinking = Arc<std::sync::Mutex<Vec<Option<bool>>>>;
+
+/// The route `tritium-serve --source <qwen4>` and `tritium serve` build.
+fn qwen4_router() -> (Router, Seen, Thinking) {
+    let seen = Seen::default();
+    let thinking = Thinking::default();
+    let mut cfg = ServeConfig::default();
+    cfg.qwen4_greedy = true;
+    let (router, _) = build_router(
+        Box::new(GreedyOnly {
+            seen: seen.clone(),
+            inner: MockGenerator::new(vec![10, 11, 12, 13]),
+        }),
+        Arc::new(RenderingTokenizer {
+            thinking: thinking.clone(),
+            inner: IdPassthroughTokenizer::default(),
+        }),
+        cfg,
+    );
+    (router, seen, thinking)
+}
+
+#[tokio::test]
+async fn qwen4_route_serves_a_realistic_lamu_request_greedily() {
+    let (router, seen, thinking) = qwen4_router();
+    // LAMU omits unset samplers: a profile without `temperature`, and one
+    // with an explicit 0, are both greedy here (the route's default).
+    let mut omitted = lamu_request();
+    omitted.as_object_mut().unwrap().remove("temperature");
+    let mut zero = lamu_request();
+    zero["temperature"] = json!(0);
+    for body in [omitted, zero] {
+        let (status, bytes) = send(&router, chat(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let chunks = sse_chunks(&parse_sse(&bytes));
+        assert!(chunks.last().unwrap()["usage"].is_object());
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "10 11 12 13");
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for req in seen.iter() {
+        // Content parts concatenate; top_k/top_p/min_p shape nothing at greedy.
+        assert_eq!(req.prompt_tokens, vec![7, 1, 2, 5, 1, 2]);
+        assert_eq!(req.max_new, 4);
+        assert_eq!(req.sampling, Sampling::Greedy);
+        assert_eq!(req.logprobs, None);
+    }
+    // Source thinking defaults off on this route.
+    assert_eq!(*thinking.lock().unwrap(), vec![Some(false), Some(false)]);
+}
+
+#[tokio::test]
+async fn qwen4_route_refuses_sampling_naming_the_field() {
+    let (router, seen, _) = qwen4_router();
+    // LAMU's request with its sampling profile (temperature 0.7) asks for
+    // sampling, which this route does not implement.
+    let (status, bytes) = send(&router, chat(lamu_request())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["param"], "temperature");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("temperature 0.7"), "{message}");
+    assert!(message.contains("greedily"), "{message}");
+    let base = user(json!({}));
+    for (field, extra) in [
+        ("temperature", json!({"temperature":1})),
+        ("temperature", json!({"temperature":2,"top_p":0.9,"seed":1})),
+        ("logprobs", json!({"logprobs":true})),
+        ("logprobs", json!({"logprobs":true,"top_logprobs":2})),
+        ("top_logprobs", json!({"top_logprobs":0})),
+        // The shared table's refusals hold on this route too.
+        ("repeat_penalty", json!({"repeat_penalty":1.1})),
+        (
+            "response_format",
+            json!({"response_format":{"type":"json_object"}}),
+        ),
+        (
+            "tools",
+            json!({"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}),
+        ),
+        ("tool_choice", json!({"tool_choice":"required"})),
+        ("n", json!({"n":2})),
+    ] {
+        let mut body = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (status, bytes) = send(&router, chat(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{extra}");
+        assert_eq!(error["error"]["param"], field, "{extra}");
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(field),
+            "{extra}: {error}"
+        );
+    }
+    // Refused requests never reach the generator.
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn qwen4_route_tolerates_the_full_openai_shape() {
+    let (router, seen, thinking) = qwen4_router();
+    for extra in [
+        json!({}),
+        json!({"temperature":0,"top_p":0.5,"top_k":3,"min_p":0.2,"seed":11}),
+        json!({"top_p":0.9}),
+        json!({"user":"u","metadata":{"k":"v"},"store":false,"cache_prompt":true}),
+        json!({"n":1,"presence_penalty":0,"frequency_penalty":0,"repeat_penalty":1,"logit_bias":{}}),
+        json!({"response_format":{"type":"text"},"tools":[],"tool_choice":"auto","parallel_tool_calls":false}),
+        json!({"tools":null,"response_format":null,"logprobs":false,"top_logprobs":null}),
+        json!({"max_completion_tokens":2,"stream_options":null}),
+        json!({"mirostat":2,"typical_p":0.5,"some_vendor_field":{"x":1}}),
+        json!({"chat_template_kwargs":{"enable_thinking":true}}),
+    ] {
+        let mut body = user(json!({}));
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (status, bytes) = send(&router, chat(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{extra}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 10);
+    for req in seen.iter() {
+        assert_eq!(req.prompt_tokens, vec![1, 2]);
+        assert_eq!(req.max_new, 2);
+        assert_eq!(req.sampling, Sampling::Greedy);
+        assert_eq!(req.logprobs, None);
+    }
+    // An explicit thinking control is the client's; otherwise it is off.
+    let thinking = thinking.lock().unwrap();
+    assert_eq!(thinking[..9], [Some(false); 9]);
+    assert_eq!(thinking[9], Some(true));
+}
+
+#[tokio::test]
+async fn qwen4_route_keeps_text_parts_and_refuses_other_parts() {
+    let (router, seen, _) = qwen4_router();
+    let parts = json!({"model":"tritium","max_tokens":1,"messages":[{"role":"user","content":[
+        {"type":"text","text":"1 "},{"type":"text","text":"2"}
+    ]}]});
+    assert_eq!(send(&router, chat(parts)).await.0, StatusCode::OK);
+    let image = json!({"model":"tritium","messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}
+    ]}]});
+    let (status, bytes) = send(&router, chat(image)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"]["param"], "messages");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap()[0].prompt_tokens, vec![1, 2]);
 }
