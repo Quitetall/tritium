@@ -1,14 +1,25 @@
 //! Precompiled IMMA tile selection and cache validation (ADR 0201).
 //!
 //! Every candidate must match the host integer contraction and ordered
-//! scale fold bit for bit. The driver, tile inventory, architecture,
-//! image digest and shape bucket invalidate stale measurements.
+//! scale fold bit for bit. The driver, physical device, architecture,
+//! image digest, tile inventory and shape bucket invalidate stale measurements.
 //! The portable reference has only its anchor, so it needs no sweep.
 #![allow(dead_code)]
 
 #[cfg(feature = "cuda")]
 use std::path::Path;
 use std::path::PathBuf;
+
+#[cfg(feature = "cuda")]
+pub(crate) mod cache;
+
+#[cfg(feature = "cuda")]
+pub(crate) fn imma_device(sm: (i32, i32), uuid: [u8; 16]) -> String {
+    // Bind the measurement to the GPU independently of visible ordinal.
+    // Keep the hardware identifier itself out of the cache.
+    let digest = blake3::hash(&uuid).to_hex();
+    format!("sm_{}{}-{}", sm.0, sm.1, &digest[..32])
+}
 
 use tritium_core::GemmShape;
 
@@ -22,6 +33,7 @@ use tritium_core::GemmShape;
 /// stays buildable + testable on cpu-only lanes without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "cuda", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "cuda", serde(deny_unknown_fields))]
 pub(crate) struct TileConfig {
     /// Output rows per block tile (multiple of the `mma` M = 16).
     pub(crate) tile_m: u16,
@@ -124,12 +136,8 @@ impl ShapeBucket {
     }
 }
 
-/// The full cache key: GPU arch (`sm_89`), weight dtype tag (`i2sint8` /
-/// `tq2_0`), the shape bucket, and the CUDA/driver version. The version is
-/// load-bearing for invalidation — a toolkit/driver bump can change the JIT'd SASS,
-/// so a stale tuned cubin must not be reused across it. It is part of the on-disk
-/// **filename** (not just a field), so a version change resolves to a different file
-/// and the old one is simply ignored.
+/// The architecture and device digest, pinned image tag, shape bucket
+/// and reported CUDA API version together identify the measured tile.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
     pub(crate) arch: String,
@@ -140,12 +148,12 @@ pub(crate) struct CacheKey {
     pub(crate) cuda_version: u32,
 }
 
-/// Revision 6 retires runtime-compiled tiles. Never reuse a legacy winner.
-pub(crate) const CODEGEN_REV: u32 = 6;
+/// Revision 7 adds per-device checksummed records for precompiled tiles.
+pub(crate) const CODEGEN_REV: u32 = 7;
 
 impl CacheKey {
     /// Stable filesystem-safe string form, e.g.
-    /// `sm_89-i2sint8-m5-n2560-k2560-cuda13030-r6`. The CUDA version and codegen
+    /// `sm_89-i2sint8-m5-n2560-k2560-cuda13030-r7`. The CUDA version and codegen
     /// revision suffixes mean a driver bump or a codegen change keys a *different*
     /// file, transparently invalidating stale entries.
     pub(crate) fn to_key_string(&self) -> String {
@@ -159,59 +167,6 @@ impl CacheKey {
             self.cuda_version,
             CODEGEN_REV
         )
-    }
-}
-
-/// The on-disk tuned-config record. Carries the winning [`TileConfig`] plus the key
-/// fields it was tuned for, so a loaded entry can be cross-checked against the key
-/// it is being looked up under (a defence against a corrupt or mis-named file
-/// silently feeding a wrong-shape config to the launcher). Only built under the
-/// `cuda` feature (it is the serde shape of the cache file).
-#[cfg(feature = "cuda")]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct TunedEntry {
-    /// Cache-format version. Bumped if the record schema changes; a mismatch is
-    /// treated as a cache miss (re-tune) rather than a hard error.
-    pub(crate) schema: u32,
-    pub(crate) arch: String,
-    pub(crate) dtype: String,
-    pub(crate) m_log2: u8,
-    pub(crate) n: u32,
-    pub(crate) k: u32,
-    pub(crate) cuda_version: u32,
-    /// The winning tile.
-    pub(crate) tile: TileConfig,
-}
-
-#[cfg(feature = "cuda")]
-impl TunedEntry {
-    /// Current on-disk schema version. Bump on any breaking record-shape change.
-    pub(crate) const SCHEMA: u32 = 1;
-
-    /// Build a record for `key`'s winning `tile`.
-    pub(crate) fn new(key: &CacheKey, tile: TileConfig) -> Self {
-        TunedEntry {
-            schema: Self::SCHEMA,
-            arch: key.arch.clone(),
-            dtype: key.dtype.to_owned(),
-            m_log2: key.bucket.m_log2,
-            n: key.bucket.n,
-            k: key.bucket.k,
-            cuda_version: key.cuda_version,
-            tile,
-        }
-    }
-
-    /// Whether this record was tuned for exactly `key` (schema + every key field).
-    /// A loaded record that fails this is ignored (treated as a miss).
-    pub(crate) fn matches(&self, key: &CacheKey) -> bool {
-        self.schema == Self::SCHEMA
-            && self.arch == key.arch
-            && self.dtype == key.dtype
-            && self.m_log2 == key.bucket.m_log2
-            && self.n == key.bucket.n
-            && self.k == key.bucket.k
-            && self.cuda_version == key.cuda_version
     }
 }
 
@@ -229,54 +184,17 @@ pub(crate) fn cache_file(dir: &Path, key: &CacheKey) -> PathBuf {
 /// so a corrupt cache file degrades to a re-tune, not a launch failure.
 #[cfg(feature = "cuda")]
 pub(crate) fn load_cached(dir: &Path, key: &CacheKey) -> Option<TileConfig> {
-    let path = cache_file(dir, key);
-    let bytes = std::fs::read(&path).ok()?;
-    let entry: TunedEntry = serde_json::from_slice(&bytes).ok()?;
-    if entry.matches(key)
-        && entry.tile.is_valid()
-        && (key.dtype != "reference-anchor" || entry.tile == TileConfig::AOT_EQUIVALENT)
-    {
-        Some(entry.tile)
-    } else {
-        None
+    if key.cuda_version == 0 {
+        return None;
     }
+    let tile: TileConfig = cache::load(&cache_file(dir, key), &key.to_key_string())?;
+    (tile.is_valid() && (key.dtype != "reference-anchor" || tile == TileConfig::AOT_EQUIVALENT))
+        .then_some(tile)
 }
 
-/// Persist the winning `tile` for `key` under `dir`, creating `dir` if needed.
-///
-/// The write is atomic-ish: serialise to a temp file in the same directory, then
-/// `rename` over the target, so a concurrent reader never observes a half-written
-/// file (rename is atomic on the same filesystem). A persistence failure is returned
-/// to the caller, which logs-and-continues (an un-cached but correct launch is fine).
-///
-/// # Errors
-/// [`std::io::Error`] if the directory cannot be created or the file cannot be
-/// written/renamed.
 #[cfg(feature = "cuda")]
-pub(crate) fn store_cached(dir: &Path, key: &CacheKey, tile: TileConfig) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let entry = TunedEntry::new(key, tile);
-    let json = serde_json::to_vec_pretty(&entry)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    // A process may tune the same shape on multiple worker threads.
-    // Never share a writer between concurrent attempts or follow a stale link.
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let tmp = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        key.to_key_string(),
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed),
-    ));
-    let mut file = std::fs::File::create_new(&tmp)?;
-    let result = file.write_all(&json);
-    drop(file);
-    let result = result.and_then(|()| std::fs::rename(&tmp, cache_file(dir, key)));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+fn store_cached(dir: &Path, key: &CacheKey, tile: TileConfig) -> std::io::Result<()> {
+    cache::store(&cache_file(dir, key), &key.to_key_string(), tile)
 }
 
 /// On-disk autotune cache directory: `$XDG_CACHE_HOME/tritium` if set, else
@@ -296,11 +214,11 @@ pub(crate) fn cache_dir() -> PathBuf {
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CandidateResult {
-    /// Whether the candidate produced a result within the vs-reference tolerance.
+    /// Whether every result bit matched the host reference.
     /// A `false` here means the launch geometry is mis-shaped (a correctness bug in
     /// the candidate), so the tile is rejected outright regardless of speed.
     pub(crate) correct: bool,
-    /// Median wall-clock seconds over the timing repetitions (lower is better). Only
+    /// Minimum synchronized seconds over the timing repetitions. Only
     /// meaningful when `correct`.
     pub(crate) seconds: f64,
 }
@@ -316,7 +234,7 @@ pub(crate) struct CandidateResult {
 /// without a GPU.
 ///
 /// Selection is deterministic: candidates are evaluated in [`candidate_tiles`]
-/// order, and ties (equal median time) keep the **earlier** candidate, so the same
+/// order, and ties (equal minimum time) keep the **earlier** candidate, so the same
 /// hardware + shape always yields the same winner. If no candidate is correct (which
 /// would indicate a codegen/launch bug, not a tuning outcome), returns
 /// [`TileConfig::AOT_EQUIVALENT`] — the guaranteed-correct anchor — without caching
@@ -331,6 +249,9 @@ pub(crate) fn tune_or_load(
     mut evaluate: impl FnMut(TileConfig) -> CandidateResult,
     mut on_store_err: impl FnMut(std::io::Error),
 ) -> TileConfig {
+    if key.cuda_version == 0 {
+        return TileConfig::AOT_EQUIVALENT;
+    }
     if let Some(cached) = load_cached(dir, key) {
         return cached;
     }
@@ -338,7 +259,7 @@ pub(crate) fn tune_or_load(
     let mut best: Option<(TileConfig, f64)> = None;
     for cand in candidate_tiles() {
         let r = evaluate(cand);
-        if !r.correct || !r.seconds.is_finite() || r.seconds < 0.0 {
+        if !r.correct || !r.seconds.is_finite() || r.seconds <= 0.0 {
             continue;
         }
         // Strictly-less keeps the earlier candidate on ties (deterministic).
@@ -418,7 +339,7 @@ mod tests {
         // driver bump invalidates the on-disk entry.
         assert_eq!(
             sample_key().to_key_string(),
-            "sm_89-i2sint8-m5-n2560-k2560-cuda13030-r6"
+            "sm_89-i2sint8-m5-n2560-k2560-cuda13030-r7"
         );
     }
 
@@ -691,5 +612,96 @@ mod tests {
             "a no-correct-candidate run must not poison the cache"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cache_rejects_another_gpu_and_unknown_driver() {
+        let dir = std::env::temp_dir().join(format!("imma-device-{}", std::process::id()));
+        let mut a = sample_key();
+        a.arch = imma_device((8, 9), [13; 16]);
+        let mut b = a.clone();
+        b.arch = imma_device((8, 9), [14; 16]);
+        assert_ne!(a.to_key_string(), b.to_key_string());
+        assert_ne!(a.arch, imma_device((8, 0), [13; 16]));
+        assert!(!a.arch.contains(&"0d".repeat(16)));
+        let tile = candidate_tiles()[2];
+        store_cached(&dir, &a, tile).unwrap();
+        assert_eq!(load_cached(&dir, &a), Some(tile));
+        std::fs::copy(cache_file(&dir, &a), cache_file(&dir, &b)).unwrap();
+        assert_eq!(load_cached(&dir, &b), None);
+        b.cuda_version = 0;
+        assert_eq!(
+            tune_or_load(
+                &dir,
+                &b,
+                |_| panic!("unknown driver"),
+                |_| panic!("unexpected write")
+            ),
+            TileConfig::AOT_EQUIVALENT
+        );
+        assert!(!cache_file(&dir, &b).exists());
+        store_cached(&dir, &b, tile).unwrap();
+        assert_eq!(load_cached(&dir, &b), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn altered_or_oversized_winners_are_misses() {
+        let dir = std::env::temp_dir().join(format!("imma-altered-{}", std::process::id()));
+        let key = sample_key();
+        let file = cache_file(&dir, &key);
+        let tile = candidate_tiles()[3];
+        store_cached(&dir, &key, tile).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut changed = record.clone();
+        changed["config"] = serde_json::to_value(candidate_tiles()[1]).unwrap();
+        // A different tile can have valid geometry and still be unmeasured.
+        std::fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(load_cached(&dir, &key), None);
+        let mut changed = record.clone();
+        changed["extra"] = true.into();
+        std::fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(load_cached(&dir, &key), None);
+        let mut changed = record;
+        changed["config"]["future_warps"] = 4.into();
+        std::fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(load_cached(&dir, &key), None);
+        let mut large = bytes;
+        large.resize(4097, b' ');
+        std::fs::write(&file, large).unwrap();
+        assert_eq!(load_cached(&dir, &key), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn timing_needs_a_positive_finite_measurement() {
+        let dir = std::env::temp_dir().join(format!("imma-invalid-time-{}", std::process::id()));
+        let key = sample_key();
+        let candidates = candidate_tiles();
+        let invalid = [
+            f64::INFINITY,
+            0.,
+            -0.,
+            -1.,
+            f64::NAN,
+            f64::NEG_INFINITY,
+            -0.01,
+            0.,
+        ];
+        assert_eq!(invalid.len(), candidates.len());
+        let winner = tune_or_load(
+            &dir,
+            &key,
+            |tile| CandidateResult {
+                correct: true,
+                seconds: invalid[candidates.iter().position(|c| *c == tile).unwrap()],
+            },
+            |e| panic!("unexpected cache write: {e}"),
+        );
+        assert_eq!(winner, TileConfig::AOT_EQUIVALENT);
+        assert!(!cache_file(&dir, &key).exists());
     }
 }

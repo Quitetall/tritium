@@ -2,7 +2,7 @@
 //! first prefill on an empty cache. No request tokens enter the cache file.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Read, path::Path};
+use std::path::Path;
 
 const CACHE: &str = "bitnet-joint-v5";
 
@@ -256,52 +256,8 @@ impl Config {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    key: String,
-    config: Config,
-    checksum: String,
-}
-
-fn checksum(key: &str, config: Config) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(key.as_bytes());
-    hasher.update(&serde_json::to_vec(&config).expect("numeric config"));
-    hasher.finalize().to_hex().to_string()
-}
-
 fn cached(path: &Path, key: &str) -> Option<Config> {
-    let file = fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(4097).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 4096 {
-        return None;
-    }
-    let e: Entry = serde_json::from_slice(&bytes).ok()?;
-    (e.key == key && e.config.valid() && e.checksum == checksum(key, e.config)).then_some(e.config)
-}
-fn save(path: &Path, key: String, config: Config) -> std::io::Result<()> {
-    use std::io::Write;
-    fs::create_dir_all(path.parent().expect("cache directory"))?;
-    let tmp = path.with_extension(format!(
-        "{}-{:?}.tmp",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = (|| {
-        file.write_all(&serde_json::to_vec(&Entry {
-            checksum: checksum(&key, config),
-            key,
-            config,
-        })?)?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    crate::autotune::cache::load::<Config>(path, key).filter(|c| c.valid())
 }
 
 // Keep graph-wide choices together. A stripe selected for one projection
@@ -477,7 +433,7 @@ impl CudaDecodeModel {
         };
         eprintln!("decode winner {best:?}");
         self.decode_config = best;
-        if let Err(e) = save(&path, key, best) {
+        if let Err(e) = crate::autotune::cache::store(&path, &key, best) {
             eprintln!("decode cache write failed: {e}");
         }
         Ok(())
@@ -824,6 +780,8 @@ impl CudaDecodeModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autotune::cache::store;
+    use std::fs;
     #[test]
     fn real_trajectory_must_confirm_an_exhaustive_head_win() {
         let screened = Config::default();
@@ -1032,11 +990,34 @@ mod tests {
         }
     }
     #[test]
+    fn decode_cache_still_loads_a_record_from_the_previous_writer() {
+        // An earlier bitnet-joint-v5 run with mixed attention stripes.
+        let path = std::env::temp_dir().join(format!("decode-v5-{}.json", std::process::id()));
+        let legacy = r#"{"key":"9ae187e82b718a9506320f9fac6cc8acea4469265bfd51e7f5d8e57a47492946","config":{"warps":[4,4,4,4],"qkv":0,"down":64,"proj":56,"late":0,"kv":16,"stripes":[64,0,0,64],"exhaustive":false},"checksum":"d0f932b2e097cd6cbaac3692682c271f9d0724327851e276a9ada93ce8f1c0bf"}"#;
+        let key = "9ae187e82b718a9506320f9fac6cc8acea4469265bfd51e7f5d8e57a47492946";
+        let expected = Config {
+            warps: [4; 4],
+            qkv: 0,
+            down: 64,
+            proj: 56,
+            late: 0,
+            kv: 16,
+            stripes: [64, 0, 0, 64],
+            exhaustive: false,
+        };
+        fs::write(&path, legacy).unwrap();
+        assert_eq!(cached(&path, key), Some(expected));
+        store(&path, key, expected).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn decode_cache_rejects_stale_or_unsafe_entries() {
         let dir = std::env::temp_dir().join(format!("decode-tune-{}", std::process::id()));
         let path = dir.join("entry.json");
         let c = Config::default();
-        save(&path, "gpu".into(), c).unwrap();
+        store(&path, "gpu", c).unwrap();
         assert_eq!(cached(&path, "gpu"), Some(c));
         assert_eq!(cached(&path, "other"), None);
         let mut changed: serde_json::Value =
@@ -1065,7 +1046,7 @@ mod tests {
             Config { kv: 33, ..c },
             Config { qkv: 61, ..c },
         ] {
-            save(&path, "gpu".into(), bad).unwrap();
+            store(&path, "gpu", bad).unwrap();
             assert_eq!(cached(&path, "gpu"), None);
         }
         fs::write(&path, "truncated").unwrap();
