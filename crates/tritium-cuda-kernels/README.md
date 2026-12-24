@@ -137,7 +137,12 @@ and a separate qualification-only image. The latter is embedded only
 with the device-loss qualification feature. Never launch the trap outside
 the existing armed qualification process. The gate and installer compile
 the library without launching the trap. The historical installer name
-`install-ada` works with all three target values. SM 75 uses split MMA
+`install-ada` works with all three target values. It defaults to `sm_89`
+when the target is unset. An empty or unsupported target, a retired
+backend setting or a partial image override stops installation. Repeating
+the install rechecks the content directory, including nested links.
+Only the target selector is a symlink. On failure the installer leaves
+the previous selector unchanged. SM 75 uses split MMA
 fragments and warp shuffles as described in [ADR 0203](../../docs/adr/0203-turing-oxide.md).
 
 | Source | Coverage |
