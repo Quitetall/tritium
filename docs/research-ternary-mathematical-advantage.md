@@ -258,22 +258,17 @@ From the codebase audit:
 
 **Recommended implementation for decode (batch=1):**
 
-```cuda
-// Pseudocode for sparsity-aware ternary GEMM
-// Pack 32 trits into 64 bits (2 bits each)
-// Use __clz/__ffs to find next non-zero trit
-uint64_t packed = load_packed_trits(weight_ptr, tile_idx);
-while (packed) {
-    int pos = __ffsll(packed) - 1;  // find lowest set bit
-    int trit = (packed >> (2*pos)) & 3;
-    if (trit != 1) {  // not zero
-        acc += (trit == 2 ? act[pos] : -act[pos]);
-    }
-    packed &= ~(3ULL << (2*pos));  // clear processed trit
-}
+```text
+Read 32 two-bit trits from the tile.
+Build an activity mask with one bit per trit whose code differs from 1.
+While the mask has set bits
+    Find the lowest set bit and use its index to select a trit.
+    For code 2 add the corresponding activation.
+    For code 0 subtract it.
+    Clear that position in the mask.
 ```
 
-This processes only non-zero trits. For 42.8% zeros, it saves ~43% of the inner-loop iterations. The `__ffsll` intrinsic is a single hardware instruction on SM 7.0+.
+The mask must track trits instead of individual bits of the packed weights. A negative trit has code 0, so scanning only the set bits of the weights would lose it. At 42.8% zeros, this would skip about 43% of the inner-loop iterations before accounting for the cost of building the mask.
 
 ### 4.2 Property P2: Multiply-Free GEMM — FULLY EXPLOITED
 
