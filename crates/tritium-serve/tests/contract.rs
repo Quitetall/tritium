@@ -3308,6 +3308,30 @@ fn qwen4_router() -> (Router, Seen, Thinking) {
 }
 
 #[tokio::test]
+async fn qwen4_route_rejects_an_oversized_body_before_parsing() {
+    let (router, seen, _thinking) = qwen4_router();
+    let big = "9 ".repeat(2 * 1024 * 1024); // > the router's 2 MiB body limit
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"model":"tritium","messages":[{{"role":"user","content":"{big}"}}]}}"#
+        )))
+        .unwrap();
+    let (status, body) = send(&router, req).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        error["error"]["message"],
+        "request body exceeds configured byte limit"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing reached the generator"
+    );
+}
+
+#[tokio::test]
 async fn qwen4_route_serves_a_realistic_lamu_request_greedily() {
     let (router, seen, thinking) = qwen4_router();
     // LAMU omits unset samplers: a profile without `temperature`, and one
