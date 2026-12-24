@@ -86,8 +86,10 @@ wrapper stabilizes crate disambiguators when moving the checkout.
 `decode` module requires incremental compilation for its pinned Rust
 lowering. Other modules use the nonincremental profile. The host build
 keeps its own settings. Build twice into different empty directories and
-compare the target archives byte for byte. For example, with the compiler
-environment above, point `A` and `B` at two fresh external directories.
+compare both target archives byte for byte. Use two fresh external
+directories `A` and `B` with the compiler environment above. The
+comparison requires the Python `blake3` module and CUDA 13 tools
+`ptxas` and `cuobjdump` on `PATH`. It does not require a GPU.
 
 ```bash
 for sm in sm_75 sm_80 sm_89; do
@@ -95,9 +97,19 @@ for sm in sm_75 sm_80 sm_89; do
     mkdir "$A/$sm" "$B/$sm"
     CARGO_INCREMENTAL=0 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$A/$sm"
     CARGO_INCREMENTAL=1 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$B/$sm"
-    cmp "$A/$sm/tritium-$sm.tar" "$B/$sm/tritium-$sm.tar"
+    python3 -B crates/tritium-cuda-kernels/reproduce.py "$A/$sm" "$B/$sm" --target "$sm" > "$A/$sm.csv"
 done
 ```
+
+The verifier checks source pins and launch signatures, assembles
+both sets, verifies the cubin targets and entry points, compares the
+binaries, and reconstructs the archive from the verified PTX. Save the
+module CSV and the archive hash printed to stderr with the build logs.
+The comparison rejects reused files. Keep separate producer logs for
+build provenance. Match the assembler version and flags when comparing
+hashes across runs. This checker uses `ptxas -v -arch=sm_XX` because
+the assembler records its options in the cubin. It never opens a CUDA
+context.
 
 Repeat the installation and digest checks for each target. Each archive
 contains PTX and a relative SHA256SUMS file.

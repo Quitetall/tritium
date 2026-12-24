@@ -81,7 +81,7 @@ jobs:
         with:
           components: clippy
       - name: CUDA Rust source and distribution contracts
-        run: python3 -B -m unittest scripts.tests.test_cuda_source_policy scripts.tests.test_cuda_source_commands scripts.tests.test_cuda_runtime_gate scripts.tests.test_cuda_bundle scripts.tests.test_cuda_launch_abi scripts.tests.test_cuda_replacements
+        run: python3 -B -m unittest scripts.tests.test_cuda_source_policy scripts.tests.test_cuda_source_commands scripts.tests.test_cuda_runtime_gate scripts.tests.test_cuda_bundle scripts.tests.test_cuda_launch_abi scripts.tests.test_cuda_replacements scripts.tests.test_cuda_reproduce
       # nccl + device-loss-qualification both imply cuda; together they cover
       # every cuda-gated cfg in the backend crate.
       - run: cargo clippy --locked -p tritium-cuda --features nccl,device-loss-qualification --all-targets -- -D warnings
