@@ -241,8 +241,46 @@ impl Fixtures {
     }
 }
 
+/// The goldens' wording for a missing file. Other platforms word os error 2
+/// differently (Windows: "The system cannot find the file specified.").
+const NOT_FOUND: &str = "No such file or directory (os error 2)";
+
+/// Replace the fixture root in pretty-printed JSON with `<fixtures>`. JSON
+/// escapes `\`, so on Windows the root appears with doubled backslashes; the
+/// fixture-relative rest of each path is written with `/`, and the platform's
+/// wording of a missing file becomes [`NOT_FOUND`], so one set of goldens
+/// holds on every platform.
 fn normalise(text: &str, root: &Path) -> String {
-    text.replace(&root.display().to_string(), FIXTURE_TOKEN)
+    let text = text.replace(&std::io::Error::from_raw_os_error(2).to_string(), NOT_FOUND);
+    let escaped = serde_json::to_string(&root.display().to_string()).unwrap();
+    let escaped = &escaped[1..escaped.len() - 1];
+    let mut parts = text.split(escaped);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(FIXTURE_TOKEN);
+        let end = part.find('"').unwrap_or(part.len());
+        out.push_str(&part[..end].replace("\\\\", "/"));
+        out.push_str(&part[end..]);
+    }
+    out
+}
+
+#[test]
+fn normalise_matches_json_escaped_windows_paths() {
+    let windows = Path::new(r"C:\Users\RUNNER~1\AppData\Local\Temp\tritium-identify-probe-1");
+    let text = "{\n  \"path\": \"C:\\\\Users\\\\RUNNER~1\\\\AppData\\\\Local\\\\Temp\\\\tritium-identify-probe-1\\\\converted\\\\model.tslb\"\n}\n";
+    assert_eq!(
+        normalise(text, windows),
+        "{\n  \"path\": \"<fixtures>/converted/model.tslb\"\n}\n"
+    );
+    let unix = Path::new("/tmp/tritium-identify-probe-1");
+    assert_eq!(
+        normalise(
+            "[\"--bundle\", \"/tmp/tritium-identify-probe-1/bundle\"]",
+            unix
+        ),
+        "[\"--bundle\", \"<fixtures>/bundle\"]"
+    );
 }
 
 fn check(name: &str, actual: &str) {
