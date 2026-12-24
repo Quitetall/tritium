@@ -2,10 +2,12 @@
 
 import hashlib
 import importlib.util
-from pathlib import Path
+import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2] / "crates" / "tritium-cuda-kernels"
 SPEC = importlib.util.spec_from_file_location("bundle", ROOT / "bundle.py")
@@ -26,6 +28,43 @@ class TestBundle(unittest.TestCase):
             path.write_text(f".target sm_89\n// {name}\n")
             self.paths.append(path)
         (self.root / "env.sh").write_text("ignored absolute build path")
+
+    @unittest.skipUnless(os.name == "posix", "device builds require a Unix shell")
+    def test_device_profile_does_not_depend_on_parent_build(self):
+        # Capture the actual cargo invocation without a toolkit or GPU.
+        tools = self.root / "bin"
+        tools.mkdir()
+        (self.root / "cuda-oxide").mkdir()
+        git = tools / "git"
+        git.write_text("#!/bin/sh\necho 6450374d9b346a46c0de11f283ebd4d8db036622\n")
+        cargo = tools / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            'test "$1" = rustc && test "$2" = --locked || exit 1\n'
+            'echo "$CARGO_INCREMENTAL $CARGO_PROFILE_RELEASE_CODEGEN_UNITS $CARGO_PROFILE_RELEASE_LTO"\n'
+        )
+        for stub in (git, cargo):
+            stub.chmod(0o700)
+        for parent in ("0", "1"):
+            for name, mode in (("decode", "1"), ("general", "0"), ("eat", "0")):
+                with self.subTest(parent=parent, module=name):
+                    out = self.root / f"{name}-{parent}"
+                    out.mkdir()
+                    result = subprocess.run(
+                        ["bash", ROOT / "device.sh", self.root, out, name],
+                        check=True,
+                        capture_output=True,
+                        timeout=10,
+                        text=True,
+                        env={
+                            "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                            "CUDA_OXIDE_BACKEND": str(cargo),
+                            "CARGO_INCREMENTAL": parent,
+                            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1",
+                            "CARGO_PROFILE_RELEASE_LTO": "fat",
+                        },
+                    )
+                    self.assertEqual(result.stdout.strip(), f"{mode} 16 false")
 
     def test_portable_archive(self):
         a, b = self.root / "one.tar", self.root / "two.tar"
