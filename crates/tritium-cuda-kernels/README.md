@@ -17,8 +17,13 @@ all raw launch sites and their fixtures when a parameter changes.
 
 ```sh
 python3 -B crates/tritium-cuda-kernels/launch_abi.py "$IMAGES" --target sm_89
-python3 -B -m pytest -q scripts/tests/test_cuda_launch_abi.py
+python3 -B -m unittest scripts.tests.test_cuda_launch_abi scripts.tests.test_cuda_replacements
 ```
+
+The [replacement map](../../docs/experiments/cuda/ada-replacements-20261224/README.md)
+binds the 334 historical declarations to their Rust modules. Its test
+requires only the checked-in launch records and the Rust sources.
+It replaces the obsolete two-directory entry-name comparator.
 
 The signature audit includes the fault-injection image without invoking
 any driver functions. Numeric conformance, memory checks, hardware
