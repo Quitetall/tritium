@@ -33,6 +33,34 @@ class TestOxide(unittest.TestCase):
             with self.assertRaises(ValueError):
                 abi.entries(path)
 
+    def test_qwen4_references_must_use_the_requested_target(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.ptx"
+            template = ".target {}\n.address_size 64\n.visible .entry k(.param .u64 .ptr .align 1 x)"
+            for sm in ("sm_75", "sm_80", "sm_89"):
+                path.write_text(template.format(sm))
+                self.assertEqual(abi.typed_entries(path, sm), {"k": ["ptr"]})
+                with self.assertRaises(ValueError):
+                    abi.typed_entries(path, "sm_89" if sm != "sm_89" else "sm_80")
+            for extra in [
+                "\n.target sm_80",
+                "\n.visible .entry k()",
+                "\n.entry unparsed",
+            ]:
+                path.write_text(template.format("sm_89") + extra)
+                with self.assertRaises(ValueError):
+                    abi.typed_entries(path, "sm_89")
+
+    def test_projection_compatibility_keeps_the_ada_timing_gate(self):
+        self.assertTrue(abi.include_tile("sm_89", check=False))
+        self.assertTrue(abi.include_tile("sm_89", check=True))
+        for sm in ("sm_75", "sm_80"):
+            self.assertFalse(abi.include_tile(sm, check=True))
+            with self.assertRaises(ValueError):
+                abi.include_tile(sm, check=False)
+        with self.assertRaises(ValueError):
+            abi.include_tile("sm_90", check=True)
+
     def test_rounds_count_stop_not_visible_length(self):
         line = "Qwen4 rounds=[0, 1, 0, 0] proposed=1 accepted=1 tokens=" + "a" * 64
         rows = [{"result": {"completion_tokens": 2, "finish_reason": "stop"}}]
