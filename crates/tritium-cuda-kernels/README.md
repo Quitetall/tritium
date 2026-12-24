@@ -197,9 +197,15 @@ binary without executing it. The script prints its SHA-256. A build-only
 run supplies no hardware evidence.
 
 The runtime check selects the Cargo-reported release unit test binary.
-It runs 11 named tests for residuals, embedding, logits, quantization,
+It runs 12 named tests covering image identity, residuals, embedding, logits, quantization,
 normalization, RoPE, split attention, graphs, SALT, training gradients
-and EAT-O state, resume and device tape. The trace must show a real
+and EAT-O state, resume and device tape. The image test rehashes
+the 16 production modules, loads each through the driver and resolves
+the 422 exported entries. It records the physical UUID, capability,
+driver API version and image target. The verifier checks the ordered
+module digests, per-module counts and any explicit target. Symbol
+resolution only establishes that the driver can load each function.
+Use the numerical suites to verify its behavior. The trace must show a real
 driver library open. A skipped or missing case, a second executable,
 a CUDA C++ source read or a runtime compiler library open fails the
 check. It inspects requested filenames and resolved file descriptors.

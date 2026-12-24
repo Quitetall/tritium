@@ -509,21 +509,18 @@ pub(super) const TILED_M_MAX: usize = 64;
 /// CUDA Rust PTX embedded by the host build after a digest check. The
 /// backend needs no PTX file on disk at runtime.
 pub(super) const TQ2_0_ADD_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/tq2_0_add.ptx"));
-/// The IMMA prefill kernel + the on-device act-quant kernel, compiled by `build.rs`
-/// to a SECOND PTX target at `compute_80` (the `mma.m16n8k32` int8 shape needs
-/// sm_80+, above the add kernel's sm_75 floor). Embedded the same way.
+/// IMMA prefill and on-device activation quantization use the same target
+/// as the rest of the bundle, including split fragments for Turing.
 pub(super) const TQ2_0_IMMA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/tq2_0_imma.ptx"));
-/// The device-resident decode kernels (v0.3.1), compiled `--fmad=false` so they
-/// reproduce the host f32 ops bit-for-bit. Embedded the same way as the others.
+/// General device-resident decode and KV operations.
 pub(super) const DECODE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
-/// The v0.50 training backward kernels (gA/gW/gs), compiled `--fmad=false` so they
-/// match the host CPU vjp oracle bit-for-bit. Embedded the same way as the others.
+/// Training gradients checked against the host CPU VJP oracle.
 pub(super) const TRAIN_GRAD_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/train_grad.ptx"));
-/// Direct SALT V2 D2/B3/S34 kernel, compiled with FMA contraction disabled.
+/// Direct SALT V2 D2/B3/S34 kernel.
 pub(super) const SALT_V2_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/salt_v2.ptx"));
-/// Tensor-core SALT V2 GEMM PTX (compute_80).
+/// Tensor-core SALT V2 GEMM PTX.
 pub(super) const SALT_V2_MMA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/salt_v2_mma.ptx"));
-/// DFlash speculative drafter kernels PTX (compute_80).
+/// DFlash speculative drafter kernels PTX.
 pub(super) const DFLASH_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/dflash.ptx"));
 /// Gated DeltaNet recurrent-step PTX.
 pub(super) const QWEN35_DELTANET_PTX: &str =

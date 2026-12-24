@@ -808,7 +808,7 @@ pub struct CudaBackend {
     /// Loaded add-only PTX module (kept alive so `func`/`func_tiled` stay valid).
     pub(super) _module: Arc<CudaModule>,
     /// Loaded IMMA PTX module (kept alive so `func_imma`/`func_act_quant` stay
-    /// valid). A separate `compute_80` image, distinct from `_module`'s `compute_75`.
+    /// valid). It uses the same target as the add-only module.
     pub(super) _imma_module: Arc<CudaModule>,
     /// The resolved `tq2_0_add_mpgemm` kernel (one thread per output).
     pub(super) func: CudaFunction,
@@ -1573,7 +1573,6 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_QUALIFICATION_POISON)
             .map_err(|e| driver_err("resolve qualification context-poison kernel", &e))?;
 
-        // Same compute_80 floor as the IMMA module above.
         let salt_v2_mma = SaltMmaKernels::load(&ctx)?;
         let dflash_module = ctx
             .load_module(Ptx::from_src(DFLASH_PTX))

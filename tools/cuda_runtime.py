@@ -18,6 +18,7 @@ CASES = (
     "cuda::tests::attn_split_kv_matches_direct_attention",
     "cuda::tests::cuda_graph_raw_launch_replay_bit_identical",
     "cuda::tests::packed_training_salt_grouped_tile_tails",
+    "cuda::tests::production_images_match_pins_and_resolve_on_device",
     "cuda::tests::residual_embed_lmhead_bit_match_host",
     "cuda::tests::rmsnorm_quant_bit_matches_host",
     "cuda::tests::rope_bit_matches_host",
@@ -75,6 +76,50 @@ def tests_passed(text):
         and f"test result: ok. {len(CASES)} passed; 0 failed; 0 ignored;" in text,
         "failed or incomplete CUDA test run",
     )
+
+
+def runtime_images(text, requested):
+    """Bind the device's resolution report to the source inventory and image pins."""
+    reports = re.findall(r"^TRITIUM_IMAGES (.+)$", text, re.MULTILINE)
+    require(len(reports) == 1, "expected one CUDA image report")
+    report = json.loads(reports[0])
+    require(isinstance(report, dict), "malformed CUDA image report")
+    target = report.get("target")
+    require(target in ("sm_75", "sm_80", "sm_89"), "unknown embedded target")
+    require(requested is None or target == requested, "wrong embedded target")
+    device = report.get("device")
+    require(
+        isinstance(device, str)
+        and re.fullmatch(
+            r"cuda:0:GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", device
+        ),
+        "missing physical device identity",
+    )
+    cap = report.get("capability")
+    require(
+        isinstance(cap, list)
+        and len(cap) == 2
+        and all(type(v) is int for v in cap)
+        and 0 <= cap[1] < 10
+        and cap[0] * 10 + cap[1] >= int(target[3:]),
+        "physical device below image floor or unknown",
+    )
+    driver = report.get("driver")
+    require(type(driver) is int and driver > 0, "unknown CUDA driver")
+    crate = ROOT / "crates/tritium-cuda-kernels"
+    counts = collections.Counter(
+        row.split()[0] for row in (crate / "launches.txt").read_text().splitlines()
+    )
+    pins = [row.split() for row in (crate / f"{target}.b3").read_text().splitlines()]
+    expected = [
+        [name, digest, counts[name]] for name, digest in pins if name != "qualification"
+    ]
+    require(
+        len(expected) == 16 and sum(r[2] for r in expected) == 422,
+        "incomplete inventory",
+    )
+    require(report.get("modules") == expected, "runtime image or entry mismatch")
+    return report
 
 
 def classify(path):
@@ -233,6 +278,7 @@ def main():
         print(result.stdout, end="")
         result.check_returncode()
         tests_passed(result.stdout)
+        runtime_images(result.stdout, env.get("TRITIUM_OXIDE_TARGET"))
         trace_execution(records(work), binary)
         require(fingerprint(binary) == digest, "CUDA test binary changed during execution")
     print(f"Rust CUDA runtime trace passed for {len(CASES)} tests")
