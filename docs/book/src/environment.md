@@ -17,6 +17,21 @@ Every CLI flag has a `TRITIUM_*` twin; precedence is
 | `TRITIUM_CONFIG` | Default `--config` path (strict JSON overlay). |
 | `TRITIUM_AUTH_TOKEN` / `TRITIUM_AUTH_TOKENS` | Bearer auth; **required** for a non-loopback `--host`. `TOKENS` is comma-separated for rotation. |
 
+## CUDA Rust build inputs
+
+These variables apply to the host build. Rebuild to change the embedded
+PTX. A CPU-only build needs none of them.
+
+| Variable | Purpose |
+|---|---|
+| `TRITIUM_CUDA_IMAGES` | Absolute directory of a trusted, unpacked bundle. The default is the installation for the selected target under `$XDG_DATA_HOME/tritium`, or `$HOME/.local/share/tritium`. |
+| `TRITIUM_OXIDE_TARGET` | Select `sm_75`, `sm_80` or `sm_89` explicitly, particularly for cross-builds or shared Cargo caches. The bundle must match. |
+| `CUDA_COMPUTE_CAP` | Supply a capability such as `8.9` when the explicit image target is unset. If both settings are unset, the native build script probes the available devices. |
+| `TRITIUM_CUDA_BACKEND` | Optional. Both `auto` and `rust` use native Rust images. Retired compiler choices and per-module overrides fail the build. |
+
+See [GPU setup](quickstart.md#enabling-a-gpu-backend) for installation
+and [backends](backends.md) for hardware scope.
+
 ## Performance rungs (engine, read at model build)
 
 These select kernels/precision at model-build time — one setting per
@@ -40,6 +55,7 @@ the defaults are the lossless/bit-exact configuration.
 | Variable | Values | What it does |
 |---|---|---|
 | `TRITIUM_IMMA_TUNE` | `tune` \| `load` \| `off` | IMMA prefill tile policy (disk-cached autotune / load-only / disable shadows). |
+| `TRITIUM_DECODE_TUNE` | `load` \| `on` \| `refresh` \| `off` \| `split` | Packed decode schedule. The default uses a validated cached schedule or the built-in configuration. `on` enables a search on a miss, `refresh` requests a new search, `off` keeps the default configuration and `split` fixes the split schedule. |
 | `TRITIUM_IMMA_PREFILL` | `1` \| `0` | IMMA tensor-core prefill kill switch. |
 | `TRITIUM_IMMA_MIN_M` | integer (32) | Prefill M at/above which IMMA dispatches. |
 | `TRITIUM_ATTN_V2` / `TRITIUM_ATTN_V3` | `1` \| `0` | Prefill attention generation kill switches. |

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # gpu_session.sh — turnkey rented-GPU session for the v0.60 ≥2-GPU wall (plans 0017–0018).
 #
-#   clone the repo  →  ./scripts/gpu_session.sh  →  collect ./gpu-results/  →  tag v0.6.0
+#   Install the matching CUDA Rust bundle first. For a cross-build, set
+#   TRITIUM_OXIDE_TARGET and TRITIUM_CUDA_IMAGES before running this script.
+#   See crates/tritium-cuda-kernels/README.md. Results go in ./gpu-results/.
 #
 # VALIDATED on 2×A100-SXM4-80GB (production mode) 2026-06-22: 0017 wire-correctness + 0018 FSDP
 # loss-parity (world=2, max|Δloss|=4.5e-8) green; full CUDA suite 51/51 on Ampere; single-GPU
