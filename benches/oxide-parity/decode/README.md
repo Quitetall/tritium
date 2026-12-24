@@ -386,6 +386,14 @@ Only the optional historical comparison needs archived data. Replace
 `ref/{decode,train_grad,semantic_additive,qwen35_deltanet}.ptx` files and
 their manifest.sha256. Verify the producer and the manifest independently.
 
+For an untimed correctness pass, add `--correctness-only` to the suite.
+The FP16 head check still compares both images bit for bit to the CPU
+on all 128,256 rows at widths 768 and 2,560. It fills the output with a
+different NaN sentinel before each launch. It skips the subsequent timed
+repetitions and prints two PASS records instead of timing pairs. All other
+cases and the free-device requirement stay unchanged. The default suite
+retains its 40 measured pairs at each width and checks every timed result.
+
 The Rust checks evaluate all six former C++ fixtures with scalar CPU
 references. For the 110 general operations the Python driver supplies
 the same inputs to an independent CPU Rust interpreter and both device
