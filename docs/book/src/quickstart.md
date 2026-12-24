@@ -300,12 +300,30 @@ Compressed bytes must not be used for VRAM, bpw, or kernel-throughput claims.
 Follow the [CUDA Rust bundle guide](https://github.com/Quitetall/tritium/blob/yellow/crates/tritium-cuda-kernels/README.md)
 for your checkout. Install the matching bundle or set
 `TRITIUM_CUDA_IMAGES` to its absolute images directory before building
-the CLI. The consumer checks the pinned images and needs no NVCC.
-Run the device tests on a free, compatible NVIDIA GPU with its driver.
+the CLI. A CUDA consumer verifies the complete set of Rust images at
+build time. It needs the NVIDIA driver at runtime. Neither step needs
+NVCC. For a desktop RTX 4090 with the matching unpacked SM 89 bundle,
+run the following from the repository root.
 
 ```sh
-cargo test --locked -p tritium-cuda --features cuda --lib -- --test-threads=1
+export TRITIUM_OXIDE_TARGET=sm_89
+export TRITIUM_CUDA_IMAGES=/absolute/path/to/images
+cargo build --locked --release -p tritium-cli --features cuda
 ```
+
+On a free, compatible Linux GPU, use `just nvcc-free` and
+`just cuda-runtime` to check the compiler and driver paths with
+`strace`. The second command reports the physical GPU and PTX target
+separately. Run the full CUDA suite as well.
+
+```sh
+cargo test --locked --release -p tritium-cuda --features cuda -- --test-threads=1
+```
+
+When moving a binary between machines, check the
+[build inputs](environment.md#cuda-rust-build-inputs). Replace any
+obsolete per-module overrides with one matching bundle. Rebuild if
+the destination is below the embedded image's compute capability.
 
 The cross-platform `tritium-wgpu` backend (WGSL over Vulkan) and the
 `tritium-wasm` backend follow the same feature-gated pattern — see

@@ -69,6 +69,13 @@ must match the model's content and geometry. Charge that cache
 separately on disk. A lossless repack preserves each digit and scale
 after folding the sign of the scale into the trits.
 
+For CUDA, install the matching Rust image bundle before building.
+`CudaBackend::salt_v2_forward_exact_into` preserves the reference
+addition order. `salt_v2_forward_fast_into` permits a different
+reduction order. Check the returned mode before comparing results or
+timings. `FastAliasesExact` means the input took the exact path.
+Switching execution paths leaves the fitted checkpoint unchanged.
+
 ## Errors
 
 The geometric ladder rejects `--bpw`. Select ITF to set a bit budget
@@ -82,7 +89,8 @@ normalization parameters, see `tritium convert --help`.
 
 ## References
 
-See ADR 0197 for expert prepacking and
+See `crates/tritium-cuda-kernels/README.md` for bundle selection,
+ADR 0197 for expert prepacking and
 `docs/research/salt-transcode-2026-12-22.md` for the host byte checks.
 The quality experiments in `docs/research/salt-anchored-2026-12-22.md`
 measure individual projections. They do not establish whole-model

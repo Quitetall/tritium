@@ -61,12 +61,19 @@ checkpoint. Save the completed step as well. Start a new run with
 step one and zero residuals. On resume use the original learning rate
 and pass the next step number.
 
-The CUDA backend can keep trits and residuals on the device with the
-pinned EAT-O image. Upload a checkpoint with
-`tritium_cuda::train::ResidentTrits::upload`, borrow the leaves in order
-and supply the device gradients in that same order. Use the same
-`Eat::new(lr)` optimizer. The checkpoint operation copies both arrays
-to the host.
+For CUDA, build with the matching Rust image bundle. The device path
+uses the same `Eat::new(lr)` optimizer. Upload the checkpoint with
+`tritium_cuda::train::ResidentTrits::upload`. Borrow each `parameter(i)`
+with `DeviceTape::leaf_device`, request gradients in that order from
+`xent_backward_device` and call `step(opt, grads, step)` on the resident
+collection. A four-byte status flag returns to the host for validation.
+Trits and residuals stay on the device until `checkpoint()` copies
+both arrays and the completed step for the TOPT writer.
+
+To resume on the CPU, load those same TOPT bytes, restore the learning
+rate and increment the saved step. Never rebuild the residuals from the
+trits. Resetting the residual can change the next update even if the visible
+parameter has stayed the same.
 
 ## Errors
 
@@ -89,5 +96,6 @@ experiments only.
 
 ## References
 
-See ADR 0194 for the optimizer contract and
+See ADR 0194 for the optimizer contract,
+`crates/tritium-cuda-kernels/README.md` for CUDA installation and
 `docs/eat-o-experiment-log.md` for the separate training studies.
