@@ -1,25 +1,24 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
 ARG SOURCE_DATE_EPOCH
-# Rust and CUDA are separate pinned inputs. The runtime dlopens the host driver;
-# the CUDA toolkit and build shell never enter the final image.
+# The CUDA Rust producer runs separately. Only its pinned PTX is needed
+# to build this binary. The final image uses the host NVIDIA driver.
 # Toolchain: this image deliberately stays on the PUBLISHED MSRV FLOOR (rust-version in
 # Cargo.toml), not on the build toolchain in rust-toolchain.toml. CI builds with a newer
 # pinned Rust; the shipped container building at the floor is a standing proof that the
 # floor actually works for a real artifact. Moving it means resolving a new base-image
 # digest and re-qualifying the image, which is its own change.
-FROM docker.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust-toolchain
-FROM docker.io/nvidia/cuda:13.0.1-devel-ubuntu22.04@sha256:bb3de902bc1b522231cffea98a4d25a16ddb9fc8685a958b48d83036f46fd0c2 AS build
+FROM docker.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS build
 ARG SOURCE_REVISION
 ARG SOURCE_CREATED
 ARG SOURCE_DATE_EPOCH
 ARG CARGO_NET_OFFLINE=false
-COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
-COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
-ENV PATH=/usr/local/cargo/bin:${PATH} \
-    RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    CARGO_NET_OFFLINE=${CARGO_NET_OFFLINE} \
+ARG TRITIUM_OXIDE_TARGET
+ARG TRITIUM_CUDA_BUNDLE_SHA256
+ENV CARGO_NET_OFFLINE=${CARGO_NET_OFFLINE} \
+    TRITIUM_CUDA_BACKEND=rust \
+    TRITIUM_NVCC_FREE=rust \
+    TRITIUM_CUDA_IMAGES=/opt/tritium-ptx \
     RUSTUP_TOOLCHAIN=1.98.0 \
     TRITIUM_SOURCE_ID=source-git:${SOURCE_REVISION}
 WORKDIR /src
@@ -27,11 +26,21 @@ COPY . .
 RUN test "${#SOURCE_REVISION}" -eq 40 \
     && printf '%s' "${SOURCE_REVISION}" | grep -Eq '^[0-9a-f]{40}$' \
     && test -n "${SOURCE_CREATED}"
+# Check the BuildKit input before unpacking. Cargo rechecks every BLAKE3
+# pin from the source revision, including the unarmed qualification module.
+RUN case "$TRITIUM_OXIDE_TARGET" in sm_75|sm_80|sm_89) ;; *) exit 2 ;; esac \
+    && printf '%s' "$TRITIUM_CUDA_BUNDLE_SHA256" | grep -Eq '^[0-9a-f]{64}$' \
+    && printf '%s  tritium-ptx.tar\n' "$TRITIUM_CUDA_BUNDLE_SHA256" | sha256sum --strict -c - \
+    && mkdir "$TRITIUM_CUDA_IMAGES" \
+    && tar -xf tritium-ptx.tar -C "$TRITIUM_CUDA_IMAGES" \
+    && cd "$TRITIUM_CUDA_IMAGES" && sha256sum --strict -c SHA256SUMS
 RUN cargo build --frozen --profile dist -p tritium-serve --features device-loss-qualification --bin tritium-serve
 
 FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:5cab74e7f8a5e7c5f1c8a9e6268b1f352f053c36c656f493308340bcecbc636c
 ARG SOURCE_REVISION
 ARG SOURCE_CREATED
+ARG TRITIUM_OXIDE_TARGET
+ARG TRITIUM_CUDA_BUNDLE_SHA256
 LABEL org.opencontainers.image.title="Tritium Serve CUDA" \
       org.opencontainers.image.description="Verified ternary-model inference server (CUDA)" \
       org.opencontainers.image.source="https://github.com/Quitetall/tritium" \
@@ -40,7 +49,8 @@ LABEL org.opencontainers.image.title="Tritium Serve CUDA" \
       org.opencontainers.image.version="1.1.0-rc.2" \
       org.opencontainers.image.licenses="Apache-2.0" \
       io.tritium.backend="cuda" \
-      io.tritium.cuda.toolkit="13.0.1" \
+      io.tritium.cuda.ptx.target="${TRITIUM_OXIDE_TARGET}" \
+      io.tritium.cuda.ptx.sha256="${TRITIUM_CUDA_BUNDLE_SHA256}" \
       io.tritium.artifact.schema="3" \
       io.tritium.startup-receipt.schema="1"
 COPY --from=build --chown=65532:65532 /src/target/dist/tritium-serve /usr/local/bin/tritium-serve
