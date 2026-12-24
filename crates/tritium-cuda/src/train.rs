@@ -168,7 +168,7 @@ impl TrainGemm for GpuGemm {
 /// Tensor-core training GEMMs via cuBLASLt (Lever 1). All three training GEMMs — forward
 /// `Y=X·Wᵀ`, activation grad `gA=gY·W`, weight grad `gW=gYᵀ·X` — run on the 4090's tf32
 /// tensor cores (`CUBLAS_COMPUTE_32F_FAST_TF32`, fp32 accumulate, f32 in/out), a drop-in
-/// replacement for the naive `--fmad=false` f32 kernels that is ~65× faster on realistic
+/// replacement for the sequential f32 reference kernels that is ~65× faster on realistic
 /// shapes. Not bit-exact vs the CPU oracle (tf32 truncates the mantissa to ~10 bits); the
 /// tier is gated on end-to-end distillation recovery, with the f32 kernels kept as the
 /// correctness oracle.
@@ -3919,7 +3919,7 @@ pub struct DeviceTape<'backend, 'leaf> {
     checkpoint_policy: CheckpointPolicy,
     packed_compute_policy: PackedSaltComputePolicy,
     /// Optional tensor-core GEMM tier (Lever 1). When set, dense `Matmul` forward + both
-    /// backward GEMMs run on tf32 tensor cores instead of the f32 `--fmad=false` kernels
+    /// backward GEMMs run on tf32 tensor cores instead of the f32 reference kernels
     /// (~65× per GEMM). Borrowed so one cuBLASLt handle is reused across every per-step tape.
     /// `None` ⇒ the bit-exact f32 path (unchanged); the tier is gated on recovery, not
     /// bit-exactness.
@@ -4403,7 +4403,7 @@ impl<'backend, 'leaf> DeviceTape<'backend, 'leaf> {
     }
 
     /// Dense-matmul forward `Y = X·Wᵀ`: tf32 tensor cores when the tier is attached, else the
-    /// f32 `--fmad=false` kernel (with `s = ones`, so the two are the same operation).
+    /// f32 reference kernel (with `s = ones`, so the two are the same operation).
     fn mm_forward(
         &self,
         xs: &CudaSlice<f32>,
@@ -10507,7 +10507,7 @@ mod tests {
 
     /// Gate (plan 0043 P2.3): the device-resident TRAINING RMSNorm (forward + grad_x + grad_w)
     /// matches `tritium-train`'s `ops::norm` — which uses a sequential sum, so (only +,*,/,sqrt, all
-    /// IEEE correctly-rounded, --fmad=false) it is BIT-EXACT, unlike silu's expf.
+    /// IEEE correctly-rounded) it is BIT-EXACT, unlike silu's expf.
     #[test]
     fn resident_rmsnorm_matches_cpu() {
         use tritium_train::ops::norm;
@@ -11719,7 +11719,7 @@ mod tests {
         let w = seeded_uniform(0x901, n * k, -0.1, 0.1);
         let ones = vec![1.0f32; n];
 
-        // f32 reference (the bit-exact --fmad=false kernel), s=ones ⇒ plain X·Wᵀ.
+        // f32 reference (the sequential kernel), s=ones ⇒ plain X·Wᵀ.
         let d_x = backend.dev_upload(&x).unwrap();
         let d_w = backend.dev_upload(&w).unwrap();
         let d_s = backend.dev_upload(&ones).unwrap();
@@ -11852,7 +11852,7 @@ mod tests {
     }
 
     /// Tensor-core tier — all three training GEMMs. Validates `TensorCoreGemm`'s forward,
-    /// grad_a, and grad_w against the f32 `--fmad=false` kernels (with `s = ones`, so the
+    /// grad_a, and grad_w against the f32 reference kernels (with `s = ones`, so the
     /// ternary scale is identity). Distinct m/k/n so a transposed/wrong mapping mismatches
     /// dimensions (cuBLASLt errors) or produces values far above the tf32 tolerance — it
     /// cannot pass by luck. grad_a and grad_w are the mappings the forward smoke test does
@@ -11939,7 +11939,7 @@ mod tests {
     /// 44-element tail, so the reduction, the tail guard, and cross-step requant are all exercised)
     /// and checks the f32 parameters agree tightly and every int8 moment code agrees within ±1 (the
     /// only slack a boundary-straddling requantization could introduce — the update math is the same
-    /// correctly-rounded ops built `--fmad=false`).
+    /// correctly rounded operations).
     #[test]
     fn adamw_step_8bit_matches_cpu_oracle() {
         use tritium_train::{Int8AdamW, Optimizer};
@@ -12057,7 +12057,7 @@ mod tests {
 
     /// Lever 5: the device `adamw_step_bf16_master` kernel must be bit-identical to a host AdamW loop
     /// that keeps the master in bf16 and stochastic-rounds each update via `tritium_train::bf16`. Same
-    /// dither stream (seed ^ step, index), same `--fmad=false` correctly-rounded ops ⇒ exact match on
+    /// dither stream (seed ^ step, index), same correctly rounded operations ⇒ exact match on
     /// the bf16 master codes and the f32 moments over 5 steps.
     #[test]
     fn adamw_step_bf16_master_matches_host() {

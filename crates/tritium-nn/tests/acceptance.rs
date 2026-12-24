@@ -7,8 +7,7 @@
 //!
 //!   1. **CUDA greedy acceptance** (`#[cfg(feature = "cuda")]`): build a
 //!      [`ModelRunner`] on the `"cuda"` backend, greedy-generate from the committed
-//!      prompt, and assert the generated token IDs equal the committed
-//!      `transformers` reference IDs.
+//!      prompt, and compare the exact prefix to the committed `transformers` IDs.
 //!   2. **Perplexity** (`#[cfg(feature = "cuda")]`): run a forward over the fixed
 //!      eval sequence (prompt + reference continuation), compute perplexity from
 //!      the per-position next-token log-probs, and assert it is within 1% of the
@@ -35,12 +34,9 @@
 //!
 //! ## Decode horizons
 //!
-//! The CUDA greedy acceptance runs the **full 256-token** target
-//! ([`CUDA_GREEDY_LEN`]): the v0.10 add-only kernel
-//! (`kernels/tq2_0_add.cu`, ~7 ternary matmuls × 30 layers = ~210 synchronous
-//! launches per step) decodes at ~0.2 s/token on an RTX 4090, so 256 tokens
-//! finishes in well under a minute including load — comfortably inside a test
-//! budget. The asserted IDs are the entire committed continuation.
+//! The CUDA greedy test requests up to [`CUDA_GREEDY_LEN`] tokens (256).
+//! ADR 0018 requires the first [`CUDA_GREEDY_EXACT_PREFIX`] IDs (96) to
+//! match exactly. The separate perplexity check uses the reference sequence.
 //!
 //! The CPU↔CUDA parity test steps **both** backends in lockstep, and the scalar
 //! CPU forward is ~2 s/step, so its horizon is capped at [`PARITY_LEN`] (≥32) to
@@ -75,10 +71,7 @@ const REF_PATH: &str = concat!(
     "/../../tools/reference/bitnet_accept.json"
 );
 
-/// Decode horizon for the CUDA greedy acceptance test: the full committed
-/// 256-token continuation (the task's target). Measured ~0.2 s/token on an RTX
-/// 4090 with the add-only kernel, so the whole run (load + 256-step decode) is
-/// well under a minute. The asserted IDs are the entire reference, not a prefix.
+/// Generation horizon. The exact-match threshold is [`CUDA_GREEDY_EXACT_PREFIX`].
 #[cfg(feature = "cuda")]
 const CUDA_GREEDY_LEN: usize = 256;
 

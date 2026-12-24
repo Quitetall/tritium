@@ -59,7 +59,7 @@ pub fn packed_tq2_0_weights(n: usize, k: usize) -> Vec<u8> {
 /// pattern as [`packed_tq2_0_weights`] — the weight fixture for the IMMA int8
 /// (`mma.m16n8k32`) mpGEMM microbench.
 ///
-/// The bytes are exactly the tile interleave `kernels/tq2_0_imma.cu`'s B (weight)
+/// The bytes are exactly the tile interleave `tritium-cuda-kernels/device/imma.rs`'s B (weight)
 /// operand reads, identical to what [`tritium_format::convert_i2s_to_int8`] emits at
 /// load: `ceil(N / IMMA_N) · ceil(K / IMMA_K)` tiles of `IMMA_N × IMMA_K` codes,
 /// tile `(nt, kt)` at byte `(nt · num_ktiles + kt) · IMMA_WTILE_BYTES`, codes

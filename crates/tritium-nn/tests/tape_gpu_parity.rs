@@ -1,7 +1,7 @@
 //! GPU training path — Phase 1 parity gate (plan 0043). Runs the same whole-model tape step
 //! (embed → 30 GQA blocks → SwiGLU → tied head → scalar loss → backward) two ways on SmolLM2-135M:
 //! the CPU tape, and a tape whose matmuls dispatch to the GPU (`Tape::with_gemm(GpuGemm)` → the
-//! bit-exact `train_grad.cu` kernels). Asserts the GPU-backed **logits and gradients** match the CPU
+//! CUDA Rust training kernels). Asserts the GPU-backed **logits and gradients** match the CPU
 //! tape — validating the pluggable `TrainGemm` seam (forward AND backward) end-to-end on a real
 //! model — and prints CPU-vs-GPU step time. `#[ignore]`d (needs SmolLM2-135M + a CUDA device); run:
 //!

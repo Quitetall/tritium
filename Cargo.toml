@@ -16,7 +16,7 @@ members = [
     "crates/tritium-runtime",  # registry, dispatch (linkme self-registration)
     "crates/tritium-cpu",      # AVX2 + scalar ternary mpGEMM
     "crates/tritium-cuda-kernels",
-    "crates/tritium-cuda",     # cudarc host + add-only .cu kernel (feature-gated)
+    "crates/tritium-cuda",     # cudarc host + pinned CUDA Rust images (feature-gated)
     "crates/tritium-cli",      # `tritium` binary: inspect, list-backends, generate
     "crates/tritium-py",       # PyO3 + maturin Python bindings (cdylib wheel)
     # ── enabled as each lands (see docs/ROADMAP for the full crate graph) ──
