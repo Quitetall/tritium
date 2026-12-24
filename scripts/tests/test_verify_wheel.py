@@ -107,6 +107,16 @@ class VerifyWheelTests(unittest.TestCase):
                     with self.assertRaisesRegex(MODULE.WheelError, "source/build residue"):
                         MODULE.inspect_wheel(wheel, VERSION)
 
+    def test_embedded_source_in_wheel_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            for name in ("tritium/extra/renamed.bin", "tritium/extra/generator.py"):
+                with self.subTest(name=name):
+                    payload = b"\0__" + b"device__ float f() {}"
+                    build_wheel(wheel, extra={name: payload})
+                    with self.assertRaisesRegex(MODULE.WheelError, "CUDA C[+][+]"):
+                        MODULE.inspect_wheel(wheel, VERSION)
+
     def test_parent_traversal_member_fails(self):
         with tempfile.TemporaryDirectory() as raw:
             wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
