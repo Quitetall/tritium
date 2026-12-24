@@ -6,24 +6,43 @@ from typing import BinaryIO
 # HIP shares device attributes and launch syntax. The two ROCm sources
 # can use these, but CUDA headers and compiler calls remain forbidden.
 DEVICE_CODE = re.compile(
-    rb"__(?:global|device|launch_bounds)__\b"
+    rb"__(?:global|device|constant|launch_bounds)__\b"
     rb"|\b__shared__\s+\w+\s+\w+\s*\["
     rb"|<<<[^<>\n]+>>>\s*\("
 )
 CUDA_ONLY = re.compile(
     rb"\b__(?:CUDACC|CUDA_ARCH)__\b"
-    rb"|\b(?:nvrtc(?:Create|Compile)Program|compile_ptx|compile_ptx_with_opts)\s*\("
-    rb"|#\s*include\s*[\"<]cuda(?:_runtime(?:_api)?|_fp16|_bf16)?\.h"
-    rb"""|\b(?:Command::new|subprocess\.(?:run|call|Popen|check_call))\s*\(\s*\[?\s*["'](?:[^"'\n]*/)?nvcc(?:\.exe)?["']"""
+    rb"|\b(?:nvrtc(?:Create|Compile)Program|cudaLaunchKernel|(?:compile_ptx|compile_ptx_with_opts))\s*\("
+    rb"|\bnvrtcProgram\s+\w+|\bnvrtc\s*::\s*(?:compile_ptx|compile_ptx_with_opts)\b"
+    rb"|#\s*include\s*[\"<](?:cuda(?:_\w+)?|cooperative_groups|nvrtc)\.h"
 )
-NVCC_COMMAND = re.compile(rb"^[ \t]*(?:exec[ \t]+)?nvcc(?:[ \t]|$)", re.MULTILINE)
+# Look for actual compiler invocations and build rules, not historical
+# mentions of a tool, presence checks or the driver's Rust Ptx wrapper.
+CUDA_BUILD = re.compile(
+    rb"""\b(?:Command::new|subprocess\.(?:run|call|Popen|check_call|check_output))\s*\(\s*\[?\s*["'](?:[^"'\n]*/)?nvcc(?:\.exe)?["']"""
+    rb"|\.\s*cuda\s*\(\s*true\s*\)"
+    rb"|\b(?i:enable_language)\s*\(\s*CUDA\b"
+    rb"|\b(?i:project)\s*\(\s*[^\s()]+\s+[^()]*\bCUDA\b"
+    rb"""|(?:^|&&|[;|])[ \t]*(?:(?:RUN|exec)[ \t]+)*["']?(?:[^\s;"'|&]*/)?"""
+    rb"""(?:nvcc(?:\.exe)?["']?(?=[ \t\r]|$)|clang(?:\+\+)?[ \t]+-x[ \t]+cuda\b)""",
+    re.MULTILINE,
+)
 HIP_KERNELS = {"kernels/tq2_0_add.hip", "kernels/gqa_attention_v3.hip"}
 
 
 def has_cuda_source(data: bytes, *, markdown: bool = False, hip: bool = False) -> bool:
     if not any(
         tag in data
-        for tag in (b"__", b"cuda", b"nvrtc", b"compile_ptx", b"<<<", b"nvcc")
+        for tag in (
+            b"__",
+            b"cuda",
+            b"CUDA",
+            b"nvrtc",
+            b"compile_ptx",
+            b"<<<",
+            b"nvcc",
+            b"cooperative_groups",
+        )
     ):
         return False
     if markdown:
@@ -33,7 +52,7 @@ def has_cuda_source(data: bytes, *, markdown: bool = False, hip: bool = False) -
             b"",
             data,
         )
-    elif b"nvcc" in data and NVCC_COMMAND.search(data):
+    elif CUDA_BUILD.search(data):
         return True
     if CUDA_ONLY.search(data):
         return True

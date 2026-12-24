@@ -1,12 +1,10 @@
 import io
 import json
+import runpy
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-
-import runpy
-
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = runpy.run_path(ROOT / "scripts" / "generate-crate-sboms.py")
@@ -103,6 +101,18 @@ class GenerateCrateSbomsTests(unittest.TestCase):
                     )
                     with self.assertRaisesRegex(CrateSbomError, "CUDA C[+][+]"):
                         inspect_archive(path, "demo", "1.2.3", "a" * 40)
+
+    def test_build_script_cannot_select_a_cuda_source_compiler(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "demo-1.2.3.crate"
+            crate_archive(
+                path,
+                revision="a" * 40,
+                extra="build.rs",
+                extra_payload=b"cc::Build::new()." + b"cuda(true);",
+            )
+            with self.assertRaisesRegex(CrateSbomError, "CUDA C[+][+]"):
+                inspect_archive(path, "demo", "1.2.3", "a" * 40)
 
     def test_sbom_rewrites_all_local_paths_and_binds_archive(self):
         old = "path+file:///home/runner/Tritium/crates/demo#1.2.3"
