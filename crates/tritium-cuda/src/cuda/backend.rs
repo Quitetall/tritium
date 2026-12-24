@@ -1070,9 +1070,8 @@ pub struct CudaBackend {
     pub(super) physical_device_id: String,
     /// Human-readable device name reported by the driver, e.g. `"NVIDIA H100"`.
     pub(super) device_name: String,
-    /// The device's SM arch tag (`"sm_89"` on the 4090), part of the autotune
-    /// [`CacheKey`] so a tuned tile is never reused across architectures.
-    pub(super) sm_arch: String,
+    /// Stable SM and device tag for the IMMA tuning cache.
+    imma_device: String,
     /// The CUDA driver version (`cuDriverGetVersion`, e.g. `13030`), the cache
     /// invalidation axis — a driver bump can change the JIT'd SASS, so a stale tuned
     /// entry keyed under the old version is ignored.
@@ -1664,7 +1663,8 @@ impl CudaBackend {
             format_cuda_physical_id(ordinal, device_uuid.bytes.map(|byte| byte as u8));
 
         // Never seed another architecture's tuning cache on a failed probe.
-        let sm_arch = format!("sm_{}{}", capability.0, capability.1);
+        let imma_device =
+            crate::autotune::imma_device(capability, device_uuid.bytes.map(|b| b as u8));
         // CUDA driver version for cache invalidation (e.g. 13030 for 13.3).
         let cuda_version = query_driver_version();
         warn_if_cuda_driver_outside_bound_major(cuda_version);
@@ -1823,7 +1823,7 @@ impl CudaBackend {
             device_id: format!("cuda:{ordinal}"),
             physical_device_id,
             device_name,
-            sm_arch,
+            imma_device,
             cuda_version,
             imma_tiles: Mutex::new(HashMap::new()),
             tuned_tiles: Mutex::new(HashMap::new()),
@@ -9094,7 +9094,7 @@ impl CudaBackend {
     /// The autotune cache key for an IMMA launch of `shape` on this device.
     fn imma_cache_key(&self, shape: GemmShape) -> CacheKey {
         CacheKey {
-            arch: self.sm_arch.clone(),
+            arch: self.imma_device.clone(),
             dtype: IMMA_DTYPE_TAG,
             bucket: ShapeBucket::from_shape(shape),
             cuda_version: self.cuda_version,
@@ -9110,6 +9110,9 @@ impl CudaBackend {
     /// it, so correctness is never at risk — only performance. Because every tile is
     /// numerically identical, the resolved tile choice never affects the result.
     pub(super) fn resolve_imma_tile(&self, shape: GemmShape) -> TileConfig {
+        if self.cuda_version == 0 {
+            return TileConfig::AOT_EQUIVALENT;
+        }
         let key = self.imma_cache_key(shape);
         if let Some(t) = self
             .tuned_tiles
@@ -9489,7 +9492,7 @@ pub(super) const fn salt_v2_mma_shared_bytes(rows: u32) -> u32 {
 
 /// Query the CUDA driver version via `cuDriverGetVersion` (e.g. `13030` for 13.3),
 /// used as the autotune cache invalidation axis. Returns `0` if the query fails,
-/// which still keys a stable (if uninformative) cache slot.
+/// which disables both cache lookup and device tuning.
 pub(super) fn query_driver_version() -> u32 {
     let mut version: core::ffi::c_int = 0;
     // SAFETY: `cuDriverGetVersion` writes a single `int` through the supplied

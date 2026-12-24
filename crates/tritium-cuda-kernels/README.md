@@ -139,10 +139,15 @@ See [resident parity](../../benches/oxide-parity/resident/README.md) for the
 Qwen and DFlash comparisons. The Rust IMMA image contains an anchor and
 seven additional warp layouts generated from one const-generic kernel.
 The tuner checks candidates against the host reference before timing
-them. The cache key includes the PTX digest, architecture, driver and
-shape bucket. A hit skips building the reference. No NVRTC compilation
-is needed for this path. This tunes batched integer matrix multiplication,
-independently of the single-token BitNet graph.
+them. IMMA cache revision 7 binds a result to the PTX digest,
+architecture, device UUID digest, reported CUDA API version and shape
+bucket. A hit skips building the reference. An unknown driver version
+keeps the fixed tile. A missing, corrupt or stale record causes the
+configured policy to fall back or retune. Only positive finite times
+for bit-exact tiles qualify. The BitNet graph uses its own tuning key
+and retains the existing v5 record format. Both readers reject changed
+checksums, unknown fields, invalid configurations and records over
+4 KiB. Neither requires runtime compilation of CUDA C++.
 
 The Qwen4 serving image supplies 49 entries for shared hot kernels and
 the draft operations. The 33-entry resident image supplies QSA and
