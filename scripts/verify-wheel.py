@@ -28,7 +28,7 @@ from pathlib import Path, PurePosixPath
 
 DIST_NAME = "pytritium"
 WHEEL_DIST_NAME = "pytritium"
-FORBIDDEN_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".pyc", ".rs")
+FORBIDDEN_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".pyc", ".rs")
 FORBIDDEN_PARTS = {".git", "__pycache__", "target"}
 NATIVE_RE = re.compile(r"^tritium/_tritium(?:\.abi3\.(?:so|dylib|pyd)|\.pyd)$")
 FILENAME_RE = re.compile(
