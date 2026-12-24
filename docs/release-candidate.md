@@ -4951,6 +4951,51 @@ block-11 analysis on that stable candidate and test a source-backed numeric
 correction. Keep the parity and release gates RED until the exact pinned
 tutorial passes.
 
+#### Explicit ORT thread-policy candidate — 2026-10-09
+
+The working-tree ONNX runtime now defaults to four intra-op threads, with
+`TRITIUM_ONNX_INTRA_OP_THREADS` as a bounded override (`0..256`; `0` restores
+ORT auto selection). The resolved value is included in failure diagnostics.
+This follows the local ORT 1.27 replay: explicit thread counts 2 and 4 passed
+the frozen terminal-logit tolerance for both the Intel- and AMD-hosted captured
+artifacts, while 1 reproduced each hosted output and failed. These remain
+cross-host replays on the local Core i9-14900K, not proof on either runner.
+
+The pre-change exact-source run
+[37959089222](https://github.com/Quitetall/tritium/actions/runs/37959089222)
+again failed parity (4 logits; max absolute error `0.00010919570922851562` at
+`(0, 0, 34041)`). Its AMD EPYC 7763 artifact has the same checkpoint, ONNX graph
+and external-data hashes as run `37955929152`, and all 110 replay arrays plus
+both model files passed manifest hash/size verification (artifact
+`11629937747`; diagnostic SHA-256
+`da251146c7996ce26711b4bc39dcc05b02a34593e1985967385fe7511ae9be92`). Across
+these two captures, the PyTorch expected logits and all 30 reference hidden
+states are byte-identical, while ORT observed logits differ by up to
+`4.76837158203125e-5` across 332,952 values and all 30 captured ONNX block
+residuals differ. This proves run-to-run variation in the ORT path for
+identical model bytes; it does not by itself prove that thread scheduling is
+the cause.
+
+Replaying both captures locally through Tritium's candidate `_session_options`
+(default four threads) produced byte-identical ORT outputs and zero failing
+logits on both runs (maximum tolerance ratio `0.706867`). This strengthens the
+thread-policy hypothesis, but still does not substitute for the hosted tutorial
+executing the new default.
+
+At source working tree `350331f8` plus this candidate change, the pinned
+ONNX/ORT test module passed `24` tests in `11.26s`; this includes the real
+public export/reload facade tests and checks the default, override, invalid
+values, and diagnostic reporting. The public PTQ artifact suite also passed
+(`38 passed, 4 CUDA-only skips`). Using Tritium's updated `_session_options`
+default (not a raw ORT configuration), both retained exact hosted graphs were
+replayed locally: zero failing logits on each, with maximum tolerance ratios
+`0.564280` (Intel candidate) and `0.706867` (AMD candidate). The replay was
+still on the local Core i9-14900K, not either hosted CPU. The pinned SmolLM2
+hosted tutorial has not yet run against this thread-policy change, so parity
+remains **unqualified**. The next gate is the exact hosted CPU tutorial plus
+installed-wheel performance; do not describe the policy as a fix until both
+pass.
+
 #### Exact-candidate replay and ORT thread sensitivity — 2026-10-09
 
 The next exact-source wheels run
@@ -4989,3 +5034,131 @@ controlled experiment. They do not establish the effective hosted thread
 count, prove a cross-host fix, or measure performance. Do not silently change
 the runtime default: choose and validate a configurable policy, then rerun the
 hosted parity and installed-wheel performance gates before claiming repair.
+
+### Stage-7 CLI and Qwen ONNX facade software-test refresh — 2026-10-09
+
+The selected Stage-7 rebind CLI receipt-path options are present. The focused
+rebind, recipe-freeze, and qualification suites passed with 77 tests:
+`python -m pytest -q scripts/tests/test_rebind_stage7_campaign.py
+scripts/tests/test_verify_stage7_qualification_receipt.py
+scripts/tests/test_run_stage7_recipe_freeze.py
+scripts/tests/test_qualify_stage7_recipe_freeze.py`. Separately,
+`timeout 300 python -m pytest -q
+crates/tritium-py/tests/test_torch_onnx.py` passed 24 tests. These verify local
+workflow/API behavior only: no campaign measurements were produced, and the
+ONNX suite uses a test runtime rather than an admitted whole-Qwen ORT bundle.
+
+### Python differentiable-training and PTQ CPU regression refresh — 2026-10-09
+
+With `CUDA_VISIBLE_DEVICES=''`, the training/autograd/dispatch/QAT/refinement
+suite passed 54 tests with 9 hardware-dependent skips; the public API,
+lifecycle, QAT/PTQ artifact, packing, and estimator-qualification suite passed
+76 tests with 5 skips. Commands were:
+`python -m pytest -q crates/tritium-py/tests/test_autograd.py
+crates/tritium-py/tests/test_torch_dispatch.py
+crates/tritium-py/tests/test_huggingface_qat.py
+crates/tritium-py/tests/test_refinement.py
+crates/tritium-py/tests/test_refinement_lifecycle.py` and
+`python -m pytest -q crates/tritium-py/tests/test_torch_api.py
+crates/tritium-py/tests/test_torch_lifecycle.py
+crates/tritium-py/tests/test_qat_artifacts.py
+crates/tritium-py/tests/test_qualify_estimators.py
+crates/tritium-py/tests/test_module_packing.py
+crates/tritium-py/tests/test_ptq_artifacts.py`. This is local CPU regression
+evidence only: skipped accelerator cases, hosted package timing, physical
+backend parity, Qwen quality, and independent release gates remain open. The
+dispatch run emitted 14 PyTorch deprecation warnings from Inductor importing
+`torch.utils.mkldnn`'s internal `torch.jit.script_method`; the same warnings
+occurred with PyTorch 2.11 on Python 3.13 and 3.14. Normal test runs pass. A
+diagnostic rerun promoting deprecations to errors failed only when Inductor
+initialized this upstream compatibility path; this is not a Tritium dispatcher
+failure, and no warning suppression was added.
+
+### Local CUDA-feature library regression — 2026-10-09
+
+On the local NVIDIA GeForce RTX 4090 with CUDA toolkit 13.4,
+`cargo test --locked -p tritium-cuda --features cuda --lib` passed **153**
+tests; **12** explicitly ignored benchmarks/capture/performance probes did not
+run. This includes resident SALT V2 scale-update identity/transactionality,
+CUDA ternary forward/backward, training, and HESTIA device-path checks. This is
+local correctness evidence, not a performance or multi-GPU result. The Python
+extension available to system Python is still CPU-only. I also ran the three
+native PyTorch CUDA dispatch tests through the retained CUDA-enabled installed
+wheel environment at `/mnt/4tb/tmp/tritium-cuda-dispatch-1ec8956a/venv`:
+`test_ternary_linear_cuda_stays_resident_and_autocasts`,
+`test_native_cuda_autocast_warm_forward_backward_uses_fp16_kernels`, and
+`test_native_cuda_compiled_autocast_preserves_master_cache_and_backward` all
+passed. The wheel is from ancestor revision `1ec8956a`; I verified the relevant
+native CUDA sources, Python dispatcher, and test file are unchanged through
+current `HEAD`. This is same-code-path local device evidence, not an exact-head
+wheel receipt or release qualification. The exact-revision hosted CUDA wheel
+job was skipped.
+
+An exact-current-worktree development extension was then built without
+installation using `maturin develop --features cuda --profile dev
+--skip-install`; `python -m pytest -q -rs
+crates/tritium-py/tests/test_torch_dispatch.py` passed **36** tests with **0**
+skips on the RTX 4090 using PyTorch 2.11.0+cu130. This run executed the native
+CUDA kernel, autocast, compile/cache, backward, and residency tests against the
+working-tree extension. It is a dev-profile local test, not the installed CUDA
+release wheel, sanitizer receipt, or clean exact-revision release qualification.
+The temporary source-tree extension and maturin wheel cache were removed after
+the test.
+
+### Public PTQ `convert()` artifact-seam confirmation — 2026-10-09
+
+After selecting the public artifact path as the PTQ regression seam, I rebuilt
+the current worktree's CUDA-enabled development extension with
+`maturin develop --features cuda --profile dev --skip-install` in the existing
+Python 3.14 environment and ran
+`python -m pytest -q
+crates/tritium-py/tests/test_ptq_artifacts.py::test_public_convert_persists_grouped_fit_artifact`.
+The test passed (**1 passed**). This exercises the public
+`prepare`/`calibrate`/`convert()` persistence path and its grouped-fit artifact
+in a local CPU test. It does not qualify a full checkpoint, model quality,
+release wheel, or release candidate. The generated extension and maturin
+scratch wheel were removed; the shared Cargo build cache was retained.
+
+### Latest SmolLM2 parity artifact replay and trace-boundary audit — 2026-10-09
+
+I downloaded the diagnostic from exact-source hosted wheel run
+[`37959089222`](https://github.com/Quitetall/tritium/actions/runs/37959089222)
+(artifact `11629937747`). The diagnostic manifest, both ONNX model files, and
+all 110 replay arrays passed their recorded byte-count and SHA-256 checks. On
+the local i9-14900K with pinned ONNX Runtime 1.27.0, the exact graph and input
+were replayed with graph optimization disabled and intra-op counts 0, 1, 2,
+and 4. The resulting failing-logit counts were 334, 3, 0, and 0; maximum
+tolerance ratios were 1.886221, 1.036312, 0.861532, and 0.706867. This
+reconfirms thread-count sensitivity on the local replay, not a hosted fix or a
+measurement of the hosted runner's effective pool.
+
+The ONNX terminal trace contains all 30 block residuals. Their first 29
+outputs align with the available PyTorch hidden states 1–29 and remain within
+the frozen elementwise tolerance (maximum ratio `0.663240`). The last ONNX
+block residual cannot be compared directly to the captured terminal PyTorch
+hidden state: the bundle has no separate reference capture at the last block's
+output before any final normalization. This prevents the trace from proving
+whether the final block or post-block normalization first contributes to the
+logit discrepancy. The next diagnostic improvement is an opt-in capture of
+the final decoder-layer module output, kept distinct from `hidden_states[-1]`;
+it must remain size-bounded and must not affect normal export or parity behavior.
+
+### Qwen3.6 calibration evidence versus PTQ master campaign state — 2026-10-09
+
+The durable `/mnt/4tb/tritium-qwen36-campaign-20260813` directory contains
+506 numbered `.s2kf` records (`000000` through `000505`), about 3.4 GiB, plus a
+source-admission receipt. These are calibration/output-factor evidence records;
+their existence does not mean that the corresponding ternary master weights
+were fitted. The receipt itself says `official_payload_authenticated: false`
+and `identity_status: measured-awaiting-official-registration`, so these files
+are not production-admitted evidence.
+
+The separate resumable master campaign under that directory is not running.
+Read-only `scripts/qwen36-ptq-status.py --work-dir
+/mnt/4tb/tritium-qwen36-campaign-20260813/ptq-work --json` reports
+`status: stalled`, **0/506** published additive masters, **506 remaining**, no
+completion seal, and one 447,083,070-byte staged record whose owner PID is no
+longer alive. The campaign catalog estimates 23,156,643,264 record bytes and
+23,156,295,680 payload bytes for the full master set. Preserve this partial
+state; it is neither a complete ternary model nor disposable cache. No resume
+or fitting compute was started during this inspection.
