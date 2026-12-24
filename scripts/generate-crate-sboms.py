@@ -59,6 +59,8 @@ def inspect_archive(path: Path, name: str, version: str, revision: str) -> dict[
                     or logical.parts[0] != prefix
                 ):
                     raise CrateSbomError(f"unsafe crate member {member.name!r}")
+                if member.isfile() and logical.name.lower().endswith((".cu", ".cuh")):
+                    raise CrateSbomError(f"CUDA C++ source in crate: {member.name!r}")
                 if member.name in seen:
                     raise CrateSbomError(f"duplicate crate member {member.name!r}")
                 seen.add(member.name)

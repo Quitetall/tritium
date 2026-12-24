@@ -12,7 +12,7 @@
 # tritium-testkit must precede tritium-mcu (mcu dev-depends on testkit).
 #
 # crates.io rate-limits NEW crate names (a small burst, then ~1 per 10
-# minutes). A cold 23-crate launch therefore takes hours; the loop below waits
+# minutes). A cold workspace launch therefore takes hours; the loop below waits
 # out rate limits instead of aborting, and skips versions that are already
 # live so the script is resumable after any interruption.
 #
@@ -25,29 +25,32 @@ VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
 
 ORDER=(
   tritium-build-info
+  tritium-cuda-kernels
+  tritium-schema
   tritium-core
   tritium-format
-  tritium-quantize
   tritium-spec
+  tritium-evidence
+  tritium-runtime
   tritium-testkit
+  tritium-quantize
   tritium-mcu
-  tritium-train
-  tritium-wasm
   tritium-burn
   tritium-candle
-  tritium-runtime
-  tritium-wgpu
-  tritium-cpu
-  tritium-cuda
   tritium-metal
-  tritium-nn
-  tritium-onnx
   tritium-rocm
+  tritium-cpu
+  tritium-train
+  tritium-cuda
+  tritium-wasm
+  tritium-wgpu
+  tritium-nn
+  tritium-ffi
+  tritium-onnx
   tritium-salt
   tritium-serve
   tritium-ai
   tritium-cli
-  tritium-ffi
 )
 
 # True when $1@$VERSION is already live on crates.io (sparse index; the path

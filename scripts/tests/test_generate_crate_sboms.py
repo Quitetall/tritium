@@ -22,6 +22,7 @@ def crate_archive(
     dirty: bool = False,
     link: bool = False,
     inherited_version: bool = False,
+    extra: str | None = None,
 ):
     prefix = "demo-1.2.3"
     vcs = {"git": {"sha1": revision}, "path_in_vcs": "crates/demo"}
@@ -37,6 +38,8 @@ def crate_archive(
         ".cargo_vcs_info.json": json.dumps(vcs).encode(),
         "src/lib.rs": b"pub fn demo() {}\n",
     }
+    if extra:
+        files[extra] = b"unexpected source"
     with tarfile.open(path, "w:gz") as archive:
         for name, payload in files.items():
             info = tarfile.TarInfo(f"{prefix}/{name}")
@@ -75,6 +78,16 @@ class GenerateCrateSbomsTests(unittest.TestCase):
             self.assertGreater(
                 inspect_archive(inherited, "demo", "1.2.3", revision)["bytes"], 0
             )
+
+    def test_cuda_source_residue_fails_archive_admission(self):
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "demo-1.2.3.crate"
+            for name in ("src/device.cu", "include/mixer.CuH"):
+                with self.subTest(name=name):
+                    crate_archive(path, revision=revision, extra=name)
+                    with self.assertRaisesRegex(CrateSbomError, "CUDA C[+][+]"):
+                        inspect_archive(path, "demo", "1.2.3", revision)
 
     def test_sbom_rewrites_all_local_paths_and_binds_archive(self):
         old = "path+file:///home/runner/Tritium/crates/demo#1.2.3"
