@@ -1,0 +1,335 @@
+source,module,entry,variant,arguments
+decode.cu,general,act_quant_batch_f32,1,ptr u32 u32 ptr ptr
+decode.cu,general,act_quant_batch_i8,1,ptr u32 u32 ptr ptr
+decode.cu,general,act_quant_tiled_f32,1,ptr u32 ptr ptr
+decode.cu,general,act_quant_tiled_i8,1,ptr u32 ptr ptr
+decode.cu,general,argmax_rows_combine_f32,1,ptr ptr u32 ptr
+decode.cu,general,argmax_rows_f32,1,ptr u32 u32 ptr
+decode.cu,general,argmax_rows_partial_f32,1,ptr u32 u32 ptr ptr
+decode.cu,general,draft_chain_advance,1,ptr ptr ptr ptr u32 u32
+decode.cu,general,embedding_gather_batch_f32,1,ptr ptr u32 u32 ptr
+decode.cu,general,embedding_gather_f32,1,ptr u32 u32 ptr
+decode.cu,general,embedding_gather_f32_g,1,ptr ptr u32 ptr
+decode.cu,general,gate_norm_quant_i8,1,ptr ptr f32 u32 ptr ptr
+decode.cu,general,gqa_attention_batch_f32,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_batch_h,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_batch_q8,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 ptr ptr
+decode.cu,general,gqa_attention_batch_v2_f32,1,ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_batch_v2_h,1,ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_batch_v3_f32,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_batch_v3_h,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_combine_f32,1,ptr ptr u32 u32 u32 u32
+decode.cu,general,gqa_attention_decode_f32,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32
+decode.cu,general,gqa_attention_decode_f32_g,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32
+decode.cu,general,gqa_attention_decode_warp_g,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32
+decode.cu,general,gqa_attention_reduce_g,1,ptr ptr ptr ptr u32 u32 u32 u32
+decode.cu,general,gqa_attention_reduce_h,1,ptr ptr ptr ptr u32 u32 u32 u32
+decode.cu,general,gqa_attention_reduce_q8,1,ptr ptr ptr ptr u32 u32 u32 u32 ptr
+decode.cu,general,gqa_attention_scores_g,1,ptr ptr ptr ptr u32 u32 u32 u32 f32
+decode.cu,general,gqa_attention_scores_h,1,ptr ptr ptr ptr u32 u32 u32 u32 f32
+decode.cu,general,gqa_attention_scores_q8,1,ptr ptr ptr ptr u32 u32 u32 u32 f32 ptr
+decode.cu,general,gqa_attention_split_partial_f32,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_split_partial_h,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_split_partial_paged_f32,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_split_partial_paged_h,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_f32,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_ctrl_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_ctrl_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_ctrl_paged_g,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_ctrl_paged_h,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_nb_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_nb_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_slots_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_slots_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_slots_paged_g,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_fused_slots_paged_h,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_ctrl_g,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_ctrl_h,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_ctrl_paged_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_ctrl_paged_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_g,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_h,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_q8,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 ptr
+decode.cu,general,gqa_attention_tree_reduce_slots_g,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_slots_h,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_slots_paged_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_reduce_slots_paged_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_ctrl_g,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_ctrl_h,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_ctrl_paged_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_ctrl_paged_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_g,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_h,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_q8,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32 u32 ptr
+decode.cu,general,gqa_attention_tree_scores_slots_g,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_slots_h,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_slots_paged_g,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,gqa_attention_tree_scores_slots_paged_h,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+decode.cu,general,kv_append_batch_f32,1,ptr ptr u32 u32 u32
+decode.cu,general,kv_append_batch_h,1,ptr ptr u32 u32 u32
+decode.cu,general,kv_append_batch_q8,1,ptr ptr u32 u32 u32 ptr
+decode.cu,general,kv_append_batch_t2,1,ptr ptr u32 u32 u32 ptr
+decode.cu,general,kv_append_f32,1,ptr ptr ptr u32
+decode.cu,general,kv_append_h,1,ptr ptr ptr u32
+decode.cu,general,kv_append_mdecode_f32,1,ptr ptr ptr u32 u32 u32
+decode.cu,general,kv_append_mdecode_h,1,ptr ptr ptr u32 u32 u32
+decode.cu,general,kv_append_mdecode_paged_f32,1,ptr ptr ptr ptr u32 u32 u32
+decode.cu,general,kv_append_mdecode_paged_h,1,ptr ptr ptr ptr u32 u32 u32
+decode.cu,general,kv_append_q8,1,ptr ptr ptr u32 ptr
+decode.cu,general,kv_append_t2,1,ptr ptr ptr u32 ptr
+decode.cu,general,kv_append_tree_g,1,ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_h,1,ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_paged_g,1,ptr ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_paged_h,1,ptr ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_slots_g,1,ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_slots_h,1,ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_slots_paged_g,1,ptr ptr ptr ptr u32 u32
+decode.cu,general,kv_append_tree_slots_paged_h,1,ptr ptr ptr ptr u32 u32
+decode.cu,general,lm_head_f32,1,ptr ptr u32 u32 ptr
+decode.cu,general,lm_head_tiled_f16,1,ptr ptr u32 u32 u32 ptr
+decode.cu,general,lm_head_tiled_i8,1,ptr ptr ptr u32 u32 u32 ptr
+decode.cu,general,lm_head_warp_f16,1,ptr ptr u32 u32 ptr
+decode.cu,general,lm_head_warp_f32,1,ptr ptr u32 u32 ptr
+decode.cu,general,lm_head_warp_i8,1,ptr ptr ptr u32 u32 ptr
+decode.cu,general,relu2_gate_f32,1,ptr ptr u32
+decode.cu,general,residual_add_f32,1,ptr ptr u32
+decode.cu,general,rmsnorm_batch_f32,1,ptr ptr f32 u32 u32 ptr
+decode.cu,general,rmsnorm_f32,1,ptr ptr f32 u32 ptr
+decode.cu,general,rmsnorm_quant_batch_i8,1,ptr ptr f32 u32 u32 ptr ptr
+decode.cu,general,rmsnorm_quant_f32,1,ptr ptr f32 u32 ptr ptr
+decode.cu,general,rmsnorm_quant_i8,1,ptr ptr f32 u32 ptr ptr
+decode.cu,general,rmsnorm_quant_i8,2,ptr ptr f32 u32 ptr ptr
+decode.cu,general,rmsnorm_shared_f32,1,ptr ptr f32 u32 ptr
+decode.cu,general,rope_apply_batch_f32,1,ptr ptr ptr ptr u32 u32 u32
+decode.cu,general,rope_apply_f32,1,ptr ptr ptr u32 u32
+decode.cu,general,rope_apply_f32_g,1,ptr ptr ptr ptr u32 u32
+decode.cu,general,rope_kv_fused_g,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32
+decode.cu,general,rope_kv_fused_h,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32
+decode.cu,general,rope_kv_fused_q8,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 ptr ptr
+decode.cu,general,rope_kv_fused_t2,1,ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 ptr ptr
+decode.cu,general,scale_mul_batch_f32,1,ptr ptr u32 u32
+decode.cu,general,scale_mul_f32,1,ptr ptr u32
+decode.cu,general,softmax_f32,1,ptr u32 u32
+dflash.cu,dflash,dflash_attention,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 f32
+dflash.cu,dflash,dflash_concat_features,1,ptr ptr u32 u32 u32 u32
+dflash.cu,dflash,dflash_grouped_conv,1,ptr ptr u32 u32 ptr ptr u32 u32 u32 u32
+dflash.cu,dflash,dflash_norm_rope,1,ptr u32 u32 ptr ptr ptr u32 u32 f32 ptr u32
+dflash.cu,dflash,dflash_reduce,1,ptr ptr u32 u32 u32 u32
+dflash.cu,dflash,dflash_select_path,1,ptr ptr ptr u32 ptr ptr u32 ptr u32 u32 u32
+dflash.cu,dflash,dflash_split_act,1,ptr ptr u32 u32
+dflash.cu,dflash,dflash_swiglu_fused,1,ptr ptr u32 u32
+dflash.cu,dflash,dflash_topk,1,ptr ptr u32 u32 u32 u32 ptr ptr
+dflash.cu,dflash,dflash_w4_block16,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+dflash.cu,dflash,dflash_w4_block64,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+dflash.cu,dflash,dflash_w8_rows16,1,ptr ptr ptr ptr u32 u32 u32 u32
+dflash.cu,dflash,dflash_w8_rows64,1,ptr ptr ptr ptr u32 u32 u32 u32
+qtea.cu,qtea,qtea_gather,1,ptr ptr ptr u32 u32 u32 u32 u32 u64 u64 u64 u64 u64 u64
+qtea.cu,qtea,qtea_matmul_ordered,1,ptr ptr ptr u32 u32 u32 u32 u32 u64 u64 u64 u64 u64 u64
+qtea.cu,qtea,qtea_swiglu_device,1,ptr ptr ptr u32
+qwen35_decode.cu,qwen35_decode,q35_add_rmsnorm,1,ptr ptr ptr ptr u32 f32 u32 u32
+qwen35_decode.cu,qwen35_decode,q35_argmax_final,1,ptr ptr u32 ptr
+qwen35_decode.cu,qwen35_decode,q35_argmax_partial,1,ptr u32 ptr ptr
+qwen35_decode.cu,qwen35_decode,q35_attention,1,ptr ptr ptr ptr ptr u32 u32 u32 f32
+qwen35_decode.cu,qwen35_decode,q35_attention_rows,1,ptr ptr ptr ptr ptr u32 u32 u32 f32
+qwen35_decode.cu,qwen35_decode,q35_attn_prep,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32
+qwen35_decode.cu,qwen35_decode,q35_attn_prep_rows,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32
+qwen35_decode.cu,qwen35_decode,q35_deltanet_conv,1,ptr ptr ptr ptr u32 u32
+qwen35_decode.cu,qwen35_decode,q35_deltanet_conv_rows,1,ptr ptr ptr ptr u32 u32 u32 u32
+qwen35_decode.cu,qwen35_decode,q35_deltanet_prep,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 f32
+qwen35_decode.cu,qwen35_decode,q35_deltanet_prep_rows,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 f32 u32
+qwen35_decode.cu,qwen35_decode,q35_dense_gemv_rows,1,ptr ptr ptr u32 u32
+qwen35_decode.cu,qwen35_decode,q35_gated_rmsnorm,1,ptr ptr ptr ptr u32 f32
+qwen35_decode.cu,qwen35_decode,q35_gated_rmsnorm_rows,1,ptr ptr ptr ptr u32 f32
+qwen35_decode.cu,qwen35_decode,q35_sigmoid_mul,1,ptr ptr u32
+qwen35_decode.cu,qwen35_decode,q35_signed_fwht_rows,1,ptr ptr ptr u32 u32 f32 u32
+qwen35_decode.cu,qwen35_decode,q35_swiglu,1,ptr ptr ptr u32
+qwen35_deltanet.cu,deltanet,qwen35_deltanet_recurrent_rows128,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+qwen35_deltanet.cu,deltanet,qwen35_deltanet_recurrent_step,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 u32
+qwen4_moe.cu,qwen4_moe,q4_expert_swiglu,1,ptr ptr u32 u32
+qwen4_moe.cu,qwen4_moe,q4_moe_combine,1,ptr ptr ptr ptr ptr u32 u32 u32
+qwen4_moe.cu,qwen4_moe,q4_router_topk,1,ptr ptr ptr u32 u32 u32
+qwen4_mtp.cuh,qwen4,q4m_add,1,ptr ptr
+qwen4_mtp.cuh,qwen4,q4m_experts,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32
+qwen4_mtp.cuh,qwen4,q4m_norm,1,ptr ptr ptr ptr ptr ptr ptr
+qwen4_resident.cu,qwen4_resident,q4r_deltanet_conv_rows,1,ptr ptr ptr ptr ptr u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_deltanet_core,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32 f32
+qwen4_resident.cu,qwen4_resident,q4r_deltanet_prep_rows,1,ptr ptr u32 ptr ptr ptr ptr ptr ptr u32 u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_gated_rmsnorm_sigmoid_rows,1,ptr ptr ptr ptr u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_gemv_bf16_warp,1,ptr ptr ptr u32 u32 u32 u32 f32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_gemv_bf16_warp_rows,1,ptr ptr u32 ptr u32 u32 u32 u32 f32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_gemv_q8_warp,1,ptr ptr ptr ptr u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_gemv_q8_warp_rows,1,ptr ptr ptr u32 ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_group_experts,1,ptr u32 u32 u32 u32 u32 ptr ptr ptr
+qwen4_resident.cu,qwen4_resident,q4r_hc_combine_rows,1,ptr ptr u32 u32 u32 u32 f32 u32
+qwen4_resident.cu,qwen4_resident,q4r_hc_dots_rows,1,ptr ptr ptr ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_hc_down,1,ptr ptr ptr ptr u32 ptr ptr ptr ptr u32 u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_hc_prep_rows,1,ptr ptr ptr u32 u32 ptr ptr ptr ptr u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_hc_up,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_hc_up_combine_rows,1,ptr ptr u32 ptr ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_init_streams,1,ptr ptr u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_init_streams_rows,1,ptr ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_inject,1,ptr ptr ptr u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_inject_rows,1,ptr ptr ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_lowrank_down_rows,1,ptr ptr u32 u32 ptr u32 ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_lowrank_up_rows,1,ptr ptr ptr u32 ptr u32 u32 u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_moe_combine,1,ptr ptr ptr ptr u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_moe_combine_rows,1,ptr ptr ptr ptr u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_ple_conv,1,ptr ptr ptr ptr ptr u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_ple_conv_rows,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_ple_gate,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_ple_gate_rows,1,ptr ptr ptr ptr ptr ptr ptr u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_qsa_attention_rows,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_qsa_compress_rows,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_qsa_query_rows,1,ptr ptr ptr ptr ptr u32 u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_qsa_scores_rows,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 f32
+qwen4_resident.cu,qwen4_resident,q4r_qsa_tail_rows,1,ptr ptr ptr u32 u32 u32 u32
+qwen4_resident.cu,qwen4_resident,q4r_qsa_topk_rows,1,ptr ptr ptr u32 u32 u32 u32
+salt_v2.cu,qualification,tritium_qualification_poison_context,1,
+salt_v2.cu,salt,salt_v2_forward_exact,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u64 u64 u32 u32 u32
+salt_v2.cu,salt,salt_v2_forward_tiled,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u64 u64 u32 u32 u32
+salt_v2.cu,salt,salt_v2_forward_warp,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u64 u64 u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_forward_warp_fast,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u64 u64 u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_gather_rows,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u64 u64 u32 u32 u32
+salt_v2.cu,salt,salt_v2_quant_act_g128,1,ptr ptr ptr u32
+salt_v2.cu,salt,salt_v2_stream_f32,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_stream_f32_experts,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_stream_f32_multi,1,ptr ptr u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_stream_i8,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_stream_i8_multi,1,ptr ptr ptr u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_stream_rows_experts,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+salt_v2.cu,salt,salt_v2_stream_rows_f32,1,ptr ptr u32 u32 u32 u32 u32
+salt_v2_mma.cu,salt_mma,salt_v2_imma2_rows16_f32,1,ptr ptr ptr u32 u32 u32 u32 ptr
+salt_v2_mma.cu,salt_mma,salt_v2_imma2_rows8_f32,1,ptr ptr ptr u32 u32 u32 u32 ptr
+salt_v2_mma.cu,salt_mma,salt_v2_imma2_split_act,1,ptr ptr ptr u32 u32
+salt_v2_mma.cu,salt_mma,salt_v2_imma_rows16_f32,1,ptr ptr u32 u32 u32 u32 ptr
+salt_v2_mma.cu,salt_mma,salt_v2_mma_reduce,1,ptr ptr u32 u32 u32 u32
+salt_v2_mma.cu,salt_mma,salt_v2_mma_rows16_f32,1,ptr ptr ptr ptr u32 u32 u32 u32 ptr
+salt_v2_mma.cu,salt_mma,salt_v2_mma_rows64_f32,1,ptr ptr ptr ptr u32 u32 u32 u32 ptr
+salt_v2_mma.cu,salt_mma,salt_v2_mma_split_act,1,ptr ptr ptr ptr u32 u32
+semantic_additive.cu,semantic,semantic_activation_check_finite,1,ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_gather,1,ptr ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_matmul,1,ptr ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_matmul_b3_groups,1,ptr ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_matmul_b3_rows_32,1,ptr ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_matmul_b3_rows_8,1,ptr ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_matmul_ordered_warp,1,ptr ptr ptr u32
+semantic_additive.cu,semantic,semantic_additive_validate_finite,1,ptr ptr
+semantic_additive.cu,semantic,semantic_basis_butterfly,1,ptr u32 u32 u32 u32
+semantic_additive.cu,semantic,semantic_basis_finish,1,ptr u32 u32 f32 u32 u64 u64
+semantic_additive.cu,semantic,semantic_basis_sign,1,ptr u32 u32 u64 u64
+semantic_additive.cu,semantic,semantic_causal_attention,1,ptr ptr ptr ptr u32 u32 u32 u32 f32
+semantic_additive.cu,semantic,semantic_decoder_add,1,ptr ptr u32
+semantic_additive.cu,semantic,semantic_decoder_bias,1,ptr ptr u32 u32
+semantic_additive.cu,semantic,semantic_decoder_dense_gather,1,ptr ptr ptr u32 u32
+semantic_additive.cu,semantic,semantic_decoder_norm,1,ptr ptr u32 f32 u32
+semantic_additive.cu,semantic,semantic_decoder_relu2,1,ptr ptr u32
+semantic_additive.cu,semantic,semantic_decoder_rope,1,ptr ptr u32 u32 u32 u32
+semantic_additive.cu,semantic,semantic_delta_convolution,1,ptr ptr ptr ptr u32 u32 u32
+semantic_additive.cu,semantic,semantic_delta_mixer,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 f32 f32
+semantic_additive.cu,semantic,semantic_qwen_attention_gate,1,ptr ptr u32
+semantic_additive.cu,semantic,semantic_qwen_query_gate,1,ptr ptr ptr u32 u32
+semantic_additive.cu,semantic,semantic_swiglu,1,ptr ptr ptr u32
+tq2_0_add.cu,tq,salt_mpgemm_tiled_f32,1,ptr ptr ptr u32 u32 u32 u32 u32 u64
+tq2_0_add.cu,tq,tb1_mpgemm_lut_i8_scaled,1,ptr ptr ptr ptr ptr ptr u32 u32 u32
+tq2_0_add.cu,tq,tb1_mpgemm_tiled_i8_scaled,1,ptr ptr ptr ptr ptr ptr u32 u32 u32
+tq2_0_add.cu,tq,tq1_0_add_mpgemm_tiled_i8_scaled,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq1_0_add_mpgemm_tiled_i8_scaled_residual,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm,1,ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled,1,ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled_f32,1,ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled_f32_sparse,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled_i8_scaled,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled_i8_scaled_residual,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled_i8_scaled_sparse,1,ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32
+tq2_0_add.cu,tq,tq2_0_add_mpgemm_tiled_scaled,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+tq2_0_imma.cu,imma,act_quant_int8_per_token,1,ptr ptr ptr u32 u32
+tq2_0_imma.cu,imma,tq2_0_imma_mpgemm,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,accumulate,1,ptr ptr u32
+train_grad.cu,train,adamw_step,1,ptr ptr ptr ptr u32 f32 f32 f32 f32 f32 f32 f32 f32 f32
+train_grad.cu,train,adamw_step_8bit,1,ptr ptr ptr ptr ptr ptr u32 f32 f32 f32 f32 f32 f32 f32 f32 f32
+train_grad.cu,train,adamw_step_bf16_master,1,ptr ptr ptr ptr u32 u64 f32 f32 f32 f32 f32 f32 f32 f32 f32
+train_grad.cu,train,attention_backward_portable,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32
+train_grad.cu,train,attention_forward_portable,1,ptr ptr ptr ptr ptr u32 u32 u32 u32 u32
+train_grad.cu,train,bias_backward,1,ptr ptr u32 u32
+train_grad.cu,train,bias_backward_f16,1,ptr ptr u32 u32
+train_grad.cu,train,bias_forward,1,ptr ptr ptr u32 u32
+train_grad.cu,train,causal_mask_backward,1,ptr ptr u32 u32
+train_grad.cu,train,causal_mask_forward,1,ptr ptr u32 u32
+train_grad.cu,train,cautious_adamw_apply,1,ptr ptr ptr u32 f32 f32
+train_grad.cu,train,cautious_adamw_prepare,1,ptr ptr ptr ptr ptr u32 f32 f32 f32 f32 f32 f32 f32
+train_grad.cu,train,conv1d_backward_portable,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,conv1d_forward_portable,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,conv2d_backward_portable,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,conv2d_forward_portable,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,copy_into_cols,1,ptr ptr u32 u32 u32 u32
+train_grad.cu,train,embed_gather_backward,1,ptr ptr ptr u32 u32 u32
+train_grad.cu,train,embed_gather_backward_segmented,1,ptr ptr ptr u32 u32
+train_grad.cu,train,embed_gather_forward,1,ptr ptr ptr u32 u32
+train_grad.cu,train,ew_add_forward,1,ptr ptr ptr u32
+train_grad.cu,train,ew_mul_backward,1,ptr ptr ptr u32
+train_grad.cu,train,ew_mul_forward,1,ptr ptr ptr u32
+train_grad.cu,train,fsq_backward,1,ptr ptr ptr ptr u32 u32 u32 u32 f32
+train_grad.cu,train,fsq_forward,1,ptr ptr ptr u32 u32 u32 u32 u64
+train_grad.cu,train,hestia_relax_backward_tau,1,ptr ptr ptr ptr ptr u32 u32
+train_grad.cu,train,hestia_relax_backward_tau_finalize,1,ptr ptr u32
+train_grad.cu,train,hestia_relax_backward_tau_partial,1,ptr ptr ptr ptr ptr u32 u32
+train_grad.cu,train,hestia_relax_backward_w,1,ptr ptr ptr ptr ptr u32 u32
+train_grad.cu,train,hestia_relax_forward,1,ptr ptr ptr ptr u32 u32
+train_grad.cu,train,linear_grad_master_ste,1,ptr ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,linear_grad_master_ste_autocast,1,ptr ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,linear_grad_master_ste_f16,1,ptr ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,linear_grad_projected_weight,1,ptr ptr ptr u32 u32 u32
+train_grad.cu,train,lsq_backward_alpha,1,ptr ptr ptr ptr u32 u32
+train_grad.cu,train,lsq_backward_weight,1,ptr ptr ptr ptr u32 u32
+train_grad.cu,train,lsq_forward,1,ptr ptr ptr u32 u32
+train_grad.cu,train,mse_backward,1,ptr ptr ptr ptr u64
+train_grad.cu,train,mse_forward,1,ptr ptr ptr u64
+train_grad.cu,train,muon_step,1,ptr ptr ptr ptr ptr ptr ptr ptr ptr u32 u32 u32 f32 f32 f32
+train_grad.cu,train,relu2_backward,1,ptr ptr ptr u64
+train_grad.cu,train,relu2_forward,1,ptr ptr u64
+train_grad.cu,train,rmsnorm_train_forward,1,ptr ptr ptr u32 u32 f32
+train_grad.cu,train,rmsnorm_train_grad_w,1,ptr ptr ptr ptr u32 u32
+train_grad.cu,train,rmsnorm_train_grad_x,1,ptr ptr ptr ptr ptr u32 u32
+train_grad.cu,train,rmsnorm_train_inv,1,ptr ptr u32 u32 f32
+train_grad.cu,train,rope_apply,1,ptr ptr ptr u32 u32 f32 u32 f32
+train_grad.cu,train,salt_pack_training,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_quantize_forward,1,ptr ptr ptr u32 u32 u32 f32
+train_grad.cu,train,salt_quantize_forward_bounded,1,ptr ptr ptr u32 u32 u32
+train_grad.cu,train,salt_quantize_forward_grouped,1,ptr ptr ptr u32 u32 u32 u32 u32
+train_grad.cu,train,salt_quantize_forward_grouped_geometric,1,ptr ptr ptr u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_embed_gather,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_forward,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_forward_exact,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_forward_exact_tiled,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_forward_tiled,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_grad_a,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_grad_a_exact,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_grad_a_exact_tiled,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,salt_training_grad_a_tiled,1,ptr ptr ptr ptr u32 u32 u32 u32 u32 u32 u32
+train_grad.cu,train,scale_const,1,ptr ptr f32 u32
+train_grad.cu,train,sgd_step,1,ptr ptr ptr f32 u64
+train_grad.cu,train,silu_backward,1,ptr ptr ptr u32
+train_grad.cu,train,silu_forward,1,ptr ptr u32
+train_grad.cu,train,slice_cols_forward,1,ptr ptr u32 u32 u32 u32
+train_grad.cu,train,softmax_backward,1,ptr ptr ptr u32 u32
+train_grad.cu,train,softmax_forward,1,ptr ptr u32 u32
+train_grad.cu,train,softmax_xent_backward,1,ptr ptr ptr u32 u32 f32
+train_grad.cu,train,softmax_xent_forward,1,ptr ptr ptr u32 u32
+train_grad.cu,train,sr_round_to_bf16grid,1,ptr u32 u64
+train_grad.cu,train,ste_surrogate_backward,1,ptr ptr ptr ptr u32 u32
+train_grad.cu,train,ste_surrogate_forward,1,ptr ptr ptr u32 u32
+train_grad.cu,train,ternary_matmul_forward,1,ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,ternary_matmul_grad_a,1,ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,ternary_matmul_grad_s,1,ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,ternary_matmul_grad_w,1,ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,topk_kd_backward,1,ptr ptr ptr ptr u32 u32 u32 f32
+train_grad.cu,train,topk_kd_forward,1,ptr ptr ptr ptr u32 u32 u32
+train_grad.cu,train,tq2_0_add_mpgemm_tiled_f16_bias,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,tq2_0_add_mpgemm_tiled_f32_bias,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,tq2_pack_from_master_scale,1,ptr ptr ptr u32 u32 u32
+train_grad.cu,train,tq2_pack_from_master_scale_f16,1,ptr ptr ptr u32 u32 u32
+train_grad.cu,train,tq2_projected_grad_a,1,ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,tq2_projected_grad_a_f16,1,ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,tq2_projected_linear_forward,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,tq2_projected_linear_forward_f16,1,ptr ptr ptr ptr ptr u32 u32 u32 u32
+train_grad.cu,train,transpose_forward,1,ptr ptr u32 u32
