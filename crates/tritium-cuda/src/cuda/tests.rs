@@ -32,6 +32,80 @@ fn tq2_vectors() -> Vec<ConformanceVector> {
     v
 }
 
+/// Resolve the full ordinary bundle, including modules loaded lazily in serving.
+/// This check never embeds or dispatches the destructive qualification image.
+#[test]
+fn production_images_match_pins_and_resolve_on_device() {
+    use tritium_cuda_kernels::{SM75_PINS, SM80_PINS, SM89_PINS};
+
+    let ctx = CudaContext::new(0).expect("CUDA runtime check requires a device");
+    let capability = ctx.compute_capability().expect("device capability");
+    let floor = image_floor();
+    assert!(capability >= floor);
+    let target = format!("sm_{}{}", floor.0, floor.1);
+    let pins = match floor {
+        (7, 5) => SM75_PINS,
+        (8, 0) => SM80_PINS,
+        (8, 9) => SM89_PINS,
+        _ => panic!("unsupported image floor"),
+    };
+    let mut modules = Vec::new();
+    for line in pins.lines() {
+        let (name, pin) = line.split_once(' ').unwrap();
+        let ptx = match name {
+            "semantic" => include_str!(concat!(env!("OUT_DIR"), "/semantic_additive.ptx")),
+            "tq" => TQ2_0_ADD_PTX,
+            "imma" => TQ2_0_IMMA_PTX,
+            "salt" => SALT_V2_PTX,
+            "salt_mma" => SALT_V2_MMA_PTX,
+            "deltanet" => QWEN35_DELTANET_PTX,
+            "qwen4_moe" => QWEN4_MOE_PTX,
+            "qwen35_decode" => QWEN35_DECODE_PTX,
+            "qwen4_resident" => QWEN4_RESIDENT_PTX,
+            "dflash" => DFLASH_PTX,
+            "eat" => include_str!(concat!(env!("OUT_DIR"), "/eat.ptx")),
+            "train" => TRAIN_GRAD_PTX,
+            "qtea" => include_str!(concat!(env!("OUT_DIR"), "/qtea.ptx")),
+            "general" => DECODE_PTX,
+            "decode" => include_str!(concat!(env!("OUT_DIR"), "/pilot.ptx")),
+            "qwen4" => include_str!(concat!(env!("OUT_DIR"), "/qwen4_oxide.ptx")),
+            "qualification" => continue,
+            _ => panic!("unmapped production module {name}"),
+        };
+        let digest = blake3::hash(ptx.as_bytes()).to_hex();
+        assert_eq!(digest.as_str(), pin, "{name}");
+        let mut targets = ptx.lines().filter_map(|l| l.strip_prefix(".target "));
+        assert_eq!(targets.next(), Some(target.as_str()), "{name}");
+        assert_eq!(targets.next(), None);
+        let module = ctx
+            .load_module(Ptx::from_src(ptx))
+            .unwrap_or_else(|e| panic!("loading {name}: {e}"));
+        let mut entries = 0;
+        for entry in ptx
+            .lines()
+            .filter_map(|l| l.strip_prefix(".visible .entry "))
+        {
+            let (symbol, _) = entry.split_once('(').unwrap();
+            module
+                .load_function(symbol)
+                .unwrap_or_else(|e| panic!("resolving {name}::{symbol}: {e}"));
+            entries += 1;
+        }
+        assert!(entries > 0, "{name}");
+        modules.push((name, pin, entries));
+    }
+    let uuid = ctx.uuid().expect("physical GPU UUID");
+    let device = format_cuda_physical_id(0, uuid.bytes.map(|b| b as u8));
+    let record = serde_json::json!({
+        "target": target,
+        "device": device,
+        "capability": capability,
+        "driver": query_driver_version(),
+        "modules": modules,
+    });
+    println!("TRITIUM_IMAGES {record}");
+}
+
 #[test]
 fn cuda_driver_major_parses_driver_version() {
     assert_eq!(cuda_driver_major(13_030), Some(13));

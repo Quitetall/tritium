@@ -82,6 +82,60 @@ class RuntimeGate(unittest.TestCase):
             with self.subTest(report=report[-70:]), self.assertRaises(ValueError):
                 gate.tests_passed(report)
 
+    def test_runtime_requires_matching_bundle_and_physical_identity(self):
+        device = "cuda:0:GPU-12345678-9abc-def0-1122-334455667788"
+        cases = (gate.ROOT / "crates/tritium-cuda-kernels/launches.txt").read_text()
+        for sm in (75, 80, 89):
+            target = f"sm_{sm}"
+            pins = (gate.ROOT / f"crates/tritium-cuda-kernels/{target}.b3").read_text()
+            modules = []
+            for line in pins.splitlines():
+                name, digest = line.split()
+                if name != "qualification":
+                    entries = sum(
+                        row.startswith(name + " ") for row in cases.splitlines()
+                    )
+                    modules.append([name, digest, entries])
+            row = {
+                "target": target,
+                "capability": [8, 9],
+                "device": device,
+                "driver": 13050,
+                "modules": modules,
+            }
+
+            def output(record):
+                return self.ok + "\nTRITIUM_IMAGES " + json.dumps(record) + "\n"
+
+            gate.runtime_images(output(row), target)
+            gate.runtime_images(output(row), None)
+            for change in [
+                {"device": "0"},
+                {"capability": [7, 0]},
+                {"driver": 0},
+                {"modules": modules[1:]},
+                {"modules": modules + [modules[0]]},
+                {"target": "invalid"},
+                {"capability": [8, 99]},
+                {"modules": [*modules, ["qualification", "a" * 64, 1]]},
+                {"modules": [[modules[0][0], "b" * 64, modules[0][2]], *modules[1:]]},
+                {"modules": [[*modules[0][:2], 0], *modules[1:]]},
+            ]:
+                with (
+                    self.subTest(sm=sm, change=next(iter(change))),
+                    self.assertRaises(ValueError),
+                ):
+                    gate.runtime_images(output({**row, **change}), target)
+            for bad in [
+                self.ok,
+                output(row) * 2,
+                output(row).replace(target, "../sm_89"),
+            ]:
+                with self.assertRaises(ValueError):
+                    gate.runtime_images(bad, None)
+            with self.assertRaises(ValueError):
+                gate.runtime_images(output(row), "sm_75" if sm == 89 else "sm_89")
+
     def build_records(self):
         return [
             'execve("/usr/bin/cargo", ["cargo", "build"], 0x12) = 0',
