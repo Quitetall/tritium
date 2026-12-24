@@ -132,7 +132,7 @@ fn salt_distillation_recovers_heldout_perplexity() {
     let (mut first, mut last) = (f32::NAN, f32::NAN);
 
     // Optional GPU student (plan 0043 Phase 1): route the tape's `dense_matmul`s to the 4090 via the
-    // bit-exact `train_grad.cu` kernels. Opt-in with `TRITIUM_DISTILL_GPU=1 --features cuda`; the
+    // CUDA Rust training kernels. Opt-in with `TRITIUM_DISTILL_GPU=1 --features cuda`; the
     // teacher forward + `salt_ste` + norm/softmax glue stay on the CPU host (device-resident = P2).
     #[cfg(feature = "cuda")]
     let gpu: Option<std::rc::Rc<dyn tritium_train::TrainGemm>> =

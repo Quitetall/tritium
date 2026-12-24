@@ -1,8 +1,7 @@
 // Compiles the HIP kernel to a relocatable code object via hipcc, but only when
 // the `rocm` feature is enabled (Cargo sets CARGO_FEATURE_ROCM). With the feature
 // off this is a NO-OP, so cpu-only Linux builds never need a ROCm toolkit — which
-// is exactly how CI builds this crate on lanes without an AMD GPU. This mirrors
-// tritium-cuda's build.rs, which guards nvcc behind CARGO_FEATURE_CUDA.
+// is exactly how CI builds this crate on lanes without an AMD GPU.
 //
 // When the feature is on, we locate hipcc (via ROCM_PATH / HIP_PATH, else the
 // conventional /opt/rocm, else PATH) and emit `tq2_0_add.co` into OUT_DIR. The
@@ -110,11 +109,10 @@ fn main() {
 /// every arch in [`SUPPORTED_GFX_ARCHS`], emitting it at `co_path`, with any
 /// per-kernel `extra_args` (e.g. the attention kernel's `-ffp-contract=off`).
 /// Panics with an actionable message if hipcc is missing the source, fails, or
-/// silently produces nothing. Mirrors tritium-cuda's `compile_ptx`.
+/// silently produces nothing.
 fn compile_code_object(hipcc: &Path, src: &Path, co_path: &Path, extra_args: &[&str]) {
     let mut cmd = Command::new(hipcc);
-    // `--genco` emits a relocatable code object (the HIP analogue of `nvcc -ptx`'s
-    // standalone artifact) that `hipModuleLoadData` consumes at runtime.
+    // `--genco` emits a code object that `hipModuleLoadData` consumes at runtime.
     cmd.arg("--genco").arg(src).arg("-o").arg(co_path);
     cmd.args(extra_args);
     // One `--offload-arch` per supported target; hipcc bundles them into one fat
@@ -157,7 +155,6 @@ fn rocm_root() -> PathBuf {
 
 /// Locate the `hipcc` binary: prefer the toolkit pointed at by `ROCM_PATH` /
 /// `HIP_PATH`, then the conventional install prefix, then bare `hipcc` on PATH.
-/// Mirrors tritium-cuda's `find_nvcc`.
 fn find_hipcc() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "hipcc.exe" } else { "hipcc" };
 

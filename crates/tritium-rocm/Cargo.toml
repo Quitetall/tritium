@@ -13,8 +13,7 @@ categories.workspace = true
 
 # build.rs shells `hipcc` to compile the HIP kernel to a code object — but ONLY
 # when the `rocm` feature is active (it checks `CARGO_FEATURE_ROCM`), so a default
-# Linux `cargo build` never invokes hipcc and needs no ROCm toolkit. Mirrors how
-# tritium-cuda's build.rs guards nvcc behind `CARGO_FEATURE_CUDA`.
+# Linux `cargo build` never invokes hipcc and needs no ROCm toolkit.
 build = "build.rs"
 
 [dependencies]

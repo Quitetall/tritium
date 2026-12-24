@@ -902,7 +902,7 @@ pub struct CudaBackend {
     /// The resolved `act_quant_int8_per_token` kernel (on-device W1.58A8 quant).
     pub(super) func_act_quant: CudaFunction,
     /// Loaded decode PTX module (v0.3.1 device-resident forward), kept alive so its
-    /// functions stay valid. Compiled `--fmad=false` to bit-match the host f32 ops.
+    /// functions stay valid. See `tritium-cuda-kernels/device/general.rs`.
     pub(super) _decode_module: Arc<CudaModule>,
     /// The resolved `rmsnorm_f32` decode kernel (bit-matches `ops::rmsnorm`).
     // Read only by `rmsnorm` (test-exercised today); `forward_device` wires it into
@@ -948,7 +948,7 @@ pub struct CudaBackend {
     /// The resolved `relu2_gate_f32` kernel (BitNet squared-ReLU FFN gate).
     #[allow(dead_code)] // wired into `forward_device` next; W1-in-progress.
     pub(super) func_relu2_gate: CudaFunction,
-    /// Loaded v0.50 training backward PTX module (`--fmad=false`), kept alive so its
+    /// Loaded v0.50 training backward PTX module from `device/train.rs`, kept alive so its
     /// gradient functions stay valid.
     pub(super) _grad_module: Arc<CudaModule>,
     /// The resolved `ternary_matmul_grad_a/_w/_s` kernels (f32 backward, ADR 0007).
@@ -1235,7 +1235,7 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_ACT_QUANT)
             .map_err(|e| driver_err("resolve act_quant kernel", &e))?;
 
-        // The v0.3.1 device-resident decode kernels (their own `--fmad=false` PTX).
+        // Device-resident decode kernels from the general Rust image.
         let decode_module = ctx
             .load_module(Ptx::from_src(DECODE_PTX))
             .map_err(|e| driver_err("load decode ptx", &e))?;
@@ -1352,7 +1352,7 @@ impl CudaBackend {
         let func_salt_training_embed = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
             .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
-        // P2.2 device-resident glue ops (same `--fmad=false` train_grad.ptx module).
+        // P2.2 device-resident glue ops (same Rust training image).
         let func_silu_fwd = portable_module
             .load_function(KERNEL_NAME_SILU_FWD)
             .map_err(|e| driver_err("resolve silu_forward kernel", &e))?;
@@ -1868,8 +1868,7 @@ impl CudaBackend {
     // (`super::train`, plan 0013); a future resident engine keeps these buffers on-device.
 
     /// Device `Y[m,n] = s[n]·Σ_k A[m,k]·W[n,k]`. `a`:[M,K], `w`:[N,K] (STE-quantized weight as f32),
-    /// `s`:[N], `y`:[M,N]. Reproduces [`tritium_train::ops::matmul::forward`] (same reduction order +
-    /// `--fmad=false`).
+    /// `s`:[N], `y`:[M,N]. Reproduces [`tritium_train::ops::matmul::forward`] (same sequential reduction order).
     ///
     /// # Errors
     /// [`BackendError::ShapeMismatch`] on length mismatch; device errors via cudarc.
@@ -4258,7 +4257,7 @@ impl CudaBackend {
     }
 
     /// `Y[m,n] = s[n]·Σ_k A[m,k]·W[n,k]` on ALREADY-RESIDENT buffers — the device-resident companion
-    /// to [`train_forward`](Self::train_forward): same kernel, same `--fmad=false` sequential
+    /// to [`train_forward`](Self::train_forward): same kernel, same sequential
     /// reduction, no htod/dtoh. `d_y` must be preallocated `m*n` (e.g. via [`dev_alloc_zeros`]).
     ///
     /// # Errors

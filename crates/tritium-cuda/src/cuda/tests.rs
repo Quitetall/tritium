@@ -8433,7 +8433,7 @@ fn external_linear_tiled_removes_the_m_cliff() {
 //     measuring codegen luck and every crossover it reports is noise.
 //
 // S34 is deliberately absent: its density is fixed at exactly 0.25 (a point, not an axis, and BELOW
-// BitNet's natural 42.2%), and its only GPU path is the one-thread-per-output `--fmad=false`
+// BitNet's natural 42.2%), and its only GPU path is the one-thread-per-output Rust
 // conformance kernel. It is a bits play, not a speed play.
 
 /// How the zeros are arranged, which matters far more than how many there are.

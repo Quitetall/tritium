@@ -22,11 +22,16 @@ The shared fixtures, shapes, roofline math, and the baseline/regression types li
 
 ## Running
 
+For GPU builds, [install a matching CUDA Rust bundle](../crates/tritium-cuda-kernels/README.md#build-and-install-a-target-bundle)
+or point `TRITIUM_CUDA_IMAGES` at its absolute image directory. Pin
+`TRITIUM_OXIDE_TARGET` to the bundle target when sharing a build cache.
+The GPU benchmarks need a compatible NVIDIA GPU and driver to run.
+
 ```sh
 # CPU-only (no GPU, no toolkit) — runs CPU, roofline, and SALT codec benches:
 cargo bench -p tritium-benches
 
-# GPU lane (needs nvcc + an NVIDIA GPU). Compiles the cuda-gated benches:
+# GPU lane with the selected Rust images
 cargo bench -p tritium-benches --features cuda --no-run     # compile check
 cargo bench -p tritium-benches --features cuda              # run all
 cargo bench -p tritium-benches --features cuda --bench gpu_mpgemm   # just the GPU mpGEMM sweep
