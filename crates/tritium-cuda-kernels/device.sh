@@ -49,4 +49,12 @@ case "$name" in
     semantic|tq|imma|salt|salt_mma|deltanet|qwen4_moe|qwen35_decode|qwen4_resident|dflash|decode|general|qualification|eat|qtea|train|qwen4)
         export RUSTC_WORKSPACE_WRAPPER="$src/rustc-device.sh" ;;
 esac
+# The existing decode PTX was built with incremental MIR lowering.
+# Preserve that lowering, regardless of the calling Cargo profile.
+# Each image uses its own freshly generated device crate.
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_LTO=false
+case "$name" in
+    decode) export CARGO_INCREMENTAL=1 ;;
+    *) export CARGO_INCREMENTAL=0 ;;
+esac
 cargo rustc --locked --manifest-path "$out/kernel/Cargo.toml" --release --lib -- "${flags[@]}" -Zcodegen-backend="$backend"

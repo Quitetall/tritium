@@ -76,9 +76,26 @@ cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test
 
 The canonical sources and assembly scripts live entirely in this crate.
 The isolated device manifests share `device.lock`. The pinned compiler
-wrapper stabilizes crate disambiguators when moving the checkout. Build
-twice into different empty directories and compare the target archives
-byte for byte. Each archive contains PTX and a relative SHA256SUMS file.
+wrapper stabilizes crate disambiguators when moving the checkout.
+`device.sh` fixes the device release profile per module. The packed
+`decode` module requires incremental compilation for its pinned Rust
+lowering. Other modules use the nonincremental profile. The host build
+keeps its own settings. Build twice into different empty directories and
+compare the target archives byte for byte. For example, with the compiler
+environment above, point `A` and `B` at two fresh external directories.
+
+```bash
+for sm in sm_75 sm_80 sm_89; do
+    export TRITIUM_OXIDE_TARGET="$sm"
+    mkdir "$A/$sm" "$B/$sm"
+    CARGO_INCREMENTAL=0 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$A/$sm"
+    CARGO_INCREMENTAL=1 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$B/$sm"
+    cmp "$A/$sm/tritium-$sm.tar" "$B/$sm/tritium-$sm.tar"
+done
+```
+
+Repeat the installation and digest checks for each target. Each archive
+contains PTX and a relative SHA256SUMS file.
 Compiler outputs, absolute environment paths and the producer's host
 toolchain stay out of the archive.
 
