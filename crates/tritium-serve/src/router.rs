@@ -1499,13 +1499,16 @@ fn lower_sampling(req: &ChatRequest) -> Sampling {
     }
 }
 
-/// The greedy-only route's one difference from the shared wire DTO: an
-/// omitted `temperature` is 0 (greedy), not 1. Decoded from the same body as
-/// the [`ChatRequest`]; unknown fields are skipped, so no second JSON tree.
+/// The greedy-only route's request: the shared wire DTO, except that an
+/// omitted `temperature` is 0 (greedy), not 1. This struct takes
+/// `temperature` itself and flattens every other field into the
+/// [`ChatRequest`], so the body is decoded once by axum's `Json` extractor.
 #[derive(serde::Deserialize)]
-struct ExplicitTemperature {
+struct Qwen4Chat {
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(flatten)]
+    request: ChatRequest,
 }
 
 /// The Qwen4 route (engine contract v1, ADR 0200 §4): the shared request
@@ -1517,7 +1520,7 @@ struct ExplicitTemperature {
 async fn qwen4_chat(
     state: State<AppState>,
     headers: axum::http::HeaderMap,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Result<Json<Qwen4Chat>, JsonRejection>,
 ) -> Response {
     if !headers
         .get(header::CONTENT_TYPE)
@@ -1537,8 +1540,11 @@ async fn qwen4_chat(
             None,
         );
     }
-    let bytes = match body {
-        Ok(bytes) => bytes,
+    let (mut req, explicit) = match body {
+        Ok(Json(Qwen4Chat {
+            temperature,
+            request,
+        })) => (request, temperature),
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1548,20 +1554,6 @@ async fn qwen4_chat(
             );
         }
         Err(_) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid chat request",
-                None,
-            );
-        }
-    };
-    let (mut req, explicit) = match (
-        serde_json::from_slice::<ChatRequest>(&bytes),
-        serde_json::from_slice::<ExplicitTemperature>(&bytes),
-    ) {
-        (Ok(req), Ok(explicit)) => (req, explicit.temperature),
-        _ => {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
