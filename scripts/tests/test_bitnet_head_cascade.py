@@ -5,13 +5,18 @@ import sys
 import unittest
 from unittest.mock import patch
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 ROOT = Path(__file__).resolve().parents[2]
-with patch.object(sys, "path", [str(ROOT / "benches/oxide-parity/decode"), *sys.path]):
-    import head_cascade as study
+if np is not None:
+    with patch.object(sys, "path", [str(ROOT / "benches/oxide-parity/decode"), *sys.path]):
+        import head_cascade as study
 
 
+@unittest.skipIf(np is None, "requires numpy")
 class Cascade(unittest.TestCase):
     def test_sign_code_is_mean_absolute_error_with_zero_ties(self):
         x = np.array([[-2., 4., -3., 0., 6., -1., -4., -4.]], np.float32)

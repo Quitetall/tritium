@@ -4,13 +4,18 @@ import sys
 import unittest
 from unittest.mock import patch
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 SOURCE = Path(__file__).resolve().parents[2] / "benches/oxide-parity/decode"
-with patch.object(sys, "path", [str(SOURCE), *sys.path]):
-    import head_residual as probe
+if np is not None:
+    with patch.object(sys, "path", [str(SOURCE), *sys.path]):
+        import head_residual as probe
 
 
+@unittest.skipIf(np is None, "requires numpy")
 class Screening(unittest.TestCase):
     def test_finite_grid_and_costs(self):
         layouts = [(b, g, f, s) for b, g, f, spans in probe.plans() for s in spans]

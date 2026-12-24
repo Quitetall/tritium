@@ -8,14 +8,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "benches/oxide-parity/eat/finite_replay.py"
-SPEC = importlib.util.spec_from_file_location("finite_replay", SOURCE)
-probe = importlib.util.module_from_spec(SPEC)
-with patch.object(sys, "path", sys.path.copy()):
-    SPEC.loader.exec_module(probe)
+if np is not None:
+    SPEC = importlib.util.spec_from_file_location("finite_replay", SOURCE)
+    probe = importlib.util.module_from_spec(SPEC)
+    with patch.object(sys, "path", sys.path.copy()):
+        SPEC.loader.exec_module(probe)
 
 
 class Copy:
@@ -28,6 +32,7 @@ class Copy:
         ctypes.memmove(ptr, self.data.ctypes.data, size.value)
 
 
+@unittest.skipIf(np is None, "requires numpy")
 class Replay(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
