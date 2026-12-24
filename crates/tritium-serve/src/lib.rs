@@ -28,6 +28,8 @@ pub use text_decoder::TextDecoder;
 pub mod dto;
 pub mod generator;
 pub mod identify;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 mod qwen_generator;
 #[cfg(all(test, feature = "cuda"))]
 mod test_support;

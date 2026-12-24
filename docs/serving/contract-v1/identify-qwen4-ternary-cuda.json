@@ -1,0 +1,60 @@
+{
+  "architecture": "Qwen4-35B-A3B",
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": false,
+    "sampling": [
+      "greedy"
+    ],
+    "thinking": true,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [
+      {
+        "host_bytes": null,
+        "max_ctx": 2048,
+        "name": "gpu",
+        "vram_bytes": 19327352832
+      }
+    ],
+    "trained_max": 1048576
+  },
+  "contract_version": 1,
+  "devices": [
+    "cuda"
+  ],
+  "family": "qwen4",
+  "format": "qwen4-ternary",
+  "launch": {
+    "gpu": [
+      "--source",
+      "<fixtures>/qwen4",
+      "--backend",
+      "cuda",
+      "--ctx",
+      "2048"
+    ]
+  },
+  "level": "experimental",
+  "memory": {
+    "index_bytes_per_token": 0,
+    "kv_bytes_per_token": 40960,
+    "state_bytes": 75530240,
+    "streamed_bytes": 40960917504,
+    "weights_bytes": 623
+  },
+  "params_b": null,
+  "path": "<fixtures>/qwen4",
+  "quant": "P2",
+  "reason": null,
+  "requires": {
+    "features": [
+      "cuda"
+    ],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": true
+}

@@ -23,8 +23,33 @@ see `docs/v1.0-api-freeze-audit.md` for the tier policy.
   sampler chain; `content` may be an array of text parts; `GET /health` is an
   alias of `/healthz`. Every OpenAI request field is now honoured, ignored, or
   refused with a 400 that names it (`docs/serving/engine-contract.md`).
+- **`tritium-serve` serves Qwen4-35B-A3B** (ADR 0200 §3). On a cuda build,
+  `tritium-serve --source <checkpoint dir> --backend cuda` loads the ternary
+  checkpoint and serves it, greedy only, at the 2,048-token context tier.
+  `--source <path>` detects any format `--identify` reports as served (a
+  Qwen4 checkpoint, a BitNet GGUF, a schema-v3 bundle) and serves it as the
+  matching flag would; it binds loopback only. A path the build cannot serve
+  exits before loading, with the `--identify` reason (`backend_unavailable`
+  for Qwen4 on a CPU build, `model_invalid` otherwise). The Qwen4 loader and
+  resident generator moved from `tritium-ai` into `tritium_serve::qwen4`
+  (features `qwen4` and `qwen4-cuda`; `cuda` implies both), so `tritium serve`
+  and `tritium-serve` run one loader, generator and HTTP route.
 
 ### Changed
+
+- **The Qwen4 route accepts the full OpenAI request** (ADR 0200 §4). It used
+  to refuse any field outside a fixed list, so every LAMU request got a 400.
+  It now applies the shared request table, with `temperature` neutral only (0,
+  and 0 when omitted), `logprobs` and `top_logprobs` refused, and `top_p`,
+  `top_k`, `min_p` and `seed` ignored because they have no effect on greedy
+  decoding (they were refused before). Content arrays of text parts are
+  accepted. A refusal is a 400 `invalid_request_error` naming the field.
+  Greedy output is unchanged.
+- **`--identify` on a Qwen4 checkpoint.** A cuda build reports
+  `supported: true` with `launch.gpu` = `--source <dir> --backend cuda --ctx
+  2048`. A CPU build still refuses it, now with the reason "Qwen4 needs a
+  cuda build". Either build also checks that the source tokenizer config and
+  chat template exist. The `contract-v1` goldens gained cuda-build files.
 
 - **Sampling without `top_p`.** On the shared chat route, a request with
   `temperature > 0` and no `top_p` used to decode greedily; it now samples,

@@ -13,7 +13,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 Omit `stream` for a single JSON response. For a registered Qwen4 checkpoint,
 substitute `qwen4` in the command and request. Qwen4 defaults to greedy decoding
-and rejects sampling and logprobs. The CLI binds loopback only. Use `--port`
+and rejects sampling and logprobs. A cuda build of `tritium-serve` serves the
+checkpoint directory directly with `tritium-serve --source <dir> --backend cuda`
+([engine contract](https://github.com/Quitetall/tritium/blob/yellow/docs/serving/engine-contract.md)).
+The CLI binds loopback only. Use `--port`
 to change the port. If `TRITIUM_AUTH_TOKEN` or `TRITIUM_AUTH_TOKENS` is set,
 send an authorized bearer token. The default rate is 120 requests per minute
 with burst 8. Press Ctrl+C to drain the foreground server.

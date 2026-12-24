@@ -1,3 +1,7 @@
+//! The resident Qwen4 generator: one CUDA worker thread owns the device
+//! model, its graphs and its decode state (moved from `tritium-ai`, so the
+//! `tritium-serve` binary and `tritium-ai` share it).
+
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
@@ -5,7 +9,9 @@ use tritium_nn::Qwen4MtpPolicy;
 use tritium_nn::{
     Qwen4PleEmbeddingTable, Qwen4ResidentLoadOptions, Qwen4TernaryCheckpoint, Qwen4TernaryResident,
 };
-use tritium_serve::{FinishReason, GenError, GenRequest, Generator, Sampling, Step};
+
+use super::Qwen4Error;
+use crate::{FinishReason, GenError, GenRequest, Generator, Sampling, Step};
 
 // Private, operator-pinned benchmark profile. Never discover arbitrary
 // sidecar paths from an untrusted model directory.
@@ -104,7 +110,7 @@ fn dispatch(
     {
         return None;
     }
-    let bytes = crate::artifact::read(&path, 64 * 1024).ok()?;
+    let bytes = super::read(&path, 64 * 1024).ok()?;
     if path.file_name()?.to_str()? != blake3::hash(&bytes).to_hex().as_str() {
         return None;
     }
@@ -168,10 +174,10 @@ struct Decoder {
     mtp: Option<Dispatch>,
     trace_mtp: bool,
     model: Qwen4TernaryResident,
-    pub context: usize,
-    pub vocab: usize,
-    pub end: Vec<u32>,
-    pub eos: u32,
+    context: usize,
+    vocab: usize,
+    end: Vec<u32>,
+    eos: u32,
 }
 
 impl Decoder {
@@ -344,38 +350,67 @@ struct Job {
     session: Option<Arc<()>>,
     reply: SyncSender<Result<Reply, GenError>>,
 }
-pub(super) struct Qwen {
+/// Qwen4-35B-A3B resident on one CUDA device, decoding greedily.
+///
+/// A dedicated worker thread creates the CUDA backend, loads the checkpoint,
+/// captures the serving graphs and owns them until the generator is dropped;
+/// only token requests and bounded replies cross threads. Requests must be
+/// [`Sampling::Greedy`] without logprobs; anything else is a
+/// [`GenError::Backend`], so the HTTP route refuses it first.
+pub struct Qwen4Resident {
     jobs: Option<SyncSender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     context: usize,
     vocab: usize,
 }
-impl Qwen {
-    pub(super) fn load(
+
+impl std::fmt::Debug for Qwen4Resident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen4Resident")
+            .field("context", &self.context)
+            .field("vocab", &self.vocab)
+            .field("worker", &self.jobs.is_some())
+            .finish()
+    }
+}
+
+impl Qwen4Resident {
+    /// Load `ckpt` with its PLE `table` onto `cuda:<ordinal>` for prompts plus
+    /// completions of at most `context` tokens. `end` are the stop ids;
+    /// `eos` is the id a stop is reported as.
+    ///
+    /// Blocks until the model is resident and its graphs are captured.
+    ///
+    /// # Errors
+    /// [`Qwen4Error::BackendInit`] if the device cannot be opened,
+    /// [`Qwen4Error::InsufficientMemory`] below the loader's free-memory floor
+    /// ([`QWEN4_MIN_FREE_VRAM_BYTES`](crate::identify::QWEN4_MIN_FREE_VRAM_BYTES)),
+    /// and [`Qwen4Error::Model`] or [`Qwen4Error::Invalid`] when the load fails.
+    pub fn load(
         ckpt: Box<Qwen4TernaryCheckpoint>,
         table: Box<dyn Qwen4PleEmbeddingTable>,
         ordinal: usize,
         context: usize,
         end: Vec<u32>,
         eos: u32,
-    ) -> crate::Result<Self> {
+    ) -> Result<Self, Qwen4Error> {
         let vocab = ckpt.text().vocab_size as usize;
         let (jobs, rx) = mpsc::sync_channel::<Job>(1);
         let (ready, wait) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("qwen4-resident".into())
             .spawn(move || {
-                let setup = (|| -> crate::Result<_> {
+                let setup = (|| -> Result<_, Qwen4Error> {
                     let cuda = tritium_cuda::CudaBackend::new(ordinal)
-                        .map_err(|e| crate::Error::invalid(e.to_string()))?;
+                        .map_err(|e| Qwen4Error::BackendInit(e.to_string()))?;
                     // The two supported 40-layer profiles allocate up to 16.51 GiB
                     // at 2048 tokens (scripts/qwen4-resident-budget.py). Allow for
                     // transient uploads and other users of the display device.
                     let free = cuda.start_memory_telemetry()
                         .and_then(|(_, telemetry)| telemetry.sample_synchronized())
-                        .map_err(|e| crate::Error::invalid(e.to_string()))?.device_free_bytes;
-                    if free < tritium_serve::identify::QWEN4_MIN_FREE_VRAM_BYTES {
-                        return Err(crate::Error::invalid(format!(
+                        .map_err(|e| Qwen4Error::BackendInit(e.to_string()))?.device_free_bytes;
+                    if free < crate::identify::QWEN4_MIN_FREE_VRAM_BYTES {
+                        return Err(Qwen4Error::InsufficientMemory(format!(
                             "Qwen4 needs at least 18 GiB free VRAM for this profile; {} MiB available on cuda:{ordinal}", free >> 20
                         )));
                     }
@@ -387,12 +422,12 @@ impl Qwen {
                     let mut model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
                     let mut mtp = dispatch(&cuda, &mut model, free, context);
                     model.executor_mut().prepare_serving_graphs()
-                        .map_err(|e| crate::Error::invalid(e.to_string()))?;
+                        .map_err(|e| Qwen4Error::Invalid(e.to_string()))?;
                     let trace_mtp = std::env::var_os("TRITIUM_QWEN4_TRACE_MTP").as_deref()
                         == Some(std::ffi::OsStr::new("1"));
                     if let Some(policy) = &mut mtp {
                         let costs = measure_costs(&mut model)
-                            .map_err(|e| crate::Error::invalid(e.to_string()))?;
+                            .map_err(|e| Qwen4Error::Invalid(e.to_string()))?;
                         policy.retime(costs);
                         if trace_mtp {
                             eprintln!("Qwen4 local MTP seconds={costs:?}");
@@ -431,7 +466,7 @@ impl Qwen {
                 }
             })?;
         wait.recv()
-            .map_err(|_| crate::Error::invalid("Qwen4 worker exited during load"))??;
+            .map_err(|_| Qwen4Error::invalid("Qwen4 worker exited during load"))??;
         Ok(Self {
             jobs: Some(jobs),
             thread: Some(thread),
@@ -440,7 +475,7 @@ impl Qwen {
         })
     }
 }
-impl Drop for Qwen {
+impl Drop for Qwen4Resident {
     fn drop(&mut self) {
         self.jobs.take();
         if let Some(t) = self.thread.take() {
@@ -448,7 +483,7 @@ impl Drop for Qwen {
         }
     }
 }
-impl Generator for Qwen {
+impl Generator for Qwen4Resident {
     fn n_ctx(&self) -> usize {
         self.context
     }
@@ -468,12 +503,22 @@ impl Generator for Qwen {
         emit: &mut dyn FnMut(Step) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
-        self.run(req, emit, cancelled, None)
+        self.generate_in_session(req, emit, cancelled, None)
     }
 }
 
-impl Qwen {
-    pub(super) fn run(
+impl Qwen4Resident {
+    /// [`Generator::generate_cancellable`] within a conversation.
+    ///
+    /// `session` is an opaque conversation identity. When the same `Arc` is
+    /// passed again and the new prompt extends exactly what the previous
+    /// request consumed, the resident state (KV, DeltaNet, PLE history and
+    /// position, which move together) is reused instead of prefilled again.
+    /// `None` never reuses state. Only a request that finished keeps it.
+    ///
+    /// # Errors
+    /// As [`Generator::generate`].
+    pub fn generate_in_session(
         &mut self,
         req: &GenRequest,
         emit: &mut dyn FnMut(Step) -> bool,

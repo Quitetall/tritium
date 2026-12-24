@@ -6,9 +6,10 @@
 //! [`Identity`]; a path that is not a servable model gets `supported: false`
 //! and a one-line `reason`. Only an unreadable path is an error.
 //!
-//! The same module backs `tritium-serve --identify`, `--probe --source`, and
-//! the Qwen4 checks of `tritium_ai::Artifact`. Managers (LAMU) read the JSON;
-//! they never parse Tritium formats themselves.
+//! The same module backs `tritium-serve --identify`, `--probe --source`, the
+//! format dispatch of `--source`, and the Qwen4 checks of `qwen4::open` (which
+//! `tritium_ai::Artifact` uses). Managers (LAMU) read the JSON; they never
+//! parse Tritium formats themselves.
 //!
 //! Memory figures are computed from real metadata. Where the engine's real
 //! allocation cannot be derived without loading the model, the field is `None`
@@ -28,7 +29,7 @@ pub const IDENTIFY_SCHEMA: &str = "tritium-identify/1";
 pub const CONTRACT_VERSION: u32 = 1;
 
 /// Free device memory the Qwen4 loader requires before it starts
-/// (`tritium-ai`'s resident Qwen4 path). The measured allocations of the two
+/// (`qwen4::Qwen4Resident`). The measured allocations of the two
 /// supported 40-layer profiles are up to 16.51 GiB at 2,048 tokens
 /// (`scripts/qwen4-resident-budget.py`); the floor leaves room for transient
 /// uploads and other users of the display device.
@@ -309,7 +310,7 @@ pub fn identify_for(path: &Path, binary: Binary) -> io::Result<Identity> {
 
 fn directory(dir: &Path, id: Identity, binary: Binary) -> io::Result<Identity> {
     if dir.join("tritium-ternary.json").is_file() {
-        return qwen4(dir, id);
+        return qwen4(dir, id, binary);
     }
     if dir.join("tritium.json").is_file() {
         return bundle(dir, id, binary);
@@ -817,7 +818,7 @@ pub fn qwen4_served_context(cfg: &tritium_nn::Qwen4MoeTextConfig) -> usize {
         .min(cfg.max_position_embeddings as usize)
 }
 
-fn qwen4(dir: &Path, mut id: Identity) -> io::Result<Identity> {
+fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
     let manifest_path = dir.join("tritium-ternary.json");
     let manifest = read_json(&manifest_path)?;
     if manifest["format"].as_str() != Some(tritium_nn::QWEN4_TERNARY_FORMAT) {
@@ -836,8 +837,8 @@ fn qwen4(dir: &Path, mut id: Identity) -> io::Result<Identity> {
     id.level = Some(Level::Experimental);
     id.devices = vec!["cuda"];
     id.requires.features = vec!["cuda"];
-    // The Qwen4 route is greedy-only, refuses logprobs, honours
-    // `chat_template_kwargs.enable_thinking` and has no tools.
+    // The Qwen4 route is greedy-only (`dto::GREEDY_ONLY_FIELDS`), refuses
+    // logprobs and tools, and honours `chat_template_kwargs.enable_thinking`.
     id.capabilities = Capabilities {
         sampling: vec!["greedy"],
         thinking: true,
@@ -852,10 +853,13 @@ fn qwen4(dir: &Path, mut id: Identity) -> io::Result<Identity> {
         return Ok(id.refuse("not a complete Qwen4-35B-A3B two-plane checkpoint (40 layers)"));
     }
     let source = checkpoint.source().to_owned();
+    // The source files `qwen4::open` reads besides the checkpoint headers.
     for asset in [
         "config.json",
         "generation_config.json",
         "tokenizer-compat/tokenizer.json",
+        "tokenizer-compat/tokenizer_config.json",
+        "tokenizer-compat/chat_template.jinja",
     ] {
         if !source.join(asset).is_file() {
             return Ok(id.refuse(format!(
@@ -940,9 +944,26 @@ fn qwen4(dir: &Path, mut id: Identity) -> io::Result<Identity> {
             host_bytes: None,
         }],
     };
-    Ok(id.refuse(format!(
-        "Qwen4 is {NOT_YET_SERVED} (tritium-serve); `tritium serve` from a cuda build serves it"
-    )))
+    // The resident path runs on CUDA only; a cuda build of `tritium-serve`
+    // serves it (`--source`), a CPU build cannot.
+    if !binary.cuda {
+        return Ok(
+            id.refuse("Qwen4 needs a cuda build: this tritium-serve links the cpu backend only")
+        );
+    }
+    id.launch.insert(
+        "gpu".into(),
+        vec![
+            "--source".to_owned(),
+            dir.display().to_string(),
+            "--backend".to_owned(),
+            "cuda".to_owned(),
+            "--ctx".to_owned(),
+            qwen4_served_context(cfg).to_string(),
+        ],
+    );
+    id.supported = true;
+    Ok(id)
 }
 
 // ---------------------------------------------------------------- helpers
