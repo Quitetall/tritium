@@ -8,14 +8,16 @@ fn head_dot(hidden: &[f32], row: &[u16]) -> f32 {
     tree(&mut sums)
 }
 
-pub(super) fn head(d: &Driver, images: &mut [Image; 2]) -> Result<()> {
+pub(super) fn head(d: &Driver, images: &mut [Image; 2], correctness_only: bool) -> Result<()> {
     const VOCAB: usize = 128256;
     let [prior, next] = images;
     let name = "lm_head_warp_f16";
     let functions = [prior.function(name)?, next.function(name)?];
     let s = &d.stream;
     let mut rng = Random::new(450);
-    println!("width,pair,prior_us,candidate_us");
+    if !correctness_only {
+        println!("width,pair,prior_us,candidate_us");
+    }
     for width in [768usize, 2560] {
         let hidden: Vec<_> = (0..width)
             .map(|_| ((rng.next() % 20001) as i32 - 10000) as f32 * 0.0001)
@@ -57,6 +59,10 @@ pub(super) fn head(d: &Driver, images: &mut [Image; 2]) -> Result<()> {
             )?;
             launch(j, &mut out)?;
             compare(name, &expected, &download(d, &out)?, 0.)?;
+        }
+        if correctness_only {
+            println!("{name} width={width} rows={VOCAB} PASS");
+            continue;
         }
         for pair in -4i32..40 {
             let mut us = [0.; 2];

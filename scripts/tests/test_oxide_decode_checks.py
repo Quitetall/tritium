@@ -52,6 +52,14 @@ class DecodeChecks(unittest.TestCase):
             self.assertEqual(cases["general"][-4:-2], ["--oracle", "driver"])
             self.assertEqual(cases["general"][-2:], ["prior-general", "new-general"])
 
+    def test_untimed_mode_preserves_both_images_and_every_group(self):
+        candidate = {key: "new-" + key for key in (*probe.ARCHIVE, "decode")}
+        ref = {key: "prior-" + key for key in candidate}
+        original = dict(probe.commands("driver", ref, candidate))
+        untimed = dict(probe.commands("driver", ref, candidate, correctness_only=True))
+        self.assertEqual(untimed.pop("head"), [*original.pop("head"), "check"])
+        self.assertEqual(untimed, original)
+
     def test_preflight_never_executes_and_duplicate_image_fails_closed(self):
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
             blob = Path(td) / "driver"

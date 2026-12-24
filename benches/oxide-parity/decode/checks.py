@@ -62,7 +62,7 @@ def read_archive(root, target):
     return files
 
 
-def commands(binary, ref, candidate):
+def commands(binary, ref, candidate, *, correctness_only=False):
     # The archive lacks packed decode. Its replacement pairs the split
     # normalization and GEMV with the fused algorithms in one module.
     packed = ref.get("decode", candidate["decode"])
@@ -71,6 +71,9 @@ def commands(binary, ref, candidate):
         return [binary, "check", mode, ref[left], candidate[right], *opts]
 
     general = [sys.executable, "-B", HERE / "general_check.py", "--oracle", binary, ref["general"], candidate["general"]]
+    head = cmd("head", "general", "decode")
+    if correctness_only:
+        head.append("check")
     return [
         ("delta", cmd("delta", "deltanet", "deltanet")),
         ("external", cmd("external", "train", "train")),
@@ -79,7 +82,7 @@ def commands(binary, ref, candidate):
         ("tiled", cmd("attention", "general", "decode", "tiled")),
         ("qkv", [binary, "check", "qkv", packed, candidate["decode"]]),
         ("coop", [binary, "check", "qkv", packed, candidate["decode"], "coop"]),
-        ("head", cmd("head", "general", "decode")),
+        ("head", head),
         ("general", general),
     ]
 
@@ -95,6 +98,10 @@ def main():
     parser.add_argument("--control-target", required=True)
     parser.add_argument("--tool", choices=("memcheck", "synccheck"))
     parser.add_argument("--only", action="append", default=[])
+    parser.add_argument(
+        "--correctness-only", action="store_true",
+        help="check both FP16 head widths against the CPU without timing launches",
+    )
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -108,7 +115,7 @@ def main():
     for module in candidate.keys() & ref.keys():
         if ref[module].read_bytes() == candidate[module].read_bytes():
             raise ValueError(f"identical differential inputs: {module}")
-    cases = commands(binary, ref, candidate)
+    cases = commands(binary, ref, candidate, correctness_only=args.correctness_only)
     if set(args.only) - {name for name, _ in cases}:
         parser.error("unknown check")
     for name, argv in cases:

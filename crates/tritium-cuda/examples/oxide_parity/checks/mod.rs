@@ -41,7 +41,7 @@ impl Image {
 pub(super) fn run(args: &[String]) -> Result<()> {
     let [kind, reference, candidate, options @ ..] = args else {
         anyhow::bail!(
-            "expected check attention|head|qkv|delta|external|semantic REF.ptx TEST.ptx [tiled|time|long|coop]"
+            "expected check attention|head|qkv|delta|external|semantic REF.ptx TEST.ptx [tiled|time|long|coop|check]"
         );
     };
     let mode = match options {
@@ -54,7 +54,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             (kind.as_str(), mode),
             ("qkv", "" | "coop")
                 | ("attention", "" | "tiled" | "time" | "long")
-                | ("head" | "delta" | "external" | "semantic", "")
+                | ("head", "" | "check")
+                | ("delta" | "external" | "semantic", "")
         ),
         "unknown check arguments"
     );
@@ -66,7 +67,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     );
     match kind.as_str() {
         "attention" => attention::run(&d, &mut images, mode),
-        "head" => projection::head(&d, &mut images),
+        "head" => projection::head(&d, &mut images, mode == "check"),
         "qkv" => projection::qkv(&d, &mut images, mode == "coop"),
         "external" => training::run(&d, &mut images),
         "delta" => recurrent::run(&d, &mut images),
