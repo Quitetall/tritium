@@ -62,6 +62,7 @@ struct Counters {
     rounded: u64,
     clamps: u64,
     transitions: u64,
+    hidden_transitions: u64,
     skips: u64,
     distance: u64,
     both: u64,
@@ -82,6 +83,7 @@ impl Counters {
             return;
         }
         self.transitions += 1;
+        self.hidden_transitions += u64::from(i < SPLIT);
         self.skips += u64::from(old.abs_diff(new) > 1);
         self.distance += u64::from(old.abs_diff(new));
         self.plus += u64::from(new > old);
@@ -96,6 +98,8 @@ impl Counters {
     fn summary(&self) -> Value {
         let [a, b] = &self.planes;
         json!({"signals":self.signals,"rounded":self.rounded,"clamps":self.clamps,
+            "hidden_transitions":self.hidden_transitions,
+            "output_transitions":self.transitions - self.hidden_transitions,
             "transitions":self.transitions,"skips":self.skips,"distance":self.distance,
             "both":self.both,"plus":self.plus,"minus":self.minus,"opposed":self.opposed,
             "coarse_changes":a.changes,"fine_changes":b.changes,
@@ -265,13 +269,13 @@ impl<R: Rule> Network<R> {
         }
         (raw, out)
     }
-    fn step(&mut self, x: &Example, shift: u32, stats: &mut Counters) {
+    fn step(&mut self, x: &Example, shift: [u32; 2], stats: &mut Counters) {
         let (raw, mut error) = self.forward(x);
         error[x.label] -= 1536;
         let (a, b) = self.words.split_at_mut(SPLIT);
         let mut change = |i, w: &mut u16, g, ste| {
             let q = R::level(*w);
-            *w = R::apply(*w, g, ste, shift, stats);
+            *w = R::apply(*w, g, ste, shift[usize::from(i >= SPLIT)], stats);
             debug_assert!(R::valid(*w));
             stats.moved(i, q, R::level(*w));
         };
@@ -343,7 +347,7 @@ impl<R: Rule> Network<R> {
     }
 }
 
-fn trial<R: Rule>(dataset: &[Example], arm: &str, shift: u32, seed: u64) -> Result<(), String> {
+fn trial<R: Rule>(dataset: &[Example], arm: &str, rates: Rates, seed: u64) -> Result<(), String> {
     let tune = seed == 101;
     let (train, rest) = dataset.split_at(55000);
     let eval = if tune { &rest[..1000] } else { &rest[1000..] };
@@ -358,7 +362,7 @@ fn trial<R: Rule>(dataset: &[Example], arm: &str, shift: u32, seed: u64) -> Resu
             for t in (b - 1) * 5000..b * 5000 {
                 net.step(
                     &train[training_index(seed, t, train.len())],
-                    shift,
+                    rates.shifts,
                     &mut stats,
                 );
             }
@@ -376,16 +380,46 @@ fn trial<R: Rule>(dataset: &[Example], arm: &str, shift: u32, seed: u64) -> Resu
     }
     println!(
         "{}",
-        json!({"arm":arm,"seed":seed,"shift":shift,"curve":curve,
+        json!({"arm":arm,"seed":seed,"shift":rates.report(),"curve":curve,
       "bytes":size_of_val(net.words.as_slice()),"directions":stats.planes.iter().map(|p|p.last.len()).sum::<usize>()})
     );
     Ok(())
 }
 
+struct Rates {
+    shifts: [u32; 2],
+    split: bool,
+}
+
+impl Rates {
+    fn parse(text: &str) -> Result<Self, String> {
+        let pair = text.split_once(',');
+        let (hidden, output) = pair.unwrap_or((text, text));
+        let limit = if pair.is_some() { 11 } else { 7 };
+        let parse = |v: &str| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|s| *s <= limit && s.to_string() == v)
+                .ok_or_else(|| "invalid shift".to_owned())
+        };
+        Ok(Self {
+            shifts: [parse(hidden)?, parse(output)?],
+            split: pair.is_some(),
+        })
+    }
+    fn report(&self) -> Value {
+        if self.split {
+            json!(self.shifts)
+        } else {
+            json!(self.shifts[0])
+        }
+    }
+}
+
 pub(super) fn run(root: &str, arm: &str, shift: &str, seed: &str) -> Result<(), String> {
     let seed = seed.parse::<u64>().map_err(|_| "bad seed")?;
-    let shift = shift.parse::<u32>().map_err(|_| "bad shift")?;
-    if !matches!(seed, 1..=5 | 101) || shift > 7 {
+    let shift = Rates::parse(shift)?;
+    if !matches!(seed, 1..=5 | 101) {
         return Err("invalid trial".into());
     }
     let root = Path::new(root);
@@ -514,6 +548,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rates_preserve_old_numbers_and_bound_both_layers() {
+        for k in 0..=7 {
+            let old = Rates::parse(&k.to_string()).unwrap();
+            let pair = Rates::parse(&format!("{k},{k}")).unwrap();
+            assert_eq!(old.report(), json!(k));
+            assert_eq!(old.shifts, pair.shifts);
+            assert_eq!(pair.report(), json!([k, k]));
+        }
+        assert_eq!(Rates::parse("0,11").unwrap().shifts, [0, 11]);
+        for bad in ["", "8", "-1,1", "0,12", "12,0", "1,", ",1", "1,0,2", "1,01"] {
+            assert!(Rates::parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn two_rates_select_the_correct_layer_from_a_frozen_pass() {
+        let mut rng = Rng(178);
+        let x = Example {
+            pixels: (0..INPUTS).map(|_| rng.below(256) as u8).collect(),
+            label: 4,
+        };
+        let evolve = |s| {
+            let mut bank = Network::<Direct>::new(3);
+            let mut stats = Counters::new();
+            bank.step(&x, s, &mut stats);
+            (bank.words, stats)
+        };
+        let (fast, a) = evolve([0, 0]);
+        let (slow, b) = evolve([11, 11]);
+        let (mixed, c) = evolve([0, 11]);
+        assert_ne!(fast[..SPLIT], slow[..SPLIT]);
+        assert_ne!(fast[SPLIT..], slow[SPLIT..]);
+        assert_eq!(mixed[..SPLIT], fast[..SPLIT]);
+        assert_eq!(mixed[SPLIT..], slow[SPLIT..]);
+        assert_eq!(c.hidden_transitions, a.hidden_transitions);
+        assert_eq!(
+            c.transitions - c.hidden_transitions,
+            b.transitions - b.hidden_transitions
+        );
+    }
+
     fn resume<R: Rule>() {
         let mut rng = Rng(178);
         let mut bank = Network::<R>::new(3);
@@ -524,8 +600,8 @@ mod tests {
                 label: i,
             };
             let mut restored = Network::<R>::read(&bank.bytes()).unwrap();
-            bank.step(&x, 2, &mut stats);
-            restored.step(&x, 2, &mut Counters::new());
+            bank.step(&x, [2, 4], &mut stats);
+            restored.step(&x, [2, 4], &mut Counters::new());
             assert_eq!(bank.words, restored.words);
         }
         assert!(stats.transitions > 0);
