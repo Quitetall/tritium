@@ -74,6 +74,50 @@ Request-local timing uses a three-sample median per depth before the
 `Qwen4 local MTP seconds=` is emitted only with the existing trace switch.
 A serial-only run is not MTP performance evidence.
 
+## Portable image correctness
+
+For an SM 75 or SM 80 compatibility run on Ada use the same pinned
+compiler and one matching, validated Rust bundle. Keep the separate
+Ada gate above intact. Set `IMAGES` to the unpacked bundle, `OUT` to
+an empty external directory, and `TRITIUM_OXIDE_TARGET` to its target.
+Build the [host reference](#independent-cpu-projection-checks) first and set
+`ORACLE` to its executable. Run from the checkout root in a build slot.
+
+```bash
+set -euo pipefail
+B=benches/oxide-parity/qwen4
+target="${TRITIUM_OXIDE_TARGET:?set sm_75 or sm_80}"
+case "$target" in sm_75|sm_80) ;; *) exit 2 ;; esac
+(cd "$IMAGES" && sha256sum --strict --check SHA256SUMS)
+python3 -B crates/tritium-cuda-kernels/launch_abi.py "$IMAGES" --target "$target"
+bash "$B/build_reference.sh" "$CUDA_RUST" "$OUT"
+for pair in qwen4:qwen4_oxide qwen4_moe:qwen4_moe qwen35_decode:qwen35_decode deltanet:qwen35_deltanet salt:salt_v2; do
+    module=${pair%:*}
+    install -m 644 "$IMAGES/$module/ptx/$module.ptx" "$OUT/${pair#*:}.ptx"
+done
+python3 -B "$B/check_abi.py" "$OUT" --target "$target"
+sha256sum "$ORACLE" "$OUT"/*.ptx
+```
+
+Verify the production pins during [installation](../../../crates/tritium-cuda-kernels/README.md#install-and-select-one-bundle).
+On a free GPU, record the GPU UUID, architecture and driver. Use the
+same inputs and numerical checks on each image.
+
+```bash
+nvidia-smi --query-gpu=name,uuid,compute_cap,driver_version --format=csv
+for tool in memcheck synccheck; do
+    compute-sanitizer --tool "$tool" --error-exitcode 42 python3 -B \
+        "$B/device_checks.py" "$OUT" --target "$target" --oracle "$ORACLE"
+done
+python3 -B "$B/q8_timing.py" "$OUT" --target "$target" --check
+```
+
+The portable suite requires 73 projection and composition checks and a
+2,048-word graph replay. Exclude the four extra cuTile comparisons
+because the accompanying cubin targets Ada. Timing still requires the
+complete SM 89 comparison. Record the physical GPU separately from
+the PTX target. Portable PTX on Ada cannot qualify Turing or Ampere.
+
 ## Measurement
 
 Use the same trusted 40-layer P2 + Q8 + T2/B3 checkpoint, NVMe prepack,

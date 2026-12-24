@@ -407,8 +407,15 @@ def verify(out, tile, oracle):
 
 
 if __name__ == "__main__":
+    import check_abi
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--tile", type=Path)
     parser.add_argument("--oracle", type=Path, required=True)
-    verify(**vars(parser.parse_args()))
+    parser.add_argument("--target", choices=check_abi.TARGETS, default="sm_89")
+    args = parser.parse_args()
+    if args.tile and args.target != "sm_89":
+        parser.error("the cuTile comparison requires sm_89")
+    check_abi.verify(args.out, args.target)
+    verify(args.out, args.tile, args.oracle)

@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 import numpy as np
+import check_abi
 from device_checks import Driver, compare
 from paired import admit, require, sample
 
@@ -41,7 +42,11 @@ def capture(d, stream, module, n, inputs, y, tile, nodes):
     return executable
 
 
-def timing(out, check, prior):
+def timing(out, check, prior, target="sm_89"):
+    tile = check_abi.include_tile(target, check=check)
+    check_abi.verify(out, target)
+    if prior:
+        check_abi.typed_entries(prior, target)
     if not check:
         admit()
     d = Driver()
@@ -60,8 +65,9 @@ def timing(out, check, prior):
     modules = [
         ("scalar_rust", "qwen4_resident.ptx"),
         ("oxide", "qwen4_oxide.ptx"),
-        ("tile", "tile.cubin"),
     ]
+    if tile:
+        modules.append(("tile", "tile.cubin"))
     if prior:
         modules.append(("prior", prior.resolve()))
     for key, module in modules:
@@ -116,6 +122,7 @@ def timing(out, check, prior):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path)
+    p.add_argument("--target", choices=check_abi.TARGETS, default="sm_89")
     p.add_argument("--prior", type=Path, help="additional reference Q8 PTX")
     p.add_argument("--check", action="store_true", help="correctness only; do not time")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
