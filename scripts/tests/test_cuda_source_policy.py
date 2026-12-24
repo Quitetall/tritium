@@ -43,6 +43,65 @@ def archived_sources(root):
     }
 
 
+# Complement the filename policy with checks for kernel declarations,
+# launch expressions and source compiler calls inside generators and data.
+# Exclude the two HIP kernels and the negative fixtures by exact path.
+EMBEDDED = re.compile(
+    rb"\b(?:__global__|__device__|__CUDACC__|__launch_bounds__)\b"
+    rb"|\b__shared__\s+\w+\s+\w+\s*\["
+    rb"|\b(?:nvrtc(?:Create|Compile)Program|compile_ptx(?:_with_opts)?)\s*\("
+    rb"|#\s*include\s*[\"<]cuda(?:_runtime(?:_api)?|_fp16|_bf16)?\.h"
+    rb"|<<<[^<>\n]+>>>\s*\("
+    rb"""|\b(?:Command::new|subprocess\.(?:run|call|Popen|check_call))\s*\(\s*\[?\s*["'](?:[^"'\n]*/)?nvcc(?:\.exe)?["']"""
+)
+NVCC_COMMAND = re.compile(rb"^[ \t]*(?:exec[ \t]+)?nvcc(?:[ \t]|$)", re.MULTILINE)
+NON_CUDA = {
+    "crates/tritium-rocm/kernels/tq2_0_add.hip",
+    "crates/tritium-rocm/kernels/gqa_attention_v3.hip",
+    "scripts/tests/test_cuda_source_policy.py",
+}
+
+
+def embedded_sources(root, names):
+    bad = set()
+    for name in names:
+        if not name:
+            continue
+        path = root / name
+        if path.is_symlink():
+            try:
+                target = path.resolve(strict=True)
+            except (OSError, RuntimeError):
+                bad.add(name)
+                continue
+            if (
+                not target.is_relative_to(root)
+                or not target.is_file()
+                or target.name.lower().endswith((".cu", ".cuh"))
+            ):
+                bad.add(name)
+                continue
+        if name in NON_CUDA or not path.is_file():
+            continue
+        data = path.read_bytes()
+        if path.suffix.lower() == ".md":
+            # Historical ADRs quote diagnostics and declaration fragments inline.
+            # Keep code blocks, including unlabeled examples, in the scan.
+            data = re.sub(
+                rb"`(?:Invalid __global__ read|__global__|__global__ void \.\.\. \w+\()`",
+                b"",
+                data,
+            )
+        elif b"nvcc" in data and NVCC_COMMAND.search(data):
+            bad.add(name)
+        if any(
+            tag in data
+            for tag in (b"__", b"cuda", b"nvrtc", b"compile_ptx", b"<<<", b"nvcc")
+        ) and EMBEDDED.search(data):
+            bad.add(name)
+    return bad
+
+
 def require_source_free(root):
     """Milestone A has no historical source exemption, even for pinned files."""
     if not (root / ".git").exists():
@@ -71,6 +130,17 @@ def require_source_free(root):
         or INVENTORY.relative_to(ROOT).as_posix() in names
     ):
         raise ValueError("retire the historical CUDA source inventory")
+    embedded = embedded_sources(root, names)
+    if embedded:
+        raise ValueError("embedded CUDA C++ in " + ", ".join(sorted(embedded)))
+    # Do not allow a locally edited or staged file to mask a committed
+    # implementation. Report source paths above before ordinary dirt.
+    if subprocess.check_output(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+        cwd=root,
+        timeout=15,
+    ):
+        raise ValueError("source retirement requires a clean checkout")
 
 
 class CudaSourcePolicy(unittest.TestCase):
@@ -128,6 +198,78 @@ class CudaSourcePolicy(unittest.TestCase):
                 require_source_free(root)
             git("commit", "-qm", "retire fixture")
             require_source_free(root)
+
+            generator = root / "build.rs"
+            generator.write_text('let kernel = "__device__ int f()";')
+            git("add", "--", generator.name)
+            git("commit", "-qm", "renamed source")
+            with self.assertRaisesRegex(ValueError, "embedded CUDA"):
+                require_source_free(root)
+            generator.write_text("// cleaned up locally")
+            with self.assertRaisesRegex(ValueError, "clean checkout"):
+                require_source_free(root)
+            git("add", "--", generator.name)
+            with self.assertRaisesRegex(ValueError, "clean checkout"):
+                require_source_free(root)
+            git("commit", "-qm", "retire embedded source")
+            require_source_free(root)
+
+    def test_embedded_symlink_to_external_file_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "src"
+            root.mkdir()
+            data = root.parent / "hidden.inc"
+            data.write_text("__global__ void k() {}")
+            try:
+                (root / "link.md").symlink_to(data)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            self.assertEqual(embedded_sources(root, ["link.md"]), {"link.md"})
+
+    def test_scan_distinguishes_renamed_kernels_from_rust_ptx_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = [
+                ("example.md", b"```cuda\n__global__ void kernel() {}\n```"),
+                ("kernel.cu.in", b"__shared__ float table[32];"),
+                ("inline.md", b"`__global__ void embedded() {}`"),
+                ("helper.sh", b"  exec nvcc -ptx generated"),
+                ("tool.py", b'subprocess.run(["/usr/bin/nvcc", src])'),
+                ("build.rs", b'Command::new("nvcc")'),
+                ("kernel.inc", b"__global__ void surprise(int* v) {}"),
+                (
+                    "nested/run.rs",
+                    b'let source = r#"__device__ float hidden(float v)"#;',
+                ),
+                ("embedded.dat", b"\0# include <cuda_runtime.h>\n"),
+                ("generated.py", b'write("f<<<1, 2>>>(buf)")'),
+                ("compile.rs", b"sys::nvrtcCreateProgram(src)"),
+                ("loader.rs", b"let ptx = compile_ptx_with_opts(src, opts);"),
+            ]
+            for name, body in files:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+            allowed = root / "load.rs"
+            allowed.write_bytes(b"use cudarc::nvrtc::Ptx;")
+            candidates = [name for name, _ in files]
+            self.assertEqual(
+                embedded_sources(root, [*candidates, allowed.name]), set(candidates)
+            )
+
+    def test_no_embedded_implementations(self):
+        if (ROOT / ".git").exists():
+            names = (
+                subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, timeout=15)
+                .decode(errors="surrogateescape")
+                .split("\0")
+            )
+            outside = [
+                name
+                for name in names
+                if name and not name.startswith("crates/tritium-cuda/kernels/")
+            ]
+            self.assertEqual(embedded_sources(ROOT, outside), set())
 
     def test_only_pinned_historical_controls_remain(self):
         entries = [line.split() for line in INVENTORY.read_text().splitlines()]
