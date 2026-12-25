@@ -513,7 +513,7 @@ fn launch_kernel<const TIMED: bool>(
     } else {
         (
             &backend.func_semantic_additive_matmul,
-            LaunchConfig::for_num_elems(outputs as u32),
+            super::scalar_rows(outputs as u32),
         )
     };
     let mut launch = backend.stream.launch_builder(function);

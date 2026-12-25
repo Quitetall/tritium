@@ -63,6 +63,12 @@ modules have new pins on every target, so execution, sanitizer and timing
 evidence recorded for the earlier images does not carry over to them. The
 earlier rates for Qwen4 and BitNet also need new measurements.
 
+Register use changes with the code. `semantic_additive_matmul` grows from
+64 to 70 registers on Ada, and its 1,024-thread launch no longer fits the
+register file. The backend now launches that kernel with 256 threads per
+block. Each thread owns one output row, so the result does not depend on
+the block size. No other kernel launched with 1,024 threads exceeds 64.
+
 On the corrected SM 89 image the same seven synccheck groups pass with
 zero errors.
 
