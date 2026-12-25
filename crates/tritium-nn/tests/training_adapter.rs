@@ -1761,6 +1761,14 @@ fn resident_forward_rejects_invalid_inputs_and_parameter_lengths() {
         assert!(error.to_string().contains(message), "{error}");
     }
 
+    let unavailable = tritium_cuda::CudaBackend::new(usize::MAX)
+        .err()
+        .expect("absent device");
+    assert!(
+        unavailable.to_string().contains("is out of range"),
+        "{unavailable}"
+    );
+
     if let Ok(other_backend) = tritium_cuda::CudaBackend::new(1) {
         let foreign_embedding = DeviceTensor::upload(&other_backend, &model.parameters()[0].master)
             .expect("upload foreign embedding");
