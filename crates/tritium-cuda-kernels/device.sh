@@ -57,4 +57,8 @@ case "$name" in
     decode) export CARGO_INCREMENTAL=1 ;;
     *) export CARGO_INCREMENTAL=0 ;;
 esac
+# The device backend requires both flags for every crate. JumpThreading copies
+# barriers and warp shuffles into thread-dependent branches. Cargo reads the
+# encoded form first, so a caller's RUSTFLAGS cannot replace them.
+export CARGO_ENCODED_RUSTFLAGS=$'-Zmir-enable-passes=-JumpThreading\x1f-Zalways-encode-mir'
 cargo rustc --locked --manifest-path "$out/kernel/Cargo.toml" --release --lib -- "${flags[@]}" -Zcodegen-backend="$backend"
