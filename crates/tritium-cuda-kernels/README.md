@@ -84,8 +84,10 @@ The isolated device manifests share `device.lock`. The pinned compiler
 wrapper stabilizes crate disambiguators when moving the checkout.
 `device.sh` fixes the device release profile per module. The packed
 `decode` module requires incremental compilation for its pinned Rust
-lowering. Other modules use the nonincremental profile. The host build
-keeps its own settings. Build twice into different empty directories and
+lowering. Other modules use the nonincremental profile. The script
+also sets the compiler flags the backend requires. Without them rustc can
+[copy a block barrier into divergent branches](../../docs/experiments/cuda/barrier-duplication-20261225/README.md).
+The host build keeps its own settings. Build twice into different empty directories and
 compare both target archives byte for byte. Use two fresh external
 directories `A` and `B` with the compiler environment above. The
 comparison requires the Python `blake3` module and CUDA 13 tools
