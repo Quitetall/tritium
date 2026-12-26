@@ -31,6 +31,9 @@ CALL = re.compile(r"^(execveat|execve|openat2|openat|open)\(")
 PATH = re.compile(r'"(?:[^"\\]|\\.)*"')
 FAILED = re.compile(r"\)\s+= -1 [A-Z0-9_]+(?: \(.*\))?\s*$")
 DRIVER = re.compile(r"libcuda\.so(?:\.[0-9]+)*$")
+CUDA_LANGUAGE = re.compile(
+    r'"(?:-x(?:cuda|",\s*"cuda)|--cuda-(?:device-only|host-only|gpu-arch(?:=[^"]*)?))"'
+)
 
 
 def require(ok, reason):
@@ -65,15 +68,23 @@ def executable(lines):
 
 
 def tests_passed(text):
-    require("skipping" not in text.lower(), "device test skipped")
-    names = re.findall(r"^test ([a-zA-Z_0-9:]+) \.\.\. ok$", text, re.MULTILINE)
     require(
-        collections.Counter(names) == collections.Counter(CASES),
-        "missing or duplicate CUDA test results",
+        not re.search(r"\bskip(?:ping|ped|\s*:)", text, re.IGNORECASE),
+        "device test skipped",
     )
+    results = re.findall(r"^test (?!result:)(.*)$", text, re.MULTILINE)
     require(
-        len(re.findall(r"^test result:", text, re.MULTILINE)) == 1
-        and f"test result: ok. {len(CASES)} passed; 0 failed; 0 ignored;" in text,
+        collections.Counter(results) == collections.Counter(f"{n} ... ok" for n in CASES),
+        "missing, duplicate or unsuccessful CUDA test results",
+    )
+    summaries = re.findall(r"^test result:(.*)$", text, re.MULTILINE)
+    require(
+        len(summaries) == 1
+        and re.fullmatch(
+            rf" ok\. {len(CASES)} passed; 0 failed; 0 ignored; 0 measured"
+            r"(?:; \d+ filtered out; finished in \d+(?:\.\d+)?s)?",
+            summaries[0],
+        ),
         "failed or incomplete CUDA test run",
     )
 
@@ -118,13 +129,20 @@ def runtime_images(text, requested):
         len(expected) == 16 and sum(r[2] for r in expected) == 422,
         "incomplete inventory",
     )
-    require(report.get("modules") == expected, "runtime image or entry mismatch")
+    modules = report.get("modules")
+    require(
+        modules == expected and all(type(row[2]) is int for row in modules),
+        "runtime image or entry mismatch",
+    )
     return report
 
 
 def classify(path):
     leaf = Path(path.removesuffix(" (deleted)")).name.lower()
-    require(leaf not in {"nvcc", "nvcc.exe"}, "CUDA C++ compiler invoked")
+    require(
+        leaf.removesuffix(".exe") not in {"nvcc", "cicc", "cudafe++"},
+        "CUDA C++ compiler invoked",
+    )
     require(not leaf.startswith("libnvrtc"), "runtime compiler library opened")
     require(not leaf.endswith((".cu", ".cuh")), "CUDA C++ source opened")
     return bool(DRIVER.fullmatch(leaf))
@@ -142,6 +160,12 @@ def event(line):
     name = ast.literal_eval(match[0])
     if call[1].startswith("exec"):
         classify(name)
+        # A host compiler or wrapper can be asked to compile CUDA. Inspect
+        # the traced arguments too, including the two-argument language flag.
+        require(
+            not CUDA_LANGUAGE.search(line, match.end()),
+            "CUDA C++ compiler arguments",
+        )
         if call[1] == "execveat":
             # Reject fd-only execution. No such call is needed to compile the
             # consumer, and the descriptor need not have a resolved filename.
