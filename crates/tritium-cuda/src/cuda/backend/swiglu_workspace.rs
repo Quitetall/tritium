@@ -140,55 +140,6 @@ pub struct SwiGluWorkspaceSnapshot {
     pub reuse_selections: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn footprint_plans_and_positive_resources_require_no_device() {
-        let shared = SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::SharedTensor, 1, 4, 8).unwrap();
-        assert_eq!(
-            (
-                shared.device_bytes,
-                shared.host_construction_bytes,
-                shared.host_retained_bytes
-            ),
-            (148, 52, 20)
-        );
-        let qtea = SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::PackedQtea, 1, 4, 8).unwrap();
-        assert_eq!(
-            (
-                qtea.device_bytes,
-                qtea.host_construction_bytes,
-                qtea.host_retained_bytes
-            ),
-            (100, 20, 20)
-        );
-        let empty = SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::SharedTensor, 0, 4, 8).unwrap();
-        assert_eq!(
-            (
-                empty.device_bytes,
-                empty.host_construction_bytes,
-                empty.host_retained_bytes
-            ),
-            (0, 0, 0)
-        );
-        assert!(SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::PackedQtea, 1, 0, 8).is_err());
-        assert!(
-            SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::PackedQtea, usize::MAX, 4, 8).is_err()
-        );
-        assert!(
-            SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::SharedTensor, u32::MAX as usize, 1, 1)
-                .is_err()
-        );
-        let d = TensorPayloadBudget::new(150);
-        let h = TensorPayloadBudget::new(52);
-        let z = TensorPayloadBudget::new(0);
-        assert!(SwiGluWorkspaceResources::new(&z, &h).is_err());
-        assert!(SwiGluWorkspaceResources::new(&d, &z).is_err());
-        let _resources = SwiGluWorkspaceResources::new(&d, &h).unwrap();
-        assert_eq!((d.used_bytes(), h.used_bytes()), (0, 0));
-    }
-}
 #[derive(Debug, Default)]
 pub(super) struct Cache {
     workspace: Option<Workspace>,
@@ -457,5 +408,55 @@ impl CudaBackend {
             .ok_or_else(|| invalid("SwiGLU cache absent"))?;
         w.check_call(limits)?;
         call(w, reused, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn footprint_plans_and_positive_resources_require_no_device() {
+        let shared = SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::SharedTensor, 1, 4, 8).unwrap();
+        assert_eq!(
+            (
+                shared.device_bytes,
+                shared.host_construction_bytes,
+                shared.host_retained_bytes
+            ),
+            (148, 52, 20)
+        );
+        let qtea = SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::PackedQtea, 1, 4, 8).unwrap();
+        assert_eq!(
+            (
+                qtea.device_bytes,
+                qtea.host_construction_bytes,
+                qtea.host_retained_bytes
+            ),
+            (100, 20, 20)
+        );
+        let empty = SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::SharedTensor, 0, 4, 8).unwrap();
+        assert_eq!(
+            (
+                empty.device_bytes,
+                empty.host_construction_bytes,
+                empty.host_retained_bytes
+            ),
+            (0, 0, 0)
+        );
+        assert!(SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::PackedQtea, 1, 0, 8).is_err());
+        assert!(
+            SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::PackedQtea, usize::MAX, 4, 8).is_err()
+        );
+        assert!(
+            SwiGluWorkspacePlan::new(SwiGluWorkspaceKind::SharedTensor, u32::MAX as usize, 1, 1)
+                .is_err()
+        );
+        let d = TensorPayloadBudget::new(150);
+        let h = TensorPayloadBudget::new(52);
+        let z = TensorPayloadBudget::new(0);
+        assert!(SwiGluWorkspaceResources::new(&z, &h).is_err());
+        assert!(SwiGluWorkspaceResources::new(&d, &z).is_err());
+        let _resources = SwiGluWorkspaceResources::new(&d, &h).unwrap();
+        assert_eq!((d.used_bytes(), h.used_bytes()), (0, 0));
     }
 }
