@@ -1,9 +1,10 @@
 """Fixed guest provenance must not embed workstation/toolchain install paths."""
 
 import importlib.util
-from pathlib import Path
+import json
+import tomllib
 import unittest
-
+from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
     "chat_renderer_record", Path(__file__).resolve().parents[1] / "generate-chat-renderer-record.py"
@@ -13,6 +14,21 @@ spec.loader.exec_module(record)
 
 
 class HostPathTests(unittest.TestCase):
+    def test_fixed_guest_tracks_its_own_exact_toolchain(self):
+        root = Path(__file__).resolve().parents[2]
+        guest = root / "crates/tritium-nn/chat-renderer"
+        pin = guest / "rust-toolchain.toml"
+        toolchain = tomllib.loads(pin.read_text())["toolchain"]
+        build = json.loads((guest.parent / "src/model/chat_renderer.build.json").read_text())
+        self.assertRegex(toolchain["channel"], r"^\d+\.\d+\.\d+$")
+        self.assertEqual(toolchain["targets"], [build["target"]])
+        self.assertEqual(build["inputs"][pin.relative_to(root).as_posix()], record.digest(pin))
+        self.assertNotIn("rust-toolchain.toml", build["inputs"])
+        for name, digest in build["inputs"].items():
+            with self.subTest(name=name):
+                self.assertEqual(record.digest(root / name), digest)
+        self.assertEqual(build["wasm_sha256"], record.digest(guest.parent / "src/model/chat_renderer.wasm"))
+
     def test_inlined_sysroot_and_workspace_paths_refuse(self):
         roots = ["/home/person", "/opt/toolchains/rust", "/work/checkout"]
         for root in roots:
