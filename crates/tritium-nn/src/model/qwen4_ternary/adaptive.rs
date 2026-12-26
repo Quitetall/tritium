@@ -17,7 +17,10 @@ pub struct Qwen4MtpPolicy {
     cost: [f64; 4],
     recent: [[f64; 2]; 4],
     acceptance: f64,
+    // Depth is earned by verified draft tokens. Keep one bounded, short
+    // recovery attempt before abandoning an otherwise viable draft.
     streak: usize,
+    recovery: bool,
     off: bool,
 }
 
@@ -98,6 +101,7 @@ impl Qwen4MtpPolicy {
             recent: cost.map(|v| [v; 2]),
             acceptance: 0.90,
             streak: 0,
+            recovery: false,
             off: cost.iter().any(|&x| !x.is_finite() || x <= 0.0),
         }
     }
@@ -109,8 +113,8 @@ impl Qwen4MtpPolicy {
             return 0;
         }
         let limit = match self.streak {
-            0..=2 => 1,
-            3..=5 => 2,
+            0..=1 => 1,
+            2..=4 => 2,
             _ => 3,
         };
         let mut best = 0;
@@ -126,7 +130,11 @@ impl Qwen4MtpPolicy {
                 best = k;
             }
         }
-        best
+        if best == 0 && self.recovery && remaining >= 8 {
+            1
+        } else {
+            best
+        }
     }
 
     /// Count a draft stop as lost capacity. Only verified tokens count.
@@ -142,12 +150,30 @@ impl Qwen4MtpPolicy {
         self.recent[depth] = [b, seconds];
         let typical = seconds.clamp(a.min(b), a.max(b));
         self.cost[depth] = 0.8 * self.cost[depth] + 0.2 * typical;
+        let retry = self.recovery;
+        self.recovery = false;
+        // Only the first mismatch was observed. Later guesses were
+        // conditional on a rejected prefix and say nothing about the draft
+        // after the target's correction. Charge the full measured cost.
+        for _ in 0..accepted {
+            self.acceptance += (1.0 - self.acceptance) * 0.10;
+        }
         self.streak = if accepted == depth {
-            self.streak.saturating_add(1)
+            self.streak.saturating_add(accepted)
         } else {
-            0
+            self.acceptance *= 0.90;
+            accepted
         };
-        self.acceptance = 0.8 * self.acceptance + 0.2 * accepted as f64 / depth as f64;
-        self.off |= self.depth(4) == 0;
+        if self.depth(4) == 0 {
+            // The first miss can temporarily drop expected throughput just
+            // below break-even. Try once at depth one, only if its calibrated
+            // price is viable at the prior acceptance and within 10% now.
+            self.recovery = !self.off
+                && !retry
+                && accepted < depth
+                && self.cost[1] < 1.90 * self.cost[0] / 1.025
+                && self.cost[1] / (1.0 + self.acceptance) < self.cost[0] * 1.10;
+            self.off |= !self.recovery;
+        }
     }
 }
