@@ -26,8 +26,8 @@
 #   GATE_TIMEOUT=900           per-stage timeout seconds (default 900)
 set -uo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+cd "$REPO_ROOT" || exit 1
 RESULTS="$REPO_ROOT/gpu-results"
 mkdir -p "$RESULTS"
 SUMMARY="$RESULTS/summary.txt"
@@ -69,10 +69,9 @@ fi
 # shellcheck disable=SC1091
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
-command -v nvidia-smi >/dev/null 2>&1 || fail "nvidia-smi is required"
-CUDA_VER="$(timeout 10 nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9]*\.[0-9]*\).*/\1/p' | head -1)"
+CUDA_VER="$(python3 -B scripts/cuda_driver_version.py)" || fail "Cannot read CUDA driver capability"
 CUDA_MAJOR="${CUDA_VER%%.*}"
-log "CUDA driver capability: ${CUDA_VER:-UNKNOWN}"
+log "CUDA driver capability: $CUDA_VER"
 if [ "$CUDA_MAJOR" != "13" ] && [ "${ALLOW_VERSION_MISMATCH:-0}" != "1" ]; then
   fail "Driver capability mismatch with the CUDA 13.x bindings"
 fi
