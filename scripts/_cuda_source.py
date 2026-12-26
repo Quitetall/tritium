@@ -8,11 +8,12 @@ from typing import BinaryIO
 DEVICE_CODE = re.compile(
     rb"__(?:global|device|constant|launch_bounds)__\b"
     rb"|\b__shared__\s+\w+\s+\w+\s*\["
-    rb"|<<<[^<>\n]+>>>\s*\("
+    rb"|<<<[^<>]+>>>\s*\("
 )
 CUDA_ONLY = re.compile(
     rb"\b__(?:CUDACC|CUDA_ARCH)__\b"
-    rb"|\b(?:nvrtc(?:Create|Compile)Program|cudaLaunchKernel|(?:compile_ptx|compile_ptx_with_opts))\s*\("
+    rb"""|\bnvrtc(?:Create|Compile)Program(?=["'\s(,;]|$)"""
+    rb"|\b(?:cudaLaunchKernel|compile_ptx|compile_ptx_with_opts)\s*\("
     rb"|\bnvrtcProgram\s+\w+|\bnvrtc\s*::\s*(?:compile_ptx|compile_ptx_with_opts)\b"
     rb"|#\s*include\s*[\"<](?:cuda(?:_\w+)?|cooperative_groups|nvrtc)\.h"
 )
@@ -23,8 +24,14 @@ CUDA_BUILD = re.compile(
     rb"|\.\s*cuda\s*\(\s*true\s*\)"
     rb"|\b(?i:enable_language)\s*\(\s*CUDA\b"
     rb"|\b(?i:project)\s*\(\s*[^\s()]+\s+[^()]*\bCUDA\b"
+    rb"|\b(?i:cuda_add_(?:library|executable))\s*\("
+    rb"""|\b(?i:command)\s+["']?(?:[^\s"']*/)?nvcc(?:\.exe)?(?=["'\s)]|$)"""
+    # Clang accepts both -xLANG and separate arguments. Check shell words,
+    # argv lists and chained Rust Command::arg calls even after other flags.
+    rb"""|(?<!\w)-x(?:\s+|["']\s*,\s*["']|["']\s*\)\s*\.\s*arg\s*\(\s*["'])?cuda\b"""
+    rb"|--cuda-(?:device-only|host-only|gpu-arch)\b"
     rb"""|(?:^|&&|[;|])[ \t]*(?:(?:RUN|exec)[ \t]+)*["']?(?:[^\s;"'|&]*/)?"""
-    rb"""(?:nvcc(?:\.exe)?["']?(?=[ \t\r]|$)|clang(?:\+\+)?[ \t]+-x[ \t]+cuda\b)""",
+    rb"""(?:(?:nvcc|cicc|cudafe\+\+)(?:\.exe)?|\$(?:\(NVCC\)|\{NVCC\}|NVCC))["']?(?=[ \t\r]|$)""",
     re.MULTILINE,
 )
 HIP_KERNELS = {"kernels/tq2_0_add.hip", "kernels/gqa_attention_v3.hip"}
@@ -41,6 +48,8 @@ def has_cuda_source(data: bytes, *, markdown: bool = False, hip: bool = False) -
             b"compile_ptx",
             b"<<<",
             b"nvcc",
+            b"NVCC",
+            b"cicc",
             b"cooperative_groups",
         )
     ):

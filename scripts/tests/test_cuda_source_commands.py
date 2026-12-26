@@ -17,6 +17,20 @@ class CudaCommands(unittest.TestCase):
             "RUN nv@cc --ptx source",
             "build && nv@cc --fatbin foo",
             "clang++ -x cu@da source",
+            "clang++ -O3 -x cu@da generated",
+            "clang++ -xcu@da generated",
+            "ci@cc --c++17 input",
+            "cuda@fe++ input",
+            'subprocess.run(["clang++", "-x", "cu@da", "generated"])',
+            'Command::new("clang").arg("-x").arg("cu@da")',
+            "clang++ --cu@da-device-only generated",
+            "clang-18 --cu@da-gpu-arch=sm_89 generated",
+            "cu@da_add_library(example generated)",
+            "CU@DA_ADD_EXECUTABLE(example generated)",
+            'add_custom_command(OUTPUT x COMMAND "${TOOL}/bin/nv@cc" -ptx input)',
+            "\t$(NV@CC) -c generated",
+            'getattr(lib, "nvrtcCompile@Program")',
+            "make = lib.nvrtcCreate@Program",
             "cmake_minimum_required(VERSION 3.24)\nenable_language(CU@DA)",
             "project(Example LANGUAGES CXX CU@DA)",
             'cc::Build::new().cu@da(true).file(input).compile("example");',
@@ -56,6 +70,12 @@ class CudaCommands(unittest.TestCase):
             b"ptxas -arch=sm_89 -o image.cubin image.ptx",
             b"project(cuda LANGUAGES CXX)",
             b"project(cuda_support LANGUAGES C CXX)",
+            b"clang++ -x c++ -I/opt/cuda/include source",
+            b'Command::new("clang").arg("-x").arg("hip")',
+            b'print("clang is installed, cuda is optional")',
+            b"command -v nvcc || true",
+            b"project(demo LANGUAGES CXX HIP)",
+            b"cuda_add_library_path = None",
         ):
             with self.subTest(sample=accepted):
                 self.assertFalse(POLICY["has_cuda_source"](accepted))
@@ -64,6 +84,7 @@ class CudaCommands(unittest.TestCase):
         for text in (
             b"__const" + b"ant__ unsigned int v[3];",
             b"/usr/local/cuda/bin/" + b"nvcc -c generated",
+            b"kernel<@<<grid,\n  threads>>>(in, out)".replace(b"@", b""),
         ):
             with self.subTest(sample=text):
                 blob = io.BytesIO(b"x" * (1024 * 1024 - 8) + b"\n" + text)

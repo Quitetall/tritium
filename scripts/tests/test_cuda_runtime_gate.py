@@ -70,9 +70,17 @@ class RuntimeGate(unittest.TestCase):
 
     def test_exact_cases_cannot_skip(self):
         gate.tests_passed(self.ok)
+        gate.tests_passed(self.ok + "; 215 filtered out; finished in 4.48s\n")
         line = self.ok.splitlines()[0]
         for report in [
             "", self.ok + "\nskipping: no device",
+            self.ok + "\nSkip: device unavailable",
+            self.ok + "\ntest unexpected ... FAILED",
+            self.ok + "\ntest unexpected ... ignored",
+            self.ok + "\ntest result:FAILED.",
+            self.ok.replace("0 ignored;", "0 ignored; 1 failed;"),
+            self.ok.replace("0 measured", "1 measured"),
+            self.ok.replace("0 measured", "0 measured; extra"),
             self.ok.replace("0 ignored", "1 ignored"),
             self.ok.replace(line, ""), self.ok.replace(line, line + "\n" + line),
             self.ok.replace("0 failed", "1 failed"),
@@ -120,6 +128,7 @@ class RuntimeGate(unittest.TestCase):
                 {"modules": [*modules, ["qualification", "a" * 64, 1]]},
                 {"modules": [[modules[0][0], "b" * 64, modules[0][2]], *modules[1:]]},
                 {"modules": [[*modules[0][:2], 0], *modules[1:]]},
+                {"modules": [[*modules[0][:2], float(modules[0][2])], *modules[1:]]},
             ]:
                 with (
                     self.subTest(sm=sm, change=next(iter(change))),
@@ -214,6 +223,26 @@ class RuntimeGate(unittest.TestCase):
             event = f'execve("{alias}", [], 0x1) = 0'
             with self.assertRaisesRegex(ValueError, "compiler"):
                 self.build_trace(self.build_records(), [event])
+
+    def test_build_rejects_compiler_frontends_and_cuda_language_flags(self):
+        rows = self.build_records()
+        for cmd in (
+            '"/cuda/bin/ci@cc", ["ci@cc", "input"]',
+            '"/cuda/bin/cuda@fe++", ["cuda@fe++", "input"]',
+            '"/usr/bin/clang++", ["clang++", "-O3", "-x", "cu@da", "input"]',
+            '"/usr/bin/clang-18", ["clang", "-xcu@da", "input"]',
+            '"/usr/bin/clang", ["clang", "--cu@da-device-only", "input"]',
+            '"/usr/bin/cc", ["cc", "--cu@da-gpu-arch=sm_89", "input"]',
+        ):
+            event = "execve(" + cmd.replace("@", "") + ", 0x1) = 0"
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, "compiler"):
+                self.build_trace(rows, [event])
+        host = [
+            'execve("/usr/bin/clang++", ["clang++", "-x", "c++", "cuda"], 0x1) = 0',
+            'execve("/opt/cuda/bin/ptxas", ["ptxas", "-arch=sm_89", "module.ptx"], 0x1) = 0',
+            'execve("/usr/bin/cc", ["cc", "-I/opt/cuda/include"], 0x1) = 0',
+        ]
+        self.assertEqual(self.build_trace(rows, host), 16)
 
     def test_cargo_artifact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
