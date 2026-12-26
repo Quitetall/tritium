@@ -155,16 +155,16 @@ jobs:
           SOURCE_REVISION: ${{ needs.resolve.outputs.revision }}
         run: |
           set -euo pipefail
+          cargo fetch --locked
           ./scripts/check-publish.sh
-          mkdir -p release-artifacts/crates
-          cp target/package/*.crate release-artifacts/crates/
           python scripts/generate-crate-sboms.py \
             --archives target/package \
             --output release-artifacts/crates \
             --source-revision "$SOURCE_REVISION" \
             --source-date-epoch 0
+          cp target/package/*.crate release-artifacts/crates/
           python scripts/qualify-crate-archives.py \
-            --archives target/package \
+            --archives release-artifacts/crates \
             --source-revision "$SOURCE_REVISION" \
             --release "$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')" \
             --run-id "github-${{ github.run_id }}-${{ github.run_attempt }}-crate-archives" \

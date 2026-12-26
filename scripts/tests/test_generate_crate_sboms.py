@@ -1,10 +1,13 @@
 import io
 import json
+import os
 import runpy
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = runpy.run_path(ROOT / "scripts" / "generate-crate-sboms.py")
@@ -155,6 +158,154 @@ class GenerateCrateSbomsTests(unittest.TestCase):
         self.assertNotIn("/home/runner", encoded)
         self.assertEqual(bound["dependencies"][0]["ref"], "crate-demo")
         self.assertTrue(bound["dependencies"][0]["dependsOn"][0].startswith("cargo-local:"))
+
+
+class WorkspaceSbomsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.output = self.root / "release-artifacts/crates"
+        self.revision = "a" * 40
+        self.members = []
+        for name in ("demo", "private"):
+            manifest = self.root / name / "Cargo.toml"
+            manifest.parent.mkdir()
+            self.members.append({
+                "name": name,
+                "version": "1.2.3",
+                "manifest_path": str(manifest),
+                "publish": [] if name == "private" else None,
+            })
+        crate_archive(self.root / "demo-1.2.3.crate", revision=self.revision)
+
+    def generate(self, command):
+        metadata = json.dumps({"packages": self.members})
+        with (
+            mock.patch.object(subprocess, "check_output", return_value=metadata),
+            mock.patch.object(subprocess, "run", side_effect=command) as run,
+        ):
+            written = MODULE["generate_all"](self.root, self.root, self.output, self.revision, 0)
+            run.assert_called_once()
+            return written
+
+    def write_workspace(self, args, **kwargs):
+        self.assertEqual(args[:2], ["cargo", "cyclonedx"])
+        self.assertEqual(Path(args[args.index("--manifest-path") + 1]), self.root / "Cargo.toml")
+        self.assertEqual(kwargs["env"]["SOURCE_DATE_EPOCH"], "0")
+        filename = args[args.index("--override-filename") + 1] + ".json"
+        for member in self.members:
+            path = Path(member["manifest_path"]).parent / filename
+            name = member["name"]
+            path.write_text(json.dumps({
+                "bomFormat": "CycloneDX",
+                "metadata": {"component": {"name": name, "version": "1.2.3", "bom-ref": name}},
+                "dependencies": [{"ref": name, "dependsOn": []}],
+            }))
+
+    def test_cleans_all_workspace_outputs_and_binds_only_published_archives(self):
+        existing = self.root / "private/keep.cdx.json"
+        existing.write_text("untouched")
+        written = self.generate(self.write_workspace)
+        self.assertEqual(written, [self.output / "crate-demo.cdx.json"])
+        self.assertEqual(json.loads(written[0].read_bytes())["metadata"]["component"]["bom-ref"], "crate-demo")
+        self.assertEqual(existing.read_text(), "untouched")
+        self.assertEqual(list(self.root.rglob(".tritium-release-*")), [])
+        with self.assertRaises(FileExistsError):
+            self.generate(self.write_workspace)
+
+    def test_failed_tool_cleans_every_workspace_member(self):
+        def fail(*args, **kwargs):
+            self.write_workspace(*args, **kwargs)
+            raise subprocess.CalledProcessError(1, "cargo cyclonedx")
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.generate(fail)
+        self.assertEqual(list(self.root.rglob(".tritium-release-*")), [])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_local_references_keep_member_and_target_identity_after_relocation(self):
+        def inventory(root):
+            package = f"path+{root.as_uri()}/crates/demo#1.2.3"
+            targets = [f"{package} bin-target-{i}" for i in range(2)]
+            dependencies = [f"path+{root.as_uri()}/{subdir}/lib#1.0.0" for subdir in ("a", "b")]
+            value = {
+                "bomFormat": "CycloneDX",
+                "metadata": {
+                    "component": {
+                        "name": "demo",
+                        "version": "1.2.3",
+                        "bom-ref": package,
+                        "components": [
+                            {"name": "demo", "version": "1.2.3", "bom-ref": ref}
+                            for ref in targets
+                        ],
+                    },
+                },
+                "components": [
+                    {"name": "lib", "version": "1.0.0", "bom-ref": ref}
+                    for ref in dependencies
+                ],
+                "dependencies": [{"ref": package, "dependsOn": targets + dependencies}],
+            }
+            return bind_sbom(
+                value,
+                artifact_id="crate-demo", name="demo", version="1.2.3",
+                archive=Path("demo-1.2.3.crate"),
+                identity={"bytes": 7, "sha256": "b" * 64},
+                revision=self.revision, workspace=root,
+            )
+
+        first = inventory(self.root / "first location")
+        self.assertEqual(first, inventory(self.root / "second"))
+        refs = first["dependencies"][0]["dependsOn"]
+        self.assertEqual(len(set(refs)), 4)
+        self.assertNotIn("file://", json.dumps(first))
+
+    def test_existing_output_for_unpublished_member_is_preserved(self):
+        existing = self.root / f"private/.tritium-release-{os.getpid()}.cdx.json"
+        existing.write_text("untouched")
+        with self.assertRaisesRegex(CrateSbomError, "already exists"):
+            self.generate(lambda *_args, **_kwargs: self.fail("tool must not run"))
+        self.assertEqual(existing.read_text(), "untouched")
+
+    def test_incomplete_archive_set_fails_before_generation(self):
+        self.members[1]["publish"] = None
+        with self.assertRaisesRegex(CrateSbomError, "ordinary file"):
+            self.generate(lambda *_args, **_kwargs: self.fail("tool must not run"))
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_missing_generated_inventory_leaves_no_temporary_files(self):
+        def partial(args, **kwargs):
+            self.write_workspace(args, **kwargs)
+            path = next((self.root / "demo").glob(".tritium-release-*.cdx.json"))
+            path.unlink()
+
+        with self.assertRaises(FileNotFoundError):
+            self.generate(partial)
+        self.assertEqual(list(self.root.rglob(".tritium-release-*")), [])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_both_release_workflows_prepare_and_verify_the_staged_archives(self):
+        for name in ("release", "release-candidate"):
+            with self.subTest(workflow=name):
+                workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+                step = workflow.split("- name: package and qualify Rust crates", 1)[1].split(
+                    "- name:", 1
+                )[0]
+                self.assertNotIn("mkdir -p release-artifacts/crates", step)
+                commands = [
+                    "cargo fetch --locked",
+                    "./scripts/check-publish.sh",
+                    "python scripts/generate-crate-sboms.py",
+                    "--output release-artifacts/crates",
+                    "cp target/package/*.crate release-artifacts/crates/",
+                    "python scripts/qualify-crate-archives.py",
+                    "--archives release-artifacts/crates",
+                    "--output release-artifacts/crates/crate-archive-qualification.json",
+                ]
+                positions = [step.index(command) for command in commands]
+                self.assertEqual(positions, sorted(positions))
 
 
 if __name__ == "__main__":
