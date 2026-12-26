@@ -2,12 +2,11 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -87,7 +86,9 @@ esac
         executable = binary / name
         executable.write_text(source)
         executable.chmod(0o755)
-    (root / "images").mkdir(exist_ok=True)
+    image = root / "images" / "eat" / "ptx" / "eat.ptx"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"fixture")
     output = root / f"dist-{backend}"
     docker_args = root / f"docker-{backend}.json"
     environment = {key: value for key, value in os.environ.items()
@@ -100,7 +101,7 @@ esac
     environment.update(extra or {})
     result = subprocess.run(
         ["bash", str(ROOT / f"scripts/build-{backend}-manylinux-wheel.sh"), str(output)],
-        cwd=target, env=environment, text=True, capture_output=True, timeout=30,
+        cwd=target, env=environment, check=False, text=True, capture_output=True, timeout=30,
     )
     return result, output, docker_args
 
@@ -186,19 +187,19 @@ class ManylinuxSourceContextTests(unittest.TestCase):
                        "--repo", str(target), "--"]
             result = subprocess.run(
                 [*command, "show", f"{revision}:tracked"], env=environment,
-                capture_output=True, timeout=30,
+                check=False, capture_output=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, b"original\n")
             binary = subprocess.run(
                 [*command, "show", f"{binary_revision}:binary"], env=environment,
-                capture_output=True, timeout=30,
+                check=False, capture_output=True, timeout=30,
             )
             self.assertEqual(binary.returncode, 0, binary.stderr)
             self.assertEqual(binary.stdout, binary_payload)
             invalid = subprocess.run(
                 [*command, "rev-parse", "--verify", "refs/heads/missing-fixture-ref"],
-                env=environment, capture_output=True, timeout=30,
+                env=environment, check=False, capture_output=True, timeout=30,
             )
             self.assertNotEqual(invalid.returncode, 0)
             self.assertTrue(invalid.stderr)
@@ -209,11 +210,11 @@ class ManylinuxSourceContextTests(unittest.TestCase):
             command = [sys.executable, "-B", str(ROOT / "scripts/_qualification_git.py"),
                        "--repo", str(root / "absent")]
             missing_repo = subprocess.run(
-                [*command, "--", "rev-parse", "HEAD"], capture_output=True, timeout=30,
+                [*command, "--", "rev-parse", "HEAD"], check=False, capture_output=True, timeout=30,
             )
             self.assertNotEqual(missing_repo.returncode, 0)
             self.assertIn(b"cannot verify requested Git checkout context", missing_repo.stderr)
-            missing_command = subprocess.run(command, capture_output=True, timeout=30)
+            missing_command = subprocess.run(command, check=False, capture_output=True, timeout=30)
             self.assertEqual(missing_command.returncode, 2)
             self.assertIn(b"a Git command is required", missing_command.stderr)
 

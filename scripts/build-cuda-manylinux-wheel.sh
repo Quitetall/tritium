@@ -49,14 +49,22 @@ if [[ -n "$(find "$OUTPUT" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
   exit 1
 fi
 
-# Mount the resolved read-only artifact so replacing the active symlink
-# cannot mix images during a build. Cargo rechecks all production hashes.
+# Resolve the active symlink once and mount that bundle read-only.
 IMAGES="${TRITIUM_CUDA_IMAGES:-${XDG_DATA_HOME:-$HOME/.local/share}/tritium/$OXIDE_TARGET}"
 if [[ ! -d "$IMAGES" ]]; then
   echo "missing CUDA Rust image bundle for $OXIDE_TARGET" >&2
   exit 1
 fi
 IMAGES="$(cd "$IMAGES" && pwd -P)"
+# Unpacked PTX can predate a warm Cargo cache. Include the actual bytes in
+# the mount path so a different bundle reruns build.rs and its BLAKE3 checks,
+# even when the file names, timestamps and source revision are unchanged.
+IMAGE_ID="$(
+  cd "$IMAGES" || exit 1
+  export LC_ALL=C
+  sha256sum -- */ptx/*.ptx | sha256sum | cut -d' ' -f1
+)"
+IMAGE_MOUNT="/cuda-images/$IMAGE_ID"
 if ! command -v docker >/dev/null; then
   echo "Docker is required" >&2
   exit 1
@@ -76,8 +84,8 @@ docker run --rm \
   --volume "$OUTPUT:/out" \
   --volume "$CACHE:/cargo" \
   --volume "$RUST_SYSROOT:/opt/rust:ro" \
-  --volume "$IMAGES:/cuda-images:ro" \
-  --env "TRITIUM_CUDA_IMAGES=/cuda-images" \
+  --volume "$IMAGES:$IMAGE_MOUNT:ro" \
+  --env "TRITIUM_CUDA_IMAGES=$IMAGE_MOUNT" \
   --env "CARGO_HOME=/cargo/cargo-home" \
   --env "CARGO_TARGET_DIR=/cargo/target" \
   --env "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" \
