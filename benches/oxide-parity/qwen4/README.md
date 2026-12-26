@@ -126,6 +126,34 @@ Use the same trusted 40-layer P2 + Q8 + T2/B3 checkpoint, NVMe prepack,
 pinned in paired.py. Use absolute paths. Reserve the GPU first. Do not evict
 other users. For long runs use a supervised job with a timeout.
 
+For the full-model comparison, install the Python `blake3` module used
+by the MTP profile tool. Before either process starts, the harness checks
+the historical comparator, all 43 checkpoint files, five configuration
+and tokenizer files, both draft files, and the expert payload. These
+reads warm the filesystem cache. Do not report a disk-cold startup time.
+
+The pilot recorded a file ID for local session reuse. Mount aliases,
+device numbers and inode changes can give identical weights a different
+ID. The harness requires the original checkpoint path and the requested
+path to resolve to the same directory. It then computes the exact ID that
+`tritium-ai` should report on this Linux host. Both processes must return
+that ID and all frozen model fields, including the canonical paths. The
+input file stamps must stay unchanged across every leg. If the original
+path no longer resolves, restore the original mount or its existing
+alias before attempting the comparison.
+
+Score the same 34 requests twice. Keep the original response file
+unchanged. The token control pins the SHA-256 of the concatenated 68
+lowercase token digests from the previously verified greedy trace.
+The model pin is SHA-256 over a sorted, compact JSON object mapping
+`checkpoint/<name>` and `source/<name>` to their original SHA-256 values.
+The layout pin covers the compact, sorted expert index with only the
+per-layer `local` fields removed. The harness verifies those fields
+against the 40 current files separately. An obsolete prepack still
+fails. Rebuild with the offline Rust prepack tool and measure a fresh
+adaptive profile for that exact index. Keep the historical timings
+separate.
+
 ```bash
 B=benches/oxide-parity/qwen4
 timeout 120 priority-build python3 -B "$B/screen.py" "$OUT/qwen4_oxide.ptx" \
