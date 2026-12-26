@@ -27,6 +27,27 @@ CASES = (
     "train::eat::tests::resident_eat_matches_host_and_resumes",
     "train::eat::tests::resident_eat_trains_from_device_tape",
 )
+# These small tritium-nn tests exposed divergent block barriers at hidden
+# width 256 and an invalid ordinal passed to the driver. The tritium-cuda
+# suite alone did not catch them. No downloaded checkpoints are needed.
+REGRESSIONS = {
+    "qwen4_resident": (
+        "q8_mixers_lowrank_resident_matches_the_host_reference_per_layer_and_per_token",
+        "q8_mixers_resident_matches_the_host_reference_per_layer_and_per_token",
+        "resident_matches_the_host_reference_per_layer_and_per_token",
+        "rotated_batched_prefill_is_bit_identical_to_token_by_token",
+    ),
+    "training_adapter": (
+        "hestia_device_forward_matches_cpu_oracle_and_master_gradients",
+        "packed_forward_uses_appended_untied_head",
+        "recovery_session_rejects_missing_or_mismatched_plan_before_loading_checkpoint_state",
+        "recovery_session_resumes_hestia_soft_to_packed_hard_bit_identically",
+        "resident_forward_borrows_canonical_leaves_and_backpropagates_tied_model",
+        "resident_forward_rejects_invalid_inputs_and_parameter_lengths",
+        "resident_forward_uses_appended_untied_head",
+        "resident_qwen_attention_constants_match_cpu_and_packed_path_runs",
+    ),
+}
 CALL = re.compile(r"^(execveat|execve|openat2|openat|open)\(")
 PATH = re.compile(r'"(?:[^"\\]|\\.)*"')
 FAILED = re.compile(r"\)\s+= -1 [A-Z0-9_]+(?: \(.*\))?\s*$")
@@ -46,14 +67,14 @@ def fingerprint(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def executable(lines):
+def executable(lines, name="tritium_cuda", kind="lib"):
     candidates = []
     for line in lines:
         msg = json.loads(line)
         if (
             msg["reason"] == "compiler-artifact"
-            and msg["target"]["name"] == "tritium_cuda"
-            and "lib" in msg["target"]["kind"]
+            and msg["target"]["name"] == name
+            and kind in msg["target"]["kind"]
             and msg["profile"]["test"]
             and msg.get("executable")
         ):
@@ -63,25 +84,25 @@ def executable(lines):
                 "unexpected cargo features",
             )
             candidates.append(Path(msg["executable"]))
-    require(len(candidates) == 1, "expected one CUDA unit-test binary")
+    require(len(candidates) == 1, f"expected one CUDA test binary for {name}")
     return candidates[0].resolve(strict=True)
 
 
-def tests_passed(text):
+def tests_passed(text, cases=CASES):
     require(
         not re.search(r"\bskip(?:ping|ped|\s*:)", text, re.IGNORECASE),
         "device test skipped",
     )
     results = re.findall(r"^test (?!result:)(.*)$", text, re.MULTILINE)
     require(
-        collections.Counter(results) == collections.Counter(f"{n} ... ok" for n in CASES),
+        collections.Counter(results) == collections.Counter(f"{n} ... ok" for n in cases),
         "missing, duplicate or unsuccessful CUDA test results",
     )
     summaries = re.findall(r"^test result:(.*)$", text, re.MULTILINE)
     require(
         len(summaries) == 1
         and re.fullmatch(
-            rf" ok\. {len(CASES)} passed; 0 failed; 0 ignored; 0 measured"
+            rf" ok\. {len(cases)} passed; 0 failed; 0 ignored; 0 measured"
             r"(?:; \d+ filtered out; finished in \d+(?:\.\d+)?s)?",
             summaries[0],
         ),
@@ -287,6 +308,63 @@ def records(directory):
             yield from stream
 
 
+def build_test(env, target=None):
+    package = "tritium-nn" if target else "tritium-cuda"
+    selector = ["--test", target] if target else ["--lib"]
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stream:
+        subprocess.run(
+            [
+                "cargo", "test", "--release", "--locked", "-p", package,
+                "--features", "cuda", *selector, "--no-run",
+                "--message-format=json-render-diagnostics",
+            ],
+            cwd=ROOT, timeout=1800 if target else 540, check=True, stdout=stream, env=env,
+        )
+        stream.seek(0)
+        return executable(stream, target, "test") if target else executable(stream)
+
+
+def sanitizer_passed(target, text):
+    require(
+        len(re.findall(r"^========= COMPUTE-SANITIZER$", text, re.MULTILINE)) == 1
+        and re.findall(r"^========= ERROR SUMMARY:(.*)$", text, re.MULTILINE) == [" 0 errors"],
+        f"missing or unsuccessful sanitizer summary for {target}",
+    )
+    tests_passed(text, REGRESSIONS[target])
+    if target == "qwen4_resident":
+        require(
+            "Qwen4 Oxide resident active" in text
+            and text.count("greedy agreement 20/20") == 3
+            and "bit-identical to token-by-token" in text,
+            "missing Qwen4 resident execution or comparison",
+        )
+
+
+def sanitizer_regressions(env):
+    env = dict(env, TRITIUM_QWEN4_VERIFY="1", TRITIUM_REQUIRE_CUDA="1")
+    for target, cases in REGRESSIONS.items():
+        binary = build_test(env, target)
+        digest = fingerprint(binary)
+        print(target, "SHA-256", digest, flush=True)
+        for tool in ("memcheck", "synccheck"):
+            print(target, tool, flush=True)
+            result = subprocess.run(
+                [
+                    "compute-sanitizer", "--target-processes", "all", "--tool", tool,
+                    "--error-exitcode", "42", str(binary), "--exact", "--include-ignored",
+                    "--test-threads=1",
+                    "--color=never", "--format=pretty", "--show-output", *cases,
+                ],
+                cwd=ROOT, env=env, timeout=600, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False,
+            )
+            print(result.stdout, end="")
+            result.check_returncode()
+            sanitizer_passed(target, result.stdout)
+            require(fingerprint(binary) == digest, "CUDA test binary changed during execution")
+    print("CUDA consumer sanitizer regressions passed")
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     modes = cli.add_mutually_exclusive_group()
@@ -297,6 +375,10 @@ def main():
     modes.add_argument(
         "--build-only", action="store_true", help="prepare the binary without running tests"
     )
+    modes.add_argument(
+        "--sanitizer-regressions", action="store_true",
+        help="check small Qwen4 and training adapter cases with Compute Sanitizer",
+    )
     args = cli.parse_args()
     require(os.getenv("TRITIUM_CHECK_ONLY", "0") == "0", "check-only is ineligible")
     if args.verify_build_trace is not None:
@@ -304,19 +386,12 @@ def main():
         print(f"Verified CUDA build execution and {n} Rust image reads")
         return
     env = dict(os.environ, TRITIUM_NVCC_FREE="rust")
+    if args.sanitizer_regressions:
+        sanitizer_regressions(env)
+        return
     with tempfile.TemporaryDirectory(prefix="tritium-runtime-") as tmp:
         work = Path(tmp)
-        with (work / "cargo.jsonl").open("w+", encoding="utf-8") as stream:
-            subprocess.run(
-                [
-                    "cargo", "test", "--release", "--locked", "-p", "tritium-cuda",
-                    "--features", "cuda", "--lib", "--no-run",
-                    "--message-format=json-render-diagnostics",
-                ],
-                cwd=ROOT, timeout=540, check=True, stdout=stream, env=env,
-            )
-            stream.seek(0)
-            binary = executable(stream)
+        binary = build_test(env)
         digest = fingerprint(binary)
         print("CUDA test binary SHA-256", digest, flush=True)
         if args.build_only:

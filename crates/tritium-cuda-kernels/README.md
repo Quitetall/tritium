@@ -214,6 +214,15 @@ Use `python3 -B tools/cuda_runtime.py --build-only` to prepare the test
 binary without executing it. The script prints its SHA-256. A build-only
 run supplies no hardware evidence.
 
+Run `just cuda-sanitizers` on a free GPU to repeat the small consumer
+regressions from the manual GPU workflow. It builds the release
+`tritium-nn` tests and runs four Qwen4 and eight training adapter cases
+under both memcheck and synccheck. The 256-wide model exercises a branch
+that a full-width model can miss. The training tests cover invalid
+device selection and checkpoint recovery. No model download is needed.
+The command rejects skipped tests and requires a zero-error summary from
+each tool. Keep the full `tritium-cuda` sanitizer runs as well.
+
 The runtime check selects the Cargo-reported release unit test binary.
 It runs 12 named tests covering image identity, residuals, embedding, logits, quantization,
 normalization, RoPE, split attention, graphs, SALT, training gradients
