@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Verify and optionally clean-install one Tritium abi3 wheel.
 
-The verifier is intentionally dependency-free so it can run before installing
-the candidate artifact.  It validates wheel structure and RECORD integrity,
-then can install the exact local wheel into an isolated virtual environment and
-run a native-kernel smoke test from outside the source checkout.
+This dependency-free verifier checks structure and RECORD integrity. With
+--install-smoke it also checks the installed extension outside the checkout.
+Supply --target-id and --source-revision to bind the backend and build identity.
+The smoke test uses CPU arithmetic and does not qualify device execution.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,8 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 
-
 has_cuda_source = runpy.run_path(Path(__file__).with_name("_cuda_source.py"))["has_cuda_source"]
+CUDA_TARGET = "linux-x86_64-cuda13-sm89"
 DIST_NAME = "pytritium"
 WHEEL_DIST_NAME = "pytritium"
 FORBIDDEN_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".pyc", ".rs")
@@ -148,6 +149,8 @@ def _verify_record(
             raise WheelError(f"RECORD hash mismatch for {name!r}")
         if has_cuda_source(payload):
             raise WheelError(f"embedded CUDA C++ source in wheel: {name!r}")
+        if b"tritium_qualification_poison_context" in payload:
+            raise WheelError(f"isolated CUDA qualification entry in wheel: {name!r}")
     files = {name for name, info in members.items() if not info.is_dir()}
     if recorded != files:
         missing = sorted(files - recorded)
@@ -163,6 +166,7 @@ def inspect_wheel(path: Path, expected_version: str) -> dict[str, object]:
         raise WheelError(
             f"wheel filename version {match.group('version')!r} != {expected_version!r}"
         )
+    digest = _sha256(path)
     try:
         with zipfile.ZipFile(path) as archive:
             members = _safe_members(archive)
@@ -198,9 +202,11 @@ def inspect_wheel(path: Path, expected_version: str) -> dict[str, object]:
             _verify_record(archive, members, f"{dist_info}/RECORD")
     except (OSError, zipfile.BadZipFile, UnicodeDecodeError) as error:
         raise WheelError(f"cannot read wheel: {error}") from error
+    if _sha256(path) != digest:
+        raise WheelError("wheel changed during inspection")
     return {
         "wheel": path.name,
-        "sha256": _sha256(path),
+        "sha256": digest,
         "bytes": path.stat().st_size,
         "version": expected_version,
         "platform_tag": match.group("platform"),
@@ -226,11 +232,9 @@ def qualify_target(target_id: str, platform_tag: str) -> dict[str, str]:
             host_os.startswith("linux") and host_arch in {"amd64", "x86_64"},
             re.fullmatch(r"(?:manylinux|musllinux).*_x86_64", platform_tag) is not None,
         ),
-        # CUDA wheels intentionally retain the same manylinux ABI tag as CPU
-        # wheels.  Target identity therefore carries the backend contract;
-        # clean_install_smoke additionally proves compiled_backends() contains
-        # CUDA before a receipt can be emitted.
-        "linux-x86_64-cuda13-sm89": (
+        # CPU and CUDA wheels share the platform tag. Check the native
+        # backend and image target separately during installation.
+        CUDA_TARGET: (
             host_os.startswith("linux") and host_arch in {"amd64", "x86_64"},
             re.fullmatch(r"(?:manylinux|musllinux).*_x86_64", platform_tag) is not None,
         ),
@@ -257,12 +261,25 @@ def qualify_target(target_id: str, platform_tag: str) -> dict[str, str]:
     return {"host_os": host_os, "host_arch": host_arch}
 
 
-def _qualified_identity(args: argparse.Namespace, result: dict[str, object]) -> dict[str, str]:
-    if not args.target_id or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.target_id):
-        raise WheelError("evidence requires a canonical --target-id")
-    if not args.source_revision or not re.fullmatch(r"[0-9a-f]{40}", args.source_revision):
-        raise WheelError("evidence requires a full lowercase --source-revision")
-    return qualify_target(args.target_id, str(result["platform_tag"]))
+def check_image_target(wheel: Path, target: str) -> None:
+    """Check the linked PTX floor without importing the extension or opening a GPU."""
+    with zipfile.ZipFile(wheel) as archive:
+        (native,) = (name for name in archive.namelist() if NATIVE_RE.fullmatch(name))
+        data = archive.read(native)
+    # Linked Rust modules retain their PTX headers. Identical modules can
+    # occur more than once, depending on the linker and build profile.
+    targets = re.findall(rb"(?m)^[ \t]*\.target\b", data)
+    headers = re.findall(
+        rb"(?m)^[ \t]*\.version[ \t]+[0-9]+\.[0-9]+[ \t]*\r?\n"
+        rb"[ \t]*\.target[ \t]+sm_89[ \t]*\r?\n"
+        rb"[ \t]*\.address_size[ \t]+64[ \t]*\r?$",
+        data,
+    )
+    if target == CUDA_TARGET:
+        if not targets or len(headers) != len(targets):
+            raise WheelError("CUDA wheel requires embedded 64-bit sm_89 PTX only")
+    elif targets:
+        raise WheelError("CPU wheel contains CUDA PTX")
 
 
 def runtime_cell_id(
@@ -278,11 +295,39 @@ def runtime_cell_id(
     return f"{target_id}-cp{major}.{minor}"
 
 
-def clean_install_smoke(
-    path: Path, forbidden_root: Path, *, required_backend: str | None = None
+def check_install(
+    installed: dict[str, object], target: str | None, revision: str | None
 ) -> None:
+    """Compare requested identities with the installed extension, even without a receipt."""
+    if not isinstance(installed, dict):
+        raise WheelError("missing installed wheel identity")
+    if target is not None:
+        expected = ["cpu", "cuda"] if target == CUDA_TARGET else ["cpu"]
+        if installed.get("backends") != expected:
+            raise WheelError(
+                f"installed wheel backend mismatch for {target}: expected {expected}, "
+                f"got {installed.get('backends')!r}"
+            )
+    if revision is not None and installed.get("source") != f"source-git:{revision}":
+        raise WheelError(
+            f"installed wheel source mismatch: expected source-git:{revision}, "
+            f"got {installed.get('source')!r}"
+        )
+
+
+def clean_install_smoke(
+    path: Path, forbidden_root: Path, digest: str, target: str | None
+) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="tritium-wheel-smoke-") as raw:
         root = Path(raw)
+        # CPU and CUDA wheels have identical filenames. Install a private copy
+        # bound to the bytes inspected before creating the environment.
+        wheel = root / path.name
+        shutil.copyfile(path, wheel)
+        if _sha256(wheel) != digest:
+            raise WheelError("wheel changed before installation")
+        if target is not None:
+            check_image_target(wheel, target)
         environment = root / "venv"
         venv.EnvBuilder(with_pip=True, clear=True).create(environment)
         python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -297,29 +342,32 @@ def clean_install_smoke(
                 "--no-index",
                 "--no-deps",
                 "--only-binary=:all:",
-                str(path.resolve()),
+                str(wheel.resolve()),
             ],
             cwd=root,
             check=True,
             timeout=180,
         )
         smoke = """
-import pathlib
+import json
 import os
+import pathlib
+import sys
 import tritium
 module = pathlib.Path(tritium.__file__).resolve()
+native = pathlib.Path(tritium._tritium.__file__).resolve()
 source = pathlib.Path(os.environ['TRITIUM_FORBIDDEN_ROOT']).resolve()
-assert source != module and source not in module.parents, (source, module)
-native_name = pathlib.Path(tritium._tritium.__file__).name
-assert native_name == '_tritium.pyd' or native_name.startswith('_tritium.abi3.'), native_name
+for path in (module, native):
+    if source == path or source in path.parents or pathlib.Path(sys.prefix).resolve() not in path.parents:
+        raise SystemExit(f"unexpected installed path: {path}")
+if native.name != '_tritium.pyd' and not native.name.startswith('_tritium.abi3.'):
+    raise SystemExit(f"unexpected native module: {native}")
 out = tritium.ternary_matmul([[1.0, 2.0]], [[1, -1]], 1.0)
-assert len(out) == 1 and len(out[0]) == 1 and out[0][0] < 0.0, out
+if not (len(out) == 1 and len(out[0]) == 1 and out[0][0] < 0.0):
+    raise SystemExit(f"incorrect ternary result: {out}")
+print(json.dumps({"source": tritium._tritium.source_identity(),
+                  "backends": tritium._tritium.compiled_backends()}))
 """
-        if required_backend is not None:
-            smoke += (
-                "\ncompiled = tritium._tritium.compiled_backends()\n"
-                f"assert {required_backend!r} in compiled, (compiled, {required_backend!r})\n"
-            )
         smoke_path = root / "smoke.py"
         smoke_path.write_text(smoke, encoding="utf-8")
         environment_vars = os.environ.copy()
@@ -330,13 +378,16 @@ assert len(out) == 1 and len(out[0]) == 1 and out[0][0] < 0.0, out
                 "TRITIUM_FORBIDDEN_ROOT": str(forbidden_root.resolve()),
             }
         )
-        subprocess.run(
+        output = subprocess.check_output(
             [str(python), "-I", str(smoke_path)],
             cwd=root,
             env=environment_vars,
-            check=True,
             timeout=60,
         )
+        try:
+            return json.loads(output)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise WheelError("invalid installed wheel identity") from error
 
 
 def main() -> int:
@@ -363,17 +414,28 @@ def main() -> int:
                 f"wheel platform {result['platform_tag']!r} != required "
                 f"{args.require_platform_tag!r}"
             )
+        if (args.receipt or args.smoke_evidence) and not (
+            args.target_id and args.source_revision
+        ):
+            raise WheelError("wheel evidence requires --target-id and --source-revision")
+        if not args.install_smoke and (
+            args.target_id is not None or args.source_revision is not None
+        ):
+            raise WheelError("checking backend or source requires --install-smoke")
+        if args.source_revision is not None and not re.fullmatch(
+            "[0-9a-f]{40}", args.source_revision
+        ):
+            raise WheelError("expected a full lowercase --source-revision")
+        if args.target_id is not None:
+            host = qualify_target(args.target_id, str(result["platform_tag"]))
         if args.install_smoke:
-            required_backend = (
-                "cuda" if args.target_id == "linux-x86_64-cuda13-sm89" else None
+            installed = clean_install_smoke(
+                wheel, args.workspace, str(result["sha256"]), args.target_id
             )
-            clean_install_smoke(
-                wheel, args.workspace, required_backend=required_backend
-            )
+            check_install(installed, args.target_id, args.source_revision)
+            if _sha256(wheel) != result["sha256"]:
+                raise WheelError("wheel changed during installation")
         if args.receipt:
-            if not args.install_smoke:
-                raise WheelError("compatibility receipts require --install-smoke")
-            host = _qualified_identity(args, result)
             receipt = {
                 "schema": "tritium.compatibility-receipt.v1",
                 "target_id": args.target_id,
@@ -386,9 +448,6 @@ def main() -> int:
             args.receipt.parent.mkdir(parents=True, exist_ok=True)
             args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         if args.smoke_evidence:
-            if not args.install_smoke:
-                raise WheelError("smoke evidence requires --install-smoke")
-            host = _qualified_identity(args, result)
             implementation = platform.python_implementation()
             cell_id = runtime_cell_id(
                 args.target_id, implementation, (sys.version_info.major, sys.version_info.minor)
