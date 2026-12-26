@@ -77,7 +77,7 @@ enum W8 {
         columns: usize,
     },
     /// Offset-8 nibbles with one f16 scale per 64 columns, laid out for
-    /// `dflash_w4_block*` (see `dflash.cu`).
+    /// `dflash_w4_block*` (see `dflash.rs`).
     Int4 {
         weight: CudaSlice<u8>,
         scale: CudaSlice<u16>,
@@ -1325,7 +1325,7 @@ fn conv_half(
     )
 }
 
-/// Launch `dflash_grouped_conv` (see `dflash.cu`).
+/// Launch `dflash_grouped_conv` (see `dflash.rs`).
 #[allow(clippy::too_many_arguments)]
 fn grouped_conv(
     function: &CudaFunction,

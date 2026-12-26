@@ -1,6 +1,6 @@
 //! Host-side structure for the v3 Q-blocked prefill attention port
 //! ([`attention.metal`](../src/attention.metal)) — the MSL twin of
-//! tritium-cuda's `gqa_attention_batch_v3_f32` (`kernels/decode.cu`).
+//! tritium-cuda's `gqa_attention_batch_v3_f32` (`tritium-cuda-kernels/device/general.rs`).
 //!
 //! Everything in this module is plain Rust with **no Metal dependency**, so it
 //! compiles — and its tests run — on every platform, including the cpu-only
@@ -8,8 +8,8 @@
 //!
 //! * the launch constants that MUST mirror the `#define`s in
 //!   `attention.metal` (pinned by [`tests::attn_v3_consts_match_attention_metal_defines`]),
-//!   which in turn mirror decode.cu's `ATTN_V3_*` family (pinned on the CUDA
-//!   side by `attn_v2_consts_match_decode_cu_defines`);
+//!   using the CUDA v3 launch geometry. The CUDA backend checks its own
+//!   Rust kernels in `attn_dispatch_matches_rust_storage_and_warps`.
 //! * the dispatch geometry + validation the macOS backend uses (pure
 //!   functions, unit-tested here);
 //! * the `TRITIUM_ATTN_V3` kill-switch parser (the tritium-cuda env pattern:
@@ -35,17 +35,17 @@
 //! (double-single) `exp` in MSL; recorded as follow-up work, not improvised
 //! here.
 
-/// Threads per threadgroup — mirrors decode.cu `ATTN_V3_THREADS` (256 = 8
+/// Threads per threadgroup — mirrors CUDA `ATTN_V3_THREADS` (256 = 8
 /// CUDA warps). On Metal the threadgroup splits into
 /// `ATTN_V3_THREADS / ATTN_V3_SIMD_WIDTH` = 8 simdgroups of 32; the host
 /// refuses the device path if the compiled pipeline's
 /// `thread_execution_width` is not 32 (see the backend dispatch).
 pub const ATTN_V3_THREADS: u32 = 256;
-/// Query rows blocked per (threadgroup, head) — decode.cu `ATTN_V3_BQ`.
+/// Query rows blocked per (threadgroup, head) — CUDA `ATTN_V3_BQ`.
 pub const ATTN_V3_BQ: usize = 8;
-/// Keys staged per K/V chunk — decode.cu `ATTN_V3_KCH`.
+/// Keys staged per K/V chunk in this backend.
 pub const ATTN_V3_KCH: usize = 32;
-/// Max `head_dim` the kernel's threadgroup staging is sized for — decode.cu
+/// Max `head_dim` the kernel's threadgroup staging is sized for — CUDA
 /// `ATTN_V2_HDMAX` (the v3 CUDA kernel reuses the v2 bound; the MSL source
 /// names it `ATTN_V3_HDMAX` because Metal has no v2).
 pub const ATTN_V3_HDMAX: usize = 128;
@@ -293,15 +293,11 @@ pub fn gqa_attention_prefill_ref(
 mod tests {
     use super::*;
 
-    /// The N2-guardrail pattern from tritium-cuda
-    /// (`attn_v2_consts_match_decode_cu_defines`), pointed at the MSL source:
-    /// the Rust dispatch constants above must equal `attention.metal`'s
+    /// The Rust dispatch constants above must equal the kernel's
     /// `#define`s — a host value drifting LARGER than the kernel's shared
     /// sizing would dispatch out-of-bounds threadgroup indices that only a
     /// Mac could catch. Parsed from source; runs on every platform.
-    /// (decode.cu's own `ATTN_V3_*`/`ATTN_V2_HDMAX` values are pinned by the
-    /// CUDA-side test; a cross-crate `include_str!` would break packaging, so
-    /// the CUDA<->MSL agreement is documented rather than parsed here.)
+    /// This check reads only this crate's kernel to keep packaging independent.
     #[test]
     fn attn_v3_consts_match_attention_metal_defines() {
         let src = include_str!("attention.metal");
@@ -489,7 +485,7 @@ mod tests {
 
     /// f64-accumulated independent oracle (different order + precision, no
     /// zero-skip) — validates the reference's MATH; the reference's ORDERS
-    /// are validated by construction + review against decode.cu.
+    /// follow the original CUDA port at Git revision `2462e1ab`.
     #[allow(clippy::too_many_arguments)]
     fn oracle_f64(
         q: &[f32],

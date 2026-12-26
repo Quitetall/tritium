@@ -11,11 +11,13 @@ readme = "README.md"
 
 [features]
 default = []
-cuda = ["dep:tritium-cuda", "tritium-nn/cuda"]
+cuda = ["dep:tritium-cuda", "tritium-nn/cuda", "tritium-serve/qwen4-cuda"]
 
 [dependencies]
 tritium-nn = { workspace = true, features = ["tokenizer"] }
-tritium-serve.workspace = true
+# The Qwen4 loader and resident generator are the engine's (`tritium_serve::qwen4`),
+# shared with the `tritium-serve` binary; no HTTP runtime is linked.
+tritium-serve = { workspace = true, features = ["qwen4"] }
 tritium-cpu.workspace = true
 tritium-cuda = { workspace = true, optional = true, features = ["cuda"] }
 tritium-format.workspace = true
@@ -29,3 +31,7 @@ rustix = { version = "1", features = ["process","net","event"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "qwen4_profile"
+required-features = ["cuda"]

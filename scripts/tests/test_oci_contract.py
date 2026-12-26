@@ -1,6 +1,11 @@
+import hashlib
+import io
 import os
 import re
 import subprocess
+import sys
+import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,9 +21,14 @@ def _ver(text: str) -> tuple[int, ...]:
 
 
 def TOOLCHAIN_CHANNEL() -> str:
-    """The toolchain CI and the images build with, from rust-toolchain.toml."""
-    text = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
-    return re.search(r'(?m)^channel\s*=\s*"([^"]+)"', text).group(1)
+    """The exact toolchain the release images and wheels build with.
+
+    Development builds and fast CI follow `stable` (rust-toolchain.toml); release and packaging
+    builds keep an exact pin so published artifacts are reproducible. The pin is read from the
+    manylinux wheel build script, the release contract's single source.
+    """
+    text = (ROOT / "scripts/build-cpu-manylinux-wheel.sh").read_text(encoding="utf-8")
+    return re.search(r'(?m)^\s*(?:readonly\s+)?RUST_TOOLCHAIN=["\']?([0-9][0-9.]*)', text).group(1)
 
 
 def WORKSPACE_MSRV() -> str:
@@ -100,6 +110,84 @@ class OciContractTests(unittest.TestCase):
             text = self.dockerfile(flavor)
             self.assertIn("cargo build --frozen --profile dist", text)
 
+    def test_cuda_build_uses_only_the_staged_rust_bundle(self):
+        text = self.dockerfile("cuda")
+        build, runtime = text.split("\nFROM gcr.io/distroless", 1)
+        self.assertNotIn("nvidia/cuda", build)
+        self.assertNotIn("io.tritium.cuda.toolkit", runtime)
+        self.assertIn("TRITIUM_CUDA_IMAGES=/opt/tritium-ptx", build)
+        self.assertIn("TRITIUM_CUDA_BACKEND=rust", build)
+        self.assertIn("TRITIUM_NVCC_FREE=rust", build)
+        self.assertIn("ARG TRITIUM_OXIDE_TARGET", build)
+        self.assertIn("ARG TRITIUM_CUDA_BUNDLE_SHA256", build)
+        self.assertLess(build.index("sha256sum --strict -c -"), build.index("tar -xf"))
+        self.assertLess(build.index("tar -xf"), build.index("cargo build --frozen"))
+        self.assertIn("--features device-loss-qualification", build)
+        self.assertNotIn("tritium-ptx", runtime)
+        self.assertNotIn("TRITIUM_CUDA_IMAGES", self.dockerfile("cpu"))
+        script = (ROOT / "scripts/build-oci-candidate").read_text(encoding="utf-8")
+        self.assertIn('if [[ "$flavor" == cuda ]]', script)
+        self.assertIn('"${cuda_args[@]}"', script)
+        self.assertLess(
+            script.index('git -C "$root" archive'), script.index("bundle.py")
+        )
+        self.assertLess(script.index("bundle.py"), script.index("cargo vendor"))
+        self.assertIn('"TRITIUM_OXIDE_TARGET=$target"', script)
+        self.assertIn('"TRITIUM_CUDA_BUNDLE_SHA256=$bundle_digest"', script)
+
+    @unittest.skipUnless(
+        sys.platform == "linux", "the CUDA image builder uses Linux host tools"
+    )
+    def test_cuda_build_checks_archive_bytes_and_staged_files(self):
+        text = self.dockerfile("cuda")
+        step = text.split("RUN case ", 1)[1].split("\nRUN cargo build", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = b"example PTX payload"
+            name = "general/ptx/general.ptx"
+            manifest = f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode()
+            tar = root / "tritium-ptx.tar"
+
+            def attempt(label, target, corrupt=False):
+                with tarfile.open(tar, "w") as output:
+                    for path, data in [(name, payload), ("SHA256SUMS", manifest)]:
+                        item = tarfile.TarInfo(path)
+                        item.size = len(data)
+                        output.addfile(item, io.BytesIO(data))
+                digest = hashlib.sha256(tar.read_bytes()).hexdigest()
+                if corrupt:
+                    tar.write_bytes(tar.read_bytes() + b"drift")
+                destination = root / label
+                result = subprocess.run(
+                    ["sh", "-ec", "case " + step],
+                    cwd=root,
+                    timeout=15,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "TRITIUM_OXIDE_TARGET": target,
+                        "TRITIUM_CUDA_BUNDLE_SHA256": digest,
+                        "TRITIUM_CUDA_IMAGES": str(destination),
+                    },
+                )
+                return result, destination
+
+            for target in ("sm_75", "sm_80", "sm_89"):
+                result, destination = attempt(target, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((destination / name).read_bytes(), payload)
+            for label, target, corrupt in [
+                ("unknown", "sm_90", False),
+                ("changed", "sm_89", True),
+            ]:
+                result, destination = attempt(label, target, corrupt=corrupt)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(destination.exists())
+            manifest = f"{'0' * 64}  {name}\n".encode()
+            result, _ = attempt("stale", "sm_80")
+            self.assertNotEqual(result.returncode, 0)
+
     def test_image_toolchain_is_the_workspace_toolchain_and_clears_the_msrv(self):
         """The images must build with the workspace toolchain, and it must satisfy the MSRV.
 
@@ -120,7 +208,7 @@ class OciContractTests(unittest.TestCase):
         self.assertGreaterEqual(
             _ver(channel),
             _ver(msrv),
-            f"rust-toolchain.toml pins {channel}, below the workspace MSRV {msrv}",
+            f"release Rust pin {channel} is below the workspace MSRV {msrv}",
         )
         for flavor in ("cpu", "cuda"):
             text = self.dockerfile(flavor)
@@ -130,7 +218,7 @@ class OciContractTests(unittest.TestCase):
                 self.assertEqual(
                     got,
                     channel,
-                    f"Dockerfile.{flavor} builds with {got} but rust-toolchain.toml pins {channel}",
+                    f"Dockerfile.{flavor} builds with {got} but the release pin is {channel}",
                 )
             # The base image must carry that same toolchain, or RUSTUP_TOOLCHAIN silently
             # triggers a download at build time and the digest pin stops meaning anything.

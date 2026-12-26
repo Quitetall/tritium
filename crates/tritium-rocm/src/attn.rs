@@ -1,6 +1,6 @@
 //! Host-side structure for the v3 Q-blocked prefill attention port
 //! ([`gqa_attention_v3.hip`](../kernels/gqa_attention_v3.hip)) — the HIP twin
-//! of tritium-cuda's `gqa_attention_batch_v3_f32` (`kernels/decode.cu`),
+//! of tritium-cuda's `gqa_attention_batch_v3_f32` (`tritium-cuda-kernels/device/general.rs`),
 //! Track E2. The Metal port (crates/tritium-metal/src/attn.rs +
 //! attention.metal) is the sibling of this module; the structure below
 //! mirrors it deliberately so the two non-CUDA ports stay reviewable against
@@ -12,9 +12,9 @@
 //!
 //! * the launch constants that MUST mirror the `#define`s in
 //!   `gqa_attention_v3.hip` (pinned by
-//!   [`tests::attn_v3_consts_match_hip_defines`]), which in turn mirror
-//!   decode.cu's `ATTN_V3_*` family (pinned on the CUDA side by
-//!   `attn_v2_consts_match_decode_cu_defines`);
+//!   [`tests::attn_v3_consts_match_hip_defines`]),
+//!   using the CUDA v3 launch geometry. The CUDA backend checks its own
+//!   Rust kernels in `attn_dispatch_matches_rust_storage_and_warps`.
 //! * the dispatch geometry + validation the ROCm backend uses (pure
 //!   functions, unit-tested here);
 //! * the `TRITIUM_ATTN_V3` kill-switch parser (the tritium-cuda env pattern:
@@ -86,9 +86,8 @@
 //!
 //! ## MFMA int8 GEMM — design memo (E2 second item; analysis only)
 //!
-//! What an IMMA-equivalent compute-bound prefill mpGEMM would take on CDNA3,
-//! against the CUDA structure (`kernels/tq2_0_imma.cu` AOT + the rev-5 nvrtc
-//! codegen in `tritium-cuda/src/codegen.rs`):
+//! The original CDNA3 comparison used the CUDA control at Git revision
+//! `2462e1ab`. The current IMMA kernel lives in `tritium-cuda-kernels/device/imma.rs`.
 //!
 //! * **Instruction**: `__builtin_amdgcn_mfma_i32_16x16x32_i8` (gfx942; the
 //!   32x32x16 sibling also exists). One MFMA is wavefront-wide (wave64):
@@ -110,28 +109,26 @@
 //!   manual double buffering (the rev-3 shape); `global_load_lds` /
 //!   `llvm.amdgcn.load.to.lds` builtins are the later optimization, not a
 //!   correctness need.
-//! * **Codegen**: `hiprtc` is API-compatible with nvrtc, so the rev-5
-//!   renderer's *host* machinery (autotune, cache, JIT-vs-AOT parity gate)
-//!   would port mechanically, but the rendered source needs an MFMA backend
-//!   (different fragment ownership, no `ldmatrix`, XOR swizzle re-derived
-//!   for 64-lane LDS banking).
+//! * **Specialization** would need its own MFMA fragment ownership, LDS
+//!   access pattern and 64-lane bank layout. The Rust CUDA backend uses
+//!   prebuilt candidates with a separate parity and selection step.
 //! * **Estimated effort**: fixed-tile AOT kernel (the `tq2_0_imma_mpgemm`
 //!   analogue) ≈ 2–4 focused days plus one MI300X tuning/validation session;
 //!   the full codegen/autotune port is a separate campaign (roughly the size
 //!   of the original rev-3→rev-5 arc). **Recommendation**: out of scope for
 //!   the one budgeted E2 session — decide after the attention gate lands.
 
-/// Threads per block — mirrors decode.cu `ATTN_V3_THREADS` (256 = 8 CUDA
+/// Threads per block — mirrors CUDA `ATTN_V3_THREADS` (256 = 8 CUDA
 /// warps). On HIP the block splits into [`ATTN_V3_WARPS`] logical 32-lane
 /// groups regardless of the physical wavefront width (see the kernel
 /// banner); the host refuses the device path if the probed `warpSize` is
 /// not 32 or 64.
 pub const ATTN_V3_THREADS: u32 = 256;
-/// Query rows blocked per (block, head) — decode.cu `ATTN_V3_BQ`.
+/// Query rows blocked per (block, head) — CUDA `ATTN_V3_BQ`.
 pub const ATTN_V3_BQ: usize = 8;
-/// Keys staged per K/V chunk — decode.cu `ATTN_V3_KCH`.
+/// Keys staged per K/V chunk in this backend.
 pub const ATTN_V3_KCH: usize = 32;
-/// Max `head_dim` the kernel's LDS staging is sized for — decode.cu
+/// Max `head_dim` the kernel's LDS staging is sized for — CUDA
 /// `ATTN_V2_HDMAX` (the v3 CUDA kernel reuses the v2 bound; the HIP source
 /// names it `ATTN_V3_HDMAX` because this crate has no v2).
 pub const ATTN_V3_HDMAX: usize = 128;
@@ -392,16 +389,11 @@ pub fn gqa_attention_prefill_ref(
 mod tests {
     use super::*;
 
-    /// The N2-guardrail pattern from tritium-cuda
-    /// (`attn_v2_consts_match_decode_cu_defines`), pointed at the HIP source:
-    /// the Rust dispatch constants above must equal `gqa_attention_v3.hip`'s
+    /// The Rust dispatch constants above must equal the kernel's
     /// `#define`s — a host value drifting LARGER than the kernel's LDS
     /// sizing would dispatch out-of-bounds block indices that only an AMD
     /// box could catch. Parsed from source; runs on every platform.
-    /// (decode.cu's own `ATTN_V3_*`/`ATTN_V2_HDMAX` values are pinned by the
-    /// CUDA-side test; a cross-crate `include_str!` would break packaging,
-    /// so the CUDA<->HIP agreement is documented rather than parsed here —
-    /// the same note as the Metal twin.)
+    /// This check reads only this crate's kernel to keep packaging independent.
     #[test]
     fn attn_v3_consts_match_hip_defines() {
         let src = include_str!("../kernels/gqa_attention_v3.hip");
@@ -589,7 +581,7 @@ mod tests {
 
     /// f64-accumulated independent oracle (different order + precision, no
     /// zero-skip) — validates the reference's MATH; the reference's ORDERS
-    /// are validated by construction + review against decode.cu.
+    /// follow the original CUDA port at Git revision `2462e1ab`.
     #[allow(clippy::too_many_arguments)]
     fn oracle_f64(
         q: &[f32],

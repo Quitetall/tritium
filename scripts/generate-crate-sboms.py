@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -17,6 +18,9 @@ from typing import Any
 from urllib.parse import quote
 
 
+crate_has_cuda_source = runpy.run_path(Path(__file__).with_name("_cuda_source.py"))[
+    "crate_has_cuda_source"
+]
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_MEMBERS = 200_000
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -59,11 +63,24 @@ def inspect_archive(path: Path, name: str, version: str, revision: str) -> dict[
                     or logical.parts[0] != prefix
                 ):
                     raise CrateSbomError(f"unsafe crate member {member.name!r}")
+                if member.isfile() and logical.name.lower().endswith((".cu", ".cuh")):
+                    raise CrateSbomError(f"CUDA C++ source in crate: {member.name!r}")
                 if member.name in seen:
                     raise CrateSbomError(f"duplicate crate member {member.name!r}")
                 seen.add(member.name)
                 if not (member.isfile() or member.isdir()):
                     raise CrateSbomError(f"crate member is not a regular file: {member.name!r}")
+                if member.isfile():
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise CrateSbomError(f"unreadable crate file: {member.name!r}")
+                    with source:
+                        relative = logical.relative_to(prefix).as_posix()
+                        if crate_has_cuda_source(name, relative, source):
+                            raise CrateSbomError(
+                                f"embedded CUDA C++ source in crate: {member.name!r}"
+                            )
+
             def read_member(relative: str) -> bytes:
                 target = f"{prefix}/{relative}"
                 try:

@@ -25,8 +25,8 @@ pub(crate) struct Activation {
 // Transient per-example sums, never optimizer history or checkpoint state.
 #[derive(Clone, Debug)]
 pub(crate) struct RawSums {
-    hidden: Vec<i64>,
-    output: Vec<i64>,
+    pub(crate) hidden: Vec<i64>,
+    pub(crate) output: Vec<i64>,
 }
 impl Model {
     pub(crate) fn new(inputs: usize, hidden: usize, outputs: usize, rng: &mut Rng) -> Self {

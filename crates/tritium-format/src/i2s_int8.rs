@@ -23,7 +23,7 @@ use tritium_core::{GemmShape, Trit};
 
 use crate::{FormatError, TQ2_0_BLOCK_BYTES, num_blocks, pack_tq2_0_row, unpack_i2s_tensor};
 
-/// IMMA tile dimensions — must match `kernels/tq2_0_imma.cu`'s `mma.m16n8k32` B
+/// IMMA tile dimensions — must match `tritium-cuda-kernels/device/imma.rs`'s `mma.m16n8k32` B
 /// operand. The B (weight) operand of one `mma` is an `N×K` tile of
 /// [`IMMA_N`]×[`IMMA_K`] ternary codes; N is padded up to [`IMMA_N`], K up to
 /// [`IMMA_K`].
@@ -106,7 +106,7 @@ impl I2sInt8Weights {
 
 /// Decode an I2_S weight tensor into the IMMA int8 tile layout ([`I2sInt8Weights`]).
 ///
-/// The output `bytes` is the exact interleave `kernels/tq2_0_imma.cu`'s
+/// The output `bytes` is the exact interleave `tritium-cuda-kernels/device/imma.rs`'s
 /// `mma.m16n8k32` B (weight) operand reads:
 ///
 /// * `N` is padded up to a multiple of [`IMMA_N`], `K` up to a multiple of
@@ -224,7 +224,7 @@ mod tests {
     }
 
     /// Decode the IMMA tile interleave back to a plain `[N, K]` int8 trit matrix,
-    /// mirroring exactly what `kernels/tq2_0_imma.cu` does when it unpacks the B
+    /// mirroring exactly what `tritium-cuda-kernels/device/imma.rs` does when it unpacks the B
     /// operand: walk every `(nt, kt)` tile, read `(n_in, k_in)` row-major codes 4
     /// per byte, apply `trit = code - 1`. Padding positions (past `n`/`k`) are
     /// skipped — they must be trit 0 in the packing but are not part of `[N, K]`.

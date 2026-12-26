@@ -1,12 +1,10 @@
 import io
 import json
+import runpy
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-
-import runpy
-
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = runpy.run_path(ROOT / "scripts" / "generate-crate-sboms.py")
@@ -22,6 +20,8 @@ def crate_archive(
     dirty: bool = False,
     link: bool = False,
     inherited_version: bool = False,
+    extra: str | None = None,
+    extra_payload: bytes = b"unexpected source",
 ):
     prefix = "demo-1.2.3"
     vcs = {"git": {"sha1": revision}, "path_in_vcs": "crates/demo"}
@@ -37,6 +37,8 @@ def crate_archive(
         ".cargo_vcs_info.json": json.dumps(vcs).encode(),
         "src/lib.rs": b"pub fn demo() {}\n",
     }
+    if extra:
+        files[extra] = extra_payload
     with tarfile.open(path, "w:gz") as archive:
         for name, payload in files.items():
             info = tarfile.TarInfo(f"{prefix}/{name}")
@@ -75,6 +77,42 @@ class GenerateCrateSbomsTests(unittest.TestCase):
             self.assertGreater(
                 inspect_archive(inherited, "demo", "1.2.3", revision)["bytes"], 0
             )
+
+    def test_cuda_source_residue_fails_archive_admission(self):
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "demo-1.2.3.crate"
+            for name in ("src/device.cu", "include/mixer.CuH"):
+                with self.subTest(name=name):
+                    crate_archive(path, revision=revision, extra=name)
+                    with self.assertRaisesRegex(CrateSbomError, "CUDA C[+][+]"):
+                        inspect_archive(path, "demo", "1.2.3", revision)
+
+    def test_embedded_source_in_crate_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "demo-1.2.3.crate"
+            for name in ("src/renamed.inc", "kernels/gqa_attention_v3.hip", "src/lib.rs"):
+                with self.subTest(name=name):
+                    crate_archive(
+                        path,
+                        revision="a" * 40,
+                        extra=name,
+                        extra_payload=b'const CODE: &str = "__' + b'global__ void f() {}";',
+                    )
+                    with self.assertRaisesRegex(CrateSbomError, "CUDA C[+][+]"):
+                        inspect_archive(path, "demo", "1.2.3", "a" * 40)
+
+    def test_build_script_cannot_select_a_cuda_source_compiler(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "demo-1.2.3.crate"
+            crate_archive(
+                path,
+                revision="a" * 40,
+                extra="build.rs",
+                extra_payload=b"cc::Build::new()." + b"cuda(true);",
+            )
+            with self.assertRaisesRegex(CrateSbomError, "CUDA C[+][+]"):
+                inspect_archive(path, "demo", "1.2.3", "a" * 40)
 
     def test_sbom_rewrites_all_local_paths_and_binds_archive(self):
         old = "path+file:///home/runner/Tritium/crates/demo#1.2.3"

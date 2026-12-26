@@ -1,0 +1,73 @@
+{
+  "arms": {
+    "raw-edge/adaptive": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "raw-edge/adjacent": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "raw-edge/half": [
+      4
+    ],
+    "raw-edge/linear11": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "raw-edge/linear9": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "raw-edge/packed": [
+      5
+    ],
+    "raw-edge/stream": [
+      4
+    ],
+    "raw-edge/taper11": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "raw-edge/taper15": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "ste/carry": [
+      4
+    ]
+  },
+  "binary": "3caaea4281eb48c80a3ab6f6ea8a3c3048ece7434273053ddc650f1ab1416ade",
+  "commit": "a9314bfa7bd7adf14c5f033a64827403be861000",
+  "cpu": "\t: Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "machine": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "paired_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+  "script": "8911d8a1f0cb75ef17a12d545d0460e45d3ab96f446e246a88ceaeaac64268f7",
+  "selection": "min(loss_sum, param)",
+  "status": "",
+  "tune_seed": 101,
+  "workers": 4
+}

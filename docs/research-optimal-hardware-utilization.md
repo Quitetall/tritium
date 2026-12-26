@@ -199,39 +199,17 @@ Level 3 (resident): All layers in VRAM     → 9,852 tok/s (same, but no H2D)
 
 **The mathematically optimal single-kernel-per-layer fusion:**
 
-```cuda
-// Pseudocode for the fused ternary transformer layer
-__global__ void fused_ternary_layer(
-    float* residual,        // [N] — stays in registers across layers
-    const uchar* weights,   // all layers' ternary weights in VRAM
-    const uint* bitmap,     // zero-block bitmap per layer
-    float* kv_cache,        // [layers, 2, ctx, kv_width]
-    // ... norms, scales, etc.
-) {
-    // 1. RMSNorm: read residual, compute norm, write normed (in registers)
-    float normed[N];
-    rmsnorm(residual, normed);
-
-    // 2. Act quant: normed → int8 (in registers)
-    int8_t q[N];
-    float act_scale;
-    act_quant(normed, q, &act_scale);
-
-    // 3. Ternary GEMM: q × weights → output (accumulate in registers)
-    //    This is the ONLY HBM read (weights). Everything else is in shared/registers.
-    float out[N];
-    ternary_gemm_tiled(q, weights_layer, bitmap_layer, out);
-
-    // 4. Scale + residual: out = residual + out * scale (in registers)
-    for (int i = 0; i < N; i++)
-        residual[i] += out[i] * weight_scale[i] * act_scale;
-
-    // 5. RoPE + attention: read KV cache from HBM, compute, write back
-    attention(residual, kv_cache, ...);
-
-    // 6. FFN: same pattern as 1-4 but with gate+up+down
-    ffn(residual, weights_ffn, bitmap_ffn, ...);
-}
+```text
+Keep the residual vector in registers between layers.
+For each layer
+    Normalize the residual with RMSNorm.
+    Quantize the normalized vector to int8 and retain its activation scale.
+    Read the layer's packed weights and skip zero blocks using its bitmap.
+    Compute tiled ternary projections, keeping intermediate sums on chip.
+    Add each output times its weight scale and the activation scale to the residual.
+    Apply RoPE and attention, reading and updating the KV cache.
+    Repeat normalization, quantization and projection for the feed-forward block
+    with gate, up and down projections.
 ```
 
 **Key insight:** In this fusion, HBM is read exactly once per layer (the weight matrix). All intermediate activations stay in registers or shared memory. The residual stream never touches HBM between layers — it persists in registers across the entire forward pass.

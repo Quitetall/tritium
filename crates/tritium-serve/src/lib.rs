@@ -27,6 +27,9 @@ pub use chat_template::ChatTemplate;
 pub use text_decoder::TextDecoder;
 pub mod dto;
 pub mod generator;
+pub mod identify;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 mod qwen_generator;
 #[cfg(all(test, feature = "cuda"))]
 mod test_support;
@@ -49,7 +52,7 @@ mod worker;
 pub use generator::{
     CancellationCapabilitiesV1, CancellationCheckpoint, FinishReason, GenError, GenRequest,
     Generator, MockGenerator, RunnerResourceAdmission, RunnerRuntimeInfo, Sampling, Step,
-    TreeOpError,
+    TreeOpError, truncated_chain,
 };
 pub use portable_generator::RunnerGenerator;
 pub use qwen_generator::{QwenGenerator, QwenNumerics};

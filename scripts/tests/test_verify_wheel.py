@@ -11,7 +11,6 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-
 SCRIPT = Path(__file__).parents[1] / "verify-wheel.py"
 SPEC = importlib.util.spec_from_file_location("verify_wheel", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
@@ -96,6 +95,33 @@ class VerifyWheelTests(unittest.TestCase):
             wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
             build_wheel(wheel, extra={"src/lib.rs": b"fn main() {}"})
             with self.assertRaisesRegex(MODULE.WheelError, "source/build residue"):
+                MODULE.inspect_wheel(wheel, VERSION)
+
+    def test_cuda_sources_in_wheel_are_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            for name in ("tritium/src/legacy.cu", "tritium/extra/KERNEL.CuH"):
+                with self.subTest(name=name):
+                    build_wheel(wheel, extra={name: b"unexpected source"})
+                    with self.assertRaisesRegex(MODULE.WheelError, "source/build residue"):
+                        MODULE.inspect_wheel(wheel, VERSION)
+
+    def test_embedded_source_in_wheel_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            for name in ("tritium/extra/renamed.bin", "tritium/extra/generator.py"):
+                with self.subTest(name=name):
+                    payload = b"\0__" + b"device__ float f() {}"
+                    build_wheel(wheel, extra={name: payload})
+                    with self.assertRaisesRegex(MODULE.WheelError, "CUDA C[+][+]"):
+                        MODULE.inspect_wheel(wheel, VERSION)
+
+    def test_wheel_helper_cannot_run_a_cuda_source_compiler(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            payload = b"#!/bin/sh\n/opt/cuda/bin/" + b"nvcc --ptx generated"
+            build_wheel(wheel, extra={"tritium/helper.sh": payload})
+            with self.assertRaisesRegex(MODULE.WheelError, "CUDA C[+][+]"):
                 MODULE.inspect_wheel(wheel, VERSION)
 
     def test_parent_traversal_member_fails(self):

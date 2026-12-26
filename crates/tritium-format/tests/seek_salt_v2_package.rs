@@ -472,6 +472,50 @@ impl Seek for SharedCursor {
 }
 
 #[test]
+fn b3_revalidates_digits_padding_and_scale_semantics_before_visiting() {
+    for width in [1, 64, 128, 129, 255, 256] {
+        let package =
+            SaltV2Package::new(SaltV2Codec::B3, vec![tensor("w", &[(width, 1)], 23)]).unwrap();
+        let bytes = write_salt_v2_package(&package).unwrap().bytes;
+        let plane = &package.tensors()[0].tiles()[0].planes()[0];
+        let packed = pack_salt_v2_plane(SaltV2Codec::B3, plane.trits()).unwrap();
+        let scales: Vec<_> = plane
+            .scales()
+            .iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect();
+        let at = bytes
+            .windows(packed.len() + scales.len())
+            .position(|w| w.starts_with(&packed) && w.ends_with(&scales))
+            .unwrap();
+        let end = at + packed.len();
+        let shared = Rc::new(RefCell::new(bytes.clone()));
+        let mut reader = SaltV2PackageReader::new_strict(SharedCursor {
+            bytes: Rc::clone(&shared),
+            position: 0,
+        })
+        .unwrap();
+        let mut reject = |offset: usize, bad: &[u8]| {
+            shared.borrow_mut()[offset..offset + bad.len()].copy_from_slice(bad);
+            let error = reader
+                .visit_packed_tensor("w", |_| panic!("malformed plane reached callback"))
+                .unwrap_err();
+            assert!(matches!(error,SaltV2PackageReadError::SourceChanged(name) if name=="w"));
+            shared.borrow_mut().clone_from(&bytes);
+            reader.visit_packed_tensor("w", |_| {}).unwrap();
+        };
+        reject(at, &[255]);
+        reject(end - 1, &[243]);
+        if !width.is_multiple_of(5) {
+            reject(end - 1, &[0]); // Valid radix code, noncanonical tail.
+        }
+        for bits in [0u16, 0x8000, 0x7c00, 0x7c01, 0xfc00, 0xbc00] {
+            reject(end, &bits.to_le_bytes());
+        }
+    }
+}
+
+#[test]
 fn selected_tensor_digest_detects_valid_same_length_mutation() {
     let package = SaltV2Package::new(SaltV2Codec::D2, vec![tensor("w", &[(256, 1)], 23)]).unwrap();
     let bytes = write_salt_v2_package(&package).unwrap().bytes;

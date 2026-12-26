@@ -4,8 +4,6 @@ mod artifact;
 #[cfg(target_os = "linux")]
 pub mod managed;
 mod model;
-#[cfg(feature = "cuda")]
-mod qwen;
 pub use artifact::{Artifact, Location, ModelInfo, list_models, remove};
 pub use model::{
     ChatMessage, Device, Execution, GenerationResult, Model, Runtime, Session, TextTokenizer,
@@ -58,5 +56,19 @@ impl From<tritium_nn::NnError> for Error {
 impl From<tritium_serve::GenError> for Error {
     fn from(e: tritium_serve::GenError) -> Self {
         Self::Generation(e)
+    }
+}
+// The Qwen4 loader is the engine's (`tritium_serve::qwen4`). Keep this facade's
+// error classes as they were before it moved there.
+impl From<tritium_serve::qwen4::Qwen4Error> for Error {
+    fn from(e: tritium_serve::qwen4::Qwen4Error) -> Self {
+        use tritium_serve::qwen4::Qwen4Error as E;
+        match e {
+            E::Io(e) => Self::Io(e),
+            E::Json(e) => Self::Json(e),
+            E::Model(e) => Self::Model(e),
+            E::Invalid(e) | E::BackendInit(e) | E::InsufficientMemory(e) => Self::Invalid(e),
+            other => Self::Invalid(other.to_string()),
+        }
     }
 }

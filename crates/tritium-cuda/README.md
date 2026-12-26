@@ -1,6 +1,18 @@
 # tritium-cuda
 
-CUDA backend: dp4a decode, IMMA tensor-core prefill, device-resident training kernels.
+The CUDA backend runs packed integer decode, tensor-core prefill and
+device-resident training. CUDA builds use the [native kernel distribution](../tritium-cuda-kernels/README.md).
+Install a matching bundle before building with the `cuda` feature. The
+default CPU-only build needs no device images.
+
+The consumer embeds one verified PTX target. On Linux a clean checkout
+can run `just cuda-source-free` to audit the source tree and `just nvcc-free`
+to trace the build. On a free, compatible GPU, `just cuda-runtime` resolves
+the production entries and tests numerical results, graph replay and the
+resident [EAT-O](../../docs/reference/eat.md) optimizer. See the
+[SALT reference](../../docs/reference/salt.md) for the distinction between
+the fitted layout and the execution path. Keep the original checkpoint
+when rebuilding local execution or tuning caches.
 
 The explicit shared-tensor device SwiGLU region rejects nonfinite input,
 intermediates and output atomically; see

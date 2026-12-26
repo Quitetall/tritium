@@ -1,6 +1,9 @@
 //! The `tritium-serve` binary: load a strict schema-v3 Qwen bundle, a converted
 //! Hugging Face SALT directory, or an explicitly legacy GGUF model and serve
 //! OpenAI HTTP/SSE. Explicit typed .trit candidates use the common portable loader.
+//! `--source <path>` detects the format (`--identify`) and serves it as the
+//! matching flag would; it is the only way to serve a Qwen4-35B-A3B checkpoint,
+//! which a cuda build loads through `tritium_serve::qwen4` (ADR 0200 §3).
 //!
 //! Production usage: `tritium-serve --bundle <schema-v3-dir> --profile
 //! compact-v1 [--backend cpu|cuda]`. `--converted <dir>` serves local
@@ -417,9 +420,13 @@ fn validate_bind_addresses(
 const HELP: &str = "\
 tritium-serve — OpenAI-compatible HTTP/SSE server for Tritium ternary models
 
-usage: tritium-serve (--bundle <schema-v3-dir> | --model <legacy.gguf> | --converted <dir> | --typed <load-json> | --qtea <load-json>) [options]
+usage: tritium-serve (--source <path> | --bundle <schema-v3-dir> | --model <legacy.gguf> | --converted <dir> | --typed <load-json> | --qtea <load-json>) [options]
 
 model source (exactly one):
+  --source <path>           detect the format (as --identify) and serve it,
+                            loopback only: a Qwen4 checkpoint directory (cuda
+                            builds, --backend cuda), or what --bundle or --model
+                            would serve
   --bundle <dir>            strict schema-v3 Qwen bundle (production path)
   --typed <load-json>       bounded retained .trit candidate (loopback only; TRITIUM_TYPED)
   --qtea <load-json>        explicit QTEA candidate profile (host-qtea; optional cuda; loopback only; TRITIUM_QTEA)
@@ -444,7 +451,11 @@ serving:
   --ctx <N>                 max prompt+completion tokens per request (also sizes
                             the fast tier's executor, up to its cap)
   --probe                   print this build's capabilities as JSON and exit; with
-                            --bundle <dir>, also the bundle's profiles and sizes
+                            --bundle <dir>, also the bundle's profiles and sizes;
+                            with --source <path>, also <path>'s --identify object
+  --identify <path>         print what <path> is and whether this build serves it
+                            as JSON (tritium-identify/1) and exit; reads headers
+                            only, never weights or devices
 
 network:
   --host <ip>               public bind address (default 127.0.0.1; non-loopback
@@ -545,9 +556,19 @@ fn fatal<E: std::fmt::Display>(code: i32, class: &'static str) -> impl FnOnce(E)
 /// means ready. A prompt past the IMMA prefill threshold (32 tokens) exercises
 /// the prefill path too.
 fn warm_up(generator: &mut dyn tritium_serve::Generator) -> Result<(), Box<dyn std::error::Error>> {
+    warm_up_with(generator, 40, 4)
+}
+
+/// [`warm_up`] with a `prompt`-token prompt and `max_new` new tokens, for an
+/// executor sized to its context (Qwen4 allocates exactly `--ctx`).
+fn warm_up_with(
+    generator: &mut dyn tritium_serve::Generator,
+    prompt: u32,
+    max_new: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let request = tritium_serve::GenRequest {
-        prompt_tokens: (0..40).map(|index| 100 + index).collect(),
-        max_new: 4,
+        prompt_tokens: (0..prompt).map(|index| 100 + index).collect(),
+        max_new,
         sampling: tritium_serve::Sampling::Greedy,
         stop_eos: false,
         logprobs: None,
@@ -559,8 +580,13 @@ fn warm_up(generator: &mut dyn tritium_serve::Generator) -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// `--probe` output, schema `tritium-serve-probe/1`. Stable keys: additions only.
-fn probe_json(bundle: Option<&str>) -> Result<serde_json::Value, String> {
+/// `--probe` output, schema `tritium-serve-probe/2`: every `tritium-serve-probe/1`
+/// key plus `contract_version` and, with `--source`, the `identify` object
+/// (ADR 0200 §2). Stable keys: additions only.
+fn probe_json(
+    bundle: Option<&str>,
+    source: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let backends: Vec<&str> = tritium_runtime::BACKENDS
         .iter()
         .map(|entry| entry.name)
@@ -574,87 +600,163 @@ fn probe_json(bundle: Option<&str>) -> Result<serde_json::Value, String> {
     #[cfg(not(feature = "cuda"))]
     let fast_max_context = serde_json::Value::Null;
     let mut probe = serde_json::json!({
-        "schema": "tritium-serve-probe/1",
+        "schema": "tritium-serve-probe/2",
+        "contract_version": tritium_serve::identify::CONTRACT_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "version_line": version_line(),
         "backends": backends,
         "numerics": numerics,
         "fast_max_context": fast_max_context,
         "endpoints": [
-            "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/chat/completions",
+            "/health", "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/chat/completions",
             "/v1/tree/session", "/v1/tree/verify"
         ],
     });
-    let Some(dir) = bundle else {
-        return Ok(probe);
-    };
-    let dir = std::path::Path::new(dir);
-    let read = |name: &str| -> Result<serde_json::Value, String> {
-        let path = dir.join(name);
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let manifest = read("tritium.json")?;
-    let config = read("config.json")?;
-    let text = config.get("text_config").unwrap_or(&config);
-    let number = |key: &str| {
-        text.get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
-    let layer_count = |kind: &str| {
-        text.get("layer_types")
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, |types| {
-                types.iter().filter(|t| t.as_str() == Some(kind)).count() as u64
-            })
-    };
-    // The fast tier's per-token KV (f32 keys + values on full-attention layers)
-    // and its fixed recurrent + convolution state on DeltaNet layers.
-    let kv_bytes_per_token =
-        layer_count("full_attention") * number("num_key_value_heads") * number("head_dim") * 2 * 4;
-    let value_heads = number("linear_num_value_heads");
-    let conv_channels = number("linear_num_key_heads") * number("linear_key_head_dim") * 2
-        + value_heads * number("linear_value_head_dim");
-    let state_bytes = layer_count("linear_attention")
-        * (value_heads * number("linear_key_head_dim") * number("linear_value_head_dim")
-            + conv_channels * number("linear_conv_kernel_dim"))
-        * 4;
-    let profiles: Vec<serde_json::Value> = manifest
-        .get("profiles")
-        .and_then(serde_json::Value::as_object)
-        .map(|profiles| {
-            profiles
-                .iter()
-                .map(|(name, entry)| {
-                    let file = entry.get("file").and_then(serde_json::Value::as_str);
-                    serde_json::json!({
-                        "name": name,
-                        "file": file,
-                        "present": file.is_some_and(|file| dir.join(file).is_file()),
-                        "package_id": entry.get("package_id"),
-                        "resident_bytes": entry.get("resident_bytes"),
-                        "serialized_bytes": entry.get("serialized_bytes"),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    probe["bundle"] = serde_json::json!({
-        "path": dir.display().to_string(),
-        "artifact_kind": manifest.get("artifact_kind"),
-        "admission_id": manifest.get("admission_id"),
-        "source_revision": manifest.get("source_revision"),
-        "schema_version": manifest.get("schema_version"),
-        "complete_model": manifest.get("complete_model"),
-        "needs_allow_incomplete_bundle": manifest.get("complete_model") != Some(&serde_json::Value::Bool(true)),
-        "default_profile": "compact-v1",
-        "profiles": profiles,
-        "max_position_embeddings": text.get("max_position_embeddings"),
-        "fast_kv_bytes_per_token": kv_bytes_per_token,
-        "fast_state_bytes": state_bytes,
-    });
+    if let Some(dir) = bundle {
+        probe["bundle"] = tritium_serve::identify::bundle_summary(std::path::Path::new(dir))?;
+    }
+    if let Some(path) = source {
+        let identity = tritium_serve::identify::identify(std::path::Path::new(path))
+            .map_err(|error| format!("--source {path}: {error}"))?;
+        probe["identify"] = identity.to_json();
+    }
     Ok(probe)
+}
+
+/// A loaded model source, before it is wrapped in a generator and router.
+enum LoadedModel {
+    Portable(Box<tritium_nn::Runner>),
+    Legacy(Box<tritium_nn::ModelRunner>),
+    Production {
+        model: Box<tritium_nn::Qwen35SaltV2LanguageMtpModel>,
+        physical_device: String,
+    },
+    #[cfg(feature = "cuda")]
+    Qwen4(Box<tritium_serve::qwen4::Qwen4Resident>),
+}
+
+/// A loaded source with its tokenizer and fallback chat template.
+type Loaded = (
+    LoadedModel,
+    Arc<dyn tritium_nn::Tokenizer + Send + Sync>,
+    tritium_serve::ChatTemplate,
+);
+
+/// What `--source <path>` serves, by its `--identify` format.
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvedSource {
+    /// A BitNet GGUF, served as `--model <file>`.
+    Model(String),
+    /// A schema-v3 bundle, served as `--bundle <dir>`.
+    Bundle(String),
+    /// A Qwen4-35B-A3B checkpoint directory and its served context tier.
+    Qwen4 { dir: String, max_ctx: usize },
+}
+
+/// Identify `path` for this build and map it to the flag that serves it.
+/// A path this build cannot serve exits with the identify `reason`:
+/// `backend_unavailable` when a cuda build would serve it, else `model_invalid`.
+fn resolve_source(path: &str) -> Result<ResolvedSource, Box<dyn std::error::Error>> {
+    use tritium_serve::identify::{Binary, Format, identify, identify_for};
+    let at = std::path::Path::new(path);
+    let identity = identify(at).map_err(|error| format!("--source {path}: {error}"))?;
+    if !identity.supported {
+        let message = format!(
+            "--source {path}: {}",
+            identity.reason.as_deref().unwrap_or("not servable")
+        );
+        let cuda_would_serve = !Binary::current().cuda
+            && identify_for(at, Binary { cuda: true }).is_ok_and(|other| other.supported);
+        return Err(Box::new(if cuda_would_serve {
+            fatal(EXIT_BACKEND_UNAVAILABLE, "backend_unavailable")(message)
+        } else {
+            fatal(EXIT_MODEL_INVALID, "model_invalid")(message)
+        }));
+    }
+    match identity.format {
+        Some(Format::Qwen4Ternary) => {
+            let max_ctx = identity
+                .context
+                .tiers
+                .iter()
+                .find(|tier| tier.name == "gpu")
+                .and_then(|tier| usize::try_from(tier.max_ctx).ok())
+                .ok_or_else(|| format!("--source {path}: Qwen4 identity has no gpu tier"))?;
+            Ok(ResolvedSource::Qwen4 {
+                dir: path.to_owned(),
+                max_ctx,
+            })
+        }
+        Some(Format::SaltBundleV3) => Ok(ResolvedSource::Bundle(path.to_owned())),
+        // `--identify` accepts a directory holding exactly one GGUF.
+        Some(Format::BitnetGguf) if at.is_dir() => {
+            let mut ggufs = Vec::new();
+            for entry in std::fs::read_dir(at).map_err(|e| format!("--source {path}: {e}"))? {
+                let file = entry.map_err(|e| format!("--source {path}: {e}"))?.path();
+                if file.extension().is_some_and(|ext| ext == "gguf") && file.is_file() {
+                    ggufs.push(file);
+                }
+            }
+            match ggufs.as_slice() {
+                [file] => Ok(ResolvedSource::Model(file.display().to_string())),
+                _ => Err(format!("--source {path}: expected exactly one .gguf file").into()),
+            }
+        }
+        Some(Format::BitnetGguf) => Ok(ResolvedSource::Model(path.to_owned())),
+        other => Err(Box::new(fatal(EXIT_MODEL_INVALID, "model_invalid")(
+            format!("--source {path}: format {other:?} has no serve path in this build"),
+        ))),
+    }
+}
+
+/// Load a Qwen4-35B-A3B checkpoint with the engine's shared loader and
+/// resident generator (`tritium_serve::qwen4`, also behind `tritium serve`).
+#[cfg(feature = "cuda")]
+fn load_qwen4(dir: &str, context: usize) -> Result<Loaded, Box<dyn std::error::Error>> {
+    use tritium_serve::qwen4::{Qwen4Error, Qwen4Resident};
+    let path = std::path::Path::new(dir)
+        .canonicalize()
+        .map_err(|error| format!("--source {dir}: {error}"))?;
+    eprintln!(
+        "tritium-serve: loading Qwen4 checkpoint {} on `cuda` (context {context})...",
+        path.display()
+    );
+    let assets = tritium_serve::qwen4::open(&path, None, None)
+        .map_err(|error| format!("--source {dir}: {error}"))
+        .map_err(fatal(EXIT_MODEL_INVALID, "model_invalid"))?;
+    let eos = tritium_nn::Tokenizer::eos(&assets.tokenizer);
+    let generator = Qwen4Resident::load(
+        assets.checkpoint,
+        assets.table,
+        0,
+        context,
+        assets.stop_ids,
+        eos,
+    )
+    .map_err(|error| {
+        let (code, class) = match &error {
+            Qwen4Error::BackendInit(_) => (EXIT_BACKEND_INIT, "backend_init"),
+            Qwen4Error::InsufficientMemory(_) => (EXIT_OUT_OF_MEMORY, "out_of_memory"),
+            _ => (EXIT_MODEL_INVALID, "model_invalid"),
+        };
+        fatal(code, class)(format!("--source {dir}: {error}"))
+    })?;
+    Ok((
+        LoadedModel::Qwen4(Box::new(generator)),
+        Arc::new(assets.tokenizer),
+        tritium_serve::ChatTemplate::Concat,
+    ))
+}
+
+/// A CPU build never resolves a Qwen4 source (`--identify` refuses it first).
+#[cfg(not(feature = "cuda"))]
+fn load_qwen4(dir: &str, context: usize) -> Result<Loaded, Box<dyn std::error::Error>> {
+    Err(Box::new(fatal(
+        EXIT_BACKEND_UNAVAILABLE,
+        "backend_unavailable",
+    )(format!(
+        "--source {dir}: Qwen4 (context {context}) needs a cuda build of tritium-serve"
+    ))))
 }
 
 fn version_line() -> String {
@@ -710,15 +812,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", version_line());
         return Ok(());
     }
+    let flag_value = |flag: &str| -> Result<Option<String>, String> {
+        match raw_args.iter().position(|a| a == flag) {
+            None => Ok(None),
+            Some(index) => raw_args
+                .get(index + 1)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("{flag} needs a path")),
+        }
+    };
+    // Model identification for engine managers (ADR 0200 §1): manifests and
+    // headers only, no weights, no device. Exit 0 whenever the path is
+    // readable, including when it is not a servable model.
+    if let Some(path) = flag_value("--identify")? {
+        let identity = tritium_serve::identify::identify(std::path::Path::new(&path))
+            .map_err(|error| format!("--identify {path}: {error}"))?;
+        println!("{}", serde_json::to_string_pretty(&identity.to_json())?);
+        return Ok(());
+    }
     // Capability probe for engine managers (LAMU): what this build links and,
-    // for `--bundle <dir>`, what the bundle offers -- without loading a model.
+    // for `--bundle <dir>`, what the bundle offers and for `--source <path>`
+    // its identity -- without loading a model.
     if raw_args.iter().any(|a| a == "--probe") {
         let bundle = raw_args
             .iter()
             .position(|a| a == "--bundle")
             .and_then(|index| raw_args.get(index + 1).cloned())
             .or_else(|| std::env::var("TRITIUM_BUNDLE").ok());
-        let probe = probe_json(bundle.as_deref())?;
+        let source = flag_value("--source")?;
+        let probe = probe_json(bundle.as_deref(), source.as_deref())?;
         println!("{}", serde_json::to_string_pretty(&probe)?);
         return Ok(());
     }
@@ -757,6 +880,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         mut numerics,
         mut ctx,
     } = launch;
+    // CLI only: `--source` has no `--config` or `TRITIUM_*` form.
+    let mut source_path: Option<String> = None;
 
     // Parse a required value for `name`, erroring (not silently defaulting) on a
     // missing or malformed value.
@@ -828,6 +953,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--ctx" => ctx = Some(val::<usize>(args.next(), "--ctx")?),
             // -h/--help/-V/--version answered in the pre-scan (they must
             // work even under a broken env/config).
+            "--source" => source_path = Some(val::<String>(args.next(), "--source")?),
             other => {
                 return Err(format!("unknown argument {other:?} (try --help)").into());
             }
@@ -835,6 +961,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let source_count = [
+        source_path.is_some(),
         qtea_path.is_some(),
         typed_path.is_some(),
         model_path.is_some(),
@@ -846,9 +973,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .count();
     if source_count != 1 {
         return Err(
-            "provide exactly one of --bundle <schema-v3-dir>, --model <legacy.gguf>, --converted <dir>, --typed <load-json>, or --qtea <load-json>".into(),
+            "provide exactly one of --source <path>, --bundle <schema-v3-dir>, --model <legacy.gguf>, --converted <dir>, --typed <load-json>, or --qtea <load-json>".into(),
         );
     }
+    // `--source` (ADR 0200 §3): identify the path from its headers, then serve
+    // it exactly as the flag for its format would. Qwen4 has no other flag.
+    let source_given = source_path.is_some();
+    let mut qwen4_source: Option<(String, usize)> = None;
+    if let Some(path) = source_path.take() {
+        match resolve_source(&path)? {
+            ResolvedSource::Model(file) => model_path = Some(file),
+            ResolvedSource::Bundle(dir) => bundle_path = Some(dir),
+            ResolvedSource::Qwen4 { dir, max_ctx } => {
+                // The resident executor allocates exactly this context.
+                let context = ctx.unwrap_or(max_ctx);
+                if context == 0 || context > max_ctx {
+                    return Err(format!(
+                        "--ctx must be in 1..={max_ctx} for Qwen4 (the served context tier)"
+                    )
+                    .into());
+                }
+                ctx = Some(context);
+                qwen4_source = Some((dir, context));
+            }
+        }
+    }
+    let serving_qwen4 = qwen4_source.is_some();
     if allow_incomplete_bundle && bundle_path.is_none() {
         return Err("--allow-incomplete-bundle requires --bundle".into());
     }
@@ -915,6 +1065,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (host_ip, admin_ip) = validate_bind_addresses(&host, &admin_host, admin_port)?;
     if allow_incomplete_bundle && !host_ip.is_loopback() {
         return Err("--allow-incomplete-bundle requires loopback --host".into());
+    }
+    if source_given && !host_ip.is_loopback() {
+        return Err("--source requires loopback --host".into());
+    }
+    if serving_qwen4 {
+        if backend_name != "cuda" {
+            return Err(
+                "Qwen4 needs --backend cuda: it runs on the resident CUDA path only".into(),
+            );
+        }
+        if raw_tokens
+            || spec.is_some()
+            || draft_model.is_some()
+            || batch_slots != 1
+            || kv_pool_tokens.is_some()
+        {
+            return Err("Qwen4 forbids --raw-tokens, --spec, --draft-model, --batch-slots != 1, and --kv-pool-tokens".into());
+        }
     }
     let qtea_config = if let Some(path) = qtea_path {
         if !host_ip.is_loopback() {
@@ -986,19 +1154,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("lookup") => true,
         Some(other) => return Err(format!("--spec: unknown mode {other:?} (try `lookup`)").into()),
     };
-    enum LoadedModel {
-        Portable(Box<tritium_nn::Runner>),
-        Legacy(Box<tritium_nn::ModelRunner>),
-        Production {
-            model: Box<tritium_nn::Qwen35SaltV2LanguageMtpModel>,
-            physical_device: String,
-        },
-    }
-    let (loaded, tok, chat_template): (
-        LoadedModel,
-        Arc<dyn tritium_nn::Tokenizer + Send + Sync>,
-        tritium_serve::ChatTemplate,
-    ) = if let Some(config) = qtea_config {
+    let (loaded, tok, chat_template): Loaded = if let Some((dir, context)) = qwen4_source {
+        load_qwen4(&dir, context)?
+    } else if let Some(config) = qtea_config {
         let model = config.load()?;
         eos = tritium_nn::Tokenizer::eos(&model.tokenizer);
         (
@@ -1204,6 +1362,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         c.auth_token = None;
         c.kv_pool_tokens = kv_pool_tokens;
         c.chat_template = chat_template;
+        // The greedy-only route (ADR 0200 §4), shared with `tritium serve`.
+        c.qwen4_greedy = serving_qwen4;
         c
     };
     let request_limits = RequestLimits {
@@ -1251,6 +1411,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 LoadedModel::Legacy(runner) => runner.weights.vocab,
                 LoadedModel::Production { .. } => unreachable!("bundle rejected draft model"),
                 LoadedModel::Portable(_) => unreachable!("typed source rejected draft model"),
+                #[cfg(feature = "cuda")]
+                LoadedModel::Qwen4(_) => unreachable!("Qwen4 source rejected draft model"),
             };
             if d.weights.vocab != target_vocab {
                 return Err(format!(
@@ -1264,6 +1426,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let (router, draining) = match loaded {
+        #[cfg(feature = "cuda")]
+        LoadedModel::Qwen4(generator) => {
+            let mut generator = *generator;
+            let context = tritium_serve::Generator::n_ctx(&generator);
+            // 40 + 4 tokens, as every other source, unless --ctx is smaller.
+            let max_new = 4.min(context.saturating_sub(1));
+            let prompt = u32::try_from(context.saturating_sub(max_new).clamp(1, 40)).unwrap_or(40);
+            warm_up_with(&mut generator, prompt, max_new)?;
+            tritium_serve::build_router_governed(
+                Box::new(generator),
+                tok,
+                cfg,
+                request_limits,
+                admission,
+            )?
+        }
         LoadedModel::Portable(runner) => tritium_serve::build_router_governed(
             Box::new(RunnerGenerator::from_runner(*runner, eos)),
             tok,

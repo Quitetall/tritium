@@ -201,6 +201,15 @@ authenticated tuple cache; it does not make the ONNX bundle trainable or enable
 `AutoModel` loading. Whole-Qwen candidate qualification remains a separate
 release gate.
 
+Generic packed-module ONNX export and reload use four ORT intra-op threads by
+default as a bounded, explicit CPU execution policy. Set
+`TRITIUM_ONNX_INTRA_OP_THREADS` to an integer from `0` to `256` to override the
+setting; `0` delegates thread selection to ONNX Runtime. The parity diagnostic
+receipt records both the resolved session setting and the explicit override.
+Changing thread count can change floating-point accumulation order. This
+default is an in-progress parity candidate; exact hosted parity and performance
+gates must pass before it is treated as release-qualified.
+
 QAT-hard artifacts use `tritium.module-qat-hard-v2`. Development-only v1
 bundles did not bind complete per-consumer module semantics and are rejected;
 re-run hard conversion from the retained latent checkpoint and export a new v2

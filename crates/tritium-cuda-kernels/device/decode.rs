@@ -27,6 +27,64 @@ pub unsafe fn rope_kv_fused_g(
     dim: i32,
     width: i32,
 ) {
+    unsafe {
+        rope_kv_fused_g_body::<false>(
+            q,
+            k,
+            v,
+            keys,
+            values,
+            cos,
+            sin,
+            ctrl,
+            nh,
+            nkv,
+            dim,
+            width,
+            0 as *mut f32,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn rope_tiled(
+    q: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    keys: *mut f32,
+    values: *mut f32,
+    cos: *const f32,
+    sin: *const f32,
+    ctrl: *const i32,
+    nh: i32,
+    nkv: i32,
+    dim: i32,
+    width: i32,
+    mirror: *mut f32,
+) {
+    unsafe {
+        rope_kv_fused_g_body::<true>(
+            q, k, v, keys, values, cos, sin, ctrl, nh, nkv, dim, width, mirror,
+        );
+    }
+}
+
+#[device]
+unsafe fn rope_kv_fused_g_body<const TILED: bool>(
+    q: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    keys: *mut f32,
+    values: *mut f32,
+    cos: *const f32,
+    sin: *const f32,
+    ctrl: *const i32,
+    nh: i32,
+    nkv: i32,
+    dim: i32,
+    width: i32,
+    mirror: *mut f32,
+) {
     let i = thread::index_1d().get();
     let half = dim as usize / 2;
     let nq = nh as usize * half;
@@ -37,7 +95,11 @@ pub unsafe fn rope_kv_fused_g(
         if i >= 2304 && dim == 128 {
             let line = i - 2304;
             if line * 32 < row {
-                let ptr = keys.add(line * 32);
+                let ptr = if TILED {
+                    mirror.add(line * 32) as *const f32
+                } else {
+                    keys.add(line * 32)
+                };
                 let val = values.add(line * 32);
                 ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
                 ptx_asm!("prefetch.global.L2 [%0];",in("l") val);
@@ -54,8 +116,15 @@ pub unsafe fn rope_kv_fused_g(
             let dst = if i < nq { q } else { keys.add(row) };
             let a = *src.add(at);
             let b = *src.add(at + half);
-            *dst.add(at) = a * c - b * s;
-            *dst.add(at + half) = b * c + a * s;
+            let left = a * c - b * s;
+            let right = b * c + a * s;
+            *dst.add(at) = left;
+            *dst.add(at + half) = right;
+            if TILED && i >= nq {
+                let pos = *ctrl.add(2) as usize;
+                *mirror.add(key_index(pos, at)) = left;
+                *mirror.add(key_index(pos, at + half)) = right;
+            }
         } else if i < end + width as usize {
             *values.add(row + i - end) = *v.add(i - end);
         }
@@ -76,6 +145,56 @@ pub unsafe fn attention_exact(
     scale: f32,
     proj: *const u8,
     gate: *const u8,
+) {
+    unsafe {
+        attention_exact_body::<false>(
+            q,
+            k,
+            v,
+            out,
+            ctrl,
+            nkv,
+            dim,
+            scale,
+            proj,
+            gate,
+            0 as *mut f32,
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn attention_tiled(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    ctrl: *const i32,
+    nkv: i32,
+    dim: i32,
+    scale: f32,
+    proj: *const u8,
+    gate: *const u8,
+    mirror: *mut f32,
+) {
+    unsafe {
+        attention_exact_body::<true>(q, k, v, out, ctrl, nkv, dim, scale, proj, gate, mirror);
+    }
+}
+
+#[device]
+unsafe fn attention_exact_body<const TILED: bool>(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    ctrl: *const i32,
+    nkv: i32,
+    dim: i32,
+    scale: f32,
+    proj: *const u8,
+    gate: *const u8,
+    mirror: *mut f32,
 ) {
     let block = thread::blockIdx_x() as usize;
     let heads = nkv as usize * 4;
@@ -130,7 +249,18 @@ pub unsafe fn attention_exact(
         let mut j = t;
         while j < count {
             let mut dot = 0.0f32;
-            if dim == 128 {
+            if TILED {
+                // A warp spans adjacent tokens for every component, preserving
+                // the exact sequential dot order within each lane.
+                let key = mirror.add(key_index(j, kv * 128));
+                let query = q.add(h * 128);
+                let mut i = 0;
+                #[unroll]
+                while i < 128 {
+                    dot += *query.add(i) * *key.add(i * 32);
+                    i += 1;
+                }
+            } else if dim == 128 {
                 let key = k.add((j * nkv as usize + kv) * 128);
                 let query = q.add(h * 128);
 
@@ -462,6 +592,11 @@ unsafe fn quant_factor(
         // Each warp contributes one maximum. All warps are full.
         // Absolute values have the same order as unsigned IEEE bits.
         let bits: u32;
+        #[cfg(tritium_sm75)]
+        {
+            bits = turing_reduce::<false>(mx.to_bits());
+        }
+        #[cfg(not(tritium_sm75))]
         ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") mx.to_bits());
         mx = f32::from_bits(bits);
         if t % 32 == 0 {
@@ -475,6 +610,11 @@ unsafe fn quant_factor(
                 0.0
             };
             let bits: u32;
+            #[cfg(tritium_sm75)]
+            {
+                bits = turing_reduce::<false>(peak.to_bits());
+            }
+            #[cfg(not(tritium_sm75))]
             ptx_asm!("redux.sync.max.u32 %0, %1, 0xffffffff;",out("=r") bits,in("r") peak.to_bits());
             peak = f32::from_bits(bits);
             if t == 0 {
@@ -690,6 +830,66 @@ pub unsafe fn argmax_rows_partial_f32(
             *values.add((row * 16 + chunk) as usize) = best;
             *indices.add((row * 16 + chunk) as usize) = id;
         }
+    }
+}
+
+// The screened graph owns one row. Finish greedy selection and feed
+// the next replay without a separate kernel, CPU transfer or graph update.
+#[kernel]
+pub unsafe fn greedy_feedback(
+    values: *const f32,
+    indices: *const i32,
+    out: *mut i32,
+    ctrl: *mut i32,
+) {
+    if thread::threadIdx_x() != 0 {
+        return;
+    }
+    unsafe {
+        let mut best = f32::NEG_INFINITY;
+        let mut id = -1;
+        let mut i = 0;
+        #[unroll]
+        while i < 16 {
+            let a = *values.add(i);
+            let b = *indices.add(i);
+            if a > best || (a == best && b > id) {
+                best = a;
+                id = b;
+            }
+            i += 1;
+        }
+        *out = id;
+        let step = *ctrl.add(4);
+        if !(0..64).contains(&step) {
+            return;
+        }
+        let dst = ctrl.add(11 + step as usize);
+        *ctrl.add(4) = step + 1;
+        if *ctrl.add(6) != 0 {
+            *dst = -1;
+            return;
+        }
+        let token = id.max(0);
+        *dst = token;
+        if token == *ctrl.add(5) {
+            *ctrl.add(6) = 1;
+            return;
+        }
+        *ctrl = token;
+        let pos = *ctrl.add(2) + 1;
+        *ctrl.add(1) = pos;
+        *ctrl.add(2) = pos;
+        let bucket = if pos < 64 {
+            0
+        } else if pos < 127 {
+            1
+        } else if pos < 255 {
+            2
+        } else {
+            3
+        };
+        *ctrl.add(3) = *ctrl.add(7 + bucket);
     }
 }
 
@@ -925,6 +1125,510 @@ pub unsafe fn packed5_norm_qkv(
                 *out.add(row) = sum as f32 * *scales.add(row) * *scale;
             }
             i += 1;
+        }
+    }
+}
+
+// Target-only shadow layout [token tile, KV head, component, token lane].
+// The original cache remains authoritative for all other execution paths.
+#[inline(always)]
+fn key_index(pos: usize, component: usize) -> usize {
+    (pos / 32 * 640 + component) * 32 + pos % 32
+}
+
+#[kernel]
+pub unsafe fn refresh_keys(src: *const f32, mirror: *mut f32, start: u32, end: u32) {
+    let i = thread::index_1d().get();
+    let pos = start as usize + i / 640;
+    if pos < end as usize {
+        let col = i % 640;
+        unsafe {
+            *mirror.add(key_index(pos, col)) = *src.add(pos * 640 + col);
+        }
+    }
+}
+
+// Cooperative launch only: block zero performs the canonical normalization
+// exactly once. The rest of the grid issues weight requests during reduction.
+#[kernel]
+pub unsafe fn cooperative_projection(
+    x: *const f32,
+    gain: *const f32,
+    eps: f32,
+    w: *const u8,
+    scales: *const f32,
+    out: *mut f32,
+    a: *mut i8,
+    scale: *mut f32,
+    rows: u32,
+) {
+    static mut S: SharedArray<f32, 512> = SharedArray::UNINIT;
+    let t = thread::threadIdx_x() as usize;
+    let block = thread::blockIdx_x() as usize;
+    let blocks = thread::gridDim_x() as usize;
+    unsafe {
+        if block == 0 {
+            norm_registers::<10>(
+                false,
+                x,
+                gain,
+                eps,
+                a,
+                scale,
+                SharedArray::as_raw_mut_ptr(&raw mut S),
+            );
+        } else {
+            let mut line = (block - 1) * 256 + t;
+            while line < rows as usize * 4 {
+                let ptr = w.add(line * 128);
+                ptx_asm!("prefetch.global.L2 [%0];",in("l") ptr);
+                line += (blocks - 1) * 256;
+            }
+        }
+        cuda_device::grid::sync();
+        let mut row = block * 8 + t / 32;
+        while row < rows as usize {
+            let sum = five_dot::<4, 20>(a, w.add(row * 512), (t % 32) as u32);
+            if t % 32 == 0 {
+                *out.add(row) = sum as f32 * *scales.add(row) * *scale;
+            }
+            row += blocks * 8;
+        }
+    }
+}
+#[kernel]
+pub unsafe fn head_bounds4(
+    h: *const f32,
+    bytes: *const i8,
+    meta: *const u32,
+    estimates: *mut f32,
+    upper: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    let row = thread::blockIdx_x() as usize * 8 + t / 32;
+    let lane = t % 32;
+    unsafe {
+        // Two columns per lane and two FP16 endpoints per group. Accumulate
+        // the weighted L1 bound without a second pass over the hidden row.
+        let mut sum = 0.0f32;
+        let mut norm = 0.0f32;
+        let mut magnitude = 0.0f32;
+        let mut i = 0;
+        let mut packed = 0u32;
+        #[unroll]
+        while i < 40 {
+            if i % 4 == 0 {
+                packed = *bytes.cast::<u32>().add(row * 320 + i / 4 * 32 + lane);
+            }
+            let q = (packed >> (8 * (i % 4))) as u8;
+            let limits = *meta.add(row * 40 + i);
+            let (lo, hi): (f32, f32);
+            ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") lo,in("h") limits as u16,options(register_only));
+            ptx_asm!("cvt.f32.f16 %0, %1;",out("=f") hi,in("h") (limits >> 16) as u16,options(register_only));
+            // A correctly rounded division per group dominates screening.
+            // The rounded reciprocal costs less than 2^-23 relative error,
+            // covered by the magnitude slack below.
+            let s = (hi - lo) * (1.0f32 / 15.0);
+            let x = *h.add(i * 64 + lane);
+            let y = *h.add(i * 64 + lane + 32);
+            // FMA is local to this approximate interval center. The exact
+            // FP16 recheck keeps its original rounding and reduction order.
+            let (a, b, partial): (f32, f32, f32);
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") a,in("f") (q & 15) as f32,in("f") s,in("f") lo,options(register_only));
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") b,in("f") (q >> 4) as f32,in("f") s,in("f") lo,options(register_only));
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") partial,in("f") x,in("f") a,in("f") sum,options(register_only));
+            ptx_asm!("fma.rn.f32 %0, %1, %2, %3;",out("=f") sum,in("f") y,in("f") b,in("f") partial,options(register_only));
+            let l1 = x.abs() + y.abs();
+            // Even constant groups need rounding slack relative to
+            // their absolute magnitude, independent of the interval width.
+            norm += l1 * (0.501 * s + 0.00005 * lo.abs().max(hi.abs()));
+            magnitude += l1;
+            i += 1;
+        }
+        let mut level = 0;
+        #[unroll]
+        while level < 5 {
+            let off = 16u32 >> level;
+            let (dot, other): (f32, f32);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") dot,in("f") sum,in("r") off);
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") other,in("f") norm,in("r") off);
+            let mag: f32;
+            ptx_asm!("shfl.sync.down.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") mag,in("f") magnitude,in("r") off);
+            magnitude += mag;
+            sum += dot;
+            norm += other;
+            level += 1;
+        }
+        if lane == 0 {
+            let center = sum;
+            let radius = norm + 1.0e-25;
+            let valid = magnitude < 1.0e28 && norm.is_finite() && center.is_finite();
+            *estimates.add(row) = if valid { center } else { f32::NEG_INFINITY };
+            *upper.add(row) = if valid {
+                center + radius
+            } else {
+                f32::INFINITY
+            };
+        }
+    }
+}
+
+// Three-bit group fit followed by a conditional sign correction. Each
+// lane owns 80 strided columns. Keep the FP16 table and refinement exact.
+#[device]
+unsafe fn head_group4(
+    h: *const f32,
+    primary: *const i8,
+    meta: *const u32,
+    group: usize,
+    pair: usize,
+    lane: usize,
+    norm: &mut f32,
+) -> f32 {
+    let mut packed = 0u32;
+    let mut acc = 0.0;
+    let mut g = 0;
+    unsafe {
+        #[unroll]
+        while g < 4 {
+            let shift = (g * 12) % 16;
+            let slot = g * 12 / 16;
+            let b = primary.cast::<u16>().add((pair * 3 + slot) * 32 + lane);
+            if shift == 0 {
+                packed = *b as u32;
+            }
+            if shift > 4 {
+                let next = *b.add(32) as u32;
+                packed |= next << 16;
+            }
+            let word = packed >> shift;
+            if shift > 4 {
+                packed >>= 16;
+            }
+            let mut subtotal = 0.0;
+            let mut j = 0;
+            #[unroll]
+            while j < 4 {
+                let x = *h.add((group + g) * 128 + j * 32 + lane);
+                let q = (((word >> (j * 3)) & 7) as i32 - 4) as f32 + 0.5;
+                ptx_asm!("fma.rn.f32 %0,%1,%2,%3;",out("=f") subtotal,in("f") x,in("f") q,in("f") subtotal,options(register_only));
+                let old = *norm;
+                let new: f32;
+                ptx_asm!("fma.rn.f32 %0,%1,%1,%2;",out("=f") new,in("f") x,in("f") old,options(register_only));
+                *norm = new;
+                j += 1;
+            }
+            let scale: f32;
+            let bits = *meta.cast::<u16>().add(group + g);
+            ptx_asm!("cvt.f32.f16 %0,%1;",out("=f") scale,in("h") bits,options(register_only));
+            ptx_asm!("fma.rn.f32 %0,%1,%2,%3;",out("=f") acc,in("f") subtotal,in("f") scale,in("f") acc,options(register_only));
+            g += 1;
+        }
+    }
+    acc
+}
+#[device]
+fn head_pair_sum(mut a: f32, mut b: f32) -> (f32, f32) {
+    let mut i = 0;
+    #[unroll]
+    while i < 5 {
+        let offset = 16u32 >> i;
+        let x: f32;
+        let y: f32;
+        unsafe {
+            ptx_asm!("shfl.sync.down.b32 %0,%1,%2,31,0xffffffff;",out("=f") x,in("f") a,in("r") offset);
+            ptx_asm!("shfl.sync.down.b32 %0,%1,%2,31,0xffffffff;",out("=f") y,in("f") b,in("r") offset);
+        }
+        a += x;
+        b += y;
+        i += 1;
+    }
+    (a, b)
+}
+#[kernel]
+pub unsafe fn head_bounds3(
+    h: *const f32,
+    bytes: *const i8,
+    meta: *const u32,
+    estimates: *mut f32,
+    upper: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    let row = thread::blockIdx_x() as usize * 8 + t / 32;
+    let lane = t % 32;
+    unsafe {
+        let src = bytes.add(row * 1280);
+        let m = meta.add(row * 13);
+        let mut norm = 0.0;
+        let mut dot = 0.0;
+        let mut i = 0;
+        #[unroll]
+        while i < 5 {
+            dot += head_group4(h, src, m, i * 4, i, lane, &mut norm);
+            i += 1;
+        }
+        let (center, n2) = head_pair_sum(dot, norm);
+        if lane == 0 {
+            let bound = f32::from_bits(*m.add(10));
+            let radius = n2.sqrt() * bound + 1e-25;
+            let valid = n2 >= 1e-24 && n2 < 1e36 && center.is_finite() && radius.is_finite();
+            *estimates.add(row) = if valid { center } else { f32::NEG_INFINITY };
+            *upper.add(row) = if valid {
+                center + radius
+            } else {
+                f32::INFINITY
+            };
+        }
+    }
+}
+#[kernel]
+pub unsafe fn head_sign1_refine(
+    h: *const f32,
+    bytes: *const i8,
+    meta: *const u32,
+    estimates: *const f32,
+    table: *const u16,
+    upper: *mut f32,
+) {
+    let t = thread::threadIdx_x() as usize;
+    let row = thread::blockIdx_x() as usize * 8 + t / 32;
+    let lane = t % 32;
+    unsafe {
+        let p = upper.add(row);
+        // Only lane zero touches the slot. A uniform warp skips (0),
+        // checks the residual (1), or goes straight to exact scoring (2).
+        // Row zero lost its estimate to the cutoff and keeps its first bound.
+        let route = if lane == 0 {
+            let bound = *p;
+            if bound < *estimates {
+                0u32
+            } else if row == 0 || !bound.is_finite() {
+                2u32
+            } else {
+                1u32
+            }
+        } else {
+            0u32
+        };
+        let choice: u32;
+        ptx_asm!("shfl.sync.idx.b32 %0,%1,0,31,0xffffffff;",out("=r") choice,in("r") route);
+        let mut keep = choice != 0;
+        if choice == 1 {
+            let m = meta.add(row * 13);
+            let src = bytes.add(row * 1280 + 960).cast::<u16>();
+            let mut dot = 0.0;
+            let mut norm = 0.0;
+            let mut i = 0;
+            #[unroll]
+            while i < 5 {
+                let mask = *src.add(i * 32 + lane) as u32;
+                let mut j = 0;
+                #[unroll]
+                while j < 16 {
+                    let x = *h.add(i * 512 + j * 32 + lane);
+                    let signed = f32::from_bits(x.to_bits() ^ (((mask >> j) & 1) << 31));
+                    dot += signed;
+                    ptx_asm!("fma.rn.f32 %0,%1,%1,%2;",out("=f") norm,in("f") x,in("f") norm,options(register_only));
+                    j += 1;
+                }
+                i += 1;
+            }
+            let (change, n2) = head_pair_sum(dot, norm);
+            let take = if lane == 0 {
+                let center = *estimates.add(row) + change * f32::from_bits(*m.add(11));
+                let radius = n2.sqrt() * f32::from_bits(*m.add(12)) + 1e-25;
+                let valid = n2 >= 1e-24 && n2 < 1e36 && center.is_finite() && radius.is_finite();
+                u32::from(!valid || center + radius >= *estimates)
+            } else {
+                0
+            };
+            let again: u32;
+            ptx_asm!("shfl.sync.idx.b32 %0,%1,0,31,0xffffffff;",out("=r") again,in("r") take);
+            keep = again != 0;
+        }
+        let score = if keep {
+            head_dot(h, table, 2560, row as u32, lane as u32)
+        } else {
+            f32::NEG_INFINITY
+        };
+        if lane == 0 {
+            *p = score;
+        }
+    }
+}
+
+// Build the row-local screen once from the already-resident FP16 table.
+// Five warps cover five 512-column stripes. Each warp owns four complete
+// groups, and a lane owns one 48-bit list of predictions and 16 signs.
+#[device]
+fn screen_reduce<const MAX: bool>(mut x: f32) -> f32 {
+    let mut i = 0;
+    #[unroll]
+    while i < 5 {
+        let other: f32;
+        let off = 16u32 >> i;
+        unsafe {
+            ptx_asm!("shfl.sync.bfly.b32 %0,%1,%2,31,0xffffffff;",out("=f") other,in("f") x,in("r") off);
+        }
+        x = if MAX { x.max(other) } else { x + other };
+        i += 1;
+    }
+    x
+}
+
+#[device]
+fn screen_half(x: f32) -> u16 {
+    let y: u16;
+    unsafe {
+        ptx_asm!("cvt.rn.f16.f32 %0,%1;",out("=h") y,in("f") x,options(register_only));
+    }
+    y
+}
+
+#[device]
+fn screen_float(x: u16) -> f32 {
+    let y: f32;
+    unsafe {
+        ptx_asm!("cvt.f32.f16 %0,%1;",out("=f") y,in("h") x,options(register_only));
+    }
+    y
+}
+
+#[kernel]
+pub unsafe fn head_pack3(table: *const u16, bytes: *mut i8, meta: *mut f32) {
+    let row = thread::blockIdx_x() as usize;
+    let t = thread::threadIdx_x() as usize;
+    let stripe = t / 32;
+    let lane = t % 32;
+    static mut TERMS: SharedArray<f32, 21> = SharedArray::UNINIT;
+    unsafe {
+        let sums = SharedArray::as_raw_mut_ptr(&raw mut TERMS);
+        let packed = bytes.add(row * 1280).cast::<u16>();
+        let m = meta.add(row * 13);
+        let mut digits = 0u64;
+        let mut signs = 0u16;
+        let mut residual = [0.0f32; 16];
+        let mut exact_sq = 0.0;
+        let mut pred_sq = 0.0;
+        let mut diff_sq = 0.0;
+        let mut l1 = 0.0;
+        let mut group = 0;
+        #[unroll]
+        while group < 4 {
+            let base = row * 2560 + stripe * 512 + group * 128;
+            let mut w = [0.0f32; 4];
+            let mut peak = 0.0f32;
+            let mut ss = 0.0;
+            let mut j = 0;
+            #[unroll]
+            while j < 4 {
+                let x = screen_float(*table.add(base + j * 32 + lane));
+                // Keep barriers uniform even on non-finite weights. Mark
+                // the entire row for exact scoring via its infinite norm.
+                w[j] = if x.is_finite() { x } else { 0.0 };
+                if !x.is_finite() {
+                    exact_sq = f32::INFINITY;
+                }
+                peak = peak.max(w[j].abs());
+                ss += w[j] * w[j];
+                j += 1;
+            }
+            exact_sq += ss;
+            let rms = (screen_reduce::<false>(ss) * (1. / 128.)).sqrt();
+            let mut scale = (screen_reduce::<true>(peak) / 3.5).min((2.5 / 3.5) * rms);
+            let mut code = [0i32; 4];
+            let mut it = 0;
+            while it < 5 {
+                scale = screen_float(screen_half(scale.min(65504.0)));
+                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                let mut numerator = 0.0;
+                let mut denominator = 0.0;
+                let mut k = 0;
+                #[unroll]
+                while k < 4 {
+                    let q: i32;
+                    let r = w[k] * inv - 0.5;
+                    ptx_asm!("cvt.rni.s32.f32 %0,%1;",out("=r") q,in("f") r,options(register_only));
+                    code[k] = q.clamp(-4, 3);
+                    let a = code[k] as f32 + 0.5;
+                    numerator += w[k] * a;
+                    denominator += a * a;
+                    k += 1;
+                }
+                if it != 4 && scale != 0.0 {
+                    scale = screen_reduce::<false>(numerator) / screen_reduce::<false>(denominator);
+                }
+                it += 1;
+            }
+            if lane == 0 {
+                *m.cast::<u16>().add(stripe * 4 + group) = screen_half(scale);
+            }
+            let mut j = 0;
+            #[unroll]
+            while j < 4 {
+                let idx = group * 4 + j;
+                let y = (code[j] as f32 + 0.5) * scale;
+                let d = w[j] - y;
+                digits |= ((code[j] + 4) as u64) << (3 * idx);
+                signs |= u16::from(d < 0.) << idx;
+                residual[idx] = d.abs();
+                l1 += d.abs();
+                pred_sq += y * y;
+                diff_sq += d * d;
+                j += 1;
+            }
+            group += 1;
+        }
+        let dst = packed.add(stripe * 96 + lane);
+        *dst = digits as u16;
+        *dst.add(32) = (digits >> 16) as u16;
+        *dst.add(64) = (digits >> 32) as u16;
+        *packed.add(480 + stripe * 32 + lane) = signs;
+        let abs = screen_reduce::<false>(l1);
+        let exact = screen_reduce::<false>(exact_sq);
+        let pred = screen_reduce::<false>(pred_sq);
+        let diff = screen_reduce::<false>(diff_sq);
+        if lane == 0 {
+            *sums.add(stripe) = abs;
+            *sums.add(5 + stripe) = exact;
+            *sums.add(10 + stripe) = pred;
+            *sums.add(15 + stripe) = diff;
+        }
+        thread::sync_threads();
+        if t == 0 {
+            let mut total = 0.0;
+            for i in 0..5 {
+                total += *sums.add(i);
+            }
+            *sums.add(20) = screen_float(screen_half((total / 2560.).min(65504.0)));
+        }
+        thread::sync_threads();
+        let correction = *sums.add(20);
+        let mut corrected = 0.0;
+        let mut j = 0;
+        #[unroll]
+        while j < 16 {
+            let e = residual[j] - correction;
+            corrected += e * e;
+            j += 1;
+        }
+        let after = screen_reduce::<false>(corrected);
+        if lane == 0 {
+            *sums.add(stripe) = after;
+        }
+        thread::sync_threads();
+        if t == 0 {
+            let (mut exact, mut pred, mut before, mut after) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for i in 0..5 {
+                exact += *sums.add(5 + i);
+                pred += *sums.add(10 + i);
+                before += *sums.add(15 + i);
+                after += *sums.add(i);
+            }
+            let pad = 0.00008 * (exact.sqrt() + pred.sqrt());
+            *m.add(10) = before.sqrt() + pad;
+            *m.add(11) = correction;
+            *m.add(12) = after.sqrt() + pad + 0.00008 * 51.0 * correction;
         }
     }
 }

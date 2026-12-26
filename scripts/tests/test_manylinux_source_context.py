@@ -65,7 +65,6 @@ def invoke(root, target, backend, extra=None, status_failure=False):
         executable.chmod(0o755)
     tools = {
         "rustup": '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_SYSROOT"\n',
-        "nvcc": '#!/bin/sh\nprintf "Cuda compilation tools, release 13.4\\n"\n',
         "python": """#!/bin/sh
 case "$1" in
   */_qualification_git.py) exec /usr/bin/python3 "$@" ;;
@@ -88,13 +87,14 @@ esac
         executable = binary / name
         executable.write_text(source)
         executable.chmod(0o755)
+    (root / "images").mkdir(exist_ok=True)
     output = root / f"dist-{backend}"
     docker_args = root / f"docker-{backend}.json"
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("GIT_")}
     environment.update({
         "PATH": f"{binary}:/usr/bin:/bin",
-        "FIXTURE_SYSROOT": str(sysroot), "FIXTURE_DOCKER_ARGS": str(docker_args),
+        "TRITIUM_CUDA_IMAGES": str(root / "images"), "FIXTURE_SYSROOT": str(sysroot), "FIXTURE_DOCKER_ARGS": str(docker_args),
         f"TRITIUM_{backend.upper()}_MANYLINUX_CACHE": str(root / f"cache-{backend}"),
     })
     environment.update(extra or {})

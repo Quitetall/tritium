@@ -1,6 +1,7 @@
 # ADR 0045 — tritium-serve as a managed inference engine
 
-Status: **PROPOSED** (2026-09-24)
+Status: **SUPERSEDED** by [ADR 0200](0200-lamu-engine-contract-v1.md) (engine contract v1,
+accepted 2026-12-22). Proposed 2026-09-24.
 
 - **Deciders:** Brian Lam
 - **Relates:** 0013/0018 (resident decode), 0014 (tree verify), 0044 (one core; D8 `resident()`

@@ -190,6 +190,70 @@ const fn d2_trit(code: u8) -> Option<i8> {
     }
 }
 
+// A B3 byte represents five digits. A 10-bit slice of little-endian
+// D2 holds those same digits. The caller checks every code before using
+// this table, including codes under signed or zero scales.
+const B3: [u8; 1024] = {
+    let mut table = [0; 1024];
+    let mut i = 0;
+    while i < table.len() {
+        let mut digit = 5;
+        let mut out = 0;
+        while digit != 0 {
+            digit -= 1;
+            out = out * 3 + ((i >> (digit * 2)) & 3);
+        }
+        table[i] = out as u8;
+        i += 1;
+    }
+    table
+};
+
+fn normalize_group(src: &[u8], dst: &mut [u8], bits: u16) -> Result<(), usize> {
+    for (i, (input, output)) in src
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<8>().0)
+        .enumerate()
+    {
+        let packed = u64::from_le_bytes(*input);
+        let invalid = packed & (packed >> 1) & 0x5555_5555_5555_5555;
+        if invalid != 0 {
+            return Err(i * 32 + invalid.trailing_zeros() as usize / 2);
+        }
+        // Valid pairs never exceed 2, so the subtraction cannot borrow
+        // from the next pair. This also covers negative subnormal scales.
+        let normalized = if bits & 0x7fff == 0 {
+            0x5555_5555_5555_5555
+        } else if bits & 0x8000 != 0 {
+            0xaaaa_aaaa_aaaa_aaaa - packed
+        } else {
+            packed
+        };
+        *output = normalized.to_le_bytes();
+    }
+    Ok(())
+}
+
+fn transcode_tile(input: &[u8; 65], output: &mut [u8; MULTIPLANE_B3_TILE_BYTES]) {
+    for (src, dst) in input
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<4>().0)
+    {
+        let bits =
+            u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as u64 | (u64::from(src[4]) << 32);
+        *dst = [
+            B3[(bits & 1023) as usize],
+            B3[(bits >> 10 & 1023) as usize],
+            B3[(bits >> 20 & 1023) as usize],
+            B3[(bits >> 30) as usize],
+        ];
+    }
+}
+
 /// Pack rows `first_row..first_row + rows` of a multi-plane D2 tensor into the
 /// resident B3 layout, writing exactly [`MultiplaneD2Shape::b3_payload_len`]`(rows)`
 /// payload bytes and [`MultiplaneD2Shape::b3_scales_len`]`(rows)` scale bits.
@@ -242,8 +306,8 @@ pub fn pack_d2_planes_b3_into(
         .0
         .iter_mut();
     let mut scale_chunks = scale_out.as_chunks_mut::<2>().0.iter_mut();
-    // Base-3 digits of one plane-tile, padded to 260 with zero trits (digit 1).
-    let mut digits = [1u8; MULTIPLANE_B3_TILE_BYTES * 5];
+    // One extra D2 byte supplies four neutral digits in the final B3 byte.
+    let mut normalized = [0x55; 65];
     for row in first_row..end {
         for tile in 0..shape.tiles_per_row() {
             for plane in 0..shape.planes {
@@ -253,43 +317,31 @@ pub fn pack_d2_planes_b3_into(
                     expected: 0,
                     got: 0,
                 })?;
-                for half in 0..2 {
+                for (half, out_scale) in out_scales.iter_mut().enumerate() {
                     let group = row * groups + tile * 2 + half;
                     let bits = scales[plane * plane_scales + group];
                     let scale = f16::from_bits(bits);
                     if !scale.is_finite() {
                         return Err(MultiplaneD2Error::Scale { plane, group });
                     }
-                    let magnitude = bits & 0x7fff;
-                    let negate = bits & 0x8000 != 0;
-                    out_scales[half] = magnitude;
-                    for (slot, &byte) in tile_bytes[half * 32..(half + 1) * 32].iter().enumerate() {
-                        for pair in 0..4 {
-                            let code = (byte >> (pair * 2)) & 3;
-                            let column = half * MULTIPLANE_GROUP + slot * 4 + pair;
-                            let trit = d2_trit(code).ok_or(MultiplaneD2Error::Code {
-                                plane,
-                                index: row * shape.cols + tile * MULTIPLANE_TILE + column,
-                            })?;
-                            let trit = if magnitude == 0 {
-                                0
-                            } else if negate {
-                                -trit
-                            } else {
-                                trit
-                            };
-                            digits[column] = (trit + 1) as u8;
-                        }
-                    }
+                    *out_scale = bits & 0x7fff;
+                    let start = half * 32;
+                    normalize_group(
+                        &tile_bytes[start..start + 32],
+                        &mut normalized[start..start + 32],
+                        bits,
+                    )
+                    .map_err(|column| MultiplaneD2Error::Code {
+                        plane,
+                        index: group * MULTIPLANE_GROUP + column,
+                    })?;
                 }
                 let out = payload_chunks.next().ok_or(MultiplaneD2Error::Length {
                     what: "B3 payload",
                     expected: 0,
                     got: 0,
                 })?;
-                for (byte, five) in out.iter_mut().zip(digits.as_chunks::<5>().0) {
-                    *byte = five[0] + 3 * five[1] + 9 * five[2] + 27 * five[3] + 81 * five[4];
-                }
+                transcode_tile(&normalized, out);
             }
         }
     }
@@ -428,6 +480,118 @@ mod tests {
         pack_d2_planes_b3_into(shape, &trits, &scales, 1, 2, &mut tail, &mut tail_scales).unwrap();
         assert_eq!(tail, payload[shape.b3_payload_len(1)..]);
         assert_eq!(tail_scales, packed_scales[shape.b3_scales_len(1)..]);
+    }
+
+    #[test]
+    fn every_d2_code_and_signed_scale_matches_scalar_packing() {
+        let shape = MultiplaneD2Shape::new(1, 1, 256).unwrap();
+        for half in 0..2 {
+            for bits in [
+                0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x7bff, 0xfbff,
+            ] {
+                for byte in 0..=255u8 {
+                    let mut d2 = [0x55; 64];
+                    d2[half * 32..half * 32 + 32].fill(byte);
+                    let mut scales = [0x3c00; 2];
+                    scales[half] = bits;
+                    let mut payload = [0xff; 52];
+                    let mut actual = [0u16; 2];
+                    let result = pack_d2_planes_b3_into(
+                        shape,
+                        &d2,
+                        &scales,
+                        0,
+                        1,
+                        &mut payload,
+                        &mut actual,
+                    );
+                    if let Some(first) = (0..4).find(|&i| byte >> (i * 2) & 3 == 3) {
+                        assert_eq!(
+                            result,
+                            Err(MultiplaneD2Error::Code {
+                                plane: 0,
+                                index: half * 128 + first
+                            })
+                        );
+                        continue;
+                    }
+                    result.unwrap();
+                    assert_eq!(actual, scales.map(|v| v & 0x7fff));
+                    for col in 0..260 {
+                        let expected = if col / 128 != half || bits & 0x7fff == 0 {
+                            1
+                        } else {
+                            let digit = byte >> (col % 4 * 2) & 3;
+                            if bits & 0x8000 == 0 { digit } else { 2 - digit }
+                        };
+                        let got = payload[col / 5] / 3u8.pow((col % 5) as u32) % 3;
+                        assert_eq!(got, expected, "{half} {bits} {col} {byte}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_codes_report_original_plane_and_column_including_zero_scales() {
+        let shape = MultiplaneD2Shape::new(3, 3, 512).unwrap();
+        let mut bytes = vec![0x55; shape.d2_len()];
+        let scales = vec![0x8000; shape.scales_len()];
+        let mut payload = vec![0; shape.b3_payload_len(1)];
+        let mut out = vec![0; shape.b3_scales_len(1)];
+        for col in 0..shape.cols {
+            let i = (2 * shape.rows + 1) * shape.d2_row_bytes() + col / 4;
+            bytes[i] |= 3 << (col % 4 * 2);
+            let result =
+                pack_d2_planes_b3_into(shape, &bytes, &scales, 1, 1, &mut payload, &mut out);
+            assert_eq!(
+                result,
+                Err(MultiplaneD2Error::Code {
+                    plane: 2,
+                    index: shape.cols + col
+                })
+            );
+            bytes[i] = 0x55;
+        }
+    }
+
+    #[test]
+    fn tile_map_matches_naive_base_three_on_mixed_planes() {
+        for planes in 1..=3 {
+            let s = MultiplaneD2Shape::new(planes, 17, 2048).unwrap();
+            let mut state = 123;
+            let bytes: Vec<_> = (0..s.d2_len())
+                .map(|_| (0..4).fold(0u8, |v, _| v << 2 | (lcg(&mut state) % 3) as u8))
+                .collect();
+            let scales: Vec<_> = (0..s.scales_len())
+                .map(|i| [0, 0x3c00, 0x8001, 0xbc00, 1, 0x8000][i % 6])
+                .collect();
+            let mut payload = vec![0; s.b3_payload_len(s.rows)];
+            let mut out = vec![0; s.b3_scales_len(s.rows)];
+            pack_d2_planes_b3_into(s, &bytes, &scales, 0, s.rows, &mut payload, &mut out).unwrap();
+            for (i, tile) in payload.as_chunks::<52>().0.iter().enumerate() {
+                let src = i % planes * s.rows * s.tiles_per_row() + i / planes;
+                let mut expected = [0u8; 52];
+                for col in 0..260 {
+                    let digit = if col >= 256 {
+                        1
+                    } else {
+                        let v = bytes[src * 64 + col / 4] >> (col % 4 * 2) & 3;
+                        let scale = scales[2 * src + col / 128];
+                        assert_eq!(out[i * 2 + col / 128], scale & 0x7fff);
+                        if scale & 0x7fff == 0 {
+                            1
+                        } else if scale & 0x8000 != 0 {
+                            2 - v
+                        } else {
+                            v
+                        }
+                    };
+                    expected[col / 5] += digit * 3u8.pow((col % 5) as u32);
+                }
+                assert_eq!(*tile, expected);
+            }
+        }
     }
 
     #[test]

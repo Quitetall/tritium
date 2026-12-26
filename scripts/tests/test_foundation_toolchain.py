@@ -1,4 +1,4 @@
-"""The mandatory bare-metal target belongs to the pinned repository toolchain."""
+"""The mandatory bare-metal target is declared by the repository toolchain file."""
 
 from pathlib import Path
 import tomllib
@@ -10,10 +10,10 @@ TARGET = "thumbv7em-none-eabihf"
 
 
 class FoundationToolchainTests(unittest.TestCase):
-    def test_required_foundation_target_is_declared_on_the_repository_pin(self):
+    def test_required_foundation_target_is_declared_in_the_repository_toolchain_file(self):
         with (ROOT / "rust-toolchain.toml").open("rb") as stream:
             toolchain = tomllib.load(stream)["toolchain"]
-        self.assertNotEqual(toolchain["channel"], "stable")
+        self.assertEqual(toolchain["channel"], "stable")
         self.assertIn(TARGET, toolchain["targets"])
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn(

@@ -1,6 +1,6 @@
 //! Qwen4 mixture-of-experts device kernels: routing, the grouped expert GEMVs'
-//! glue, and the layer combine (`kernels/qwen4_moe.cu`, plus
-//! `salt_v2_stream_f32_experts` in `kernels/salt_v2.cu`).
+//! glue, and the layer combine (`device/qwen4_moe.rs`, plus
+//! `salt_v2_stream_f32_experts` in `device/salt.rs`).
 //!
 //! A Qwen4 MoE layer at decode is five launches with no host round trip:
 //! `q4_router_topk` turns the router logits into 8 expert ids and weights on the
@@ -20,7 +20,7 @@ use super::salt_v2_runtime::{
 };
 use super::*;
 
-/// Router warps per block (`kRouterWarpsPerBlock` in `qwen4_moe.cu`).
+/// Router warps per block (see the row mapping in `qwen4_moe.rs`).
 const ROUTER_WARPS_PER_BLOCK: u32 = 4;
 /// Largest expert count the router holds in registers (`kRouterMaxExperts`).
 pub(super) const ROUTER_MAX_EXPERTS: usize = 512;

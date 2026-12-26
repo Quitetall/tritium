@@ -1,18 +1,19 @@
 [toolchain]
-# The BUILD toolchain, pinned. This is deliberately NOT the MSRV any more.
+# Development builds and fast CI follow `stable` (owner decision 2026-12-26), so every repo on
+# the dev machine compiles with one compiler and shares one compile cache.
 #
-# Those are two different questions and pinning one to the other cost us real work: burn 0.21
-# (via cubecl-zspace, which requires rustc 1.92) was unreachable purely because the build
-# toolchain was held down at the published compatibility floor.
+# Release and packaging builds keep an EXACT pin so published wheels and images are
+# reproducible: the Dockerfiles in deploy/oci, the manylinux wheel scripts, and the release,
+# release-candidate and wheels workflows (currently 1.100.1; scripts/tests assert they agree).
+# That pin is deliberate: `docs/security/threat-model.md` counts a floating toolchain as a
+# tampering vector for shipped artifacts, and this repo asserts bit-exact numerics across
+# CPU/CUDA/MCU.
 #
-#   build with : this pin              -- moves forward, still pinned
-#   support    : rust-version = "1.96" -- the promise to crates.io consumers, verified by the
-#                                         `msrv` CI lane, which must be bumped deliberately
-#
-# Still pinned to an exact version, not `stable`: `docs/security/threat-model.md` counts a
-# floating toolchain as a tampering vector, and this repo asserts bit-exact numerics across
-# CPU/CUDA/MCU, where silent compiler drift in generated code is a real hazard.
-channel = "1.100.1"
+#   develop with : stable                  -- this file
+#   release with : exact pin (see above)   -- moves forward deliberately
+#   support      : rust-version = "1.96"   -- the promise to crates.io consumers, verified by the
+#                                             `msrv` CI lane, which must be bumped deliberately
+channel = "stable"
 components = ["rustfmt", "clippy"]
 # Required wasm and bare-metal foundation targets live HERE, not in the CI
 # actions' `targets:` inputs:

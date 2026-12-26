@@ -102,30 +102,13 @@ For a group of μ trits:
 
 ### 2.2 Concrete LUT Kernel Sketch for CUDA
 
-```cuda
-// Group of 3 trits: 3^3 = 27 LUT entries
-// code = (w0+1)*9 + (w1+1)*3 + (w2+1) in [0, 26]
-// LUT[code] = w0*a[k] + w1*a[k+1] + w2*a[k+2]
-
-__global__ void tq2_0_lut_gemm(const float* act, const uint8_t* weights,
-                                const float* scales, float* out,
-                                int M, int N, int K, int row_bytes) {
-    extern __shared__ float s_lut[27];
-
-    for (int ki = lane; ki < K; ki += 3*WARP_SIZE) {
-        // Build 3^3 LUT from 3 activation values
-        float a0 = act[mi * K + ki];
-        float a1 = act[mi * K + ki + 1];
-        float a2 = act[mi * K + ki + 2];
-        // LUT[0] = -a0-a1-a2, LUT[1] = -a0-a1, ..., LUT[26] = a0+a1+a2
-
-        // Extract 3-trit code from packed weights
-        uint8_t code = extract_3_trits(weights, ni, ki);
-
-        // Single table lookup replaces 3 branches
-        acc += lut[code];
-    }
-}
+```text
+For each group of three activations assigned to this lane
+    For each weight triple (x, y, z) with values in {−1, 0, 1}
+        code = (x + 1) × 9 + (y + 1) × 3 + (z + 1)
+        table[code] = x × a[0] + y × a[1] + z × a[2]
+    Read the three packed trits for this output row.
+    Add the indexed value from the 27-entry shared table to the accumulator.
 ```
 
 ### 2.3 BitNet LUT Kernels (x86/ARM)

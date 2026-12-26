@@ -60,6 +60,22 @@ gate:
 green-gate:
     bash tools/green_gate.sh
 
+# Install a validated Rust image bundle for the selected target (default sm_89).
+install-ada images:
+    bash tools/install_ada.sh "$1"
+
+# Milestone A also requires retiring every historical CUDA C++ source.
+cuda-source-free:
+    python3 -B -m scripts.tests.test_cuda_source_policy --source-free
+
+# Build real CUDA without nvcc. Reject compiler fallbacks and legacy PTX.
+nvcc-free mode="rust":
+    bash tools/nvcc_free.sh "$1"
+
+# Trace real model, EAT-O, and training operations on an available Linux CUDA device.
+cuda-runtime:
+    python3 -B tools/cuda_runtime.py
+
 # Build and verify both Ada Qwen4 variants in an empty external directory.
 qwen4-oxide cuda_rust out:
     bash benches/oxide-parity/qwen4/gate.sh "$1" "$2"

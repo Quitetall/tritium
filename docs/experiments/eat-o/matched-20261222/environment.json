@@ -1,0 +1,87 @@
+{
+  "arms": {
+    "float/sgd": [
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "int8/shift": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "salt/cost": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/hints": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/master": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/master-output": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/one": [
+      4
+    ],
+    "salt/output": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "salt/ste16": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "ste/carry": [
+      4
+    ]
+  },
+  "binary": "fdf0948719c709ff0cf5e8050ea115dc9c4f015747734be3b88b937341dc2357",
+  "commit": "3e73d62257895c6d943a0c181d3f23f0ae4bd7e1",
+  "cpu": "\t: Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "machine": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "paired_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+  "script": "a5feeb3d208e3d15398a939b580fdf556bd12aac2f7d7ff0fcad75c88024e02a",
+  "selection": "min(loss_sum, param)",
+  "status": "",
+  "tune_seed": 101,
+  "workers": 4
+}

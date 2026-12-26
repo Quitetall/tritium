@@ -1,0 +1,70 @@
+{
+  "architecture": "bitnet-b1.58",
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": true,
+    "sampling": [
+      "greedy",
+      "temperature",
+      "top_k",
+      "top_p",
+      "min_p",
+      "seed"
+    ],
+    "thinking": false,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [
+      {
+        "host_bytes": 4195396,
+        "max_ctx": 4096,
+        "name": "cpu",
+        "vram_bytes": 0
+      },
+      {
+        "host_bytes": null,
+        "max_ctx": 4096,
+        "name": "gpu",
+        "vram_bytes": 4195396
+      }
+    ],
+    "trained_max": 4096
+  },
+  "contract_version": 1,
+  "devices": [
+    "cpu",
+    "cuda"
+  ],
+  "family": "bitnet",
+  "format": "bitnet-gguf",
+  "launch": {
+    "cpu": [
+      "--model",
+      "<fixtures>/bitnet.gguf",
+      "--backend",
+      "cpu",
+      "--ctx",
+      "4096"
+    ]
+  },
+  "level": "compatibility",
+  "memory": {
+    "index_bytes_per_token": 0,
+    "kv_bytes_per_token": 1024,
+    "state_bytes": 0,
+    "streamed_bytes": 0,
+    "weights_bytes": 1092
+  },
+  "params_b": 0.0,
+  "path": "<fixtures>/bitnet.gguf",
+  "quant": "I2_S",
+  "reason": null,
+  "requires": {
+    "features": [],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": true
+}

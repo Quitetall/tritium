@@ -1,7 +1,7 @@
 //! Pluggable GEMM backend for the Tape's matmuls (plan 0043 — GPU training path).
 //!
 //! The CPU tape computes `dense_matmul`/`matmul` with the built-in `ops` free-functions. Injecting a
-//! `TrainGemm` (e.g. tritium-cuda's GPU engine, backed by the bit-exact `train_grad.cu` kernels)
+//! `TrainGemm` (e.g. tritium-cuda's GPU engine, backed by CUDA Rust training kernels)
 //! routes those matmuls — the training hot path (~95% of the FLOPs) — onto the device instead, while
 //! the cheaper elementwise/norm ops stay on the host. `s = ones` ⇒ a plain fp `dense_matmul`; a real
 //! per-row scale ⇒ the ternary `matmul` (`Y = s·(A·Wᵀ)`). A `Tape` with no engine (the default) runs
@@ -10,8 +10,8 @@
 /// A device (or host) GEMM engine the [`Tape`](crate::Tape) can dispatch its `dense_matmul` to.
 ///
 /// Contract: the result must match the CPU `ops::dense` forward/vjp within the training tolerance
-/// (the reference GPU kernels are compiled `--fmad=false` with a fixed sequential reduction so they
-/// reproduce the host rounding — see `tritium-cuda/kernels/train_grad.cu`).
+/// using the same reduction order in the reference kernels. See the `ternary_matmul_*` kernels
+/// in `tritium-cuda-kernels/device/train.rs`.
 pub trait TrainGemm {
     /// `Y[m,n] = Σ_k X[m,k]·W[n,k]`  (`X:[M,K]`, `W:[N,K]`, `Y:[M,N]`).
     fn dense_forward(&self, x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32>;

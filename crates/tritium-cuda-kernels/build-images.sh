@@ -6,26 +6,19 @@ checkout=$(realpath "${1:?NVIDIA cuda-rust checkout}")
 out=$(realpath "${2:?empty output directory}")
 mkdir "$out/images"
 build_image() {
-    local name=$1 key=$2
+    local name=$1
     local dir="$out/images/$name"
     mkdir "$dir"
-    if [[ $name == decode ]]; then
-        bash "$src/decode.sh" "$checkout" "$dir"
+    if [[ $name == decode || $name == qwen4 ]]; then
+        bash "$src/$name.sh" "$checkout" "$dir"
     else
         bash "$src/device.sh" "$checkout" "$dir" "$name"
     fi
     test -s "$dir/ptx/$name.ptx"
-    printf 'export %s=%q\n' "$key" "$dir/ptx/$name.ptx" >>"$out/images/env.tmp"
 }
-build_image semantic TRITIUM_SEMANTIC_OXIDE_PTX
-build_image tq TRITIUM_TQ_OXIDE_PTX
-build_image imma TRITIUM_IMMA_OXIDE_PTX
-build_image salt TRITIUM_SALT_OXIDE_PTX
-build_image salt_mma TRITIUM_SALT_MMA_OXIDE_PTX
-build_image deltanet TRITIUM_DELTANET_OXIDE_PTX
-build_image qwen4_moe TRITIUM_QWEN4_MOE_OXIDE_PTX
-build_image qwen35_decode TRITIUM_QWEN35_OXIDE_PTX
-build_image qwen4_resident TRITIUM_QWEN4_OXIDE_PTX
-build_image dflash TRITIUM_DFLASH_OXIDE_PTX
-build_image decode TRITIUM_GEMV_PILOT_PTX
-/usr/bin/mv "$out/images/env.tmp" "$out/images/env.sh"
+while read -r name _; do
+    build_image "$name" </dev/null
+done <"$src/modules.txt"
+python3 -B "$src/launch_abi.py" "$out/images" --target "${TRITIUM_OXIDE_TARGET:-sm_89}"
+arch=${TRITIUM_OXIDE_TARGET:-sm_89}
+python3 "$src/bundle.py" "$out/images" "$out/tritium-$arch.tar" --target "$arch"

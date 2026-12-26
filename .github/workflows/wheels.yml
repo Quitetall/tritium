@@ -820,11 +820,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NVCC="$(command -v nvcc)"
+          IMAGES="${TRITIUM_CUDA_IMAGES:-${XDG_DATA_HOME:-$HOME/.local/share}/tritium/sm_89}"
+          python3 -B crates/tritium-cuda-kernels/launch_abi.py "$IMAGES" --target sm_89
           COMPUTE_SANITIZER="$(command -v compute-sanitizer)"
-          test -x "$NVCC"
           test -x "$COMPUTE_SANITIZER"
-          "$NVCC" --version | grep -E 'release 13\.'
+          nvidia-smi | grep -E 'CUDA Version: *13\.'
           "$COMPUTE_SANITIZER" --version
           nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
       - name: test CUDA manylinux build contract

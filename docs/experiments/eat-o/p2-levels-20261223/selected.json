@@ -1,0 +1,10 @@
+{
+  "carry": 1,
+  "compete": 5,
+  "decay": 5,
+  "pair": 7,
+  "salt/cost@6": 3,
+  "salt/master@6": 4,
+  "salt/ste16@6": 4,
+  "ste": 1
+}

@@ -902,7 +902,8 @@ impl RequestBudget {
         method: &Method,
         path: &str,
     ) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
-        let probe = method == Method::GET && matches!(path, "/healthz" | "/readyz" | "/metrics");
+        let probe = method == Method::GET
+            && matches!(path, "/health" | "/healthz" | "/readyz" | "/metrics");
         // Normal scrape concurrency uses the shared budget. Only exhausted
         // ordinary capacity invokes the one-slot reserve; otherwise routine
         // concurrent collectors would be unnecessarily serialized.
@@ -1001,6 +1002,8 @@ fn build_router_inner(
         )
         .route("/v1/models", get(models))
         .route("/healthz", get(health))
+        // Engine contract v1 alias (ADR 0200 §4): same handler, same semantics.
+        .route("/health", get(health))
         .route("/readyz", get(readiness))
         .route("/metrics", get(metrics))
         .route("/v1/tree/session", post(tree_session))
@@ -1336,7 +1339,7 @@ fn route_class(method: &Method, path: &str) -> &'static str {
     match (method, path) {
         (&Method::POST, "/v1/chat/completions") => "chat_completions",
         (&Method::GET, "/v1/models") => "models",
-        (&Method::GET, "/healthz") => "healthz",
+        (&Method::GET, "/healthz" | "/health") => "healthz",
         (&Method::GET, "/readyz") => "readyz",
         (&Method::GET, "/metrics") => "metrics",
         (&Method::POST, "/v1/tree/session") => "tree_session",
@@ -1473,47 +1476,47 @@ fn json_rejection(rejection: JsonRejection) -> Response {
     api_error(status, "invalid_request_error", message, None)
 }
 
-/// Lower the OpenAI sampling fields to the internal [`Sampling`]. `temperature
-/// <= 0` is deterministic greedy; otherwise top-p if given, else greedy (we do
-/// not invent a default top_p).
+/// Lower the OpenAI sampling fields to the internal [`Sampling`].
+///
+/// `temperature <= 0` is deterministic greedy, whatever else is set. Any
+/// `temperature > 0` samples through [`Sampling::Chain`]: `top_k` (`<= 0` or
+/// absent disables), then `top_p` (absent is 1, no cut), then `min_p` (absent
+/// is 0), then temperature. An absent `seed` uses a fixed default, so an
+/// unseeded request is reproducible too.
 fn lower_sampling(req: &ChatRequest) -> Sampling {
-    let seed = req.seed.unwrap_or(0x7A1C_0DE5);
     if req.temperature <= 0.0 {
-        Sampling::Greedy
-    } else if let Some(p) = req.top_p {
-        Sampling::TopP {
-            p,
-            temp: req.temperature,
-            seed,
-        }
-    } else {
-        Sampling::Greedy
+        return Sampling::Greedy;
+    }
+    Sampling::Chain {
+        temp: req.temperature,
+        top_k: req
+            .top_k
+            .filter(|&k| k > 0)
+            .map_or(0, |k| usize::try_from(k).unwrap_or(usize::MAX)),
+        top_p: req.top_p.unwrap_or(1.0),
+        min_p: req.min_p.unwrap_or(0.0),
+        seed: req.seed.unwrap_or(0x7A1C_0DE5),
     }
 }
 
-// The shared wire DTO permits extra fields and defaults temperature to 1.
-// This route accepts only the documented subset and defaults to greedy.
-// Let Axum enforce the body limit and decode once, without a second JSON tree.
+/// The greedy-only route's request: the shared wire DTO, except that an
+/// omitted `temperature` is 0 (greedy), not 1. This struct takes
+/// `temperature` itself and flattens every other field into the
+/// [`ChatRequest`], so the body is decoded once by axum's `Json` extractor.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Qwen4Chat {
-    model: String,
-    messages: Vec<ChatMessage>,
-    chat_template_kwargs: Option<crate::dto::ChatTemplateKwargs>,
     #[serde(default)]
-    stream: bool,
-    stream_options: Option<crate::dto::StreamOptions>,
-    #[serde(default)]
-    logprobs: bool,
-    top_logprobs: Option<u8>,
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    temperature: f32,
-    top_p: Option<f32>,
-    seed: Option<u64>,
-    stop: Option<StopField>,
+    temperature: Option<f32>,
+    #[serde(flatten)]
+    request: ChatRequest,
 }
 
+/// The Qwen4 route (engine contract v1, ADR 0200 §4): the shared request
+/// table, with the sampling fields reclassified by
+/// [`GREEDY_ONLY_FIELDS`](crate::dto::GREEDY_ONLY_FIELDS). Accepts the full
+/// OpenAI request shape; refuses `temperature > 0`, `logprobs` and the shared
+/// table's refused fields with a 400 naming the field; ignores the controls
+/// that only shape sampling; and defaults source thinking off.
 async fn qwen4_chat(
     state: State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1537,9 +1540,19 @@ async fn qwen4_chat(
             None,
         );
     }
-    let req = match body {
-        Ok(Json(req)) => req,
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return json_rejection(e),
+    let (mut req, explicit) = match body {
+        Ok(Json(Qwen4Chat {
+            temperature,
+            request,
+        })) => (request, temperature),
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request body exceeds configured byte limit",
+                None,
+            );
+        }
         Err(_) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -1549,36 +1562,24 @@ async fn qwen4_chat(
             );
         }
     };
-    if req.temperature != 0.
-        || req.top_p.is_some()
-        || req.seed.is_some()
-        || req.logprobs
-        || req.top_logprobs.is_some()
-    {
+    req.temperature = explicit.unwrap_or(0.0);
+    if let Some((field, message)) = req.refused_field_greedy_only() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "Qwen4 supports greedy generation only. Omit sampling and logprobs or use temperature 0",
-            Some("temperature"),
+            message,
+            Some(field),
         );
     }
+    // Ignored here: they only shape sampling, and this route never samples.
+    req.top_p = None;
+    req.top_k = None;
+    req.min_p = None;
+    req.seed = None;
     let mut controls = req.chat_template_kwargs.unwrap_or_default();
     controls.enable_thinking.get_or_insert(false);
-    let request = ChatRequest {
-        model: req.model,
-        messages: req.messages,
-        chat_template_kwargs: Some(controls),
-        stream: req.stream,
-        stream_options: req.stream_options,
-        logprobs: false,
-        top_logprobs: None,
-        max_tokens: req.max_tokens,
-        temperature: 0.,
-        top_p: None,
-        seed: None,
-        stop: req.stop,
-    };
-    chat_completions(state, Ok(Json(request))).await
+    req.chat_template_kwargs = Some(controls);
+    chat_completions(state, Ok(Json(req))).await
 }
 
 async fn chat_completions(
@@ -1603,6 +1604,14 @@ async fn chat_completions(
             "server_error",
             "server is not ready",
             None,
+        );
+    }
+    if let Some((field, message)) = req.refused_field() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            Some(field),
         );
     }
     if req.top_logprobs.is_some() && !req.logprobs {
@@ -1645,11 +1654,31 @@ async fn chat_completions(
             Some("messages"),
         );
     }
-    let prompt_bytes = req.messages.iter().try_fold(0_usize, |total, message| {
-        total
-            .checked_add(message.role.len())?
-            .checked_add(message.content.len())
-    });
+    let contents = match req
+        .messages
+        .iter()
+        .map(|message| message.content.text())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(contents) => contents,
+        Err(message) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                Some("messages"),
+            );
+        }
+    };
+    let prompt_bytes =
+        req.messages
+            .iter()
+            .zip(&contents)
+            .try_fold(0_usize, |total, (message, content)| {
+                total
+                    .checked_add(message.role.len())?
+                    .checked_add(content.len())
+            });
     if prompt_bytes.is_none_or(|bytes| bytes > st.max_prompt_bytes) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1711,6 +1740,16 @@ async fn chat_completions(
             Some("top_p"),
         );
     }
+    if let Some(p) = req.min_p
+        && !(p.is_finite() && (0.0..=1.0).contains(&p))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "min_p must be in [0, 1]",
+            Some("min_p"),
+        );
+    }
     if req.max_tokens == Some(0) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1719,11 +1758,31 @@ async fn chat_completions(
             Some("max_tokens"),
         );
     }
+    if req.max_completion_tokens == Some(0) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "max_completion_tokens must be >= 1",
+            Some("max_completion_tokens"),
+        );
+    }
+    if let (Some(a), Some(b)) = (req.max_tokens, req.max_completion_tokens)
+        && a != b
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "max_tokens and max_completion_tokens disagree; send one",
+            Some("max_completion_tokens"),
+        );
+    }
+    let max_tokens = req.max_tokens.or(req.max_completion_tokens);
 
     let messages: Vec<_> = req
         .messages
         .iter()
-        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .zip(&contents)
+        .map(|(m, content)| (m.role.as_str(), content.as_ref()))
         .collect();
     let thinking = req
         .chat_template_kwargs
@@ -1786,7 +1845,7 @@ async fn chat_completions(
         );
     }
     let prompt_len = prompt_tokens.len();
-    let max_new = req.max_tokens.map_or(st.max_new_default, |m| m as usize);
+    let max_new = max_tokens.map_or(st.max_new_default, |m| m as usize);
     if let Some(info) = st.runtime.runner_runtime_info
         && prompt_len > info.max_context
     {
@@ -3202,7 +3261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn qwen4_refuses_sampling_and_unknown_options_before_generation() {
+    async fn qwen4_refuses_sampling_and_unsupported_fields_before_generation() {
         let cfg = ServeConfig {
             qwen4_greedy: true,
             ..Default::default()
@@ -3212,13 +3271,15 @@ mod tests {
             Arc::new(crate::IdPassthroughTokenizer::default()),
             cfg,
         );
-        for option in [
-            r#""temperature":0.5"#,
-            r#""top_p":0.9"#,
-            r#""seed":22"#,
-            r#""logprobs":true"#,
-            r#""frequency_penalty":1"#,
-            r#""temperature":0,"temperature":1"#,
+        for (option, param) in [
+            (r#""temperature":0.5"#, Some("temperature")),
+            (r#""temperature":1"#, Some("temperature")),
+            (r#""logprobs":true"#, Some("logprobs")),
+            (r#""top_logprobs":2"#, Some("top_logprobs")),
+            (r#""frequency_penalty":1"#, Some("frequency_penalty")),
+            (r#""tools":[{"type":"function"}]"#, Some("tools")),
+            (r#""temperature":0,"temperature":1"#, None),
+            (r#""messages":"not a list""#, None),
         ] {
             let request = Request::post("/v1/chat/completions")
                 .header("content-type", "application/json")
@@ -3227,14 +3288,18 @@ mod tests {
                 )))
                 .unwrap();
             let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{option}");
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let message = value["error"]["message"].as_str().unwrap();
-            assert!(
-                message.contains("Qwen4") || message == "invalid chat request",
-                "{message}"
-            );
+            assert_eq!(value["error"]["type"], "invalid_request_error", "{option}");
+            match param {
+                Some(param) => {
+                    assert_eq!(value["error"]["param"], param, "{option}");
+                    let message = value["error"]["message"].as_str().unwrap();
+                    assert!(message.contains(param), "{message}");
+                }
+                None => assert_eq!(value["error"]["message"], "invalid chat request"),
+            }
         }
     }
 

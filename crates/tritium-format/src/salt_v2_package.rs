@@ -397,24 +397,49 @@ impl SaltV2SemanticTensorHasher {
         Self { inner }
     }
 
+    const TILE_BYTES: usize = 3 * 8;
+    const MAX_PLANE_BYTES: usize = 3 * 8
+        + SALT_V2_ALLOCATION_TILE_SIZE
+        + 2 * (SALT_V2_ALLOCATION_TILE_SIZE / SALT_V2_SCALE_GROUP_SIZE_64);
+
+    // Encode once for both the incremental builder and the seek reader.
+    // A length tag always occupies eight bytes, including on 32-bit hosts.
+    fn encode_tile(dst: &mut [u8], tile_index: usize, logical_len: usize, plane_count: usize) {
+        dst[..8].copy_from_slice(&(tile_index as u64).to_le_bytes());
+        dst[8..16].copy_from_slice(&(logical_len as u64).to_le_bytes());
+        dst[16..24].copy_from_slice(&(plane_count as u64).to_le_bytes());
+    }
+
+    fn encode_plane(dst: &mut [u8], plane_index: usize, trits: &[Trit], scales: &[f16]) -> usize {
+        let end = 16 + trits.len();
+        dst[..8].copy_from_slice(&(plane_index as u64).to_le_bytes());
+        dst[8..16].copy_from_slice(&(trits.len() as u64).to_le_bytes());
+        for (encoded, trit) in dst[16..end].iter_mut().zip(trits) {
+            *encoded = (trit.get() + 1) as u8;
+        }
+        dst[end..end + 8].copy_from_slice(&(scales.len() as u64).to_le_bytes());
+        let len = end + 8 + 2 * scales.len();
+        for (bytes, scale) in dst[end + 8..len]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(scales)
+        {
+            bytes.copy_from_slice(&scale.to_bits().to_le_bytes());
+        }
+        len
+    }
+
     fn update_tile(&mut self, tile_index: usize, logical_len: usize, plane_count: usize) {
-        self.inner.update(&(tile_index as u64).to_le_bytes());
-        self.inner.update(&(logical_len as u64).to_le_bytes());
-        self.inner.update(&(plane_count as u64).to_le_bytes());
+        let mut bytes = [0; Self::TILE_BYTES];
+        Self::encode_tile(&mut bytes, tile_index, logical_len, plane_count);
+        self.inner.update(&bytes);
     }
 
     fn update_plane(&mut self, plane_index: usize, trits: &[Trit], scales: &[f16]) {
-        self.inner.update(&(plane_index as u64).to_le_bytes());
-        self.inner.update(&(trits.len() as u64).to_le_bytes());
-        let mut canonical_trits = [0u8; SALT_V2_ALLOCATION_TILE_SIZE];
-        for (encoded, trit) in canonical_trits.iter_mut().zip(trits) {
-            *encoded = (trit.get() + 1) as u8;
-        }
-        self.inner.update(&canonical_trits[..trits.len()]);
-        self.inner.update(&(scales.len() as u64).to_le_bytes());
-        for scale in scales {
-            self.inner.update(&scale.to_bits().to_le_bytes());
-        }
+        let mut bytes = [0; Self::MAX_PLANE_BYTES];
+        let len = Self::encode_plane(&mut bytes, plane_index, trits, scales);
+        self.inner.update(&bytes[..len]);
     }
 
     fn finalize(self) -> SemanticTensor {

@@ -23,8 +23,8 @@ fn ladder_kmax(t: usize) -> i32 {
 /// on either side, and every operation correctly rounded.
 fn ladder_grid_factor(j: usize) -> f32 {
     /// `2^(-r/4)` for `r ∈ 0..4`, as f32.
-    // These four f32 values must stay BIT-IDENTICAL to `QUARTER_OCTAVE` in
-    // `crates/tritium-cuda/kernels/train_grad.cu`, or the device fitter picks a different grid
+    // These four f32 values must stay bit-identical to the constants in `fit_ladder` in
+    // `crates/tritium-cuda-kernels/device/train.rs`, or the device fitter picks a different grid
     // candidate than the host and the parity gate fails. `2^-1/2` is spelled as the std constant
     // because clippy recognises the literal; it is the same f32 (0x3f3504f3) either way.
     const QUARTER: [f32; 4] = [1.0, 0.8408964, core::f32::consts::FRAC_1_SQRT_2, 0.59460356];

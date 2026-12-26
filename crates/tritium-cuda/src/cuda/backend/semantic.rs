@@ -423,7 +423,7 @@ impl CudaTensor {
             .stream
             .alloc_zeros::<f32>(outputs)
             .map_err(|e| alloc_or_backend("allocate CUDA semantic output", &e, output_bytes))?;
-        // Arbitrary f32 weights, unit scales: the existing --fmad=false kernel
+        // Arbitrary f32 weights, unit scales: the Rust reference kernel
         // is a plain GEMM, with no ternary clipping or STE in this path.
         backend.matmul_forward_dev(
             &activations,

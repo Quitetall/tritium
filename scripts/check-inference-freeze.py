@@ -76,6 +76,14 @@ def cli_api(main, local):
     yield "REPL " + " ".join(sorted(set(re.findall(r'"(/[a-z]+)"', local))))
 
 
+def serve_api(main, identify):
+    # ADR 0200 amendment: the tritium-serve engine surface grows in step with
+    # each contract PR. Flags come from the --help text; schemas from the code.
+    help_text = re.search(r'(?s)const HELP: &str = "\\\n(.*?)";', main)[1]
+    yield "flags " + " ".join(sorted(set(re.findall(r"(?m)^  (--[a-z-]+)", help_text))))
+    yield from sorted(set(re.findall(r'"(tritium-(?:serve-probe|identify)/\d+)"', main + identify)))
+
+
 def snapshot(root=ROOT):
     def read(path):
         return (root / "crates" / path).read_text()
@@ -87,11 +95,12 @@ def snapshot(root=ROOT):
                                     read("tritium-py/python/tritium/__init__.py"))
     sections["cli"] = cli_api(read("tritium-cli/src/main.rs"), read("tritium-cli/src/local.rs"))
     sections["http"] = rust_api(read("tritium-serve/src/dto.rs"))
+    sections["serve"] = serve_api(read("tritium-serve/src/main.rs"), read("tritium-serve/src/identify.rs"))
     router = read("tritium-serve/src/router.rs")
     sections["routes"] = (
         path + " " + ",".join(sorted(set(re.findall(r"\b(get|post|put|patch|delete)\(", handler))))
         for path, handler in re.findall(r'\.route\(\s*"([^"]+)",(.*?)(?=\n        \.)', router, re.S)
-        if path in ("/v1/chat/completions", "/v1/models", "/healthz", "/readyz", "/metrics")
+        if path in ("/v1/chat/completions", "/v1/models", "/health", "/healthz", "/readyz", "/metrics")
     )
     lines = []
     for section, items in sections.items():

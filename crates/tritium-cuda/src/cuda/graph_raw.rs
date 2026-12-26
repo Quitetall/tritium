@@ -37,7 +37,7 @@ pub(super) fn raw_launch(
     // `params` holds exactly one pointer per kernel arg in declaration order, each
     // pointing to a live value (a `CUdeviceptr` for a pointer arg, the scalar for a
     // by-value arg) that outlives this call. The kernel signatures are pinned by the
-    // `g_*` callers against `decode.cu`. Graph capture snapshots the arg values.
+    // `g_*` callers against `general.rs`. Graph capture snapshots the arg values.
     #[allow(unsafe_code)]
     unsafe { result::launch_kernel(func, grid, block, smem, stream, params) }.map_err(|e| {
         driver_err(
@@ -159,21 +159,14 @@ impl Drop for GraphModules {
 /// the modules are unloaded on drop.
 #[allow(dead_code)] // CUDA-Graphs decode scaffolding; handles wired in as that path lands
 pub(super) struct RawGraphKernels {
-    #[cfg(gemv_pilot)]
     pub(super) oxide: Option<sys::CUfunction>,
-    #[cfg(gemv_pilot)]
     pub(super) rust_decode: bool,
-    #[cfg(gemv_pilot)]
+    pub(super) extra: Option<ExtraKernels>,
     pub(super) head_filter: Option<[sys::CUfunction; 3]>,
-    #[cfg(gemv_pilot)]
     pub(super) greedy_argmax: Option<[sys::CUfunction; 2]>,
-    #[cfg(gemv_pilot)]
     pub(super) packed5: Option<sys::CUfunction>,
-    #[cfg(gemv_pilot)]
     pub(super) norm_qkv: Option<sys::CUfunction>,
-    #[cfg(gemv_pilot)]
     pub(super) packed5_add: Option<sys::CUfunction>,
-    #[cfg(gemv_pilot)]
     pub(super) gate_norm: Option<sys::CUfunction>,
     _modules: GraphModules,
     pub(super) embed_g: sys::CUfunction,
@@ -211,7 +204,11 @@ pub(super) struct RawGraphKernels {
 unsafe impl Send for RawGraphKernels {}
 
 impl RawGraphKernels {
-    pub(super) fn load(ctx: &Arc<CudaContext>, kv_dtype: KvDtype) -> Result<Self, BackendError> {
+    pub(super) fn load(
+        ctx: &Arc<CudaContext>,
+        kv_dtype: KvDtype,
+        mode: &str,
+    ) -> Result<Self, BackendError> {
         let sel = |a, b, c| kv_dtype.pick(a, b, c);
         ctx.bind_to_thread()
             .map_err(|e| driver_err("raw kernels bind", &e))?;
@@ -224,53 +221,36 @@ impl RawGraphKernels {
             unsafe { result::module::get_function(m, c) }
                 .map_err(|e| driver_err("raw get_function", &e))
         };
-        #[cfg(gemv_pilot)]
-        let mode = std::env::var("TRITIUM_GEMV_PILOT").unwrap_or_else(|_| "base".into());
-        #[cfg(gemv_pilot)]
-        if !matches!(
-            mode.as_str(),
-            "base" | "dispatch" | "fusion" | "both" | "rust"
-        ) {
+        if !matches!(mode, "base" | "dispatch" | "fusion" | "both" | "rust") {
             return Err(BackendError::InvalidInput("unknown GEMV pilot mode".into()));
         }
-        #[cfg(gemv_pilot)]
         if mode != "base" && !matches!(ctx.compute_capability(), Ok((8, 9))) {
             return Err(BackendError::InvalidInput("GEMV pilot requires Ada".into()));
         }
-        #[cfg(gemv_pilot)]
         let rust_decode = mode == "rust";
-        #[cfg(gemv_pilot)]
-        if rust_decode && (env!("TRITIUM_DECODE_BUNDLE") != "1" || kv_dtype != KvDtype::F32) {
+        if rust_decode && kv_dtype != KvDtype::F32 {
             return Err(BackendError::InvalidInput(
                 "Rust decode requires the decode bundle and F32 KV".into(),
             ));
         }
         let dm = modules.load(DECODE_PTX)?;
         let am = modules.load(TQ2_0_ADD_PTX)?;
-        #[cfg(gemv_pilot)]
-        let oxide = if matches!(mode.as_str(), "dispatch" | "both" | "rust") {
+        let oxide = if matches!(mode, "dispatch" | "both" | "rust") {
             let module = modules.load(include_str!(concat!(env!("OUT_DIR"), "/pilot.ptx")))?;
             Some(get(module, "gemv")?)
         } else {
             None
         };
         let kernels = Self {
-            #[cfg(gemv_pilot)]
             rust_decode,
-            #[cfg(gemv_pilot)]
+            extra: None,
             head_filter: None,
-            #[cfg(gemv_pilot)]
             greedy_argmax: None,
-            #[cfg(gemv_pilot)]
             packed5: None,
-            #[cfg(gemv_pilot)]
             packed5_add: None,
-            #[cfg(gemv_pilot)]
             norm_qkv: None,
-            #[cfg(gemv_pilot)]
             oxide,
-            #[cfg(gemv_pilot)]
-            gate_norm: if matches!(mode.as_str(), "fusion" | "both") {
+            gate_norm: if matches!(mode, "fusion" | "both") {
                 Some(get(dm, "gate_norm_quant_i8")?)
             } else {
                 None
@@ -340,7 +320,7 @@ impl RawGraphKernels {
             // into the epilogue (v0.6.0 opt #15 → v1.x i8).
             // A1b: the decode graph launches the _sparse variant everywhere —
             // NULL bitmap is bit-identical to the dense kernel by contract
-            // (tq2_0_add.cu), so only bitmap-carrying tensors skip.
+            // (tq.rs), so only bitmap-carrying tensors skip.
             tiled_scaled: get(am, KERNEL_NAME_TILED_I8_SCALED_SPARSE)?,
             tq1_tiled_scaled: get(am, KERNEL_NAME_TQ1_TILED_I8_SCALED)?,
             tq1_tiled_scaled_residual: get(am, KERNEL_NAME_TQ1_TILED_I8_SCALED_RESIDUAL)?,
@@ -348,7 +328,6 @@ impl RawGraphKernels {
             tiled_scaled_residual: get(am, KERNEL_NAME_TILED_I8_SCALED_RESIDUAL)?,
             _modules: modules,
         };
-        #[cfg(gemv_pilot)]
         if rust_decode {
             let mut kernels = kernels;
             let module = *kernels
@@ -363,8 +342,17 @@ impl RawGraphKernels {
             kernels.packed5 = Some(get(module, "packed5_gemv")?);
             kernels.greedy_argmax = Some([
                 get(module, KERNEL_NAME_ARGMAX_PARTIAL)?,
-                get(module, KERNEL_NAME_ARGMAX_COMBINE)?,
+                get(module, "greedy_feedback")?,
             ]);
+            kernels.extra = Some(ExtraKernels {
+                refresh: get(module, "refresh_keys")?,
+                rope: get(module, "rope_tiled")?,
+                attention: get(module, "attention_tiled")?,
+                projection: get(module, "cooperative_projection")?,
+                bounds: get(module, "head_bounds4")?,
+                primary: get(module, "head_bounds3")?,
+                correction: get(module, "head_sign1_refine")?,
+            });
             kernels.head_filter = Some([
                 get(module, "head_bounds")?,
                 get(module, "head_threshold")?,

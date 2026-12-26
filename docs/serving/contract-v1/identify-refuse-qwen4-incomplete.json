@@ -1,0 +1,44 @@
+{
+  "architecture": "Qwen4-35B-A3B",
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": false,
+    "sampling": [
+      "greedy"
+    ],
+    "thinking": true,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [],
+    "trained_max": null
+  },
+  "contract_version": 1,
+  "devices": [
+    "cuda"
+  ],
+  "family": "qwen4",
+  "format": "qwen4-ternary",
+  "launch": {},
+  "level": "experimental",
+  "memory": {
+    "index_bytes_per_token": null,
+    "kv_bytes_per_token": null,
+    "state_bytes": null,
+    "streamed_bytes": null,
+    "weights_bytes": null
+  },
+  "params_b": null,
+  "path": "<fixtures>/qwen4-incomplete",
+  "quant": "P2",
+  "reason": "incomplete Qwen4 checkpoint: backend error: <fixtures>/qwen4-incomplete/layer-00.safetensors: No such file or directory (os error 2)",
+  "requires": {
+    "features": [
+      "cuda"
+    ],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": false
+}

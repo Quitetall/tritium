@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 85
     env:
       CUDA_RUST: ${{ vars.CUDA_RUST }}
+      QWEN4_BASELINE: ${{ vars.QWEN4_BASELINE }}
+      TRITIUM_CUDA_IMAGES: ${{ vars.TRITIUM_CUDA_IMAGES }}
       CUDA_OXIDE_BACKEND: ${{ vars.CUDA_OXIDE_BACKEND }}
       CARGO_NET_OFFLINE: "true"
     steps:
@@ -32,6 +34,7 @@ jobs:
         run: echo "OUT=$RUNNER_TEMP/qwen4-oxide-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - name: Assemble and check Ada device code and resident path
         run: |
+          if [[ "${{ inputs.benchmark }}" == "true" ]]; then test -n "$QWEN4_BASELINE"; fi
           mkdir -m 700 "$OUT"
           timeout 1200 priority-build just qwen4-oxide "$CUDA_RUST" "$OUT"
       - name: Frozen pilot ABBA

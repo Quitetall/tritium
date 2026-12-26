@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -26,9 +27,10 @@ from email.parser import Parser
 from pathlib import Path, PurePosixPath
 
 
+has_cuda_source = runpy.run_path(Path(__file__).with_name("_cuda_source.py"))["has_cuda_source"]
 DIST_NAME = "pytritium"
 WHEEL_DIST_NAME = "pytritium"
-FORBIDDEN_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".pyc", ".rs")
+FORBIDDEN_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".pyc", ".rs")
 FORBIDDEN_PARTS = {".git", "__pycache__", "target"}
 NATIVE_RE = re.compile(r"^tritium/_tritium(?:\.abi3\.(?:so|dylib|pyd)|\.pyd)$")
 FILENAME_RE = re.compile(
@@ -144,6 +146,8 @@ def _verify_record(
             raise WheelError(f"RECORD size mismatch for {name!r}")
         if _urlsafe_digest(algorithm, payload) != expected:
             raise WheelError(f"RECORD hash mismatch for {name!r}")
+        if has_cuda_source(payload):
+            raise WheelError(f"embedded CUDA C++ source in wheel: {name!r}")
     files = {name for name, info in members.items() if not info.is_dir()}
     if recorded != files:
         missing = sorted(files - recorded)

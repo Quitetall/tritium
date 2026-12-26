@@ -70,30 +70,23 @@ The actual 474 tok/s decode throughput suggests significant overhead from kernel
 Tritium's IMMA kernel uses `mma.m16n8k32` int8 tensor cores with I2sInt8 tile interleave. This is effective for prefill (large batch) but has overhead for decode: the ternary weights must be repacked into the I2sInt8 interleave format, and the int32 accumulator must be converted back to f32.
 
 **LUT-based alternative (from [5]):** The LUT accelerator paper shows that for ternary weights, precomputing all 3^mu partial sums in a lookup table eliminates multiplications entirely. On GPU, this maps to:
-- Store the LUT in shared memory (32 entries for mu=4)
+- Store the LUT in shared memory (81 entries for mu=4)
 - Each warp loads activation groups, uses them as LUT indices
 - Accumulate LUT outputs into registers
 
-The GPU implementation would look like:
+For each group of four activations, fill an 81-entry shared table in parallel.
 
-```cuda
-// Shared memory LUT for 4-element ternary groups
-__shared__ float lut[81]; // 3^4 = 81 entries
-// Build phase: compute all partial sums for this activation group
-for (int i = threadIdx.x; i < 81; i += blockDim.x) {
-    int idx = i;
-    float sum = 0;
-    for (int j = 0; j < 4; j++) {
-        int trit = (idx % 3) - 1; // {-1, 0, +1}
-        sum += trit * act_base[j];
-        idx /= 3;
-    }
-    lut[i] = sum * scale;
-}
-__syncthreads();
-// Fetch phase: index into LUT with packed weight bits
-int w_idx = pack_ternary_4weights(weight_group);
-out += lut[w_idx];
+```text
+for each table index i from 0 through 80 in parallel
+    digits = i
+    sum = 0
+    for j from 0 through 3
+        trit = (digits mod 3) − 1
+        sum += trit × activation[j]
+        digits = floor(digits / 3)
+    table[i] = scale × sum
+synchronize the block
+output += table[base-three index of the four weights]
 ```
 
 This approach eliminates the branch-heavy add/sub/skip dispatch and replaces it with a single memory lookup. The build phase is O(3^mu) but amortized over many weight groups sharing the same activation tile.

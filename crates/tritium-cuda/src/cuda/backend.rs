@@ -808,7 +808,7 @@ pub struct CudaBackend {
     /// Loaded add-only PTX module (kept alive so `func`/`func_tiled` stay valid).
     pub(super) _module: Arc<CudaModule>,
     /// Loaded IMMA PTX module (kept alive so `func_imma`/`func_act_quant` stay
-    /// valid). A separate `compute_80` image, distinct from `_module`'s `compute_75`.
+    /// valid). It uses the same target as the add-only module.
     pub(super) _imma_module: Arc<CudaModule>,
     /// The resolved `tq2_0_add_mpgemm` kernel (one thread per output).
     pub(super) func: CudaFunction,
@@ -831,7 +831,7 @@ pub struct CudaBackend {
     /// Qwen3.5/3.6 resident decode kernels; the executor resolves functions from
     /// it when it is built, so backends that never serve Qwen pay nothing more.
     pub(super) qwen35_decode_module: Arc<CudaModule>,
-    /// Qwen4 MoE routing, expert SwiGLU and combine kernels (`qwen4_moe.cu`),
+    /// Qwen4 MoE routing, expert SwiGLU and combine kernels (`qwen4_moe.rs`),
     /// resolved by whoever drives a Qwen4 MoE layer.
     pub(super) qwen4_moe_module: Arc<CudaModule>,
     pub(super) func_semantic_additive_matmul: CudaFunction,
@@ -882,9 +882,9 @@ pub struct CudaBackend {
     pub(super) func_salt_v2_stream_i8_multi: CudaFunction,
     /// Exact selected-row reconstruction for SALT V2 token embeddings.
     pub(super) func_salt_v2_gather: CudaFunction,
-    /// Tensor-core SALT V2 GEMM (`salt_v2_mma.cu`).
+    /// Tensor-core SALT V2 GEMM (`salt_mma.rs`).
     pub(super) salt_v2_mma: SaltMmaKernels,
-    /// DFlash drafter kernels (`dflash.cu`).
+    /// DFlash drafter kernels (`dflash.rs`).
     pub(super) dflash_module: Arc<CudaModule>,
     /// Device trap used only by destructive release qualification.
     #[cfg(feature = "device-loss-qualification")]
@@ -902,7 +902,7 @@ pub struct CudaBackend {
     /// The resolved `act_quant_int8_per_token` kernel (on-device W1.58A8 quant).
     pub(super) func_act_quant: CudaFunction,
     /// Loaded decode PTX module (v0.3.1 device-resident forward), kept alive so its
-    /// functions stay valid. Compiled `--fmad=false` to bit-match the host f32 ops.
+    /// functions stay valid. See `tritium-cuda-kernels/device/general.rs`.
     pub(super) _decode_module: Arc<CudaModule>,
     /// The resolved `rmsnorm_f32` decode kernel (bit-matches `ops::rmsnorm`).
     // Read only by `rmsnorm` (test-exercised today); `forward_device` wires it into
@@ -948,7 +948,7 @@ pub struct CudaBackend {
     /// The resolved `relu2_gate_f32` kernel (BitNet squared-ReLU FFN gate).
     #[allow(dead_code)] // wired into `forward_device` next; W1-in-progress.
     pub(super) func_relu2_gate: CudaFunction,
-    /// Loaded v0.50 training backward PTX module (`--fmad=false`), kept alive so its
+    /// Loaded v0.50 training backward PTX module from `device/train.rs`, kept alive so its
     /// gradient functions stay valid.
     pub(super) _grad_module: Arc<CudaModule>,
     /// The resolved `ternary_matmul_grad_a/_w/_s` kernels (f32 backward, ADR 0007).
@@ -1070,22 +1070,14 @@ pub struct CudaBackend {
     pub(super) physical_device_id: String,
     /// Human-readable device name reported by the driver, e.g. `"NVIDIA H100"`.
     pub(super) device_name: String,
-    /// The device's SM arch tag (`"sm_89"` on the 4090), part of the autotune
-    /// [`CacheKey`] so a tuned tile is never reused across architectures.
-    pub(super) sm_arch: String,
+    /// Stable SM and device tag for the IMMA tuning cache.
+    imma_device: String,
     /// The CUDA driver version (`cuDriverGetVersion`, e.g. `13030`), the cache
     /// invalidation axis — a driver bump can change the JIT'd SASS, so a stale tuned
     /// entry keyed under the old version is ignored.
     pub(super) cuda_version: u32,
-    /// Process-lifetime cache of resolved IMMA functions, keyed by the exact
-    /// [`TileConfig`] they were rendered for. Compiling a kernel via nvrtc is
-    /// expensive, so each distinct tile is compiled at most once per process; the
-    /// owning [`CudaModule`] is held alongside so the [`CudaFunction`] stays valid.
-    /// A `Mutex` makes the backend `Sync` (the spec trait does not require it, but
-    /// the runtime may share a backend across threads). Determinism is unaffected:
-    /// the same tile always renders the same source → the same SASS → the same
-    /// numerics, whether read from this cache or freshly compiled.
-    pub(super) imma_jit: Mutex<HashMap<TileConfig, (Arc<CudaModule>, CudaFunction)>>,
+    /// Module-owned handles for the precompiled tile functions.
+    pub(super) imma_tiles: Mutex<HashMap<TileConfig, CudaFunction>>,
     /// Per-(arch,dtype,shape-bucket,version) resolved winning tile, memoised in
     /// memory so a repeated shape does not re-hit the on-disk cache / re-tune. Seeded
     /// from the on-disk cache via [`tune_or_load`] on first use of a bucket.
@@ -1190,6 +1182,16 @@ impl CudaBackend {
         result::init().map_err(|e| driver_err("initialize CUDA driver", &e))?;
         let _context = CurrentContextRestore::capture()?;
         let ctx = CudaContext::new(ordinal).map_err(|e| driver_err("open cuda device", &e))?;
+        let capability = ctx
+            .compute_capability()
+            .map_err(|e| driver_err("query device capability", &e))?;
+        let floor = super::image_floor();
+        if capability < floor {
+            return Err(BackendError::InvalidInput(format!(
+                "SM {}{} cannot load Tritium's SM {}{} kernels",
+                capability.0, capability.1, floor.0, floor.1
+            )));
+        }
         // A fresh wrapper has no owned allocations/work to migrate. Fork joins
         // prior legacy-stream work by event and establishes multistream tracking
         // without new_stream's first-stream context-wide synchronization, which
@@ -1221,10 +1223,8 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_TILED_I8_SCALED_SPARSE)
             .map_err(|e| driver_err("resolve tq2_0_add_tiled_i8_scaled_sparse kernel", &e))?;
 
-        // The IMMA kernels live in their own compute_80 PTX (the add kernel's
-        // compute_75 PTX cannot assemble `mma.m16n8k32`). Loading it JITs to the
-        // present device, which the GPU lane guarantees is sm_80+ (the 4090 is
-        // sm_89). A pre-sm_80 device would fail here, which is the correct error.
+        // SM 75 uses four m8n8k16 fragments for every m16n8k32 operation.
+        // The reference image and the other distributions require Ampere or later.
         let imma_module = ctx
             .load_module(Ptx::from_src(TQ2_0_IMMA_PTX))
             .map_err(|e| driver_err("load tq2_0_imma ptx", &e))?;
@@ -1235,7 +1235,7 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_ACT_QUANT)
             .map_err(|e| driver_err("resolve act_quant kernel", &e))?;
 
-        // The v0.3.1 device-resident decode kernels (their own `--fmad=false` PTX).
+        // Device-resident decode kernels from the general Rust image.
         let decode_module = ctx
             .load_module(Ptx::from_src(DECODE_PTX))
             .map_err(|e| driver_err("load decode ptx", &e))?;
@@ -1352,7 +1352,7 @@ impl CudaBackend {
         let func_salt_training_embed = portable_module
             .load_function(KERNEL_NAME_SALT_TRAINING_EMBED)
             .map_err(|e| driver_err("resolve salt_training_embed_gather kernel", &e))?;
-        // P2.2 device-resident glue ops (same `--fmad=false` train_grad.ptx module).
+        // P2.2 device-resident glue ops (same Rust training image).
         let func_silu_fwd = portable_module
             .load_function(KERNEL_NAME_SILU_FWD)
             .map_err(|e| driver_err("resolve silu_forward kernel", &e))?;
@@ -1562,11 +1562,17 @@ impl CudaBackend {
             .load_function(KERNEL_NAME_SALT_V2_GATHER)
             .map_err(|e| driver_err("resolve salt_v2_gather_rows kernel", &e))?;
         #[cfg(feature = "device-loss-qualification")]
-        let func_qualification_poison = salt_v2_module
+        let fault_module = ctx
+            .load_module(Ptx::from_src(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/qualification.ptx"
+            ))))
+            .map_err(|e| driver_err("load qualification PTX", &e))?;
+        #[cfg(feature = "device-loss-qualification")]
+        let func_qualification_poison = fault_module
             .load_function(KERNEL_NAME_QUALIFICATION_POISON)
             .map_err(|e| driver_err("resolve qualification context-poison kernel", &e))?;
 
-        // Same compute_80 floor as the IMMA module above.
         let salt_v2_mma = SaltMmaKernels::load(&ctx)?;
         let dflash_module = ctx
             .load_module(Ptx::from_src(DFLASH_PTX))
@@ -1655,10 +1661,9 @@ impl CudaBackend {
         let physical_device_id =
             format_cuda_physical_id(ordinal, device_uuid.bytes.map(|byte| byte as u8));
 
-        // SM arch tag for the autotune cache key (e.g. "sm_89" on the 4090). Read the
-        // device's compute capability via the driver attributes; default to the IMMA
-        // floor `sm_80` if the query fails (the kernel requires sm_80+ anyway).
-        let sm_arch = query_sm_arch(&ctx);
+        // Never seed another architecture's tuning cache on a failed probe.
+        let imma_device =
+            crate::autotune::imma_device(capability, device_uuid.bytes.map(|b| b as u8));
         // CUDA driver version for cache invalidation (e.g. 13030 for 13.3).
         let cuda_version = query_driver_version();
         warn_if_cuda_driver_outside_bound_major(cuda_version);
@@ -1817,9 +1822,9 @@ impl CudaBackend {
             device_id: format!("cuda:{ordinal}"),
             physical_device_id,
             device_name,
-            sm_arch,
+            imma_device,
             cuda_version,
-            imma_jit: Mutex::new(HashMap::new()),
+            imma_tiles: Mutex::new(HashMap::new()),
             tuned_tiles: Mutex::new(HashMap::new()),
             salt_v2_workspace: Mutex::new(SaltV2Workspace::default()),
             qtea_kernels: Mutex::new(None),
@@ -1863,8 +1868,7 @@ impl CudaBackend {
     // (`super::train`, plan 0013); a future resident engine keeps these buffers on-device.
 
     /// Device `Y[m,n] = s[n]·Σ_k A[m,k]·W[n,k]`. `a`:[M,K], `w`:[N,K] (STE-quantized weight as f32),
-    /// `s`:[N], `y`:[M,N]. Reproduces [`tritium_train::ops::matmul::forward`] (same reduction order +
-    /// `--fmad=false`).
+    /// `s`:[N], `y`:[M,N]. Reproduces [`tritium_train::ops::matmul::forward`] (same sequential reduction order).
     ///
     /// # Errors
     /// [`BackendError::ShapeMismatch`] on length mismatch; device errors via cudarc.
@@ -2153,7 +2157,7 @@ impl CudaBackend {
     // The methods above round-trip host↔device per call (Phase 1). For the device-resident tape,
     // activations and gradients live in VRAM across the whole fwd+bwd step: upload the leaves ONCE,
     // chain the kernels below on the resident buffers (no per-op copies), download only the final
-    // result. Each kernel is the SAME `train_grad.cu` code as its host-slice sibling, so the resident
+    // result. Each kernel is the SAME `train.rs` code as its host-slice sibling, so the resident
     // path stays bit-exact vs the CPU tape.
 
     /// Upload a host slice to a resident device buffer (htod). Leaves of the device tape.
@@ -4253,7 +4257,7 @@ impl CudaBackend {
     }
 
     /// `Y[m,n] = s[n]·Σ_k A[m,k]·W[n,k]` on ALREADY-RESIDENT buffers — the device-resident companion
-    /// to [`train_forward`](Self::train_forward): same kernel, same `--fmad=false` sequential
+    /// to [`train_forward`](Self::train_forward): same kernel, same sequential
     /// reduction, no htod/dtoh. `d_y` must be preallocated `m*n` (e.g. via [`dev_alloc_zeros`]).
     ///
     /// # Errors
@@ -7172,6 +7176,8 @@ impl CudaBackend {
         // ADR 0036 L2: opt-in int8 LM-head rung (TRITIUM_LM_HEAD=i8, parsed once,
         // loud-reject on typos). Default f16 stays byte-for-byte the shipped path.
         let head_dtype = lm_head_dtype_from_env()?;
+        let ada = matches!(s.context().compute_capability(), Ok((8, 9)));
+        let graph_mode = graph_mode(spec, kv_dtype, head_dtype, ada)?;
         // RFC 0001: kernel numerics tier (TRITIUM_KERNEL_TIER=exact|fast),
         // parsed once at model build — graphs bake the picked symbols at
         // capture, so this is the tier the whole process serves.
@@ -7238,10 +7244,8 @@ impl CudaBackend {
             }
         } && imma_tune_policy != ImmaTunePolicy::Off;
         // Rust prefill only dispatches dp4a. Avoid allocating unused weight
-        // shadows or running NVRTC tuning kernels during model construction.
-        #[cfg(gemv_pilot)]
-        let enable_imma =
-            enable_imma && std::env::var("TRITIUM_GEMV_PILOT").as_deref() != Ok("rust");
+        // shadows or tuning unused tiles during model construction.
+        let enable_imma = enable_imma && graph_mode != "rust";
         if kv_dtype != KvDtype::F32 && !head_dim.is_multiple_of(4) {
             return Err(BackendError::InvalidInput(format!(
                 "TRITIUM_KV={kv_dtype:?} requires head_dim % 4 == 0 (got {head_dim})"
@@ -7336,19 +7340,35 @@ impl CudaBackend {
         let d_token_embd_f16 = s
             .clone_htod(&embd_f16)
             .map_err(|e| driver_err("decode token_embd f16 htod", &e))?;
-        #[cfg(gemv_pilot)]
-        let head_filter = if std::env::var("TRITIUM_GEMV_PILOT").as_deref() == Ok("rust")
+        let graph_mode_is_packed = graph_mode == "rust";
+        let experiments = if n_embd == 2560 && graph_mode_is_packed {
+            Experiments::read(&self.device_name, ada)?
+        } else {
+            Experiments::default()
+        };
+        let head_filter = if graph_mode == "rust"
             && n_embd == 2560
             && vocab == 128256
             && std::env::var_os("TRITIUM_FULL_HEAD").is_none()
         {
-            let (bytes, scale) = pack_head(&embd_f16);
+            let (bytes, scale) = if experiments.head == HeadLayout::Cascade {
+                pack_cascade(s, &d_token_embd_f16, vocab)?
+            } else {
+                let (bytes, scale) = if experiments.head == HeadLayout::Grouped {
+                    pack_head4(&embd_f16)
+                } else {
+                    pack_head(&embd_f16)
+                };
+                (
+                    s.clone_htod(&bytes)
+                        .map_err(|e| driver_err("head bytes", &e))?,
+                    upload(&scale, "head scales")?,
+                )
+            };
             Some(HeadFilter {
                 audit: std::env::var_os("TRITIUM_AUDIT_HEAD").is_some(),
-                bytes: s
-                    .clone_htod(&bytes)
-                    .map_err(|e| driver_err("head bytes", &e))?,
-                scale: upload(&scale, "head scales")?,
+                bytes,
+                scale,
                 estimates: alloc(vocab, "head bounds")?,
             })
         } else {
@@ -7642,7 +7662,7 @@ impl CudaBackend {
 
         // ADR 0026 Track P step 3: resolve the IMMA tile functions at BUILD
         // time for every shadowed (N, K) shape × the prefill M buckets, so
-        // the serving path never touches nvrtc or the tune sweep. Policy:
+        // the serving path never touches the tune sweep. Policy:
         //   TRITIUM_IMMA_TUNE=tune (default) — sweep on a cold disk cache
         //     (one-time, printed notice; winners persist on disk);
         //   load — disk-cache-or-AOT, never sweeps;
@@ -7904,7 +7924,7 @@ impl CudaBackend {
             rms_eps,
             attn_scale: 1.0f32 / (head_dim as f32).sqrt(),
             d_ctrl: s
-                .alloc_zeros::<i32>(4)
+                .alloc_zeros::<i32>(CTRL_WORDS)
                 .map_err(|e| driver_err("decode d_ctrl", &e))?,
             cap_stream: self
                 .stream
@@ -7912,15 +7932,20 @@ impl CudaBackend {
                 .new_stream()
                 .map_err(|e| driver_err("decode capture stream", &e))?,
             graph: None,
-            #[cfg(gemv_pilot)]
+            graph_mode,
             greedy_graph: None,
-            #[cfg(gemv_pilot)]
             head_filter,
             raw: None,
-            #[cfg(gemv_pilot)]
             five_rows: Vec::new(),
-            #[cfg(gemv_pilot)]
+            experiments,
+            tiled_keys: Vec::new(),
+            mirrored: 0,
             decode_config: decode_tune::Config::default(),
+            decode_weights: (n_embd == 2560
+                && vocab == 128256
+                && graph_mode_is_packed
+                && decode_tune::needs_identity())
+            .then(|| decode_tune::weights(spec)),
             batch_raw: None,
             imma_funcs,
             imma_min_m,
@@ -8941,8 +8966,7 @@ impl CudaBackend {
         }
 
         // --- Step 2: IMMA int8 contraction, folding both scales into `out`. ---
-        // Rust images resolve precompiled tile symbols. The default backend
-        // compiles non-anchor tiles with NVRTC. Both use the same launch ABI.
+        // Both images use the same ABI. Reference builds have only the anchor.
         let tile = self.resolve_imma_tile(shape);
         let func = self.imma_function_for_tile(tile)?;
         self.launch_imma_tile(
@@ -8970,7 +8994,7 @@ impl CudaBackend {
     /// the launch geometry `tile` dictates: a grid of `ceil(N/tile_n) ×
     /// ceil(M/tile_m)` blocks of `tile.warps · 32` threads. The kernel's staging is
     /// static `__shared__`, so `shared_mem_bytes` stays 0. Argument order/types are
-    /// identical for the AOT and every JIT tile (the codegen pins the signature).
+    /// identical for the AOT and every specialized tile.
     ///
     /// # Errors
     /// The cudarc launch error, mapped to [`BackendError::Backend`].
@@ -9044,7 +9068,7 @@ pub(super) fn launch_imma_tile_on(
             .arg(&k_i)
             .arg(&num_ktiles_i);
         // SAFETY: `launch` is `unsafe`. Both the AOT `tq2_0_imma_mpgemm` and every
-        // JIT-rendered tile declare the identical signature `(const signed char*,
+        // precompiled tile declare the identical signature `(const signed char*,
         // const unsigned char*, const float*, const float*, float*, int, int, int,
         // int)` (the codegen pins it), fed here in that exact order/type: `d_qact`
         // (i8 [M,K]), `d_weights` (I2sInt8 tile bytes, validated to the packed length
@@ -9068,7 +9092,7 @@ impl CudaBackend {
     /// The autotune cache key for an IMMA launch of `shape` on this device.
     fn imma_cache_key(&self, shape: GemmShape) -> CacheKey {
         CacheKey {
-            arch: self.sm_arch.clone(),
+            arch: self.imma_device.clone(),
             dtype: IMMA_DTYPE_TAG,
             bucket: ShapeBucket::from_shape(shape),
             cuda_version: self.cuda_version,
@@ -9084,6 +9108,9 @@ impl CudaBackend {
     /// it, so correctness is never at risk — only performance. Because every tile is
     /// numerically identical, the resolved tile choice never affects the result.
     pub(super) fn resolve_imma_tile(&self, shape: GemmShape) -> TileConfig {
+        if self.cuda_version == 0 {
+            return TileConfig::AOT_EQUIVALENT;
+        }
         let key = self.imma_cache_key(shape);
         if let Some(t) = self
             .tuned_tiles
@@ -9276,7 +9303,7 @@ impl CudaBackend {
             .map_err(|e| driver_err("autotune sync", &e))?;
 
         // Bit-strict since the epilogue unification (ADR 0026 Track P step 1):
-        // every rendered tile computes the exact i32 contraction + the one
+        // every precompiled tile computes the exact i32 contraction + the one
         // canonical float fold, so a correct candidate matches the host
         // reference to the bit — imma_close's tolerance band retired here.
         let correct = got
@@ -9326,94 +9353,33 @@ impl CudaBackend {
         })
     }
 
-    /// Resolve the IMMA kernel [`CudaFunction`] for `tile`.
-    ///
-    /// The anchor is always embedded. Oxide builds look up the other
-    /// precompiled Rust specializations in the same module. The default
-    /// backend compiles those tiles with NVRTC on first use. Both cache
-    /// the resolved function for the lifetime of this backend.
-    ///
-    /// The returned [`CudaFunction`] is `Arc`-backed and holds its owning
-    /// [`CudaModule`] alive internally, so it stays valid after the cache lock is
-    /// dropped.
-    ///
-    /// # Errors
-    /// [`BackendError::InvalidInput`] for an invalid tile; [`BackendError::Backend`]
-    /// on an nvrtc compile or module-load failure.
+    /// Resolve only launch geometries for which this image contains an entry.
     pub(super) fn imma_function_for_tile(
         &self,
         tile: TileConfig,
     ) -> Result<CudaFunction, BackendError> {
-        // Common-shape fast path: the AOT-equivalent tile is the embedded cubin.
         if tile == TileConfig::AOT_EQUIVALENT {
             return Ok(self.func_imma.clone());
         }
-        if let Some((_, f)) = self.imma_jit.lock().expect("imma_jit poisoned").get(&tile) {
-            return Ok(f.clone());
+        let name = crate::autotune::native_tiles()
+            .find(|(t, _)| *t == tile)
+            .map(|(_, name)| name)
+            .ok_or_else(|| BackendError::InvalidInput(format!("unsupported IMMA tile {tile:?}")))?;
+        let mut cache = self.imma_tiles.lock().expect("imma_tiles poisoned");
+        if let Some(function) = cache.get(&tile) {
+            return Ok(function.clone());
         }
-        #[cfg(oxide_imma)]
-        let (module, func) = {
-            let (_, name) = crate::autotune::native_tiles()
-                .find(|(t, _)| *t == tile)
-                .ok_or_else(|| {
-                    BackendError::InvalidInput(format!("unsupported Oxide IMMA tile {tile:?}"))
-                })?;
-            let func = self
-                ._imma_module
-                .load_function(name)
-                .map_err(|e| driver_err("resolve specialized Oxide IMMA", &e))?;
-            (Arc::clone(&self._imma_module), func)
-        };
-        #[cfg(not(oxide_imma))]
-        let (module, func) = self.imma_jit_function(tile)?;
-        let mut guard = self.imma_jit.lock().expect("imma_jit poisoned");
-        // Another thread may have raced us between the unlock above and here; keep
-        // whichever entry is present (both are numerically identical), and return its
-        // function so every caller observes the same handle.
-        let (_, f) = guard.entry(tile).or_insert((module, func));
-        Ok(f.clone())
-    }
-
-    /// JIT-compile + load the IMMA kernel for `tile` (no process cache); returns the
-    /// owning module plus the freshly resolved [`CudaFunction`]. Used by
-    /// [`imma_function_for_tile`] and, directly, by the cold-vs-warm determinism test.
-    ///
-    /// # Errors
-    /// [`BackendError::InvalidInput`] / [`BackendError::Backend`] as
-    /// [`compile_imma`] / module load report.
-    #[cfg(any(not(oxide_imma), test))]
-    pub(super) fn imma_jit_function(
-        &self,
-        tile: TileConfig,
-    ) -> Result<(Arc<CudaModule>, CudaFunction), BackendError> {
-        let ptx = compile_imma(tile, IMMA_JIT_ARCH)?;
-        let module = self
-            .stream
-            .context()
-            .load_module(ptx)
-            .map_err(|e| driver_err("load JIT IMMA module", &e))?;
-        let func = module
-            .load_function(JIT_KERNEL_NAME)
-            .map_err(|e| driver_err("resolve JIT IMMA kernel", &e))?;
-        Ok((module, func))
+        let function = self
+            ._imma_module
+            .load_function(name)
+            .map_err(|e| driver_err("resolve specialized IMMA", &e))?;
+        cache.insert(tile, function.clone());
+        Ok(function)
     }
 }
 
-/// The weight-dtype tag the IMMA path keys its autotune cache under (the I2sInt8
-/// packing). Distinct from the add-only `tq2_0` path so the two never share a tuned
-/// tile (they have different kernels entirely).
-#[cfg(not(oxide_imma))]
-const IMMA_DTYPE_TAG: &str = "i2sint8";
-#[cfg(oxide_imma)]
 const IMMA_DTYPE_TAG: &str = concat!("oxide-", env!("TRITIUM_IMMA_IMAGE"));
 
-/// The virtual arch the JIT path renders for: `compute_80`, matching the AOT IMMA
-/// PTX target (`build.rs`'s `IMMA_MIN_ARCH`). nvrtc emits forward-compatible PTX
-/// that the driver JITs to the present device, exactly as the AOT PTX is loaded —
-/// so a JIT'd tile and the AOT cubin for the *same* tile go through the identical
-/// driver back-end and produce bit-identical SASS/output (the cold==warm gate).
-#[cfg(any(not(oxide_imma), test))]
-const IMMA_JIT_ARCH: &str = "compute_80";
 const CUDARC_BINDING_CUDA_MAJOR: u32 = 13;
 
 /// Format CUDA's 16-byte driver UUID exactly like `nvidia-smi` so receipts from
@@ -9440,9 +9406,6 @@ pub(super) fn format_cuda_physical_id(ordinal: usize, bytes: [u8; 16]) -> String
     )
 }
 
-/// Read the device compute capability and format it as an `sm_XY` tag for the
-/// autotune cache key. Falls back to the IMMA floor `sm_80` if the query fails (the
-/// kernel needs sm_80+ regardless, so this is the most conservative correct default).
 /// The tensor-core SALT V2 GEMM's entry points, with their module kept alive.
 #[derive(Clone, Debug)]
 pub(super) struct SaltMmaKernels {
@@ -9514,7 +9477,7 @@ impl SaltMmaKernels {
 
 /// Dynamic shared memory of the tensor-core GEMM variant that serves `rows`
 /// activation rows: one staged activation tile of 16 or 64 rows. Mirrors
-/// `mma_rows` in `salt_v2_mma.cu`.
+/// `mma_rows` in `salt_mma.rs`.
 pub(super) const fn salt_v2_mma_shared_bytes(rows: u32) -> u32 {
     // kActStride halves per staged row, hi and lo, two bytes each.
     let row_bytes = (256 + 16) * 2 * 2;
@@ -9525,16 +9488,9 @@ pub(super) const fn salt_v2_mma_shared_bytes(rows: u32) -> u32 {
     }
 }
 
-fn query_sm_arch(ctx: &Arc<CudaContext>) -> String {
-    match ctx.compute_capability() {
-        Ok((major, minor)) => format!("sm_{major}{minor}"),
-        Err(_) => "sm_80".to_owned(),
-    }
-}
-
 /// Query the CUDA driver version via `cuDriverGetVersion` (e.g. `13030` for 13.3),
 /// used as the autotune cache invalidation axis. Returns `0` if the query fails,
-/// which still keys a stable (if uninformative) cache slot.
+/// which disables both cache lookup and device tuning.
 pub(super) fn query_driver_version() -> u32 {
     let mut version: core::ffi::c_int = 0;
     // SAFETY: `cuDriverGetVersion` writes a single `int` through the supplied

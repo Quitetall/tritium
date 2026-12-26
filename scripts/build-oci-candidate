@@ -74,6 +74,27 @@ trap 'rm -rf "$context" "${staging:-}"' EXIT
 source_archive="$staging/tritium-${release}-source-${revision}.tar"
 git -C "$root" archive --format=tar --prefix="tritium-${release}/" --output="$source_archive" "$revision"
 tar -xf "$source_archive" --strip-components=1 -C "$context"
+# There is no device probe inside the offline builder. Use the consumer's
+# portable cross-build default unless the caller explicitly selects a target.
+# The external images are never part of the Git source archive.
+cuda_args=()
+if [[ "$flavor" == cuda ]]; then
+  target="${TRITIUM_OXIDE_TARGET-sm_75}"
+  case "$target" in
+    sm_75|sm_80|sm_89) ;;
+    *) echo "unsupported CUDA Rust target: $target" >&2; exit 2 ;;
+  esac
+  images="${TRITIUM_CUDA_IMAGES-${XDG_DATA_HOME:-$HOME/.local/share}/tritium/$target}"
+  [[ -n "$images" ]] || { echo "empty TRITIUM_CUDA_IMAGES" >&2; exit 2; }
+  images="$(realpath -e -- "$images")"
+  kernels="$context/crates/tritium-cuda-kernels"
+  bundle="$context/tritium-ptx.tar"
+  python3 -B "$kernels/launch_abi.py" "$images" --target "$target"
+  python3 -B "$kernels/bundle.py" "$images" "$bundle" --target "$target"
+  bundle_digest="$(sha256sum < "$bundle" | cut -d ' ' -f 1)"
+  cuda_args=(--build-arg "TRITIUM_OXIDE_TARGET=$target"
+             --build-arg "TRITIUM_CUDA_BUNDLE_SHA256=$bundle_digest")
+fi
 (
   cd "$context"
   cargo vendor --locked --versioned-dirs vendor >> .cargo/config.toml
@@ -88,6 +109,7 @@ docker buildx build \
   --build-arg "SOURCE_CREATED=$created" \
   --build-arg "SOURCE_DATE_EPOCH=$epoch" \
   --build-arg CARGO_NET_OFFLINE=true \
+  "${cuda_args[@]}" \
   --attest type=sbom \
   --attest "type=provenance,mode=max,version=v1,builder-id=$builder_id" \
   --output "type=oci,dest=$archive,rewrite-timestamp=true" \

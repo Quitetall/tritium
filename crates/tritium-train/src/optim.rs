@@ -70,6 +70,12 @@ pub struct Eat {
 }
 
 impl Eat {
+    /// Fixed-point multiplier shared with device backends (ADR 0194).
+    #[must_use]
+    pub const fn units_per_gradient(self) -> f64 {
+        self.units_per_gradient
+    }
+
     const SCALE: i64 = 1 << 16;
 
     /// Construct residual-carry SGD with a learning rate in trits per gradient unit.

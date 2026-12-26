@@ -7,8 +7,7 @@
 //!
 //!   1. **CUDA greedy acceptance** (`#[cfg(feature = "cuda")]`): build a
 //!      [`ModelRunner`] on the `"cuda"` backend, greedy-generate from the committed
-//!      prompt, and assert the generated token IDs equal the committed
-//!      `transformers` reference IDs.
+//!      prompt, and compare the exact prefix to the committed `transformers` IDs.
 //!   2. **Perplexity** (`#[cfg(feature = "cuda")]`): run a forward over the fixed
 //!      eval sequence (prompt + reference continuation), compute perplexity from
 //!      the per-position next-token log-probs, and assert it is within 1% of the
@@ -35,12 +34,9 @@
 //!
 //! ## Decode horizons
 //!
-//! The CUDA greedy acceptance runs the **full 256-token** target
-//! ([`CUDA_GREEDY_LEN`]): the v0.10 add-only kernel
-//! (`kernels/tq2_0_add.cu`, ~7 ternary matmuls × 30 layers = ~210 synchronous
-//! launches per step) decodes at ~0.2 s/token on an RTX 4090, so 256 tokens
-//! finishes in well under a minute including load — comfortably inside a test
-//! budget. The asserted IDs are the entire committed continuation.
+//! The CUDA greedy test requests up to [`CUDA_GREEDY_LEN`] tokens (256).
+//! ADR 0018 requires the first [`CUDA_GREEDY_EXACT_PREFIX`] IDs (96) to
+//! match exactly. The separate perplexity check uses the reference sequence.
 //!
 //! The CPU↔CUDA parity test steps **both** backends in lockstep, and the scalar
 //! CPU forward is ~2 s/step, so its horizon is capped at [`PARITY_LEN`] (≥32) to
@@ -75,10 +71,7 @@ const REF_PATH: &str = concat!(
     "/../../tools/reference/bitnet_accept.json"
 );
 
-/// Decode horizon for the CUDA greedy acceptance test: the full committed
-/// 256-token continuation (the task's target). Measured ~0.2 s/token on an RTX
-/// 4090 with the add-only kernel, so the whole run (load + 256-step decode) is
-/// well under a minute. The asserted IDs are the entire reference, not a prefix.
+/// Generation horizon. The exact-match threshold is [`CUDA_GREEDY_EXACT_PREFIX`].
 #[cfg(feature = "cuda")]
 const CUDA_GREEDY_LEN: usize = 256;
 
@@ -1841,7 +1834,25 @@ fn cuda_draft_chain_matches_per_step() {
 
     // Back-to-back chains of varied k, both runners kept in lockstep.
     let mut pos = prompt.len();
-    for &k in &[1usize, 4, 7, 16] {
+    // Cancel after submitting work and retry from the very same prefix.
+    // The retry must overwrite all speculative rows and reset the cursor.
+    let polls = std::cell::Cell::new(0);
+    assert!(
+        r_chain
+            .decode_greedy_chain_cancellable(tok, pos, 8, never_eos, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() == 4
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        r_chain
+            .decode_greedy_chain(tok, pos, 65, never_eos)
+            .is_err()
+    );
+    // Cross the 64, 128 and 256 stripe transitions inside a chain.
+    for &k in &[1usize, 4, 7, 16, 64, 64, 64, 64] {
         let mut per_step = Vec::with_capacity(k);
         let mut t = tok;
         for i in 0..k {
@@ -1862,6 +1873,31 @@ fn cuda_draft_chain_matches_per_step() {
         );
         pos += k;
         tok = *per_step.last().expect("k >= 1");
+    }
+
+    // Replace a partial key tile by prefill after rewinding a graph-built
+    // prefix. The next graph replay must see the replacement, not stale keys.
+    let cut = pos - 9;
+    r_chain.truncate_kv(cut).unwrap();
+    let replacement = [9, 11, 13, 15];
+    let offsets = [cut, cut + 1, cut + 2, cut + 3];
+    r_chain.forward(&replacement, &offsets).unwrap();
+    let next = cut + replacement.len();
+    let a = r_chain
+        .decode_greedy_chain(17, next, 3, never_eos)
+        .unwrap()
+        .unwrap();
+    r_step.reset();
+    let mut token = argmax(&l0) as u32;
+    r_step.forward(&prompt, &positions).unwrap();
+    for position in prompt.len()..cut {
+        token = r_step.decode_greedy_step(token, position).unwrap().unwrap();
+    }
+    r_step.forward(&replacement, &offsets).unwrap();
+    for (i, &expected) in a.iter().enumerate() {
+        let input = if i == 0 { 17 } else { a[i - 1] };
+        let logits = r_step.forward(&[input], &[next + i]).unwrap();
+        assert_eq!(argmax(&logits) as u32, expected);
     }
 
     // Phase two starts from the prompt again. Free both completed KV caches

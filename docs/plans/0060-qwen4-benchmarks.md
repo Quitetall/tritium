@@ -4,6 +4,10 @@ Status: **IN PROGRESS**, 2026-12-13. [ADR 0193](../adr/0193-inference-api-freeze
 freezes inference. [ADR 0192](../adr/0192-unified-developer-experience.md)
 governs qualification. Local development only; no release credit or paid runs.
 
+2026-12-14 follow-up: [plan 0061](0061-qwen4-inference-optimization.md)
+continues with a [separate T2 profile](../research/qwen4-t2-profile-2026-12-14.md).
+Do not pool that profile with the INT8 pilot below.
+
 ## Pilot v1 — fixed before measuring
 
 Use the release-mode Rust tritium-ai facade, CUDA:0, batch 1, greedy, thinking

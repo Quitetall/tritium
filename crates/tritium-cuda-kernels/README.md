@@ -6,7 +6,63 @@ or Rust compiler internals. Device crates are compiled out of tree because
 the Oxide backend requires a specific compiler. Existing parity harnesses
 link to these sources.
 
-## Build all eleven images
+## Independent launch inventory
+
+`launches.txt` records the device declarations, including argument names,
+order, pointer mutability and scalar widths. The production builder and
+installer check this contract against both the Rust source and emitted PTX.
+The PTX check distinguishes pointer parameters from same-width scalars.
+Only an explicit, reviewed ABI change should update the inventory. Recheck
+all raw launch sites and their fixtures when a parameter changes.
+
+```sh
+python3 -B crates/tritium-cuda-kernels/launch_abi.py "$IMAGES" --target sm_89
+python3 -B -m unittest scripts.tests.test_cuda_launch_abi scripts.tests.test_cuda_replacements
+```
+
+The [replacement map](../../docs/experiments/cuda/ada-replacements-20261224/README.md)
+binds the 334 historical declarations to their Rust modules. Its test
+requires only the checked-in launch records and the Rust sources.
+It replaces the obsolete two-directory entry-name comparator.
+
+The signature audit includes the fault-injection image without invoking
+any driver functions. Numeric conformance, memory checks, hardware
+qualification and source-pinned digest checks are independent obligations.
+The 110-entry general decode comparison derives its fixtures from the
+Rust declarations and accepts a separately supplied reference image.
+
+## Install and select one bundle
+
+A CUDA consumer embeds the complete Rust image set during the host build.
+It needs a matching installation or an absolute `TRITIUM_CUDA_IMAGES`
+directory. No device compiler runs during this step. CPU-only builds need
+no installation. The installer validates all 17 modules, including the
+separate qualification module, before switching a symlink under
+`$XDG_DATA_HOME/tritium` (default `~/.local/share/tritium`). The ordinary
+binary embeds 16 modules. Mixed image sets, old per-module overrides,
+unknown hashes and `TRITIUM_CUDA_BACKEND=nvcc` fail the build.
+
+| Detected compute capabilities | Bundle |
+|---|---|
+| All devices are 8.9 | sm_89 |
+| Every device is at least 8.0, including mixed fleets | sm_80 |
+| Oldest device is 7.5 through 7.9 | sm_75 |
+| Probe unavailable or cross-compiling | sm_75 |
+
+The first matching rule applies. A reported capability below 7.5 or a
+malformed probe response fails closed. An explicit `TRITIUM_OXIDE_TARGET`
+takes precedence over `CUDA_COMPUTE_CAP` and automatic detection. Detection
+runs when Cargo executes the build script. Pin the target on shared caches.
+The runtime refuses a device below the embedded image floor. Selection
+and cross-assembly alone cannot qualify a physical GPU. Record the
+bundle target and actual device separately. The RTX 4090 can run the
+SM 75 and SM 80 compatibility checks for migration. Physical Turing
+and Ampere qualification each require matching hardware. See
+[ADR 0204](../../docs/adr/0204-rust-cuda-consumer.md) for bundle selection
+and [ADR 0205](../../docs/adr/0205-ada-migration-criteria.md) for retirement
+and rollback.
+
+## Build and install a target bundle
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at
 6450374d9b346a46c0de11f283ebd4d8db036622 and Rust 1.99.1 with rustc-dev,
@@ -15,42 +71,106 @@ directory. Set CUDA_RUST to the checkout and OUT to a fresh external
 directory. Run the commands below from the Tritium root in a build slot.
 
 ```bash
+export TRITIUM_OXIDE_TARGET=sm_89  # or sm_80 or sm_75
 export CUDA_OXIDE_BACKEND="$CUDA_RUST/cuda-oxide/crates/rustc-codegen-cuda/target/x86_64-unknown-linux-gnu/debug/librustc_codegen_cuda.so"
 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$OUT"
-source "$OUT/images/env.sh"
+just install-ada "$OUT/images"
 cargo test --locked -p tritium-cuda --features cuda --lib -- --test-threads=1
 cargo test --locked -p tritium-cuda --features cuda --test salt_v2_stream --test salt_v2_g64 --test salt_v2_warp --test semantic_packed -- --test-threads=1
 ```
 
-The build helper emits sm_89 PTX with implicit FMA disabled and publishes
-the eleven environment settings only after all builds succeed. The consumer
-checks every selected digest against its ABI pin. Unset variables retain
-NVCC defaults. Other backend modules still need the CUDA toolkit. The
-device-loss qualification feature deliberately uses the special NVCC
-SALT image containing its test-only fault injector.
-The Rust BitNet pilot uses DP4A, so its decode timing is independent
-of IMMA tuning.
+The canonical sources and assembly scripts live entirely in this crate.
+The isolated device manifests share `device.lock`. The pinned compiler
+wrapper stabilizes crate disambiguators when moving the checkout.
+`device.sh` fixes the device release profile per module. The packed
+`decode` module requires incremental compilation for its pinned Rust
+lowering. Other modules use the nonincremental profile. The host build
+keeps its own settings. Build twice into different empty directories and
+compare both target archives byte for byte. Use two fresh external
+directories `A` and `B` with the compiler environment above. The
+comparison requires the Python `blake3` module and CUDA 13 tools
+`ptxas` and `cuobjdump` on `PATH`. It does not require a GPU.
 
-| Source | Opt-in variable | Coverage |
-|---|---|---|
-| semantic.rs | TRITIUM_SEMANTIC_OXIDE_PTX | Resident decoder, attention, mixer, packed operations and basis transforms |
-| tq.rs | TRITIUM_TQ_OXIDE_PTX | TQ2, TQ1, TB1 and legacy SALT |
-| imma.rs | TRITIUM_IMMA_OXIDE_PTX | Activation quantization and ahead-of-time integer MMA |
-| salt.rs | TRITIUM_SALT_OXIDE_PTX | Exact, tiled, warp, stream, expert and gather operations |
-| salt_mma.rs | TRITIUM_SALT_MMA_OXIDE_PTX | FP16 and three-limb integer tensor cores and split-K reduction |
-| deltanet.rs | TRITIUM_DELTANET_OXIDE_PTX | Single-step and batched DeltaNet recurrence |
-| qwen4_moe.rs | TRITIUM_QWEN4_MOE_OXIDE_PTX | Expert routing, SwiGLU and combination |
-| qwen35_decode.rs | TRITIUM_QWEN35_OXIDE_PTX | Attention, convolution, DeltaNet preparation, basis, projection and sampling |
-| qwen4_resident.rs | TRITIUM_QWEN4_OXIDE_PTX | Resident execution including sparse attention, hyperconnections, expert grouping and low-rank corrections |
-| dflash.rs | TRITIUM_DFLASH_OXIDE_PTX | Draft attention, W4/W8 tensor cores, grouped convolution and selection |
-| decode.sh | TRITIUM_GEMV_PILOT_PTX | BitNet pilot, enabled at runtime with TRITIUM_GEMV_PILOT=rust |
+```bash
+for sm in sm_75 sm_80 sm_89; do
+    export TRITIUM_OXIDE_TARGET="$sm"
+    mkdir "$A/$sm" "$B/$sm"
+    CARGO_INCREMENTAL=0 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$A/$sm"
+    CARGO_INCREMENTAL=1 bash crates/tritium-cuda-kernels/build-images.sh "$CUDA_RUST" "$B/$sm"
+    python3 -B crates/tritium-cuda-kernels/reproduce.py "$A/$sm" "$B/$sm" --target "$sm" > "$A/$sm.csv"
+done
+```
+
+The verifier checks source pins and launch signatures, assembles
+both sets, verifies the cubin targets and entry points, compares the
+binaries, and reconstructs the archive from the verified PTX. Save the
+module CSV and the archive hash printed to stderr with the build logs.
+The comparison rejects reused files. Keep separate producer logs for
+build provenance. Match the assembler version and flags when comparing
+hashes across runs. This checker uses `ptxas -v -arch=sm_XX` because
+the assembler records its options in the cubin. It never opens a CUDA
+context.
+
+Repeat the installation and digest checks for each target. Each archive
+contains PTX and a relative SHA256SUMS file.
+Compiler outputs, absolute environment paths and the producer's host
+toolchain stay out of the archive.
+
+On a consumer with a matching checkout, unpack a trusted build
+in a fresh external directory and run the following in a build slot.
+
+```bash
+export TRITIUM_OXIDE_TARGET=sm_89  # match the archive
+tar -xf "$ARCHIVE" -C "$IMAGES"
+(cd "$IMAGES" && sha256sum --check --strict SHA256SUMS)
+just install-ada "$IMAGES"
+just nvcc-free
+```
+
+The checksums detect transfer errors. The installer separately checks
+each image against the ABI digests pinned in the consumer source, including
+the isolated qualification module. The archive is a development artifact
+until it passes the applicable release gates.
+
+The builder produces fifteen backend modules, the Qwen4 serving overlay
+and a separate qualification-only image. The latter is embedded only
+with the device-loss qualification feature. Never launch the trap outside
+the existing armed qualification process. The gate and installer compile
+the library without launching the trap. The historical installer name
+`install-ada` works with all three target values. It defaults to `sm_89`
+when the target is unset. An empty or unsupported target, a retired
+backend setting or a partial image override stops installation. Repeating
+the install rechecks the content directory, including nested links.
+Only the target selector is a symlink. On failure the installer leaves
+the previous selector unchanged. SM 75 uses split MMA
+fragments and warp shuffles as described in [ADR 0203](../../docs/adr/0203-turing-oxide.md).
+
+| Source | Coverage |
+|---|---|
+| qualification.rs | Feature-gated test-only context trap |
+| qwen4.rs | Serving and packed MTP |
+| general.rs | Eager, batch, paged and tree decode, KV codecs, split attention, logits and sampling |
+| eat.rs | Resident EAT-O validation and residual update |
+| train.rs | Resident training operations |
+| qtea.rs | QTEA projections |
+| semantic.rs | Resident decoder, attention, mixer, packed operations and basis transforms |
+| tq.rs | TQ2, TQ1, TB1 and legacy SALT |
+| imma.rs | Activation quantization and ahead-of-time integer MMA |
+| salt.rs | Exact, tiled, warp, stream, expert and gather operations |
+| salt_mma.rs | FP16 and three-limb integer tensor cores and split-K reduction |
+| deltanet.rs | Single-step and batched DeltaNet recurrence |
+| qwen4_moe.rs | Expert routing, SwiGLU and combination |
+| qwen35_decode.rs | Attention, convolution, DeltaNet preparation, basis, projection and sampling |
+| qwen4_resident.rs | Resident execution including sparse attention, hyperconnections, expert grouping and low-rank corrections |
+| dflash.rs | Draft attention, W4/W8 tensor cores, grouped convolution and selection |
+| decode.rs | Packed BitNet graph |
 
 The SALT MMA activation layouts are private to each image. Never mix a
 split stage from one compiler with a consumer from another. Both TB1 entry
 points share the same signed-bit decoder in Rust. Their names preserve the
 existing ABI, without a distinct LUT optimization. Correctness tests do
 not establish performance parity. See the [parity harness](../../benches/oxide-parity/decode/README.md)
-for the other optional images and validation commands.
+for validation commands.
 
 ## Resident models and tuning
 
@@ -58,15 +178,102 @@ See [resident parity](../../benches/oxide-parity/resident/README.md) for the
 Qwen and DFlash comparisons. The Rust IMMA image contains an anchor and
 seven additional warp layouts generated from one const-generic kernel.
 The tuner checks candidates against the host reference before timing
-them. The cache key includes the PTX digest, architecture, driver and
-shape bucket. A hit skips building the reference. No NVRTC compilation
-is needed for this path. This tunes batched integer matrix multiplication,
-independently of the single-token BitNet graph.
+them. IMMA cache revision 7 binds a result to the PTX digest,
+architecture, device UUID digest, reported CUDA API version and shape
+bucket. A hit skips building the reference. An unknown driver version
+keeps the fixed tile. A missing, corrupt or stale record causes the
+configured policy to fall back or retune. Only positive finite times
+for bit-exact tiles qualify. The BitNet graph uses its own tuning key
+and retains the existing v5 record format. Both readers reject changed
+checksums, unknown fields, invalid configurations and records over
+4 KiB. Neither requires runtime compilation of CUDA C++.
 
-The [Ada serving experiment](../../benches/oxide-parity/qwen4/README.md)
-uses a separate 49-entry overlay selected by TRITIUM_QWEN4_SERVING_PTX.
-The 33-entry TRITIUM_QWEN4_OXIDE_PTX remains the resident base. With both
-set, the overlay handles the shared hot kernels and draft operations, and
-the base supplies QSA and low-rank kernels. Without the overlay the Rust
-base uses the NVCC draft module only when attaching MTP. Leave both unset
-for the NVCC baseline. The two images have separate digest checks.
+The Qwen4 serving image supplies 49 entries for shared hot kernels and
+the draft operations. The 33-entry resident image supplies QSA and
+low-rank operations. Each image has a separate digest check.
+
+## Rust-only migration gate
+
+Run `just nvcc-free` inside a build slot on Linux with strace. It forces
+the build script to run and traces the release build. Verify that one
+CUDA consumer build script opened every normal Rust module under one
+image root. The build script itself checks the digest pins. The trace
+checker inspects requested and resolved filenames in each process,
+including helpers. It rejects incomplete records and excludes the
+qualification-only image from the expected set. Check-only stubs,
+compiler fallback, a runtime compiler library and CUDA source reads fail
+the gate. Test rejection paths with `bash tools/nvcc_free_rejections.sh`
+and `bash tools/ada_policy.sh` against a matching Ada bundle.
+
+### Trace execution on hardware
+
+On a free Linux GPU with a matching Rust bundle, run `just cuda-runtime`
+in a build slot after the build gate. The manual GPU workflow runs both.
+Use `python3 -B tools/cuda_runtime.py --build-only` to prepare the test
+binary without executing it. The script prints its SHA-256. A build-only
+run supplies no hardware evidence.
+
+The runtime check selects the Cargo-reported release unit test binary.
+It runs 12 named tests covering image identity, residuals, embedding, logits, quantization,
+normalization, RoPE, split attention, graphs, SALT, training gradients
+and EAT-O state, resume and device tape. The image test rehashes
+the 16 production modules, loads each through the driver and resolves
+the 422 exported entries. It records the physical UUID, capability,
+driver API version and image target. The verifier checks the ordered
+module digests, per-module counts and any explicit target. Symbol
+resolution only establishes that the driver can load each function.
+Use the numerical suites to verify its behavior. The trace must show a real
+driver library open. A skipped or missing case, a second executable,
+a CUDA C++ source read or a runtime compiler library open fails the
+check. It inspects requested filenames and resolved file descriptors.
+The temporary traces are deleted after the check. This is a Linux
+development check on those paths. Retain the separate full CUDA suite,
+sanitizer runs, model comparisons and architecture qualification.
+
+The static source check also runs in CI. The
+[SHA-256 inventory](../../scripts/tests/legacy_cuda.sha256) pins the
+historical comparison files at `2462e1ab`. No other files belong under
+the excluded kernel directory. The check rejects any change to their
+bytes, new helpers, links and other tracked CUDA C++ sources. These
+controls are excluded from consumer packages and are never build inputs.
+
+### Complete source removal
+
+Run `just cuda-source-free` at the root of a clean Git checkout. This
+stricter check must fail while any historical control remains, even if
+`just nvcc-free` passes. It checks HEAD, the index and non-ignored
+untracked paths for `.cu` and `.cuh`, plus the archive and its inventory.
+Keep the compiler traces and package checks alongside this filename check.
+
+Follow the [milestone A checklist](../../docs/plans/0062-cuda-rust-milestones.md#milestone-a)
+before removing each control and its inventory entry together. Retire
+the inventory and the package exclusion with the last control, then
+enforce the empty source set in CI. Preserve the baseline in Git history.
+Physical Turing and Ampere runs are separate from milestones A and B.
+
+### Packed graph selection
+
+For the default packed graph
+Tritium checks the actual Ada context, supported BitNet target or drafter
+shape, TQ2 storage, FP32 KV, FP16 head and context capacity at load.
+Other shapes use general Rust kernels. `TRITIUM_GEMV_PILOT=base` selects
+that route explicitly, including for differential testing.
+
+Set PARITY to the [Rust comparison driver](../../benches/oxide-parity/decode/README.md#decode-and-training-comparisons).
+For differential testing, pass the matching reference and candidate to
+the checker on a free GPU inside a build slot. It compares entry names,
+parameter widths and mutable buffer contents. The fixtures include page
+crossings, pad slots and empty splits. The ternary KV fixture uses exact
+dyadic inputs because the legacy atomic sum can vary with execution order.
+The Rust path uses an ordered group sum. Prefill v2 and v3 retain the
+launch interface and arithmetic but use simpler row scheduling. Performance
+equivalence across these paths has not been established.
+
+```bash
+python3 -B benches/oxide-parity/decode/general_check.py --oracle "$PARITY" "$REFERENCE" "$IMAGES/general/ptx/general.ptx"
+```
+
+Use a separately retained reference with verified provenance. The
+compiler-free build test does not execute kernels. Driver availability,
+runtime library tracing, model quality, performance and the armed
+device-loss test each require separate evidence.

@@ -12,8 +12,25 @@ not replace exact archive-byte binding.
 ```bash
 export TRITIUM_OCI_BUILDER_ID=https://github.com/OWNER/REPOSITORY/actions/runs/RUN_ID
 scripts/build-oci-candidate cpu release/v1.1/manifest.json /absolute/empty/output
-scripts/build-oci-candidate cuda release/v1.1/manifest.json /absolute/empty/output
+export TRITIUM_OXIDE_TARGET=sm_89
+export TRITIUM_CUDA_IMAGES=/absolute/path/to/validated/images
+scripts/build-oci-candidate cuda release/v1.1/manifest.json /absolute/empty/cuda-output
 ```
+
+For CUDA, use the [Rust bundle for this revision](../../crates/tritium-cuda-kernels/README.md).
+The offline builder has no GPU probe. Its portable default is `sm_75`.
+Set the target explicitly for an `sm_80` or `sm_89` bundle. If
+`TRITIUM_CUDA_IMAGES` is unset, the wrapper looks up the installed
+bundle for the selected target. The CPU path needs no device artifacts.
+
+The wrapper checks the launch interface, stages just the declared modules
+and passes their deterministic archive digest and target to BuildKit.
+The build checks the archive, its contents and the source-pinned module
+digests. The final image records `io.tritium.cuda.ptx.target` and
+`io.tritium.cuda.ptx.sha256`. It includes the same qualification-capable
+server as before. Building the image never arms the device-loss test.
+The producer and CUDA toolkit are separate from the container build.
+Record their identities with the bundle evidence.
 
 The builder first admits the plan-0051 candidate manifest, requires its exact
 source revision, retains the deterministic source archive, and binds both

@@ -23,16 +23,15 @@ runs the contraction. This is the default backend in every build.
 
 ## `tritium-cuda` — NVIDIA GPU
 
-`cudarc` host side plus an addition-only ternary mpGEMM `.cu` kernel. There is
-no CMake: `build.rs` shells `nvcc` to compile the kernel, and the PTX/cubin is
-loaded at runtime via `cudarc`. The crate is behind the `cuda` feature, so the
-default workspace build never needs a CUDA toolkit. CUDA exposes two compute
-paths — an addition-only kernel and an int8 tensor-core (IMMA) kernel — selected
-from `DeviceCaps`.
+Enable the `cuda` feature after [installing a matching Rust kernel bundle](./quickstart.md#enabling-a-gpu-backend).
+The build checks image digests and embeds the PTX. At runtime, `cudarc`
+loads the images through the NVIDIA driver. The backend includes
+addition-only ternary kernels and integer tensor-core (IMMA) kernels.
 
-```sh
-cargo test -p tritium-cuda --features cuda     # needs nvcc + an NVIDIA GPU
-```
+Record the physical GPU separately from the PTX target. For example,
+running an SM 75 image on an RTX 4090 tests compatibility on Ada.
+Physical Turing and Ampere qualification requires testing each architecture
+on matching hardware.
 
 ## `tritium-wgpu` — cross-platform GPU (Vulkan)
 

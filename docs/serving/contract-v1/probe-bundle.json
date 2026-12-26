@@ -1,0 +1,54 @@
+{
+  "backends": [
+    "cpu"
+  ],
+  "bundle": {
+    "admission_id": "tsc1_fixture",
+    "artifact_kind": "qwen3.6-language-mtp-salt-v2-hf-bundle",
+    "complete_model": false,
+    "default_profile": "compact-v1",
+    "fast_kv_bytes_per_token": 256,
+    "fast_state_bytes": 6144,
+    "max_position_embeddings": 4096,
+    "needs_allow_incomplete_bundle": true,
+    "path": "<fixtures>/bundle",
+    "profiles": [
+      {
+        "file": "compact.tsalt2",
+        "name": "compact-v1",
+        "package_id": "trp1_fixture_compact",
+        "present": true,
+        "resident_bytes": 4096,
+        "serialized_bytes": 4000
+      },
+      {
+        "file": "near-lossless.tsalt2",
+        "name": "near-lossless-v1",
+        "package_id": "trp1_fixture_near",
+        "present": false,
+        "resident_bytes": 8192,
+        "serialized_bytes": 8000
+      }
+    ],
+    "schema_version": 3,
+    "source_revision": "fixture"
+  },
+  "contract_version": 1,
+  "endpoints": [
+    "/health",
+    "/healthz",
+    "/readyz",
+    "/metrics",
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/tree/session",
+    "/v1/tree/verify"
+  ],
+  "fast_max_context": null,
+  "numerics": [
+    "exact"
+  ],
+  "schema": "tritium-serve-probe/2",
+  "version": "<version>",
+  "version_line": "<version_line>"
+}

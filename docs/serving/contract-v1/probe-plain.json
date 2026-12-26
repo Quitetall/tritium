@@ -1,0 +1,23 @@
+{
+  "backends": [
+    "cpu"
+  ],
+  "contract_version": 1,
+  "endpoints": [
+    "/health",
+    "/healthz",
+    "/readyz",
+    "/metrics",
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/tree/session",
+    "/v1/tree/verify"
+  ],
+  "fast_max_context": null,
+  "numerics": [
+    "exact"
+  ],
+  "schema": "tritium-serve-probe/2",
+  "version": "<version>",
+  "version_line": "<version_line>"
+}

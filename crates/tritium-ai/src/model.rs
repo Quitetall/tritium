@@ -162,7 +162,7 @@ impl Runtime {
                         let Device::Cuda(ordinal) = device else {
                             return Err(Error::invalid("Qwen4 requires CUDA"));
                         };
-                        let model = crate::qwen::Qwen::load(
+                        let model = tritium_serve::qwen4::Qwen4Resident::load(
                             checkpoint,
                             table,
                             ordinal,
@@ -194,7 +194,7 @@ impl Runtime {
 enum Engine {
     Standard(Box<dyn Generator>),
     #[cfg(feature = "cuda")]
-    Qwen(crate::qwen::Qwen),
+    Qwen(tritium_serve::qwen4::Qwen4Resident),
 }
 
 impl Engine {
@@ -216,7 +216,7 @@ impl Engine {
         match self {
             Self::Standard(generator) => generator.generate_cancellable(req, emit, cancelled),
             #[cfg(feature = "cuda")]
-            Self::Qwen(qwen) => qwen.run(req, emit, cancelled, session),
+            Self::Qwen(qwen) => qwen.generate_in_session(req, emit, cancelled, session),
         }
     }
 }

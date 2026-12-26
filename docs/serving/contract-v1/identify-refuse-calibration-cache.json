@@ -1,0 +1,38 @@
+{
+  "architecture": null,
+  "capabilities": {
+    "embeddings": false,
+    "logprobs": false,
+    "sampling": [],
+    "thinking": false,
+    "tools": false,
+    "vision": false
+  },
+  "context": {
+    "tiers": [],
+    "trained_max": null
+  },
+  "contract_version": 1,
+  "devices": [],
+  "family": null,
+  "format": null,
+  "launch": {},
+  "level": null,
+  "memory": {
+    "index_bytes_per_token": null,
+    "kv_bytes_per_token": null,
+    "state_bytes": null,
+    "streamed_bytes": null,
+    "weights_bytes": null
+  },
+  "params_b": null,
+  "path": "<fixtures>/calibration-cache.trit",
+  "quant": null,
+  "reason": "calibration cache (tritium.calibration-cache.v1), not a model",
+  "requires": {
+    "features": [],
+    "min_cuda_arch": null
+  },
+  "schema": "tritium-identify/1",
+  "supported": false
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ADR 0022 consolidation proof: extract per-kernel SASS from a PTX file.
 #   tools/sass_diff.sh <decode.ptx> <outdir> [sm_arch]
-# Emits <outdir>/<kernel>.sass per __global__ symbol. Diff two outdirs to
+# Emits <outdir>/<kernel>.sass per exported entry point. Diff two outdirs to
 # prove a codec-template refactor left the instantiations byte-identical.
 set -euo pipefail
 PTX="$1"; OUT="$2"; ARCH="${3:-sm_89}"

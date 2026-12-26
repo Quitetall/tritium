@@ -1,13 +1,13 @@
 use super::*;
 use tritium_format::salt_v2_package::SALT_V2_ALLOCATION_TILE_SIZE;
 
-/// Words per fused-launch descriptor: the C `SaltStreamTensor` in `salt_v2.cu` is
+/// Words per fused-launch descriptor: the Rust salt image reads
 /// four device pointers and eight `u32`s, 64 bytes.
 pub(super) const SALT_STREAM_DESCRIPTOR_WORDS: usize = 8;
 
 /// Pack one tensor of a fused row-stream launch into the kernel's descriptor.
 ///
-/// The words mirror `SaltStreamTensor` field for field on a little-endian device:
+/// The device reads the descriptor in little-endian order, with
 /// four pointers, then the eight `u32` fields paired into four words. `output` is
 /// the tensor's own destination, so one launch can fill several buffers.
 pub(super) fn salt_stream_descriptor(
@@ -263,10 +263,10 @@ const SALT_V2_MMA_MAX_SPLITS: u32 = 8;
 
 /// 32-bit words of fragment-ordered limbs per 256-column tile for the v2 int8
 /// GEMM: two n-tiles of eight rows, three limbs, eleven 256-byte fragment slots
-/// (`kTileWords` in `salt_v2_mma.cu`).
+/// (see the split activation layout in `salt_mma.rs`).
 pub(super) const SALT_V2_IMMA2_TILE_WORDS: usize = 2 * 3 * 11 * 64;
 /// 32-bit words of group sums and scales per tile: sixteen rows of four
-/// (`kMetaRows` in `salt_v2_mma.cu`).
+/// (see the split activation layout in `salt_mma.rs`).
 pub(super) const SALT_V2_IMMA2_TILE_META_WORDS: usize = 16 * 4;
 
 impl SaltMmaScratch {
@@ -366,7 +366,7 @@ pub(super) enum SmallRows {
     /// `salt_v2_imma2_split_act` then `salt_v2_imma2_rows{8,16}_f32`: the int8
     /// kernel's arithmetic, bit for bit, with the activation split done once per
     /// launch into fragment-ordered limbs and a barrier-free GEMM (experimental,
-    /// pending GPU measurement; see `salt_v2_mma.cu`).
+    /// pending GPU measurement; see `salt_mma.rs`).
     Imma2,
 }
 

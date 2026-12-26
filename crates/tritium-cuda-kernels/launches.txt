@@ -1,0 +1,423 @@
+semantic semantic_activation_check_finite values:*constf32 invalid:*mutu32 count:u32
+semantic semantic_additive_gather p:*constu8 ids:*constu32 out:*mutf32 selected:u32
+semantic semantic_additive_matmul p:*constu8 act:*constf32 out:*mutf32 batch:u32
+semantic semantic_additive_matmul_b3_groups p:*constu8 act:*constf32 out:*mutf32 batch:u32
+semantic semantic_additive_matmul_b3_rows_32 p:*constu8 act:*constf32 out:*mutf32 batch:u32
+semantic semantic_additive_matmul_b3_rows_8 p:*constu8 act:*constf32 out:*mutf32 batch:u32
+semantic semantic_additive_matmul_ordered_warp p:*constu8 act:*constf32 out:*mutf32 batch:u32
+semantic semantic_additive_validate_finite p:*constu8 invalid:*mutu32
+semantic semantic_basis_butterfly values:*mutf32 pairs:u32 cols:u32 block:u32 width:u32
+semantic semantic_basis_finish values:*mutf32 count:u32 cols:u32 normalization:f32 inverse_sign:u32 seed:u64 domain:u64
+semantic semantic_basis_sign values:*mutf32 count:u32 cols:u32 seed:u64 domain:u64
+semantic semantic_causal_attention q:*constf32 k:*constf32 v:*constf32 out:*mutf32 heads:u32 kv:u32 dim:u32 offset:u32 scale:f32
+semantic semantic_decoder_add x:*mutf32 delta:*constf32 count:u32
+semantic semantic_decoder_bias x:*mutf32 bias:*constf32 cols:u32 count:u32
+semantic semantic_decoder_dense_gather table:*constf32 ids:*constu32 output:*mutf32 cols:u32 count:u32
+semantic semantic_decoder_norm x:*mutf32 w:*constf32 cols:u32 eps:f32 zero_centered:u32
+semantic semantic_decoder_relu2 gate:*mutf32 up:*constf32 count:u32
+semantic semantic_decoder_rope x:*mutf32 table:*constf32 heads:u32 dim:u32 rotary:u32 pairs:u32
+semantic semantic_delta_convolution raw:*constf32 weights:*constf32 history:*mutf32 output:*mutf32 width:u32 taps:u32 tokens:u32
+semantic semantic_delta_mixer qkv:*constf32 z:*constf32 beta:*constf32 decay:*constf32 logs:*constf32 bias:*constf32 norm:*constf32 state:*mutf32 out:*mutf32 heads:u32 dk:u32 dv:u32 group:u32 tokens:u32 scale:f32 eps:f32
+semantic semantic_qwen_attention_gate attention:*mutf32 gate:*constf32 count:u32
+semantic semantic_qwen_query_gate fused:*constf32 query:*mutf32 gate:*mutf32 dim:u32 count:u32
+semantic semantic_swiglu gate:*mutf32 up:*constf32 invalid:*mutu32 count:u32
+tq salt_mpgemm_tiled_f32 a:*constf32 w:*constu8 out:*mutf32 m:i32 n:i32 k:i32 rb:i32 planes:i32 stride:i64
+tq tb1_mpgemm_lut_i8_scaled a:*consti8 w:*constu8 offsets:*constu32 s:*constf32 sa:*constf32 out:*mutf32 m:i32 n:i32 k:i32
+tq tb1_mpgemm_tiled_i8_scaled a:*consti8 w:*constu8 offsets:*constu32 s:*constf32 sa:*constf32 out:*mutf32 m:i32 n:i32 k:i32
+tq tq1_0_add_mpgemm_tiled_i8_scaled a:*consti8 w:*constu8 s:*constf32 sa:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq1_0_add_mpgemm_tiled_i8_scaled_residual a:*consti8 w:*constu8 s:*constf32 sa:*constf32 res:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq2_0_add_mpgemm a:*constf32 w:*constu8 s:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq2_0_add_mpgemm_tiled a:*constf32 w:*constu8 s:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq2_0_add_mpgemm_tiled_f32 a:*constf32 w:*constu8 s:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq2_0_add_mpgemm_tiled_f32_sparse a:*constf32 w:*constu8 s:*constf32 bm:*constu32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32 words:i32
+tq tq2_0_add_mpgemm_tiled_i8_scaled a:*consti8 w:*constu8 s:*constf32 sa:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq2_0_add_mpgemm_tiled_i8_scaled_residual a:*consti8 w:*constu8 s:*constf32 sa:*constf32 res:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+tq tq2_0_add_mpgemm_tiled_i8_scaled_sparse a:*consti8 w:*constu8 s:*constf32 sa:*constf32 bm:*constu32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32 words:i32
+tq tq2_0_add_mpgemm_tiled_scaled a:*constf32 w:*constu8 s:*constf32 sa:*constf32 out:*mutf32 m:i32 n:i32 k:i32 rb:i32
+imma act_quant_int8_per_token a:*constf32 q:*muti8 scale:*mutf32 m:i32 k:i32
+imma imma_m16_n16 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma imma_m16_n32 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma imma_m32_n16 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma imma_m32_n32 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma imma_m32_n8 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma imma_m64_n16 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma imma_m64_n8 a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+imma tq2_0_imma_mpgemm a:*consti8 w:*constu8 sa:*constf32 sw:*constf32 out:*mutf32 m:i32 n:i32 k:i32 tiles:i32
+salt salt_v2_forward_exact a:*constf32 p:*constu8 s:*constu16 index:*constu8 out:*mutf32 m:u32 n:u32 k:u32 codec:u32 g:u32 tiles:u32 np:u32 nb:u64 ns:u64 bytes:u32 prefixes:u32 terminal:u32
+salt salt_v2_forward_tiled a:*constf32 p:*constu8 s:*constu16 index:*constu8 out:*mutf32 m:u32 n:u32 k:u32 codec:u32 g:u32 tiles:u32 np:u32 nb:u64 ns:u64 bytes:u32 prefixes:u32 terminal:u32
+salt salt_v2_forward_warp a:*constf32 p:*constu8 s:*constu16 index:*constu8 out:*mutf32 m:u32 n:u32 k:u32 codec:u32 g:u32 tiles:u32 np:u32 nb:u64 ns:u64 bytes:u32 prefixes:u32 terminal:u32 groups:u32
+salt salt_v2_forward_warp_fast a:*constf32 p:*constu8 s:*constu16 index:*constu8 out:*mutf32 m:u32 n:u32 k:u32 codec:u32 g:u32 tiles:u32 np:u32 nb:u64 ns:u64 bytes:u32 prefixes:u32 terminal:u32 groups:u32
+salt salt_v2_gather_rows p:*constu8 s:*constu16 index:*constu8 rows:*constu32 out:*mutf32 selected:u32 n:u32 k:u32 codec:u32 g:u32 tiles:u32 np:u32 nb:u64 ns:u64 bytes:u32 prefixes:u32 terminal:u32
+salt salt_v2_quant_act_g128 a:*constf32 out:*muti8 scales:*mutf32 groups:u32
+salt salt_v2_stream_f32 a:*constf32 p:*constu8 s:*constu16 index:*constu8 out:*mutf32 m:u32 n:u32 k:u32 tiles:u32 np:u32 bytes:u32 prefixes:u32 terminal:u32 table:u32
+salt salt_v2_stream_f32_experts a:*constf32 d:*constu64 ids:*constu32 out:*mutf32 slots:u32 rows:u32 experts:u32 group:u32 stride:u32 k:u32 table:u32
+salt salt_v2_stream_f32_multi a:*constf32 ds:*constu64 count:u32 total:u32 k:u32 table:u32
+salt salt_v2_stream_i8 a:*consti8 sa:*constf32 p:*constu8 s:*constu16 index:*constu8 out:*mutf32 m:u32 n:u32 k:u32 tiles:u32 np:u32 bytes:u32 prefixes:u32 terminal:u32 table:u32
+salt salt_v2_stream_i8_multi a:*consti8 sa:*constf32 ds:*constu64 count:u32 total:u32 k:u32 table:u32
+salt salt_v2_stream_rows_experts a:*constf32 d:*constu64 items:*constu32 count:*constu32 ids:*constu32 out:*mutf32 rows:u32 experts:u32 group:u32 stride:u32 k:u32 table:u32
+salt salt_v2_stream_rows_f32 a:*constf32 ds:*constu64 count:u32 total:u32 k:u32 table:u32 m:u32
+salt_mma salt_v2_imma2_rows16_f32 frags:*consti32 meta:*constf32 ds:*constu64 count:u32 total:u32 k:u32 m:u32 partial:*mutf32
+salt_mma salt_v2_imma2_rows8_f32 frags:*consti32 meta:*constf32 ds:*constu64 count:u32 total:u32 k:u32 m:u32 partial:*mutf32
+salt_mma salt_v2_imma2_split_act a:*constf32 frags:*muti32 meta:*mutf32 m:u32 k:u32
+salt_mma salt_v2_imma_rows16_f32 a:*constf32 ds:*constu64 count:u32 total:u32 k:u32 m:u32 partial:*mutf32
+salt_mma salt_v2_mma_reduce partial:*constf32 ds:*constu64 count:u32 total:u32 m:u32 splits:u32
+salt_mma salt_v2_mma_rows16_f32 hi:*constu16 lo:*constu16 scales:*constf32 ds:*constu64 count:u32 total:u32 k:u32 m:u32 partial:*mutf32
+salt_mma salt_v2_mma_rows64_f32 hi:*constu16 lo:*constu16 scales:*constf32 ds:*constu64 count:u32 total:u32 k:u32 m:u32 partial:*mutf32
+salt_mma salt_v2_mma_split_act a:*constf32 hi:*mutu16 lo:*mutu16 scale:*mutf32 m:u32 k:u32
+deltanet qwen35_deltanet_recurrent_rows128 state:*mutf32 kk:*constf32 qq:*constf32 value:*constf32 beta:*constf32 decay:*constf32 core:*mutf32 vd:u32 group:u32 tokens:u32 key_width:u32 value_stride:u32 heads:u32 write_state:u32
+deltanet qwen35_deltanet_recurrent_step state:*mutf32 kk:*constf32 qq:*constf32 value:*constf32 beta:*constf32 decay:*constf32 core:*mutf32 kd:u32 vd:u32 group:u32
+qwen4_moe q4_expert_swiglu input:*constf32 out:*mutf32 slots:u32 width:u32
+qwen4_moe q4_moe_combine experts:*constf32 weights:*constf32 gate:*constf32 shared:*constf32 out:*mutf32 m:u32 top:u32 width:u32
+qwen4_moe q4_router_topk logits:*constf32 ids:*mutu32 weights:*mutf32 m:u32 experts:u32 top:u32
+qwen35_decode q35_add_rmsnorm residual:*mutf32 branch:*constf32 weight:*constf32 out:*mutf32 n:i32 eps:f32 add:i32 one_plus:i32
+qwen35_decode q35_argmax_final partial_value:*constf32 partial_index:*consti32 partials:i32 token:*mutu32
+qwen35_decode q35_argmax_partial logits:*constf32 n:i32 partial_value:*mutf32 partial_index:*muti32
+qwen35_decode q35_attention query:*constf32 key_cache:*constf32 value_cache:*constf32 out:*mutf32 ctrl:*consti32 n_head:i32 n_kv:i32 head_dim:i32 scale:f32
+qwen35_decode q35_attention_rows query:*constf32 key_cache:*constf32 value_cache:*constf32 out:*mutf32 ctrl:*consti32 n_head:i32 n_kv:i32 head_dim:i32 scale:f32
+qwen35_decode q35_attn_prep fused:*constf32 key_in:*constf32 value_in:*constf32 q_norm:*constf32 k_norm:*constf32 inv_freq:*constf32 query_out:*mutf32 gate_out:*mutf32 key_cache:*mutf32 value_cache:*mutf32 ctrl:*consti32 n_head:i32 n_kv:i32 head_dim:i32 rotary_dim:i32 eps:f32
+qwen35_decode q35_attn_prep_rows fused:*constf32 key_in:*constf32 value_in:*constf32 q_norm:*constf32 k_norm:*constf32 inv_freq:*constf32 query_out:*mutf32 gate_out:*mutf32 key_cache:*mutf32 value_cache:*mutf32 ctrl:*consti32 n_head:i32 n_kv:i32 head_dim:i32 rotary_dim:i32 eps:f32
+qwen35_decode q35_deltanet_conv raw:*constf32 conv_state:*mutf32 conv_weight:*constf32 out:*mutf32 width:i32 taps:i32
+qwen35_decode q35_deltanet_conv_rows raw:*constf32 conv_state:*mutf32 conv_weight:*constf32 out:*mutf32 width:i32 taps:i32 tokens:i32 commit:i32
+qwen35_decode q35_deltanet_prep convolved:*constf32 b_logits:*constf32 a_logits:*constf32 a_log:*constf32 dt_bias:*constf32 kk:*mutf32 qq:*mutf32 beta:*mutf32 decay:*mutf32 key_heads:i32 value_heads:i32 key_head_dim:i32 query_scale:f32 l2_epsilon:f32
+qwen35_decode q35_deltanet_prep_rows convolved:*constf32 b_logits:*constf32 a_logits:*constf32 a_log:*constf32 dt_bias:*constf32 kk:*mutf32 qq:*mutf32 beta:*mutf32 decay:*mutf32 key_heads:i32 value_heads:i32 key_head_dim:i32 query_scale:f32 l2_epsilon:f32 conv_width:i32
+qwen35_decode q35_dense_gemv_rows weight:*constf32 input:*constf32 output:*mutf32 rows:i32 k:i32
+qwen35_decode q35_gated_rmsnorm core:*constf32 z:*constf32 weight:*constf32 out:*mutf32 value_head_dim:i32 eps:f32
+qwen35_decode q35_gated_rmsnorm_rows core:*constf32 z:*constf32 weight:*constf32 out:*mutf32 value_head_dim:i32 eps:f32
+qwen35_decode q35_sigmoid_mul x:*mutf32 gate:*constf32 n:i32
+qwen35_decode q35_signed_fwht_rows input_src:*constf32 out:*mutf32 signs:*constf32 width:i32 block:i32 scale:f32 inverse:i32
+qwen35_decode q35_swiglu gate:*constf32 up:*constf32 out:*mutf32 n:i32
+qwen4_resident q4r_deltanet_conv_rows raw:*constf32 conv_state:*mutf32 conv_weight:*constf32 out:*mutf32 ctrl:*consti32 width:i32 taps:i32 m:i32
+qwen4_resident q4r_deltanet_core qkv:*constf32 z:*constf32 mixed:*constf32 ba_weight:*constu16 conv_state:*mutf32 conv_weight:*constf32 state:*mutf32 a_log:*constf32 dt_bias:*constf32 norm_weight:*constf32 gated:*mutf32 ctrl:*consti32 key_heads:i32 value_heads:i32 hidden:i32 taps:i32 query_scale:f32 eps:f32
+qwen4_resident q4r_deltanet_prep_rows convolved:*constf32 ba:*constf32 a_offset:i32 a_log:*constf32 dt_bias:*constf32 kk:*mutf32 qq:*mutf32 beta:*mutf32 decay:*mutf32 key_heads:i32 value_heads:i32 conv_width:i32 query_scale:f32
+qwen4_resident q4r_gated_rmsnorm_sigmoid_rows core:*constf32 z:*constf32 weight:*constf32 out:*mutf32 value_head_dim:i32 eps:f32
+qwen4_resident q4r_gemv_bf16_warp weight:*constu16 input:*constf32 output:*mutf32 rows:i32 k:i32 mode:i32 split:i32 inv_c:f32 out_split:i32 out_second:i32
+qwen4_resident q4r_gemv_bf16_warp_rows weight:*constu16 input:*constf32 in_stride:i32 output:*mutf32 rows:i32 k:i32 mode:i32 split:i32 inv_c:f32 m:i32 out_split:i32 out_second:i32
+qwen4_resident q4r_gemv_q8_warp codes:*constu8 scales:*constu16 input:*constf32 output:*mutf32 rows:i32 k:i32
+qwen4_resident q4r_gemv_q8_warp_rows codes:*constu8 scales:*constu16 input:*constf32 in_stride:i32 output:*mutf32 out_stride:i32 rows:i32 k:i32 m:i32
+qwen4_resident q4r_group_experts ids:*constu32 m:u32 top_k:u32 experts:u32 stacked_shared:u32 group:u32 slot_ids:*mutu32 items:*mutu32 item_count:*mutu32
+qwen4_resident q4r_hc_combine_rows partial:*constf32 low:*mutf32 low_stride:i32 rows:i32 streams:i32 split:i32 inv_c:f32 m:i32
+qwen4_resident q4r_hc_dots_rows weight:*constu16 xn:*constf32 inverse:*constf32 partial:*mutf32 rows:i32 hidden:i32 streams:i32 m:i32
+qwen4_resident q4r_hc_down state_in:*constf32 state_out:*mutf32 branch:*constf32 inject_weights:*constf32 mode:i32 norm_weight:*constf32 weight:*constu16 partial:*mutf32 normed:*mutf32 rows:i32 hidden:i32 streams:i32 eps:f32
+qwen4_resident q4r_hc_prep_rows state:*mutf32 branch:*constf32 inject_weights:*constf32 w_stride:i32 add:i32 norm_weight:*constf32 normed:*mutf32 xn_out:*mutf32 inverse_out:*mutf32 hidden:i32 streams:i32 eps:f32
+qwen4_resident q4r_hc_up weight_up:*constu16 partial:*constf32 low_out:*mutf32 normed:*constf32 mixed:*mutf32 rows:i32 hidden:i32 streams:i32 lowrank:i32 inv_c:f32
+qwen4_resident q4r_hc_up_combine_rows weight_up:*constu16 low:*constf32 low_stride:i32 normed:*constf32 mixed:*mutf32 hidden:i32 streams:i32 lowrank:i32 m:i32
+qwen4_resident q4r_init_streams embedding:*constf32 state:*mutf32 hidden:i32 streams:i32
+qwen4_resident q4r_init_streams_rows input:*constf32 state:*mutf32 hidden:i32 streams:i32 in_stride:i32 m:i32
+qwen4_resident q4r_inject state:*mutf32 sublayer_out:*constf32 weights:*constf32 hidden:i32 streams:i32
+qwen4_resident q4r_inject_rows state:*mutf32 sublayer_out:*constf32 weights:*constf32 hidden:i32 streams:i32 w_stride:i32 m:i32
+qwen4_resident q4r_lowrank_down_rows v:*constu16 x:*constf32 x_token:i32 x_slot:i32 ids:*constu32 ids_token:i32 t:*mutf32 rank:i32 cols:i32 slots:i32 m:i32
+qwen4_resident q4r_lowrank_up_rows u:*constu16 t:*constf32 ids:*constu32 ids_token:i32 y:*mutf32 y_token:i32 y_slot:i32 rank:i32 rows:i32 slots:i32 m:i32
+qwen4_resident q4r_moe_combine expert_out:*constf32 weights:*constf32 gate_logits:*constf32 output:*mutf32 hidden:i32 top_k:i32 experts:i32
+qwen4_resident q4r_moe_combine_rows expert_out:*constf32 weights:*constf32 shared_gate:*constf32 output:*mutf32 hidden:i32 top_k:i32
+qwen4_resident q4r_ple_conv state:*mutf32 gated:*constf32 normed:*constf32 conv_state:*mutf32 conv_weight:*constf32 width:i32 taps:i32 dilation:i32
+qwen4_resident q4r_ple_conv_rows state:*mutf32 gated:*constf32 normed:*constf32 conv_state:*mutf32 conv_weight:*constf32 width:i32 taps:i32 dilation:i32 m:i32
+qwen4_resident q4r_ple_gate kv:*constf32 state:*constf32 norm_key:*constf32 norm_query:*constf32 norm_conv:*constf32 gated:*mutf32 normed:*mutf32 hidden:i32 streams:i32 eps:f32
+qwen4_resident q4r_ple_gate_rows kv:*constf32 state:*constf32 norm_key:*constf32 norm_query:*constf32 norm_conv:*constf32 gated:*mutf32 normed:*mutf32 hidden:i32 streams:i32 eps:f32
+qwen4_resident q4r_qsa_attention_rows query:*constf32 key_cache:*constf32 value_cache:*constf32 out:*mutf32 ctrl:*consti32 selected:*consti32 n_head:i32 n_kv:i32 head_dim:i32 scale:f32 ratio:i32 block_budget:i32 select_stride:i32
+qwen4_resident q4r_qsa_compress_rows qk:*constf32 k_norm:*constf32 inv_freq:*constf32 tail:*constf32 blocks:*mutf32 ctrl:*consti32 heads:i32 head_dim:i32 rotary_dim:i32 ratio:i32 eps:f32
+qwen4_resident q4r_qsa_query_rows qk:*constf32 q_norm:*constf32 inv_freq:*constf32 query:*mutf32 ctrl:*consti32 heads:i32 head_dim:i32 rotary_dim:i32 eps:f32
+qwen4_resident q4r_qsa_scores_rows query:*constf32 blocks:*constf32 scores:*mutf32 ctrl:*consti32 heads:i32 head_dim:i32 ratio:i32 block_budget:i32 score_stride:i32 divisor:f32
+qwen4_resident q4r_qsa_tail_rows qk:*constf32 tail:*mutf32 ctrl:*consti32 m:i32 heads:i32 head_dim:i32 ratio:i32
+qwen4_resident q4r_qsa_topk_rows scores:*constf32 selected:*muti32 ctrl:*consti32 ratio:i32 block_budget:i32 score_stride:i32 select_stride:i32
+dflash dflash_attention query:*constf32 key_cache:*constf32 value_cache:*constf32 out:*mutf32 position0:i32 block_rows:i32 causal:i32 window:i32 heads:i32 kv_heads:i32 scale:f32
+dflash dflash_concat_features features:*constf32 out:*mutf32 layers:u32 rows:u32 hidden:u32 stride:u32
+dflash dflash_grouped_conv x:*constf32 dynamic:*constf32 dynamic_stride:u32 dynamic_offset:u32 base:*constf32 out:*mutf32 rows:u32 hidden:u32 group_size:u32 taps:u32
+dflash dflash_norm_rope input_src:*constf32 in_stride:u32 in_offset:u32 norm:*constf32 inv_freq:*constf32 out:*mutf32 out_stride:u32 position0:i32 eps:f32 value_cache:*mutf32 value_offset:u32
+dflash dflash_reduce partial:*constf32 out:*mutf32 n:u32 m:u32 splits:u32 out_stride:u32
+dflash dflash_select_path unary:*constf32 candidates:*constu32 hidden:*constf32 hidden_stride:u32 predecessor_codebook:*constu16 successor_codebook:*constu16 anchor:u32 tokens:*mutu32 rows:u32 k:u32 rank:u32
+dflash dflash_split_act x:*constf32 out:*mutu16 m:u32 k:u32
+dflash dflash_swiglu_fused gate_up:*constf32 out:*mutf32 width:u32 rows:u32
+dflash dflash_topk values:*constf32 indices:*constu32 len:u32 row_stride:u32 chunk_len:u32 k:u32 out_value:*mutf32 out_index:*mutu32
+dflash dflash_w4_block16 weight:*constu8 scale:*constu16 act:*constu16 out:*mutf32 partial:*mutf32 n:u32 k:u32 m:u32 out_stride:u32
+dflash dflash_w4_block64 weight:*constu8 scale:*constu16 act:*constu16 out:*mutf32 partial:*mutf32 n:u32 k:u32 m:u32 out_stride:u32
+dflash dflash_w8_rows16 weight:*consti8 scale:*constf32 act:*constu16 out:*mutf32 n:u32 k:u32 m:u32 out_stride:u32
+dflash dflash_w8_rows64 weight:*consti8 scale:*constf32 act:*constu16 out:*mutf32 n:u32 k:u32 m:u32 out_stride:u32
+eat eat_step w:*mutf32 g:*constf32 r:*muti32 n:i32 units:f64
+eat eat_validate g:*constf32 n:i32 invalid:*mutu32
+train accumulate dst:*mutf32 src:*constf32 n:i32
+train adamw_step x:*mutf32 g:*constf32 m:*mutf32 v:*mutf32 n:i32 lr:f32 b1:f32 b2:f32 a1:f32 a2:f32 c1:f32 c2:f32 eps:f32 shrink:f32
+train adamw_step_8bit param:*mutf32 grad:*constf32 mq:*muti8 vq:*mutu8 ms:*mutf32 vs:*mutf32 n:i32 lr:f32 b1:f32 b2:f32 a1:f32 a2:f32 c1:f32 c2:f32 eps:f32 shrink:f32
+train adamw_step_bf16_master master:*mutu16 grad:*constf32 m:*mutf32 v:*mutf32 n:i32 seed:u64 lr:f32 b1:f32 b2:f32 a1:f32 a2:f32 c1:f32 c2:f32 eps:f32 shrink:f32
+train attention_backward_portable q:*constf32 k:*constf32 v:*constf32 gy:*constf32 gq:*mutf32 gk:*mutf32 gv:*mutf32 p:*mutf32 gp:*mutf32 seq:i32 heads:i32 kv:i32 d:i32 causal:i32
+train attention_forward_portable q:*constf32 k:*constf32 v:*constf32 out:*mutf32 p:*mutf32 seq:i32 heads:i32 kv:i32 d:i32 causal:i32
+train bias_backward gy:*constf32 gb:*mutf32 rows:i32 cols:i32
+train bias_backward_f16 gy:*constu8 gb:*mutu8 rows:i32 cols:i32
+train bias_forward x:*constf32 b:*constf32 y:*mutf32 rows:i32 cols:i32
+train causal_mask_backward x:*constf32 y:*mutf32 rows:i32 cols:i32
+train causal_mask_forward x:*constf32 y:*mutf32 rows:i32 cols:i32
+train cautious_adamw_apply x:*mutf32 u:*constf32 aligned:*constu32 n:i32 lr:f32 shrink:f32
+train cautious_adamw_prepare g:*constf32 m:*mutf32 v:*mutf32 u:*mutf32 aligned:*mutu32 n:i32 b1:f32 b2:f32 a1:f32 a2:f32 c1:f32 c2:f32 eps:f32
+train conv1d_backward_portable x:*constf32 w:*constf32 s:*constf32 gy:*constf32 gx:*mutf32 gw:*mutf32 gs:*mutf32 patch:*mutf32 go:*mutf32 gpatch:*mutf32 local_w:*mutf32 local_s:*mutf32 batch:i32 ci:i32 co:i32 iw:i32 kw:i32 sw:i32 dw:i32 left:i32 groups:i32 ow:i32
+train conv1d_forward_portable x:*constf32 w:*constf32 s:*constf32 y:*mutf32 batch:i32 ci:i32 co:i32 iw:i32 kw:i32 sw:i32 dw:i32 left:i32 groups:i32 ow:i32
+train conv2d_backward_portable x:*constf32 w:*constf32 s:*constf32 gy:*constf32 gx:*mutf32 gw:*mutf32 gs:*mutf32 patch:*mutf32 go:*mutf32 gpatch:*mutf32 local_w:*mutf32 local_s:*mutf32 batch:i32 ci:i32 co:i32 ih:i32 iw:i32 kh:i32 kw:i32 sh:i32 sw:i32 dh:i32 dw:i32 top:i32 left:i32 groups:i32 oh:i32 ow:i32
+train conv2d_forward_portable x:*constf32 w:*constf32 s:*constf32 y:*mutf32 batch:i32 ci:i32 co:i32 ih:i32 iw:i32 kh:i32 kw:i32 sh:i32 sw:i32 dh:i32 dw:i32 top:i32 left:i32 groups:i32 oh:i32 ow:i32
+train copy_into_cols x:*constf32 y:*mutf32 rows:i32 cols:i32 start:i32 len:i32
+train embed_gather_backward g:*constf32 ids:*consti32 dw:*mutf32 seq:i32 dim:i32 vocab:i32
+train embed_gather_backward_segmented g:*constf32 meta:*consti32 dw:*mutf32 rows:i32 dim:i32
+train embed_gather_forward w:*constf32 ids:*consti32 y:*mutf32 seq:i32 dim:i32
+train ew_add_forward x:*constf32 b:*constf32 y:*mutf32 n:i32
+train ew_mul_backward g:*constf32 b:*constf32 y:*mutf32 n:i32
+train ew_mul_forward x:*constf32 b:*constf32 y:*mutf32 n:i32
+train fsq_backward x:*constf32 levels:*constu32 g:*constf32 dx:*mutf32 channels:i32 len:i32 bound:i32 estimator:i32 alpha:f32
+train fsq_forward x:*constf32 levels:*constu32 out:*mutf32 channels:i32 len:i32 bound:i32 estimator:i32 seed:u64
+train hestia_relax_backward_tau w:*constf32 scale:*constf32 tau:*constf32 g:*constf32 out:*mutf32 rows:i32 cols:i32
+train hestia_relax_backward_tau_finalize parts:*constf32 out:*mutf32 count:i32
+train hestia_relax_backward_tau_partial w:*constf32 scale:*constf32 tau:*constf32 g:*constf32 out:*mutf32 rows:i32 cols:i32
+train hestia_relax_backward_w w:*constf32 scale:*constf32 tau:*constf32 g:*constf32 dw:*mutf32 rows:i32 cols:i32
+train hestia_relax_forward w:*constf32 scale:*constf32 tau:*constf32 out:*mutf32 rows:i32 cols:i32
+train linear_grad_master_ste gy:*constu8 a:*constu8 master:*constu8 scales:*constf32 gm:*mutu8 m:i32 n:i32 k:i32
+train linear_grad_master_ste_autocast gy:*constu8 a:*constu8 master:*constu8 scales:*constf32 gm:*mutu8 m:i32 n:i32 k:i32
+train linear_grad_master_ste_f16 gy:*constu8 a:*constu8 master:*constu8 scales:*constf32 gm:*mutu8 m:i32 n:i32 k:i32
+train linear_grad_projected_weight gy:*constf32 a:*constf32 gp:*mutf32 m:i32 n:i32 k:i32
+train lsq_backward_alpha w:*constf32 s:*constf32 g:*constf32 ds:*mutf32 rows:i32 n:i32
+train lsq_backward_weight w:*constf32 s:*constf32 g:*constf32 dw:*mutf32 rows:i32 n:i32
+train lsq_forward w:*constf32 s:*constf32 y:*mutf32 rows:i32 n:i32
+train mse_backward p:*constf32 target:*constf32 g:*constf32 dx:*mutf32 n:i64
+train mse_forward p:*constf32 target:*constf32 loss:*mutf32 n:i64
+train muon_step p:*mutf32 g:*constf32 m:*mutf32 x:*mutf32 xt:*mutf32 bx:*mutf32 gram:*mutf32 gram2:*mutf32 b:*mutf32 rows:i32 cols:i32 steps:i32 decay:f32 scale:f32 shrink:f32
+train relu2_backward x:*constf32 gy:*constf32 gx:*mutf32 n:i64
+train relu2_forward x:*constf32 y:*mutf32 n:i64
+train rmsnorm_train_forward x:*constf32 w:*constf32 y:*mutf32 rows:i32 cols:i32 eps:f32
+train rmsnorm_train_grad_w x:*constf32 g:*constf32 inv:*constf32 dw:*mutf32 rows:i32 cols:i32
+train rmsnorm_train_grad_x x:*constf32 w:*constf32 g:*constf32 inv:*constf32 dx:*mutf32 rows:i32 cols:i32
+train rmsnorm_train_inv x:*constf32 inv:*mutf32 rows:i32 cols:i32 eps:f32
+train rope_apply x:*constf32 y:*mutf32 positions:*constu32 heads:i32 dim:i32 theta:f32 tokens:i32 sign:f32
+train salt_pack_training master:*constf32 residual:*mutf32 codes:*mutu8 scales:*mutf32 rows:i32 cols:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_quantize_forward master:*constf32 residual:*mutf32 q:*mutf32 rows:i32 cols:i32 planes:i32 alpha:f32
+train salt_quantize_forward_bounded master:*constf32 residual:*mutf32 q:*mutf32 rows:i32 cols:i32 planes:i32
+train salt_quantize_forward_grouped master:*constf32 out:*mutf32 mask:*constu8 rows:i32 cols:i32 planes:i32 group:i32 iters:i32
+train salt_quantize_forward_grouped_geometric master:*constf32 out:*mutf32 mask:*constu8 rows:i32 cols:i32 planes:i32 group:i32 grid:i32
+train salt_training_embed_gather codes:*constu8 scales:*constf32 tokens:*consti32 out:*mutf32 seq:i32 vocab:i32 dim:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_forward a:*constf32 codes:*constu8 scales:*constf32 y:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_forward_exact a:*constf32 codes:*constu8 scales:*constf32 y:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_forward_exact_tiled a:*constf32 codes:*constu8 scales:*constf32 out:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_forward_tiled a:*constf32 codes:*constu8 scales:*constf32 out:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_grad_a gy:*constf32 codes:*constu8 scales:*constf32 ga:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_grad_a_exact gy:*constf32 codes:*constu8 scales:*constf32 ga:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_grad_a_exact_tiled gy:*constf32 codes:*constu8 scales:*constf32 out:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train salt_training_grad_a_tiled gy:*constf32 codes:*constu8 scales:*constf32 out:*mutf32 m:i32 n:i32 k:i32 planes:i32 bytes:i32 group:i32 groups:i32
+train scale_const x:*constf32 y:*mutf32 factor:f32 n:i32
+train sgd_step x:*constf32 g:*constf32 y:*mutf32 lr:f32 n:i64
+train silu_backward x:*constf32 gy:*constf32 gx:*mutf32 n:i32
+train silu_forward x:*constf32 y:*mutf32 n:i32
+train slice_cols_forward x:*constf32 y:*mutf32 rows:i32 cols:i32 start:i32 len:i32
+train softmax_backward x:*constf32 g:*constf32 dx:*mutf32 rows:i32 cols:i32
+train softmax_forward x:*constf32 y:*mutf32 rows:i32 cols:i32
+train softmax_xent_backward x:*constf32 t:*constf32 g:*mutf32 rows:i32 n:i32 scale:f32
+train softmax_xent_forward x:*constf32 t:*constf32 out:*mutf32 rows:i32 n:i32
+train sr_round_to_bf16grid buf:*mutf32 n:i32 seed:u64
+train ste_surrogate_backward w:*constf32 s:*constf32 g:*constf32 dw:*mutf32 rows:i32 n:i32
+train ste_surrogate_forward w:*constf32 s:*constf32 y:*mutf32 rows:i32 n:i32
+train ternary_matmul_forward a:*constf32 w:*constf32 s:*constf32 y:*mutf32 m:i32 n:i32 k:i32
+train ternary_matmul_grad_a g:*constf32 w:*constf32 s:*constf32 y:*mutf32 m:i32 n:i32 k:i32
+train ternary_matmul_grad_s g:*constf32 a:*constf32 w:*constf32 y:*mutf32 m:i32 n:i32 k:i32
+train ternary_matmul_grad_w g:*constf32 a:*constf32 s:*constf32 y:*mutf32 m:i32 n:i32 k:i32
+train topk_kd_backward x:*constf32 idx:*constu32 t:*constf32 g:*mutf32 rows:i32 n:i32 k:i32 scale:f32
+train topk_kd_forward x:*constf32 idx:*constu32 t:*constf32 out:*mutf32 rows:i32 n:i32 k:i32
+train tq2_0_add_mpgemm_tiled_f16_bias a:*constu8 w:*constu8 scales:*constf32 bias:*constu8 out:*mutu8 m:i32 n:i32 k:i32 bytes:i32
+train tq2_0_add_mpgemm_tiled_f32_bias a:*constu8 w:*constu8 scales:*constf32 bias:*constu8 out:*mutu8 m:i32 n:i32 k:i32 bytes:i32
+train tq2_pack_from_master_scale master:*constu8 scales:*constf32 w:*mutu8 n:i32 k:i32 bytes:i32
+train tq2_pack_from_master_scale_f16 master:*constu8 scales:*constf32 w:*mutu8 n:i32 k:i32 bytes:i32
+train tq2_projected_grad_a gy:*constf32 weights:*constu8 scales:*constf32 ga:*mutf32 m:i32 n:i32 k:i32 bytes:i32
+train tq2_projected_grad_a_f16 gy:*constu8 weights:*constu8 scales:*constf32 ga:*mutu8 m:i32 n:i32 k:i32 bytes:i32
+train tq2_projected_linear_forward a:*constu8 w:*constu8 scales:*constf32 bias:*constu8 out:*mutu8 m:i32 n:i32 k:i32 bytes:i32
+train tq2_projected_linear_forward_f16 a:*constu8 w:*constu8 scales:*constf32 bias:*constu8 out:*mutu8 m:i32 n:i32 k:i32 bytes:i32
+train transpose_forward x:*constf32 y:*mutf32 rows:i32 cols:i32
+qtea qtea_gather w:*constu8 ids:*constu32 out:*mutf32 n:u32 rows:u32 cols:u32 group:u32 count:u32 trits:usize params:usize multipliers:usize residuals:usize record:usize positions:usize
+qtea qtea_matmul_ordered w:*constu8 x:*constf32 out:*mutf32 n:u32 rows:u32 cols:u32 group:u32 count:u32 trits:usize params:usize multipliers:usize residuals:usize record:usize positions:usize
+qtea qtea_swiglu_device g:*mutf32 u:*constf32 status:*mutu32 n:u32
+general act_quant_batch_f32 act:*constf32 k:i32 m:i32 q_out:*mutf32 act_scale:*mutf32
+general act_quant_batch_i8 act:*constf32 k:i32 m:i32 q_out:*muti8 act_scale:*mutf32
+general act_quant_tiled_f32 act:*constf32 k:i32 q_out:*mutf32 act_scale:*mutf32
+general act_quant_tiled_i8 act:*constf32 k:i32 q_out:*muti8 act_scale:*mutf32
+general argmax_rows_combine_f32 values:*constf32 indices:*consti32 m:i32 out:*muti32
+general argmax_rows_f32 logits:*constf32 vocab:i32 m:i32 out:*muti32
+general argmax_rows_partial_f32 logits:*constf32 vocab:i32 m:i32 values:*mutf32 indices:*muti32
+general draft_chain_advance ctrl:*muti32 am_out:*consti32 chain_out:*muti32 halt:*muti32 step:i32 eos:i32
+general embedding_gather_batch_f32 table:*constf32 tokens:*consti32 n_embd:i32 m:i32 out:*mutf32
+general embedding_gather_f32 table:*constf32 tok:i32 n_embd:i32 out:*mutf32
+general embedding_gather_f32_g table:*constf32 ctrl:*consti32 n_embd:i32 out:*mutf32
+general gate_norm_quant_i8 gate_up:*constf32 w:*constf32 eps:f32 n:i32 q:*muti8 scale:*mutf32
+general gqa_attention_batch_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32
+general gqa_attention_batch_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 scores:*mutf32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32
+general gqa_attention_batch_q8 q:*constf32 k:*consti8 v:*consti8 out:*mutf32 scores:*mutf32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32 k_scales:*constf32 v_scales:*constf32
+general gqa_attention_batch_v2_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32
+general gqa_attention_batch_v2_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32
+general gqa_attention_batch_v3_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32
+general gqa_attention_batch_v3_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 scores:*mutf32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 causal_offset:i32 m:i32
+general gqa_attention_combine_f32 partials:*constf32 out:*mutf32 n_head:i32 head_dim:i32 n:i32 n_split:i32
+general gqa_attention_decode_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 limit:i32
+general gqa_attention_decode_f32_g q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32
+general gqa_attention_decode_warp_g q:*constf32 k:*constf32 v:*constf32 out:*mutf32 _scores:*mutf32 ctrl:*consti32 _max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32
+general gqa_attention_reduce_g v:*constf32 scores:*constf32 out:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32
+general gqa_attention_reduce_h v:*constu16 scores:*constf32 out:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32
+general gqa_attention_reduce_q8 v:*consti8 scores:*constf32 out:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 v_scales:*constf32
+general gqa_attention_scores_g q:*constf32 k:*constf32 scores:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32
+general gqa_attention_scores_h q:*constf32 k:*constu16 scores:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32
+general gqa_attention_scores_q8 q:*constf32 k:*consti8 scores:*mutf32 ctrl:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 k_scales:*constf32
+general gqa_attention_split_partial_f32 q:*constf32 k:*constf32 v:*constf32 partials:*mutf32 positions:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 n:i32 n_split:i32 chunk:i32
+general gqa_attention_split_partial_h q:*constf32 k:*constu16 v:*constu16 partials:*mutf32 positions:*consti32 max_ctx:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 n:i32 n_split:i32 chunk:i32
+general gqa_attention_split_partial_paged_f32 q:*constf32 k:*constf32 v:*constf32 partials:*mutf32 positions:*consti32 table:*consti32 tstride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 n:i32 n_split:i32 chunk:i32
+general gqa_attention_split_partial_paged_h q:*constf32 k:*constu16 v:*constu16 partials:*mutf32 positions:*consti32 table:*consti32 tstride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 n:i32 n_split:i32 chunk:i32
+general gqa_attention_tree_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 prefix_len:i32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_ctrl_g q:*constf32 k:*constf32 v:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_ctrl_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_ctrl_paged_g q:*constf32 k:*constf32 v:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 table:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_ctrl_paged_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 table:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_nb_g q:*constf32 k:*constf32 v:*constf32 partials:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32 n_slice:i32
+general gqa_attention_tree_fused_nb_h q:*constf32 k:*constu16 v:*constu16 partials:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32 n_slice:i32
+general gqa_attention_tree_fused_slots_g q:*constf32 k:*constf32 v:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_slots_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_slots_paged_g q:*constf32 k:*constf32 v:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 table:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_fused_slots_paged_h q:*constf32 k:*constu16 v:*constu16 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 table:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_ctrl_g v:*constf32 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_ctrl_h v:*constu16 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_ctrl_paged_g v:*constf32 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_ctrl_paged_h v:*constu16 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_g v:*constf32 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 prefix_len:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_h v:*constu16 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 prefix_len:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_q8 v:*consti8 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 prefix_len:i32 max_anc:i32 m:i32 v_scales:*constf32
+general gqa_attention_tree_reduce_slots_g v:*constf32 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_slots_h v:*constu16 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_slots_paged_g v:*constf32 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_reduce_slots_paged_h v:*constu16 scores:*constf32 out:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_ctrl_g q:*constf32 k:*constf32 scores:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_ctrl_h q:*constf32 k:*constu16 scores:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_ctrl_paged_g q:*constf32 k:*constf32 scores:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_ctrl_paged_h q:*constf32 k:*constu16 scores:*mutf32 anc:*consti32 n_anc:*consti32 tree_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_g q:*constf32 k:*constf32 scores:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 prefix_len:i32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_h q:*constf32 k:*constu16 scores:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 prefix_len:i32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_q8 q:*constf32 k:*consti8 scores:*mutf32 anc:*consti32 n_anc:*consti32 ctx_max:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 prefix_len:i32 max_anc:i32 m:i32 k_scales:*constf32
+general gqa_attention_tree_scores_slots_g q:*constf32 k:*constf32 scores:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_slots_h q:*constf32 k:*constu16 scores:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_slots_paged_g q:*constf32 k:*constf32 scores:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general gqa_attention_tree_scores_slots_paged_h q:*constf32 k:*constu16 scores:*mutf32 anc:*consti32 n_anc:*consti32 row_ctrl:*consti32 table:*consti32 score_stride:i32 n_head:i32 n_head_kv:i32 head_dim:i32 scale:f32 max_anc:i32 m:i32
+general kv_append_batch_f32 src:*constf32 kv_base:*mutf32 cache_len:i32 kv_width:i32 m:i32
+general kv_append_batch_h src:*constf32 kv_base:*mutu16 cache_len:i32 kv_width:i32 m:i32
+general kv_append_batch_q8 src:*constf32 kv_base:*muti8 cache_len:i32 kv_width:i32 m:i32 scales:*mutf32
+general kv_append_batch_t2 src:*constf32 kv_base:*muti8 cache_len:i32 kv_width:i32 m:i32 scales:*mutf32
+general kv_append_f32 src:*constf32 kv_base:*mutf32 ctrl:*consti32 kv_width:i32
+general kv_append_h src:*constf32 kv_base:*mutu16 ctrl:*consti32 kv_width:i32
+general kv_append_mdecode_f32 src:*constf32 kv_base:*mutf32 positions:*consti32 max_ctx:i32 kv_width:i32 n:i32
+general kv_append_mdecode_h src:*constf32 kv_base:*mutu16 positions:*consti32 max_ctx:i32 kv_width:i32 n:i32
+general kv_append_mdecode_paged_f32 src:*constf32 kv_base:*mutf32 positions:*consti32 table:*consti32 tstride:i32 kv_width:i32 n:i32
+general kv_append_mdecode_paged_h src:*constf32 kv_base:*mutu16 positions:*consti32 table:*consti32 tstride:i32 kv_width:i32 n:i32
+general kv_append_q8 src:*constf32 kv_base:*muti8 ctrl:*consti32 kv_width:i32 scales:*mutf32
+general kv_append_t2 src:*constf32 kv_base:*muti8 ctrl:*consti32 kv_width:i32 scales:*mutf32
+general kv_append_tree_g src:*constf32 kv_base:*mutf32 tree_ctrl:*consti32 kv_width:i32 m:i32
+general kv_append_tree_h src:*constf32 kv_base:*mutu16 tree_ctrl:*consti32 kv_width:i32 m:i32
+general kv_append_tree_paged_g src:*constf32 kv_base:*mutf32 tree_ctrl:*consti32 table:*consti32 kv_width:i32 m:i32
+general kv_append_tree_paged_h src:*constf32 kv_base:*mutu16 tree_ctrl:*consti32 table:*consti32 kv_width:i32 m:i32
+general kv_append_tree_slots_g src:*constf32 kv_base:*mutf32 row_ctrl:*consti32 kv_width:i32 m:i32
+general kv_append_tree_slots_h src:*constf32 kv_base:*mutu16 row_ctrl:*consti32 kv_width:i32 m:i32
+general kv_append_tree_slots_paged_g src:*constf32 kv_base:*mutf32 row_ctrl:*consti32 table:*consti32 kv_width:i32 m:i32
+general kv_append_tree_slots_paged_h src:*constf32 kv_base:*mutu16 row_ctrl:*consti32 table:*consti32 kv_width:i32 m:i32
+general lm_head_f32 h:*constf32 embd:*constf32 n_embd:i32 vocab:i32 logits:*mutf32
+general lm_head_tiled_f16 h:*constf32 embd:*constu16 n_embd:i32 vocab:i32 m:i32 logits:*mutf32
+general lm_head_tiled_i8 h:*constf32 embd:*consti8 scales:*constf32 n_embd:i32 vocab:i32 m:i32 logits:*mutf32
+general lm_head_warp_f16 h:*constf32 embd:*constu16 n_embd:i32 vocab:i32 logits:*mutf32
+general lm_head_warp_f32 h:*constf32 embd:*constf32 n_embd:i32 vocab:i32 logits:*mutf32
+general lm_head_warp_i8 h:*constf32 embd:*consti8 scales:*constf32 n_embd:i32 vocab:i32 logits:*mutf32
+general relu2_gate_f32 gate:*mutf32 up:*constf32 n:i32
+general residual_add_f32 x:*mutf32 y:*constf32 n:i32
+general rmsnorm_batch_f32 x:*constf32 w:*constf32 eps:f32 n:i32 m:i32 out:*mutf32
+general rmsnorm_f32 x:*constf32 w:*constf32 eps:f32 n:i32 out:*mutf32
+general rmsnorm_quant_batch_i8 x:*constf32 w:*constf32 eps:f32 n:i32 m:i32 q_out:*muti8 act_scale:*mutf32
+general rmsnorm_quant_f32 x:*constf32 w:*constf32 eps:f32 n:i32 q_out:*mutf32 act_scale:*mutf32
+general rmsnorm_quant_i8 x:*constf32 w:*constf32 eps:f32 n:i32 q:*muti8 scale:*mutf32
+general rmsnorm_shared_f32 x:*constf32 w:*constf32 eps:f32 n:i32 out:*mutf32
+general rope_apply_batch_f32 x:*mutf32 cos_table:*constf32 sin_table:*constf32 positions:*consti32 n_head:i32 head_dim:i32 m:i32
+general rope_apply_f32 x:*mutf32 cos_t:*constf32 sin_t:*constf32 n_head:i32 head_dim:i32
+general rope_apply_f32_g x:*mutf32 cos_table:*constf32 sin_table:*constf32 ctrl:*consti32 n_head:i32 head_dim:i32
+general rope_kv_fused_g q:*mutf32 k:*constf32 v:*constf32 kv_k_base:*mutf32 kv_v_base:*mutf32 cos_table:*constf32 sin_table:*constf32 ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 kv_width:i32
+general rope_kv_fused_h q:*mutf32 k:*constf32 v:*constf32 kv_k_base:*mutu16 kv_v_base:*mutu16 cos_table:*constf32 sin_table:*constf32 ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 kv_width:i32
+general rope_kv_fused_q8 q:*mutf32 k:*constf32 v:*constf32 kv_k_base:*muti8 kv_v_base:*muti8 cos_table:*constf32 sin_table:*constf32 ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 kv_width:i32 k_scales:*mutf32 v_scales:*mutf32
+general rope_kv_fused_t2 q:*mutf32 k:*constf32 v:*constf32 kv_k_base:*muti8 kv_v_base:*muti8 cos_table:*constf32 sin_table:*constf32 ctrl:*consti32 n_head:i32 n_head_kv:i32 head_dim:i32 kv_width:i32 k_scales:*mutf32 v_scales:*mutf32
+general scale_mul_batch_f32 out:*mutf32 act_scale:*constf32 n:i32 m:i32
+general scale_mul_f32 out:*mutf32 s:*constf32 n:i32
+general softmax_f32 x:*mutf32 row_len:i32 rows:i32
+decode argmax_rows_combine_f32 values:*constf32 indices:*consti32 m:i32 out:*muti32
+decode argmax_rows_partial_f32 logits:*constf32 vocab:i32 m:i32 values:*mutf32 indices:*muti32
+decode attention_exact q:*constf32 k:*constf32 v:*constf32 out:*mutf32 ctrl:*consti32 nkv:i32 dim:i32 scale:f32 proj:*constu8 gate:*constu8
+decode attention_tiled q:*constf32 k:*constf32 v:*constf32 out:*mutf32 ctrl:*consti32 nkv:i32 dim:i32 scale:f32 proj:*constu8 gate:*constu8 mirror:*mutf32
+decode cooperative_projection x:*constf32 gain:*constf32 eps:f32 w:*constu8 scales:*constf32 out:*mutf32 a:*muti8 scale:*mutf32 rows:u32
+decode embedding_gather_batch_f32 table:*constf32 tokens:*consti32 n:i32 m:i32 out:*mutf32
+decode embedding_gather_f32_g table:*constf32 ctrl:*consti32 n:i32 out:*mutf32
+decode gate_norm_quant_i8 x:*constf32 w:*constf32 eps:f32 n:i32 out:*muti8 scale:*mutf32 next_weights:*constu8
+decode gemv a:*consti8 w:*constu8 scale:*constf32 act:*constf32 out:*mutf32 _m:i32 n:i32 k:i32 stride:i32
+decode gemv_add a:*consti8 w:*constu8 scale:*constf32 act:*constf32 residual:*constf32 out:*mutf32 _m:i32 n:i32 k:i32 stride:i32
+decode gemv_batch a:*consti8 w:*constu8 scale:*constf32 act:*constf32 out:*mutf32 _m:i32 n:i32 k:i32 stride:i32
+decode gqa_attention_batch_f32 q:*constf32 k:*constf32 v:*constf32 out:*mutf32 scores:*mutf32 max_ctx:i32 nh:i32 nkv:i32 dim:i32 scale:f32 offset:i32 m:i32
+decode greedy_feedback values:*constf32 indices:*consti32 out:*muti32 ctrl:*muti32
+decode head_bounds h:*constf32 bytes:*consti8 meta:*constf32 estimates:*mutf32 upper:*mutf32
+decode head_bounds3 h:*constf32 bytes:*consti8 meta:*constu32 estimates:*mutf32 upper:*mutf32
+decode head_bounds4 h:*constf32 bytes:*consti8 meta:*constu32 estimates:*mutf32 upper:*mutf32
+decode head_pack3 table:*constu16 bytes:*muti8 meta:*mutf32
+decode head_refine h:*constf32 table:*constu16 estimates:*constf32 upper:*mutf32
+decode head_sign1_refine h:*constf32 bytes:*consti8 meta:*constu32 estimates:*constf32 table:*constu16 upper:*mutf32
+decode head_threshold estimates:*mutf32 h:*constf32 table:*constu16
+decode kv_append_batch_f32 src:*constf32 dst:*mutf32 offset:i32 width:i32 m:i32
+decode lm_head_warp_f16 h:*constf32 table:*constu16 width:i32 vocab:i32 out:*mutf32
+decode packed5_add a:*consti8 w:*constu8 scale:*constf32 act:*constf32 residual:*constf32 out:*mutf32 _m:i32 n:i32 k:i32 stride:i32
+decode packed5_gemv a:*consti8 w:*constu8 scale:*constf32 act:*constf32 out:*mutf32 _m:i32 n:i32 _k:i32 _stride:i32
+decode packed5_norm_qkv x:*constf32 gain:*constf32 eps:f32 w:*constu8 scales:*constf32 out:*mutf32
+decode refresh_keys src:*constf32 mirror:*mutf32 start:u32 end:u32
+decode relu2_gate_f32 gate:*mutf32 up:*constf32 n:i32
+decode residual_add_f32 x:*mutf32 y:*constf32 n:i32
+decode rmsnorm_batch_f32 x:*constf32 w:*constf32 eps:f32 n:i32 _m:i32 out:*mutf32
+decode rmsnorm_quant_batch_i8 x:*constf32 w:*constf32 eps:f32 n:i32 _m:i32 out:*muti8 scale:*mutf32
+decode rmsnorm_quant_i8 x:*constf32 w:*constf32 eps:f32 n:i32 out:*muti8 scale:*mutf32 next_weights:*constu8
+decode rmsnorm_shared_f32 x:*constf32 w:*constf32 eps:f32 n:i32 out:*mutf32
+decode rope_apply_batch_f32 x:*mutf32 cos:*constf32 sin:*constf32 positions:*consti32 nh:i32 dim:i32 m:i32
+decode rope_kv_fused_g q:*mutf32 k:*constf32 v:*constf32 keys:*mutf32 values:*mutf32 cos:*constf32 sin:*constf32 ctrl:*consti32 nh:i32 nkv:i32 dim:i32 width:i32
+decode rope_tiled q:*mutf32 k:*constf32 v:*constf32 keys:*mutf32 values:*mutf32 cos:*constf32 sin:*constf32 ctrl:*consti32 nh:i32 nkv:i32 dim:i32 width:i32 mirror:*mutf32
+qwen4 q35_argmax_final v:*constf32 id:*consti32 n:u32 out:*mutu32
+qwen4 q35_argmax_partial x:*constf32 n:u32 v:*mutf32 id:*muti32
+qwen4 q35_attention q:*constf32 k:*constf32 v:*constf32 y:*mutf32 ctrl:*consti32 heads:u32 kv:u32 dim:u32 scale:f32
+qwen4 q35_attention_rows q:*constf32 k:*constf32 v:*constf32 y:*mutf32 ctrl:*consti32 heads:u32 kv:u32 dim:u32 scale:f32
+qwen4 q35_attn_prep qg:*constf32 k:*constf32 v:*constf32 qn:*constf32 kn:*constf32 freq:*constf32 qout:*mutf32 gout:*mutf32 kc:*mutf32 vc:*mutf32 ctrl:*consti32 heads:u32 kv:u32 dim:u32 rot:u32 eps:f32
+qwen4 q35_attn_prep_rows qg:*constf32 k:*constf32 v:*constf32 qn:*constf32 kn:*constf32 freq:*constf32 qout:*mutf32 gout:*mutf32 kc:*mutf32 vc:*mutf32 ctrl:*consti32 heads:u32 kv:u32 dim:u32 rot:u32 eps:f32
+qwen4 q35_sigmoid_mul x:*mutf32 g:*constf32 n:u32
+qwen4 q35_signed_fwht_rows x:*constf32 y:*mutf32 signs:*constf32 width:u32 n:u32 scale:f32 inverse:u32
+qwen4 q4_expert_swiglu input:*constf32 out:*mutf32 slots:u32 width:u32
+qwen4 q4_moe_combine experts:*constf32 weights:*constf32 gate:*constf32 shared:*constf32 out:*mutf32 m:u32 top:u32 width:u32
+qwen4 q4_router_topk logits:*constf32 ids:*mutu32 weights:*mutf32 m:u32 experts:u32 top:u32
+qwen4 q4m_add hc:*mutf32 embedding:*constf32
+qwen4 q4m_experts w:*constu16 d2:*constu16 scales:*constu16 ids:*constu32 x:*constf32 out:*mutf32 rows:u32 k:u32 stride:u32 packed:u32
+qwen4 q4m_norm hc:*constf32 table:*constu16 ctrl:*consti32 hn:*constf32 en:*constf32 hx:*mutf32 ex:*mutf32
+qwen4 q4r_deltanet_conv_rows raw:*constf32 state:*mutf32 w:*constf32 out:*mutf32 ctrl:*consti32 width:u32 k:u32 m:u32
+qwen4 q4r_deltanet_core x:*constf32 z:*constf32 mixed:*constf32 weights:*constu16 history:*mutf32 filter:*constf32 state:*mutf32 log:*constf32 bias:*constf32 norm:*constf32 out:*mutf32 ctrl:*consti32 kh:u32 vh:u32 h:u32 k:u32 scale:f32 eps:f32
+qwen4 q4r_deltanet_prep_rows conv:*constf32 ba:*constf32 a_offset:u32 log:*constf32 bias:*constf32 kk:*mutf32 qq:*mutf32 beta:*mutf32 dec:*mutf32 kh:u32 vh:u32 width:u32 scale:f32
+qwen4 q4r_gated_rmsnorm_sigmoid_rows core:*constf32 z:*constf32 w:*constf32 out:*mutf32 dim:u32 eps:f32
+qwen4 q4r_gemv_bf16_warp w:*constu16 x:*constf32 y:*mutf32 rows:u32 k:u32 mode:u32 split:u32 inv:f32 cut:u32 second:u32
+qwen4 q4r_gemv_bf16_warp_rows w:*constu16 x:*constf32 stride:u32 y:*mutf32 rows:u32 k:u32 mode:u32 split:u32 inv:f32 m:u32 cut:u32 second:u32
+qwen4 q4r_gemv_q8_warp w:*consti8 s:*constu16 x:*constf32 y:*mutf32 rows:u32 k:u32
+qwen4 q4r_gemv_q8_warp_rows w:*consti8 s:*constu16 x:*constf32 stride:u32 y:*mutf32 pitch:u32 rows:u32 k:u32 m:u32
+qwen4 q4r_group_experts ids:*constu32 m:u32 top:u32 experts:u32 shared:u32 group:u32 slots:*mutu32 items:*mutu32 total:*mutu32
+qwen4 q4r_hc_combine_rows partial:*constf32 low:*mutf32 stride:u32 rows:u32 c:u32 split:u32 inv:f32 m:u32
+qwen4 q4r_hc_dots_rows w:*constu16 xn:*constf32 inv:*constf32 out:*mutf32 rows:u32 h:u32 c:u32 m:u32
+qwen4 q4r_hc_down x:*constf32 state:*mutf32 branch:*constf32 gains:*constf32 mode:u32 norm:*constf32 w:*constu16 partial:*mutf32 normed:*mutf32 rows:u32 h:u32 c:u32 eps:f32
+qwen4 q4r_hc_prep_rows state:*mutf32 branch:*constf32 gains:*constf32 stride:u32 add:u32 norm:*constf32 normed:*mutf32 xn:*mutf32 inverse:*mutf32 h:u32 c:u32 eps:f32
+qwen4 q4r_hc_up w:*constu16 p:*constf32 out:*mutf32 normed:*constf32 mixed:*mutf32 rows:u32 h:u32 c:u32 k:u32 inv:f32
+qwen4 q4r_hc_up_combine_rows w:*constu16 low:*constf32 stride:u32 normed:*constf32 mixed:*mutf32 h:u32 c:u32 k:u32 m:u32
+qwen4 q4r_init_streams input:*constf32 out:*mutf32 h:u32 c:u32
+qwen4 q4r_init_streams_rows input:*constf32 out:*mutf32 h:u32 c:u32 stride:u32 m:u32
+qwen4 q4r_inject x:*mutf32 y:*constf32 w:*constf32 h:u32 c:u32
+qwen4 q4r_inject_rows x:*mutf32 y:*constf32 w:*constf32 h:u32 c:u32 stride:u32 m:u32
+qwen4 q4r_moe_combine x:*constf32 w:*constf32 g:*constf32 y:*mutf32 h:u32 top:u32 experts:u32
+qwen4 q4r_moe_combine_rows x:*constf32 w:*constf32 g:*constf32 y:*mutf32 h:u32 top:u32
+qwen4 q4r_ple_conv x:*mutf32 gated:*constf32 normed:*constf32 state:*mutf32 w:*constf32 width:u32 k:u32 d:u32
+qwen4 q4r_ple_conv_rows x:*mutf32 gated:*constf32 normed:*constf32 state:*mutf32 w:*constf32 width:u32 k:u32 d:u32 m:u32
+qwen4 q4r_ple_gate kv:*constf32 x:*constf32 nk:*constf32 nq:*constf32 nc:*constf32 gated:*mutf32 out:*mutf32 h:u32 c:u32 eps:f32
+qwen4 q4r_ple_gate_rows kv:*constf32 x:*constf32 nk:*constf32 nq:*constf32 nc:*constf32 gated:*mutf32 out:*mutf32 h:u32 c:u32 eps:f32
+qwen4 q4s_bounds codes:*consti8 meta:*constf32 x:*constf32 upper:*mutf32 lower:*mutf32 n:u32
+qwen4 q4s_cutoff bounds:*constf32 n:u32 out:*mutf32
+qwen4 q4s_pack w:*constu16 codes:*muti8 meta:*mutf32 n:u32
+qwen4 q4s_refine w:*constu16 x:*constf32 cutoff:*constf32 y:*mutf32 n:u32
+qwen4 qwen35_deltanet_recurrent_rows128 state:*mutf32 kk:*constf32 qq:*constf32 value:*constf32 beta:*constf32 decay:*constf32 core:*mutf32 vd:u32 group:u32 tokens:u32 key_width:u32 value_stride:u32 heads:u32 write_state:u32
+qwen4 qwen35_deltanet_recurrent_step state:*mutf32 kk:*constf32 qq:*constf32 value:*constf32 beta:*constf32 decay:*constf32 core:*mutf32 kd:u32 vd:u32 group:u32
+qwen4 salt_v2_stream_f32_experts x:*constf32 d:*constu64 ids:*constu32 out:*mutf32 slots:u32 rows:u32 experts:u32 group:u32 stride:u32 k:u32 _bytes:u32
+qwen4 salt_v2_stream_f32_multi x:*constf32 tensors:*constu64 count:u32 rows:u32 k:u32 _bytes:u32
+qwen4 salt_v2_stream_rows_experts x:*constf32 d:*constu64 items:*constu32 count:*constu32 ids:*constu32 out:*mutf32 rows:u32 experts:u32 group:u32 stride:u32 k:u32 _bytes:u32
+qwen4 salt_v2_stream_rows_f32 x:*constf32 tensors:*constu64 count:u32 rows:u32 k:u32 _bytes:u32 m:u32
+qualification tritium_qualification_poison_context

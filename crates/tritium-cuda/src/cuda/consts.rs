@@ -1,8 +1,8 @@
 //! Kernel entry-point symbols, launch-geometry constants and embedded PTX
 //! for the CUDA backend (P2a split: move-only from `cuda/mod.rs`; every
-//! symbol must match its `extern "C"` twin in the `.cu` sources).
+//! symbol must match the name in the Rust launch inventory).
 
-/// Kernel entry point — must match the `extern "C"` symbol in the `.cu` file.
+/// Kernel entry point — must match the exported Rust kernel name.
 /// (cudarc 0.19 keys modules by the returned [`CudaModule`] handle, not by a
 /// registered module name, so only the function symbol is needed.)
 pub(super) const KERNEL_NAME: &str = "tq2_0_add_mpgemm";
@@ -132,7 +132,7 @@ pub(super) const KERNEL_NAME_ROPE_KV_FUSED: &str = "rope_kv_fused_g";
 pub(super) const KERNEL_NAME_ATTN_WARP: &str = "gqa_attention_decode_warp_g";
 /// Split decode attention (v1.x): ctx-parallel scores fan-out + per-head 128-thread
 /// softmax/weighted reduce. Bit-identical to the warp kernel (no f32 sum reordered);
-/// measured 2×–9× over it across context lengths. `SCORE_CHUNK` mirrors decode.cu.
+/// measured 2×–9× over it across context lengths. `SCORE_CHUNK` mirrors general.rs.
 pub(super) const KERNEL_NAME_ATTN_SCORES: &str = "gqa_attention_scores_g";
 pub(super) const KERNEL_NAME_ATTN_REDUCE: &str = "gqa_attention_reduce_g";
 /// BASTION tree-verify attention (ADR 0014): batch attention where row `i`
@@ -147,7 +147,7 @@ pub(super) const KERNEL_NAME_ARGMAX_COMBINE: &str = "argmax_rows_combine_f32";
 pub(super) const KERNEL_NAME_DRAFT_CHAIN_ADVANCE: &str = "draft_chain_advance";
 /// Max tokens per device-side draft chain (the DraftPolicy cap is 40).
 pub(super) const DRAFT_CHAIN_MAX: usize = 64;
-/// Keep in sync with `ARGMAX_CHUNKS` in decode.cu.
+/// Keep in sync with the argmax grid in general.rs.
 pub(super) const ARGMAX_CHUNKS: usize = 16;
 pub(super) const KERNEL_NAME_ATTN_TREE_SCORES_CTRL: &str = "gqa_attention_tree_scores_ctrl_g";
 pub(super) const KERNEL_NAME_ATTN_TREE_REDUCE_CTRL: &str = "gqa_attention_tree_reduce_ctrl_g";
@@ -167,7 +167,7 @@ pub(super) const KERNEL_NAME_ATTN_TREE_FUSED_CTRL_H: &str = "gqa_attention_tree_
 pub(super) const KERNEL_NAME_ATTN_TREE_FUSED_NB: &str = "gqa_attention_tree_fused_nb_g";
 pub(super) const KERNEL_NAME_ATTN_TREE_FUSED_NB_H: &str = "gqa_attention_tree_fused_nb_h";
 /// Node-blocked tree partials: prefix keys per slice (keep in sync with
-/// decode.cu's TREE_NB_SLICE) and the one-node-per-warp bucket cap.
+/// the slice width in general.rs) and the one-node-per-warp bucket cap.
 pub(super) const TREE_NB_SLICE: usize = 512;
 pub(super) const TREE_NB_MAX_NODES: usize = 8;
 /// Prefix length at/above which the dual-graph dispatch replays the
@@ -187,7 +187,7 @@ pub(super) const KERNEL_NAME_ATTN_TREE_FUSED_SLOTS_PAGED: &str =
 pub(super) const KERNEL_NAME_ATTN_TREE_FUSED_SLOTS_PAGED_H: &str =
     "gqa_attention_tree_fused_slots_paged_h";
 /// Threads per fused-tree-attention block — keep in sync with
-/// `TREE_FUSED_THREADS` in decode.cu.
+/// the fused block size in general.rs.
 pub(super) const TREE_FUSED_THREADS: u32 = 256;
 /// The fused kernel's lane→quad map caps head_dim at 4·32 (host guard).
 pub(super) const TREE_FUSED_HDMAX: usize = 128;
@@ -225,7 +225,7 @@ pub(super) const KERNEL_NAME_ATTN_TREE_SCORES_SLOTS_PAGED_H: &str =
 pub(super) const KERNEL_NAME_ATTN_TREE_REDUCE_SLOTS_PAGED_H: &str =
     "gqa_attention_tree_reduce_slots_paged_h";
 pub(super) const KERNEL_NAME_ATTN_TREE_REDUCE: &str = "gqa_attention_tree_reduce_g";
-/// Keys per scores-block — keep in sync with `SCORE_CHUNK` in decode.cu.
+/// Keys per scores-block — keep in sync with the score tile in general.rs.
 pub(super) const ATTN_SCORE_CHUNK: usize = 128;
 /// Threads per reduce block — keep ≤ its `s_red[256]` scratch and a power of two.
 pub(super) const ATTN_REDUCE_THREADS: u32 = 128;
@@ -245,15 +245,14 @@ pub(super) const KERNEL_NAME_LM_HEAD_TILED_I8: &str = "lm_head_tiled_i8";
 pub(super) const KERNEL_NAME_RMSNORM_BATCH: &str = "rmsnorm_batch_f32";
 pub(super) const KERNEL_NAME_EMBED_BATCH: &str = "embedding_gather_batch_f32";
 pub(super) const KERNEL_NAME_ROPE_BATCH: &str = "rope_apply_batch_f32";
-// (act_quant_batch_f32 remains in decode.cu but has no host consumer since the
+// (act_quant_batch_f32 remains in general.rs but has no host consumer since the
 // batch paths moved to the i8 quant + dp4a GEMMs — see KERNEL_NAME_ACT_QUANT_BATCH_I8.)
 pub(super) const KERNEL_NAME_SCALE_BATCH: &str = "scale_mul_batch_f32";
 pub(super) const KERNEL_NAME_KV_APPEND_BATCH: &str = "kv_append_batch_f32";
 pub(super) const KERNEL_NAME_ATTN_BATCH: &str = "gqa_attention_batch_f32";
 /// v2 order-preserving prefill attention twins (one block per (row, head),
 /// shared-staged K + shared scores; bit-identical to the rev-1 batch kernels).
-/// The host-side dispatch bounds below MUST mirror decode.cu's
-/// `ATTN_V2_HDMAX` / `ATTN_V2_MAX_CTX` / `ATTN_V2_THREADS` defines.
+/// The dispatch bounds match the shared array and launch geometry in general.rs.
 pub(super) const KERNEL_NAME_ATTN_BATCH_V2: &str = "gqa_attention_batch_v2_f32";
 pub(super) const KERNEL_NAME_ATTN_BATCH_V2_H: &str = "gqa_attention_batch_v2_h";
 /// Max head_dim the v2 attention kernel's shared K stage is sized for.
@@ -266,7 +265,7 @@ pub(super) const ATTN_V2_THREADS: u32 = 128;
 /// v3 Q-blocked prefill attention twins (BQ query rows share each staged
 /// K/V chunk; scores in the global scratch, so NO ctx bound — only the
 /// head_dim <= ATTN_V2_HDMAX cap applies). Values below MUST mirror the
-/// decode.cu `ATTN_V3_*` defines (pinned by test).
+/// geometry of both v3 kernels in general.rs (pinned by test).
 pub(super) const KERNEL_NAME_ATTN_BATCH_V3: &str = "gqa_attention_batch_v3_f32";
 pub(super) const KERNEL_NAME_ATTN_BATCH_V3_H: &str = "gqa_attention_batch_v3_h";
 /// Query rows per v3 attention block.
@@ -288,13 +287,13 @@ pub(super) const KERNEL_NAME_ATTN_SPLIT_PARTIAL_PAGED: &str =
     "gqa_attention_split_partial_paged_f32";
 /// ADR 0036 L6 stage 2: f16 twins of the batched M=N decode's KV kernels
 /// (byte batch arenas on the f16 rung; scalar-per-lane loads coalesce, see
-/// the decode.cu body doc).
+/// the half-precision attention code in general.rs).
 pub(super) const KERNEL_NAME_KV_APPEND_MDECODE_H: &str = "kv_append_mdecode_h";
 pub(super) const KERNEL_NAME_KV_APPEND_MDECODE_PAGED_H: &str = "kv_append_mdecode_paged_h";
 pub(super) const KERNEL_NAME_ATTN_SPLIT_PARTIAL_H: &str = "gqa_attention_split_partial_h";
 pub(super) const KERNEL_NAME_ATTN_SPLIT_PARTIAL_PAGED_H: &str =
     "gqa_attention_split_partial_paged_h";
-/// Tokens per KV page (ADR 0025). MUST equal decode.cu's KV_PAGE_TOKENS —
+/// Tokens per KV page (ADR 0025). MUST equal the page size in general.rs —
 /// the paged==dense bit-equality gate breaks instantly on a mismatch.
 pub const KV_PAGE_TOKENS: usize = 256;
 
@@ -467,7 +466,7 @@ pub(super) const KERNEL_NAME_DELTANET_ROWS128: &str = "qwen35_deltanet_recurrent
 /// Destructive release-qualification kernel. Never used by model dispatch.
 #[cfg(feature = "device-loss-qualification")]
 pub(super) const KERNEL_NAME_QUALIFICATION_POISON: &str = "tritium_qualification_poison_context";
-/// Row-tile of [`KERNEL_NAME_LM_HEAD_TILED_F16`] — keep in sync with `LMHEAD_ROW_TILE` in decode.cu.
+/// Row-tile of [`KERNEL_NAME_LM_HEAD_TILED_F16`] — keep in sync with the row tile in general.rs.
 pub(super) const LMHEAD_ROW_TILE: u32 = 8;
 /// Threads per block for `act_quant_int8_per_token` — must match the kernel's
 /// `ACT_QUANT_THREADS` (its shared reduction is sized for this, a power of two).
@@ -507,24 +506,21 @@ pub(super) const TILED_K_MAX: usize = 8_192;
 /// until the IMMA tensor-core kernel lands (WF-A part 2).
 pub(super) const TILED_M_MAX: usize = 64;
 
-/// The PTX produced by `build.rs` (`nvcc -ptx`). Embedded at compile time so the
+/// CUDA Rust PTX embedded by the host build after a digest check. The
 /// backend needs no PTX file on disk at runtime.
 pub(super) const TQ2_0_ADD_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/tq2_0_add.ptx"));
-/// The IMMA prefill kernel + the on-device act-quant kernel, compiled by `build.rs`
-/// to a SECOND PTX target at `compute_80` (the `mma.m16n8k32` int8 shape needs
-/// sm_80+, above the add kernel's sm_75 floor). Embedded the same way.
+/// IMMA prefill and on-device activation quantization use the same target
+/// as the rest of the bundle, including split fragments for Turing.
 pub(super) const TQ2_0_IMMA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/tq2_0_imma.ptx"));
-/// The device-resident decode kernels (v0.3.1), compiled `--fmad=false` so they
-/// reproduce the host f32 ops bit-for-bit. Embedded the same way as the others.
+/// General device-resident decode and KV operations.
 pub(super) const DECODE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
-/// The v0.50 training backward kernels (gA/gW/gs), compiled `--fmad=false` so they
-/// match the host CPU vjp oracle bit-for-bit. Embedded the same way as the others.
+/// Training gradients checked against the host CPU VJP oracle.
 pub(super) const TRAIN_GRAD_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/train_grad.ptx"));
-/// Direct SALT V2 D2/B3/S34 kernel, compiled with FMA contraction disabled.
+/// Direct SALT V2 D2/B3/S34 kernel.
 pub(super) const SALT_V2_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/salt_v2.ptx"));
-/// Tensor-core SALT V2 GEMM PTX (compute_80).
+/// Tensor-core SALT V2 GEMM PTX.
 pub(super) const SALT_V2_MMA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/salt_v2_mma.ptx"));
-/// DFlash speculative drafter kernels PTX (compute_80).
+/// DFlash speculative drafter kernels PTX.
 pub(super) const DFLASH_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/dflash.ptx"));
 /// Gated DeltaNet recurrent-step PTX.
 pub(super) const QWEN35_DELTANET_PTX: &str =
@@ -534,7 +530,7 @@ pub(super) const QWEN35_DECODE_PTX: &str =
     include_str!(concat!(env!("OUT_DIR"), "/qwen35_decode.ptx"));
 /// Qwen4 MoE routing, expert SwiGLU and combine kernels PTX.
 pub(super) const QWEN4_MOE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/qwen4_moe.ptx"));
-/// Qwen4 resident decode kernels (`kernels/qwen4_resident.cu`).
+/// Qwen4 resident decode kernels (`device/qwen4_resident.rs`).
 pub(super) const QWEN4_RESIDENT_PTX: &str =
     include_str!(concat!(env!("OUT_DIR"), "/qwen4_resident.ptx"));
 

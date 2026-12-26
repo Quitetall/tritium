@@ -19,6 +19,7 @@ tritium-nn = { workspace = true }
 tritium-spec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ciborium = { workspace = true }
 blake3 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
@@ -40,16 +41,24 @@ http-body = { workspace = true, optional = true }
 tritium-cpu = { workspace = true, optional = true }
 tritium-cuda = { workspace = true, optional = true, features = ["cuda"] }
 tritium-runtime = { workspace = true, optional = true }
-tritium-format = { workspace = true, optional = true }
+tritium-format = { workspace = true }
 tritium-evidence = { workspace = true, optional = true }
 tritium-schema = { workspace = true, optional = true }
 
 [features]
 default = []
 host-qtea = ["serve", "tritium-nn/host-qtea"]
-serve = ["dep:tokio", "dep:axum", "dep:tower", "dep:async-stream", "dep:futures-core", "dep:http-body", "dep:blake3", "dep:getrandom", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing", "dep:tracing-futures", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:tritium-cpu", "dep:tritium-runtime", "dep:tritium-format", "dep:tritium-evidence", "dep:tritium-schema", "tritium-nn/tokenizer"]
-# Link the CUDA backend so `--backend cuda` can resolve (needs nvcc at build time).
-cuda = ["serve", "dep:tritium-cuda", "tritium-nn/cuda"]
+serve = ["dep:tokio", "dep:axum", "dep:tower", "dep:async-stream", "dep:futures-core", "dep:http-body", "dep:blake3", "dep:getrandom", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing", "dep:tracing-futures", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:tritium-cpu", "dep:tritium-runtime", "dep:tritium-evidence", "dep:tritium-schema", "tritium-nn/tokenizer"]
+# Open and check a Qwen4-35B-A3B ternary checkpoint for serving (`qwen4::open`):
+# the source tokenizer, PLE table and stop ids. Host-only, without the HTTP server,
+# so `tritium-ai` shares the engine's loader without an HTTP runtime.
+qwen4 = ["tritium-nn/tokenizer"]
+# The resident Qwen4 generator on the CUDA backend (`qwen4::Qwen4Resident`),
+# without the HTTP server. `cuda` implies it.
+qwen4-cuda = ["qwen4", "dep:tritium-cuda", "tritium-nn/cuda", "dep:blake3"]
+# Link the CUDA backend so `--backend cuda` can resolve (requires the pinned Rust images).
+# A cuda build also serves Qwen4 (`--source <checkpoint dir>`).
+cuda = ["serve", "qwen4-cuda", "dep:tritium-cuda", "tritium-nn/cuda"]
 # CUDA release-image-only fault gate; omitted from normal library/server builds.
 device-loss-qualification = ["cuda", "tritium-cuda/device-loss-qualification"]
 # Gated real-model end-to-end test (needs TRITIUM_SERVE_E2E=1 + TRITIUM_MODEL_PATH).
