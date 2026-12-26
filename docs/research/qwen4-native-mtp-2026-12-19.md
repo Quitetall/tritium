@@ -69,15 +69,36 @@ Stops count as lost capacity. A serial step retires the draft for the rest
 of the request. The JSONL `adaptive` flag distinguishes adaptive legs from
 serial controls; use each round's depth, not the top-level zero.
 
-For local experiments only, use the checked run and its trusted launcher
-manifest to pin a profile. Do not treat a hash as independent approval.
-The manifest maps raw file stem to exact command in `commands`, absolute
-input names to SHA-256 in `sha256`. Keep sibling `.samples` and `.log`.
-The verifier output contains the raw and telemetry SHA-256, checked count,
-ready record and five serial/trial pairs per metric. The supplied local
-run includes these files, the checker, and exact command lines.
+### Replay and pin an adaptive calibration
+
+Run the [offline verifier](../../scripts/qwen4_mtp_audit.py) on the complete
+five-block `auto` log. Use the original 14 forced traces as `TRACE` and
+the CPU BF16 replay (`refreshed-cpu.json`) as `CPU`. The latter measures
+draft disagreement separately from the required target decisions.
+The verifier needs Python 3.11 or newer. Profile creation also needs
+the Python `blake3` package. Use a new path for `CHECKED`.
+
+Keep the sibling `.samples` and `.log` files from the same monitored run.
+Sample every 1.5 seconds. A gap of three seconds or more invalidates the
+replay. Each sample records UTC, GPU readings, CPU pressure, the PID,
+executable and memory of each compute process, and competing clients. The log
+records the physical GPU, start, each completed block and leg, and exit
+status. Keep the original admission and contention checks in the launcher.
+Replay can only check recorded samples.
+
+The trusted launcher manifest maps the raw file stem to the exact command
+in `commands` and absolute input paths to SHA-256 in `sha256`. Include
+the binary, target manifest, prepack index, both drafts for P2, traces,
+CPU control and requests. The profile builder checks those inputs and
+independently recomputes the report, including the five paired samples
+per metric. A consistent change to every leg must still fail. The serial
+pin covers the ordered request IDs, rendered prompt IDs, output IDs
+including stops and consumed positions from the first serial leg of the
+[December 14 pilot](qwen4-live-mtp-2026-12-14.md). Profile creation does
+not authorize a performance or release claim.
 
 ```sh
+python3 -B scripts/qwen4_mtp_audit.py "$RAW" "$REQUESTS" "$TRACE" "$CPU" "$CHECKED"
 python3 scripts/qwen4-mtp-profile.py "$RAW" "$CHECKED" "$REQUESTS" "$IMAGE" "$DRAFT" "$OUT" "$INPUTS" --compact "$P2"
 TRITIUM_QWEN4_MTP_PROFILE="$OUT/$HASH" "$BIN/qwen4_pilot" "$B3" < "$REQUESTS"
 ```
