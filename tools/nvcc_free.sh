@@ -24,6 +24,7 @@ export PATH="$work/bin:$PATH"
 export TRITIUM_NVCC_GATE_RUN="$work"
 timeout 480 strace -ff -qq -y -s 4096 -e signal=none \
   -e trace=execve,execveat,open,openat,openat2 -o "$work/syscalls" \
-  cargo build --locked --release -p tritium-cuda --features cuda
+  cargo build --locked --release -p tritium-cuda --features cuda \
+    --message-format=json-render-diagnostics >"$work/cargo.jsonl"
 timeout 90 python3 -B tools/cuda_runtime.py --verify-build-trace "$work"
 echo "NVCC-free build passed ($TRITIUM_NVCC_FREE)"

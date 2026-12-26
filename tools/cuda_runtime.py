@@ -205,8 +205,44 @@ def trace_execution(lines, binary):
     require(driver, "no CUDA driver library opened")
 
 
+def cuda_builder(lines):
+    """Cargo reports a custom build as a filename, even when executable is null."""
+    crate = ROOT / "crates/tritium-cuda"
+    candidates = []
+    finished = False
+    for line in lines:
+        require(not finished, "messages after the build finished")
+        msg = json.loads(line)
+        if msg["reason"] == "build-finished":
+            require(msg["success"] is True, "failed CUDA build")
+            finished = True
+        elif (
+            msg["reason"] == "compiler-artifact"
+            and msg["manifest_path"] == str(crate / "Cargo.toml")
+            and msg["target"]["kind"] == ["custom-build"]
+            and msg["target"]["src_path"] == str(crate / "build.rs")
+        ):
+            features = msg["features"]
+            require(
+                isinstance(features, list)
+                and "cuda" in features
+                and "device-loss-qualification" not in features,
+                "unexpected CUDA build features",
+            )
+            paths = msg["filenames"]
+            require(
+                isinstance(paths, list) and len(paths) == 1 and Path(paths[0]).is_absolute(),
+                "ambiguous CUDA builder",
+            )
+            candidates.append(paths[0])
+    require(finished and len(candidates) == 1, "expected one CUDA build-script artifact")
+    return candidates[0]
+
+
 def trace_build(directory):
     """Check every process and attribute the image reads to the CUDA build script."""
+    with (directory / "cargo.jsonl").open(encoding="utf-8") as stream:
+        builder = cuda_builder(stream)
     manifest = ROOT / "crates/tritium-cuda-kernels/modules.txt"
     modules = {line.split()[0] for line in manifest.read_text().splitlines()}
     modules.remove("qualification")
@@ -223,10 +259,7 @@ def trace_build(directory):
                     continue
                 call, name, _ = parsed
                 if call.startswith("exec"):
-                    exe = Path(name)
-                    in_build = exe.name == "build-script-build" and bool(
-                        re.fullmatch(r"tritium-cuda-[0-9a-f]+", exe.parent.name)
-                    )
+                    in_build = name == builder
                     builders += int(in_build)
                     continue
                 if not in_build or not re.search(r"(?:, |flags=)O_RDONLY(?:[|,)])", line):

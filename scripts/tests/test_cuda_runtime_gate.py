@@ -148,7 +148,7 @@ class RuntimeGate(unittest.TestCase):
     def build_records(self):
         return [
             'execve("/usr/bin/cargo", ["cargo", "build"], 0x12) = 0',
-            'execve("/a/build/tritium-cuda-12ab34/build-script-build", [], 0x1) = 0',
+            f'execve("{self.builder}", [], 0x1) = 0',
         ] + [
             f'openat(AT_FDCWD</a>, "/images/{m}/ptx/{m}.ptx", O_RDONLY|O_CLOEXEC) = 3</cache/{m}>'
             for line in (gate.ROOT / "crates/tritium-cuda-kernels/modules.txt")
@@ -157,12 +157,65 @@ class RuntimeGate(unittest.TestCase):
             if (m := line.split()[0]) != "qualification"
         ]
 
-    def build_trace(self, *traces):
+    builder = "/a/build/tritium-cuda-12ab34/build-script-build"
+
+    def build_messages(self, filename):
+        crate = gate.ROOT / "crates/tritium-cuda"
+        return [
+            {
+                "reason": "compiler-artifact",
+                "manifest_path": str(crate / "Cargo.toml"),
+                "target": {"kind": ["custom-build"], "src_path": str(crate / "build.rs")},
+                "features": ["cuda", "default"],
+                "filenames": [filename],
+            },
+            {"reason": "build-finished", "success": True},
+        ]
+
+    def build_trace(self, *traces, messages=None):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
+            if messages is None:
+                messages = self.build_messages(self.builder)
+            (directory / "cargo.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in messages), encoding="utf-8"
+            )
             for i, lines in enumerate(traces):
                 (directory / f"syscalls.{i + 1}").write_text("\n".join(lines) + "\n")
             return gate.trace_build(directory)
+
+    def test_build_follows_the_cargo_reported_executable(self):
+        path = "/a/build/tritium-cuda/640be98500d25892/out/build_script_build"
+        rows = [line.replace(self.builder, path) for line in self.build_records()]
+        messages = self.build_messages(path)
+        self.assertEqual(self.build_trace(rows, messages=messages), 16)
+        with self.assertRaises(ValueError):
+            self.build_trace(rows)
+        with self.assertRaises(ValueError):
+            self.build_trace(self.build_records(), messages=messages)
+        with self.assertRaises(ValueError):
+            self.build_trace(rows, rows, messages=messages)
+        with self.assertRaises(ValueError):
+            self.build_trace(rows[:2], self.build_records(), messages=messages)
+
+    def test_build_requires_one_matching_artifact_and_a_completed_build(self):
+        artifact, done = self.build_messages(self.builder)
+        for messages in (
+            [], [done], [artifact], [artifact, artifact, done], [artifact, done, done],
+            [done, artifact], [artifact, {**done, "success": False}],
+            [{**artifact, "features": []}, done],
+            [{**artifact, "features": "not-cuda"}, done],
+            [{**artifact, "features": ["cuda", "device-loss-qualification"]}, done],
+            [{**artifact, "manifest_path": "/elsewhere/Cargo.toml"}, done],
+            [{**artifact, "target": {**artifact["target"], "kind": ["lib"]}}, done],
+            [{**artifact, "target": {**artifact["target"], "src_path": "/elsewhere/build.rs"}}, done],
+            [{**artifact, "filenames": []}, done],
+            [{**artifact, "filenames": self.builder}, done],
+            [{**artifact, "filenames": [self.builder, "/a/other"]}, done],
+            [{**artifact, "filenames": ["relative/build-script-build"]}, done],
+        ):
+            with self.subTest(messages=messages), self.assertRaises(ValueError):
+                self.build_trace(self.build_records(), messages=messages)
 
     def test_build_requires_the_consumer_and_its_image_reads(self):
         rows = self.build_records()
