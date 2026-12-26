@@ -20,25 +20,31 @@ Local read-only probes: `nvcc --version` and `tileiras --version` in
 matched their pins. Keep [cuTile's stable workspace](https://github.com/NVIDIA/cuda-rust/blob/6450374d9b346a46c0de11f283ebd4d8db036622/cutile-rs/rust-toolchain.toml)
 separate from [Oxide's backend environment](../../benches/oxide-parity/device.sh#L5-L11).
 
-## Exactness against the resident CUDA implementation
+## Exactness against the historical CUDA implementation
 
-- **Q8_0 first:** For [q4r_gemv_q8_warp](../../crates/tritium-cuda/kernels/qwen4_resident.cu#L1090-L1114),
+The links below pin the controls used for this comparison. The
+[replacement map](../experiments/cuda/ada-replacements-20261224/README.md)
+connects them to the [Rust resident kernels](../../crates/tritium-cuda-kernels/device/qwen4_resident.rs),
+[SALT](../../crates/tritium-cuda-kernels/device/salt.rs) and
+[MTP](../../crates/tritium-cuda-kernels/device/qwen4.rs).
+
+- **Q8_0 first:** For [q4r_gemv_q8_warp](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/qwen4_resident.cu#L1090-L1114),
   keep FP32 activations. Each logical lane visits chunks `lane + 32j`.
-  [Sign-extend 16 codes](../../crates/tritium-cuda/kernels/qwen4_resident.cu#L387-L416), chain 16
+  [Sign-extend 16 codes](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/qwen4_resident.cu#L387-L416), chain 16
   FP32 FMAs from zero, then FMA the partial with the FP16 scale shared by
   two chunks. Scaling each weight first changes the rounding.
-- **BF16:** [dot8](../../crates/tritium-cuda/kernels/qwen4_resident.cu#L46-L65) widens weights
-  and chains eight FP32 FMAs. Preserve the [split stores and epilogue](../../crates/tritium-cuda/kernels/qwen4_resident.cu#L471-L505).
+- **BF16:** [dot8](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/qwen4_resident.cu#L46-L65) widens weights
+  and chains eight FP32 FMAs. Preserve the [split stores and epilogue](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/qwen4_resident.cu#L471-L505).
   Rounding activations to BF16 for MMA is a different experiment.
 - **P2 routed experts:** The [target prepack](../adr/0197-qwen4-local-expert-prepack.md)
-  uses two B3 planes per 256 columns. The [SALT stream](../../crates/tritium-cuda/kernels/salt_v2.cu#L955-L1027)
+  uses two B3 planes per 256 columns. The [SALT stream](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/salt_v2.cu#L955-L1027)
   consumes 13 words per plane, splits word 6 at the 128-trit scale boundary
-  and skips four padding positions in word 12. The [MTP draft](../../crates/tritium-cuda/kernels/qwen4_mtp.cuh#L30-L65)
+  and skips four padding positions in word 12. The [MTP draft](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/qwen4_mtp.cuh#L30-L65)
   instead reads two D2 planes or BF16 directly. Do not time a dense
   expansion or substitute one representation for the other.
 
 Tile IR [leaves reduction order to the implementation](https://docs.nvidia.com/cuda/tile-ir/latest/sections/operations.html#cuda-tile-reduce).
-Repeatability does not imply parity with [Tritium's XOR tree](../../crates/tritium-cuda/kernels/qwen4_resident.cu#L20-L26).
+Repeatability does not imply parity with [Tritium's XOR tree](https://github.com/Quitetall/tritium/blob/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels/qwen4_resident.cu#L20-L26).
 For lane-zero output, test a tile of 32 logical partials with explicit
 [FP32 FMA and sub-tile extraction](https://github.com/NVIDIA/cuda-rust/blob/6450374d9b346a46c0de11f283ebd4d8db036622/cutile-rs/cutile-book/reference/dsl-api.md#L554-L681):
 add lower and upper halves at widths 16, 8, 4, 2, 1 in sequence.
