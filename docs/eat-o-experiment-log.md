@@ -444,3 +444,24 @@ matched the frozen CPU checkpoints. Both datasets passed short memcheck
 and synccheck runs. The event median was 142.346 ms for a full replay,
 excluding setup, transfers and validation. This result covers a research
 rule with two i16 counters per edge and zero hysteresis.
+
+## 2026-12-23 · State and transition comparisons
+
+The [state study](experiments/eat-o/p2-state-20261223/results.md) and
+[rounding study](experiments/eat-o/p2-rounding-20261223/results.md)
+found that compressing both evidence fields to bytes lost accuracy.
+Stochastic rounding retained more small updates and increased reversals.
+The [joint direct rule](experiments/eat-o/p2-levels-20261223/results.md)
+used one 16-bit word per edge but trailed matched STE. The
+[layer-rate study](experiments/eat-o/p2-layer-rates-20261223/results.md)
+selected the same hidden and output shifts for the direct rule.
+
+## 2026-12-26 · Credit across quantized activation boundaries
+
+[Probe3](experiments/eat-o/p2-probes-20261226/results.md) improved MNIST
+validation accuracy by 0.745 percentage points and Fashion-MNIST by 1.795
+over adjacent direct credit. Every direct arm kept 16 bits per edge and
+moved by at most one level. The eight-level probe gained 2.510 points
+on clothing and remained 0.410 below STE. Wider probes cost CPU time.
+None of the 112 runs used a test file. Keep this research separate from
+the public optimizer and its CUDA checkpoint contract.

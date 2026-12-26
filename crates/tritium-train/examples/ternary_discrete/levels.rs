@@ -56,6 +56,73 @@ impl Benefit {
     }
 }
 
+// Score the nearest reachable change in hidden activation in each direction.
+// Distance zero means the bin cannot change within the legal search radius.
+// A pixel is at most 255, so the first crossing changes h by exactly one.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Crossing {
+    distance: usize,
+    credit: i64,
+}
+
+fn crossings(raw: i32, x: i32, level: i32, radius: i32, linear: i64, square: i64) -> [Crossing; 2] {
+    debug_assert!((1..=255).contains(&x));
+    let h = bank::activation(raw);
+    let probe = |gap: i32, room: i32, gain: i64| {
+        if gap > x * room.min(radius) {
+            return Crossing::default();
+        }
+        let d = (gap + x - 1) / x;
+        Crossing {
+            distance: d as usize,
+            credit: gain / i64::from(d),
+        }
+    };
+    let up = probe((h + 1) * 768 - raw, LIMIT - level, -linear - square);
+    let down = if h == 0 {
+        Crossing::default()
+    } else {
+        // Strictly below h * 768. Equality stays in the same bin.
+        probe(raw - h * 768 + 1, level + LIMIT, linear - square)
+    };
+    [up, down]
+}
+
+#[derive(Default)]
+struct ProbeStats {
+    reachable: [u64; 8],
+    positive: [u64; 8],
+    negative: [u64; 8],
+    retained: [u64; 8],
+    triggered: [u64; 8],
+}
+impl ProbeStats {
+    fn record(&mut self, probes: [Crossing; 2], shift: u32, diff: i32) {
+        for (item, dir) in probes.into_iter().zip([1, -1]) {
+            let Some(i) = item.distance.checked_sub(1) else {
+                continue;
+            };
+            self.reachable[i] += 1;
+            self.positive[i] += u64::from(item.credit > 0);
+            self.negative[i] += u64::from(item.credit < 0);
+            self.retained[i] += u64::from(pair_delta(item.credit, shift) > 0);
+            self.triggered[i] += u64::from(diff == dir);
+        }
+    }
+    fn report(&self) -> Value {
+        json!({
+            "reachable": self.reachable, "positive": self.positive,
+            "negative": self.negative, "retained": self.retained, "triggered": self.triggered
+        })
+    }
+}
+
+#[inline]
+fn pair_delta(signal: i64, shift: u32) -> i64 {
+    let s = shift + 5;
+    (signal.abs() * 32 / 9 + (1_i64 << (s - 1))) >> s
+}
+
 #[derive(Default)]
 struct Counters {
     signals: u64,
@@ -70,11 +137,14 @@ struct Counters {
     minus: u64,
     opposed: u64,
     planes: [Stats; 2],
+    numerator: Stats,
+    probes: ProbeStats,
 }
 impl Counters {
     fn new() -> Self {
         Self {
             planes: [Stats::new(COUNT), Stats::new(COUNT)],
+            numerator: Stats::new(COUNT),
             ..Self::default()
         }
     }
@@ -83,6 +153,8 @@ impl Counters {
             return;
         }
         self.transitions += 1;
+        let mut previous = old as i8;
+        self.numerator.change(i, &mut previous, new as i8);
         self.hidden_transitions += u64::from(i < SPLIT);
         self.skips += u64::from(old.abs_diff(new) > 1);
         self.distance += u64::from(old.abs_diff(new));
@@ -110,6 +182,7 @@ impl Counters {
 
 trait Rule {
     const STE: bool = false;
+    const RADIUS: i32 = 0;
     fn initial(q: i32) -> u16;
     fn valid(word: u16) -> bool;
     fn level(word: u16) -> i32;
@@ -160,8 +233,11 @@ impl<const STE: bool> Rule for Carry<STE> {
 // contain pending benefits only for legal transitions from that level.
 // There is no latent weight. Losing evidence cannot move the level.
 // Decay is in informative events, not elapsed training examples.
-struct Pair<const DECAY: bool, const COMPETE: bool>;
-impl<const DECAY: bool, const COMPETE: bool> Rule for Pair<DECAY, COMPETE> {
+struct Pair<const DECAY: bool, const COMPETE: bool, const RADIUS: i32 = 0>;
+impl<const DECAY: bool, const COMPETE: bool, const RADIUS: i32> Rule
+    for Pair<DECAY, COMPETE, RADIUS>
+{
+    const RADIUS: i32 = RADIUS;
     fn initial(q: i32) -> u16 {
         (q + 4) as u16
     }
@@ -184,8 +260,7 @@ impl<const DECAY: bool, const COMPETE: bool> Rule for Pair<DECAY, COMPETE> {
         let mut counter = |prev: u16, signal: i64, opposing: i64| {
             // Match the half-cell boundary (256 at shift+7) with
             // 64 counts at shift+5. Round symmetrically in both directions.
-            let s = shift + 5;
-            let delta = (signal.abs() * 32 / 9 + (1_i64 << (s - 1))) >> s;
+            let delta = pair_delta(signal, shift);
             stats.signals += u64::from(signal != 0);
             stats.rounded += u64::from(signal != 0 && delta == 0);
             let base = i64::from(prev);
@@ -269,21 +344,36 @@ impl<R: Rule> Network<R> {
         }
         (raw, out)
     }
+    fn change(
+        i: usize,
+        w: &mut u16,
+        g: Benefit,
+        ste: i64,
+        shift: u32,
+        stats: &mut Counters,
+    ) -> i32 {
+        let q = R::level(*w);
+        *w = R::apply(*w, g, ste, shift, stats);
+        debug_assert!(R::valid(*w));
+        let next = R::level(*w);
+        stats.moved(i, q, next);
+        next - q
+    }
+
     fn step(&mut self, x: &Example, shift: [u32; 2], stats: &mut Counters) {
         let (raw, mut error) = self.forward(x);
         error[x.label] -= 1536;
         let (a, b) = self.words.split_at_mut(SPLIT);
-        let mut change = |i, w: &mut u16, g, ste| {
-            let q = R::level(*w);
-            *w = R::apply(*w, g, ste, shift[usize::from(i >= SPLIT)], stats);
-            debug_assert!(R::valid(*w));
-            stats.moved(i, q, R::level(*w));
+        // Even with all pixels at 255, rows below this bound cannot
+        // reach a nonzero activation within the chosen radius.
+        let min_raw = if R::STE {
+            768
+        } else {
+            768 - 255 * R::RADIUS.max(1)
         };
         for (j, row) in a.as_chunks_mut::<INPUTS>().0.iter_mut().enumerate() {
             let r = raw[j];
-            // A one-level change is at most 255, so from below 513
-            // the next quantized activation must still be zero.
-            if r < if R::STE { 768 } else { 513 } {
+            if r < min_raw {
                 continue;
             }
             let mut linear = 0i64;
@@ -294,9 +384,19 @@ impl<R: Rule> Network<R> {
                 square += y * y;
             }
             for (i, (w, &p)) in row.iter_mut().zip(&x.pixels).enumerate() {
-                if p != 0 {
+                if p == 0 {
+                    continue;
+                }
+                let edge = j * INPUTS + i;
+                if R::RADIUS == 0 {
                     let gain = Benefit::hidden(r, i32::from(p), linear, square);
-                    change(j * INPUTS + i, w, gain, linear * i64::from(p) / 216);
+                    Self::change(edge, w, gain, linear * i64::from(p) / 216, shift[0], stats);
+                } else {
+                    let probes =
+                        crossings(r, i32::from(p), R::level(*w), R::RADIUS, linear, square);
+                    let [up, down] = probes.map(|hit| hit.credit);
+                    let diff = Self::change(edge, w, Benefit { up, down }, 0, shift[0], stats);
+                    stats.probes.record(probes, shift[0], diff);
                 }
             }
         }
@@ -310,11 +410,13 @@ impl<R: Rule> Network<R> {
             for (j, (w, &r)) in row.iter_mut().zip(&raw).enumerate() {
                 let h = bank::activation(r);
                 if h != 0 {
-                    change(
+                    Self::change(
                         SPLIT + k * HIDDEN + j,
                         w,
                         Benefit::output(h, e),
                         2 * i64::from(e) * i64::from(h) * 32 / 9,
+                        shift[1],
+                        stats,
                     );
                 }
             }
@@ -368,7 +470,11 @@ fn trial<R: Rule>(dataset: &[Example], arm: &str, rates: Rates, seed: u64) -> Re
             }
             elapsed += now.elapsed();
         }
-        curve.push(json!({"at":b*5000,"train_us":elapsed.as_micros(),"eval":net.evaluate(eval),"stats":stats.summary()}));
+        curve.push(json!({
+            "at": b*5000, "train_us": elapsed.as_micros(),
+            "eval": net.evaluate(eval), "stats": stats.summary(),
+            "numerator_reversals": stats.numerator.reversals, "probes": stats.probes.report()
+        }));
         if b * 2 == blocks {
             let bytes = net.bytes();
             drop(net);
@@ -381,7 +487,8 @@ fn trial<R: Rule>(dataset: &[Example], arm: &str, rates: Rates, seed: u64) -> Re
     println!(
         "{}",
         json!({"arm":arm,"seed":seed,"shift":rates.report(),"curve":curve,
-      "bytes":size_of_val(net.words.as_slice()),"directions":stats.planes.iter().map(|p|p.last.len()).sum::<usize>()})
+      "bytes":size_of_val(net.words.as_slice()),"directions":stats.planes.iter().map(|p|p.last.len()).sum::<usize>(),
+       "numerator_directions": stats.numerator.last.len(), "radius": R::RADIUS})
     );
     Ok(())
 }
@@ -434,6 +541,9 @@ pub(super) fn run(root: &str, arm: &str, shift: &str, seed: &str) -> Result<(), 
         "carry" => trial::<Carry<false>>(&data, arm, shift, seed),
         "ste" => trial::<Carry<true>>(&data, arm, shift, seed),
         "pair" => trial::<Pair<false, false>>(&data, arm, shift, seed),
+        "probe1" => trial::<Pair<false, false, 1>>(&data, arm, shift, seed),
+        "probe3" => trial::<Pair<false, false, 3>>(&data, arm, shift, seed),
+        "probe8" => trial::<Pair<false, false, 8>>(&data, arm, shift, seed),
         "decay" => trial::<Pair<true, false>>(&data, arm, shift, seed),
         "compete" => trial::<Pair<false, true>>(&data, arm, shift, seed),
         _ => Err("unknown nine-level rule".into()),
@@ -549,6 +659,114 @@ mod tests {
     }
 
     #[test]
+    fn first_crossing_matches_exhaustive_legal_candidates() {
+        // Compare the shortcut with a full loss recomputation, including
+        // silence, endpoint directions, exact bin boundaries and integer ties.
+        let weights = [-3_i64, 0, 2, 4];
+        let bias = [137_i64, 42, 11, -45];
+        for raw in [
+            -1273, -1272, -1, 0, 2, 3, 511, 512, 513, 767, 768, 769, 1022, 1023, 1535, 1536, 2022,
+            8192,
+        ] {
+            let activation = |v: i32| i64::from(v.max(0) / 768);
+            let loss = |v| {
+                weights
+                    .iter()
+                    .zip(bias)
+                    .map(|(&w, b)| (w * activation(v) + b).pow(2))
+                    .sum::<i64>()
+            };
+            let linear = weights
+                .iter()
+                .zip(bias)
+                .map(|(&w, b)| 2 * w * (b + w * activation(raw)))
+                .sum();
+            let square = weights.iter().map(|w| w * w).sum();
+            for x in 1..=255 {
+                for q in -LIMIT..=LIMIT {
+                    for radius in [1, 3, 8] {
+                        let got = crossings(raw, x, q, radius, linear, square);
+                        for (hit, dir) in got.into_iter().zip([1, -1]) {
+                            let mut expected = Crossing::default();
+                            for d in 1..=radius {
+                                if !(-LIMIT..=LIMIT).contains(&(q + dir * d)) {
+                                    break;
+                                }
+                                let next = raw + dir * d * x;
+                                if activation(raw) != activation(next) {
+                                    expected = Crossing {
+                                        distance: d as usize,
+                                        credit: (loss(raw) - loss(next)) / i64::from(d),
+                                    };
+                                    break;
+                                }
+                            }
+                            assert_eq!(hit, expected, "{raw} {x} {q} {radius} {dir}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_level_probes_replay_the_direct_rule() {
+        let mut a = Network::<Direct>::new(41);
+        let mut b = Network::<Pair<false, false, 1>>::new(41);
+        let mut sa = Counters::new();
+        let mut sb = Counters::new();
+        let mut rng = Rng(992);
+        for i in 0..24 {
+            let x = Example {
+                pixels: (0..INPUTS).map(|_| rng.below(256) as u8).collect(),
+                label: i % OUTPUTS,
+            };
+            let rates = [i as u32 % 12, 7];
+            a.step(&x, rates, &mut sa);
+            b.step(&x, rates, &mut sb);
+            assert_eq!(a.words, b.words);
+            assert_eq!(sa.summary(), sb.summary());
+        }
+        assert_eq!(sb.probes.triggered[0], sb.hidden_transitions);
+        assert_eq!(sb.probes.reachable[1..], [0; 7]);
+    }
+
+    #[test]
+    fn a_distant_score_can_only_trigger_one_legal_step() {
+        let mut stats = Counters::new();
+        let p = crossings(3, 255, 1, 3, -5400, 9);
+        assert_eq!(
+            p[0],
+            Crossing {
+                distance: 3,
+                credit: 1797
+            }
+        );
+        assert_eq!(p[1], Crossing::default());
+        assert_eq!(crossings(3, 255, 2, 3, -5400, 9), [Crossing::default(); 2]);
+        let word = Direct::apply(
+            Direct::initial(1),
+            Benefit {
+                up: p[0].credit,
+                down: p[1].credit,
+            },
+            0,
+            0,
+            &mut stats,
+        );
+        assert_eq!(word, Direct::initial(2));
+        stats.probes.record(p, 0, Direct::level(word) - 1);
+        assert_eq!(stats.probes.triggered[2], 1);
+        // A balanced carry reverses the fine trit even on two forward steps.
+        stats.moved(0, 0, 1);
+        stats.moved(0, 1, 2);
+        assert_eq!(stats.planes[1].reversals, 1);
+        assert_eq!(stats.numerator.reversals, 0);
+        stats.moved(0, 2, 1);
+        assert_eq!(stats.numerator.reversals, 1);
+    }
+
+    #[test]
     fn rates_preserve_old_numbers_and_bound_both_layers() {
         for k in 0..=7 {
             let old = Rates::parse(&k.to_string()).unwrap();
@@ -616,6 +834,9 @@ mod tests {
         resume::<Carry<false>>();
         resume::<Carry<true>>();
         resume::<Direct>();
+        resume::<Pair<false, false, 1>>();
+        resume::<Pair<false, false, 3>>();
+        resume::<Pair<false, false, 8>>();
         resume::<Pair<true, false>>();
         resume::<Pair<false, true>>();
         assert!(Network::<Direct>::read(&[0; 15]).is_err());
