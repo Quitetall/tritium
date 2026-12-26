@@ -9,13 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _ver(text: str) -> tuple[int, ...]:
-    """`1.100.1` -> (1, 98, 0), zero-padded so `1.96` and `1.96.0` compare equal."""
+    """`1.100.1` -> (1, 100, 1), zero-padded so `1.96` and `1.96.0` compare equal."""
     parts = tuple(int(p) for p in text.split("."))
     return parts + (0,) * (3 - len(parts))
 
@@ -35,7 +34,6 @@ def WORKSPACE_MSRV() -> str:
     """The published floor, from [workspace.package] rust-version -- not the build toolchain."""
     text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     return re.search(r'(?m)^rust-version\s*=\s*"([^"]+)"', text).group(1)
-
 
 
 class OciContractTests(unittest.TestCase):
@@ -160,6 +158,7 @@ class OciContractTests(unittest.TestCase):
                 destination = root / label
                 result = subprocess.run(
                     ["sh", "-ec", "case " + step],
+                    check=False,
                     cwd=root,
                     timeout=15,
                     capture_output=True,
@@ -188,8 +187,44 @@ class OciContractTests(unittest.TestCase):
             result, _ = attempt("stale", "sm_80")
             self.assertNotEqual(result.returncode, 0)
 
-    def test_image_toolchain_is_the_workspace_toolchain_and_clears_the_msrv(self):
-        """The images must build with the workspace toolchain, and it must satisfy the MSRV.
+    def test_packaging_jobs_override_the_development_toolchain(self):
+        channel = TOOLCHAIN_CHANNEL()
+        self.assertRegex(channel, r"^\d+\.\d+\.\d+$")
+        cuda = (ROOT / "scripts/build-cuda-manylinux-wheel.sh").read_text()
+        self.assertIn(f'RUST_TOOLCHAIN="{channel}"', cuda.splitlines())
+        expected = {
+            "release": {"resolve", "package-evidence", "crates"},
+            "release-candidate": {"package-evidence", "assemble"},
+            "wheels": {"wheels", "torch-functional-smoke", "cuda-wheel-smoke"},
+        }
+        selected = "${{ env.RUSTUP_TOOLCHAIN }}"
+        for workflow, jobs in expected.items():
+            with self.subTest(workflow=workflow):
+                text = (ROOT / f".github/workflows/{workflow}.yml").read_text()
+                header, body = text.split("\njobs:\n")
+                self.assertIn("\nenv:\n", header)
+                self.assertIn(
+                    f'  RUSTUP_TOOLCHAIN: "{channel}"',
+                    header.split("\nenv:\n")[1].splitlines(),
+                )
+                self.assertNotIn("RUSTUP_TOOLCHAIN:", body)
+                blocks = re.split(r"^  ([\w-]+):\n", body, flags=re.MULTILINE)
+                entries = dict(zip(blocks[1::2], blocks[2::2], strict=True))
+                self.assertEqual(
+                    {key for key, val in entries.items() if "uses: dtolnay/rust-toolchain@" in val},
+                    jobs,
+                )
+                for job in sorted(jobs):
+                    self.assertEqual(
+                        re.findall(r"(?m)^          toolchain: (.+)$", entries[job]), [selected], job
+                    )
+                if workflow == "wheels":
+                    self.assertIn(
+                        f"          rust-toolchain: {selected}", entries["wheels"].splitlines()
+                    )
+
+    def test_image_toolchain_matches_the_release_pin_and_clears_the_msrv(self):
+        """The images must build with the release compiler, which must satisfy the MSRV.
 
         This assertion used to be ``assertIn("RUSTUP_TOOLCHAIN=1.89.0", text)`` -- a literal
         that agreed with the Dockerfiles only because all three were edited together. When the

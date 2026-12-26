@@ -3,11 +3,9 @@
 ARG SOURCE_DATE_EPOCH
 # The CUDA Rust producer runs separately. Only its pinned PTX is needed
 # to build this binary. The final image uses the host NVIDIA driver.
-# Toolchain: this image deliberately stays on the PUBLISHED MSRV FLOOR (rust-version in
-# Cargo.toml), not on the build toolchain in rust-toolchain.toml. CI builds with a newer
-# pinned Rust; the shipped container building at the floor is a standing proof that the
-# floor actually works for a real artifact. Moving it means resolving a new base-image
-# digest and re-qualifying the image, which is its own change.
+# The build image and RUSTUP_TOOLCHAIN use the release compiler. Development
+# tracks stable and CI checks the minimum supported Rust version separately.
+# Updating the compiler requires a matching image digest and requalification.
 FROM docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 ARG SOURCE_REVISION
 ARG SOURCE_CREATED

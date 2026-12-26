@@ -1,8 +1,8 @@
 """Release wheels must exercise PTQ/refinement regressions as installed code."""
 from __future__ import annotations
 
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = (
@@ -74,7 +74,8 @@ class WheelRegressionWorkflowTests(unittest.TestCase):
                 self.assertIn(required, step)
         before = job.split(marker, 1)[0]
         self.assertIn("dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c", before)
-        self.assertIn('toolchain: "1.100.1"', before)
+        self.assertIn('  RUSTUP_TOOLCHAIN: "1.100.1"', workflow.split("\njobs:\n")[0].splitlines())
+        self.assertIn("toolchain: ${{ env.RUSTUP_TOOLCHAIN }}", before)
         self.assertLess(job.index("install exact Tritium wheel without dependency resolution"), job.index(marker))
         self.assertNotIn("maturin", step)
 
