@@ -98,16 +98,16 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
+          cargo fetch --locked
           ./scripts/check-publish.sh
-          mkdir -p release-artifacts/crates
-          cp target/package/*.crate release-artifacts/crates/
           python scripts/generate-crate-sboms.py \
             --archives target/package \
             --output release-artifacts/crates \
             --source-revision "$SOURCE_REVISION" \
             --source-date-epoch 0
+          cp target/package/*.crate release-artifacts/crates/
           python scripts/qualify-crate-archives.py \
-            --archives target/package \
+            --archives release-artifacts/crates \
             --source-revision "$SOURCE_REVISION" \
             --release "$RELEASE_VERSION" \
             --run-id "github-${{ github.run_id }}-${{ github.run_attempt }}-crate-archives" \

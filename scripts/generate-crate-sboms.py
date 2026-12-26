@@ -17,7 +17,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-
 crate_has_cuda_source = runpy.run_path(Path(__file__).with_name("_cuda_source.py"))[
     "crate_has_cuda_source"
 ]
@@ -127,6 +126,7 @@ def bind_sbom(
     archive: Path,
     identity: dict[str, Any],
     revision: str,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("bomFormat") != "CycloneDX":
         raise CrateSbomError("cargo-cyclonedx output is not CycloneDX JSON")
@@ -141,6 +141,7 @@ def bind_sbom(
     if not isinstance(components, list):
         raise CrateSbomError("SBOM components must be an array")
     reference_map = {old_ref: artifact_id}
+    workspace_uri = (workspace or Path.cwd()).resolve().as_uri().rstrip("/") + "/"
 
     def normalize_component(item: Any) -> None:
         if not isinstance(item, dict):
@@ -153,9 +154,12 @@ def bind_sbom(
             local_version = item.get("version")
             if not isinstance(local_name, str) or not isinstance(local_version, str):
                 raise CrateSbomError("local SBOM component lacks name/version")
+            # Retain the package path and Cargo target suffix, but avoid
+            # hashing the absolute checkout location into published IDs.
+            stable_ref = reference.replace(workspace_uri, "workspace:/", 1)
             reference_map[reference] = (
                 f"cargo-local:{local_name}@{local_version}:"
-                f"{hashlib.sha256(reference.encode()).hexdigest()[:16]}"
+                f"{hashlib.sha256(stable_ref.encode()).hexdigest()[:16]}"
             )
         item["bom-ref"] = reference_map.get(reference, reference)
         purl = item.get("purl")
@@ -237,49 +241,65 @@ def generate_all(
         (package for package in metadata["packages"] if package.get("publish") != []),
         key=lambda package: package["name"],
     )
+    # Verify every package before invoking the tool or writing any SBOM.
+    admitted = {}
+    for package in packages:
+        name = package["name"]
+        version = package["version"]
+        archive = archives / f"{name}-{version}.crate"
+        admitted[name] = archive, inspect_archive(archive, name, version, revision)
+
+    # cargo-cyclonedx writes beside every workspace manifest, including
+    # publish=false members, even when given one member's manifest.
+    temporary_name = f".tritium-release-{os.getpid()}.cdx"
+    temporary = {
+        package["name"]: Path(package["manifest_path"]).with_name(f"{temporary_name}.json")
+        for package in metadata["packages"]
+    }
+    if any(path.exists() or path.is_symlink() for path in temporary.values()):
+        raise CrateSbomError("temporary cargo-cyclonedx output already exists")
+    try:
+        subprocess.run(
+            [
+                "cargo",
+                "cyclonedx",
+                "--manifest-path",
+                str(root / "Cargo.toml"),
+                "--format",
+                "json",
+                "--spec-version",
+                "1.5",
+                "--override-filename",
+                temporary_name,
+            ],
+            cwd=root,
+            env={**os.environ, "SOURCE_DATE_EPOCH": str(source_date_epoch)},
+            check=True,
+            timeout=600,
+        )
+        inventories = {
+            package["name"]: json.loads(temporary[package["name"]].read_text(encoding="utf-8"))
+            for package in packages
+        }
+    finally:
+        for path in temporary.values():
+            path.unlink(missing_ok=True)
+
     written = []
     for package in packages:
         name = package["name"]
         version = package["version"]
-        manifest = Path(package["manifest_path"])
-        archive = archives / f"{name}-{version}.crate"
-        identity = inspect_archive(archive, name, version, revision)
-        temporary_name = f".tritium-release-{os.getpid()}-{name}.cdx"
-        temporary = manifest.parent / f"{temporary_name}.json"
-        if temporary.exists() or temporary.is_symlink():
-            raise CrateSbomError("temporary cargo-cyclonedx output already exists")
-        environment = {**os.environ, "SOURCE_DATE_EPOCH": str(source_date_epoch)}
-        try:
-            subprocess.run(
-                [
-                    "cargo",
-                    "cyclonedx",
-                    "--manifest-path",
-                    str(manifest),
-                    "--format",
-                    "json",
-                    "--spec-version",
-                    "1.5",
-                    "--override-filename",
-                    temporary_name,
-                ],
-                cwd=root,
-                env=environment,
-                check=True,
-                timeout=600,
-            )
-            value = json.loads(temporary.read_text(encoding="utf-8"))
-        finally:
-            temporary.unlink(missing_ok=True)
+        archive, identity = admitted[name]
         artifact_id = f"crate-{name}"
         bound = bind_sbom(
-            value,
+            inventories[name],
             artifact_id=artifact_id,
             name=name,
             version=version,
             archive=archive,
             identity=identity,
             revision=revision,
+            workspace=root,
         )
         destination = output / f"{artifact_id}.cdx.json"
         payload = json.dumps(bound, indent=2, sort_keys=True).encode("utf-8") + b"\n"
