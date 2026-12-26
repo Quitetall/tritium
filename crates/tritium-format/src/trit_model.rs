@@ -117,70 +117,6 @@ impl std::io::Write for CountOutput {
     }
 }
 
-#[cfg(test)]
-mod sizing_tests {
-    use super::*;
-    use tritium_schema::{
-        AdditiveLayout, Basis, PlaneAllocation, PlaneCodec, PlaneRelation, ScaleAnchor, ScaleLaw,
-    };
-
-    fn check(storage: TensorStorage) {
-        let mut reference = Value::serialized(&storage).unwrap();
-        canonicalize_value(&mut reference, 0).unwrap();
-        let bytes = encode_cbor_value(&reference).unwrap();
-        assert_eq!(
-            tensor_storage_cbor_bytes(&storage).unwrap(),
-            bytes.len() as u64
-        );
-    }
-
-    #[test]
-    fn storage_size_matches_reference_across_cbor_widths() {
-        for n in [1, 23, 24, 255, 256, 65_535, 65_536] {
-            for precision in [
-                ScalePrecision::F16,
-                ScalePrecision::Bf16,
-                ScalePrecision::F32,
-            ] {
-                check(TensorStorage::Dense {
-                    shape: vec![n, 3],
-                    precision,
-                });
-            }
-        }
-        for len in [1, 23, 24, 255, 256, 65_535, 65_536] {
-            let layout = AdditiveLayout {
-                rows: len,
-                cols: 256,
-                tile: 256,
-                group: 128,
-                max_planes: 3,
-                allocation: PlaneAllocation::PerTile,
-                codec: PlaneCodec::B3,
-                law: ScaleLaw {
-                    anchor: ScaleAnchor::Group,
-                    relation: PlaneRelation::Free,
-                    precision: ScalePrecision::F16,
-                },
-                basis: Basis::Identity,
-                transport: Transport::Raw,
-            };
-            check(TensorStorage::Additive {
-                layout,
-                planes: PlaneCounts::PerTile((0..len).map(|i| (i % 4) as u8).collect()),
-            });
-        }
-    }
-
-    #[test]
-    fn checked_counter_rejects_overflow_without_mutation() {
-        use std::io::Write;
-        let mut output = CountOutput(u64::MAX);
-        assert!(output.write(&[0]).is_err());
-        assert_eq!(output.0, u64::MAX);
-    }
-}
-
 /// Derive canonical CBOR from the Rust schema, normalizing named inventory order.
 ///
 /// Duplicate names are rejected, not collapsed. No handwritten model encoder or
@@ -593,5 +529,69 @@ fn dense_finite(precision: ScalePrecision, bytes: &[u8]) -> bool {
             .iter()
             .all(|b| f32::from_le_bytes(*b).is_finite()),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+    use tritium_schema::{
+        AdditiveLayout, Basis, PlaneAllocation, PlaneCodec, PlaneRelation, ScaleAnchor, ScaleLaw,
+    };
+
+    fn check(storage: TensorStorage) {
+        let mut reference = Value::serialized(&storage).unwrap();
+        canonicalize_value(&mut reference, 0).unwrap();
+        let bytes = encode_cbor_value(&reference).unwrap();
+        assert_eq!(
+            tensor_storage_cbor_bytes(&storage).unwrap(),
+            bytes.len() as u64
+        );
+    }
+
+    #[test]
+    fn storage_size_matches_reference_across_cbor_widths() {
+        for n in [1, 23, 24, 255, 256, 65_535, 65_536] {
+            for precision in [
+                ScalePrecision::F16,
+                ScalePrecision::Bf16,
+                ScalePrecision::F32,
+            ] {
+                check(TensorStorage::Dense {
+                    shape: vec![n, 3],
+                    precision,
+                });
+            }
+        }
+        for len in [1, 23, 24, 255, 256, 65_535, 65_536] {
+            let layout = AdditiveLayout {
+                rows: len,
+                cols: 256,
+                tile: 256,
+                group: 128,
+                max_planes: 3,
+                allocation: PlaneAllocation::PerTile,
+                codec: PlaneCodec::B3,
+                law: ScaleLaw {
+                    anchor: ScaleAnchor::Group,
+                    relation: PlaneRelation::Free,
+                    precision: ScalePrecision::F16,
+                },
+                basis: Basis::Identity,
+                transport: Transport::Raw,
+            };
+            check(TensorStorage::Additive {
+                layout,
+                planes: PlaneCounts::PerTile((0..len).map(|i| (i % 4) as u8).collect()),
+            });
+        }
+    }
+
+    #[test]
+    fn checked_counter_rejects_overflow_without_mutation() {
+        use std::io::Write;
+        let mut output = CountOutput(u64::MAX);
+        assert!(output.write(&[0]).is_err());
+        assert_eq!(output.0, u64::MAX);
     }
 }
