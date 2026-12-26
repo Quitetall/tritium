@@ -104,24 +104,6 @@ fn read_descriptor(mut stream: UnixStream) -> Result<(UnixStream, Descriptor, bo
     Ok((stream, desc, loaded))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn framed_controls_check_peer_and_reject_oversize_input() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        authorize(&server).unwrap();
-        send(&mut client, &Command::Generate(vec![3, 4], 2)).unwrap();
-        assert!(matches!(receive(&mut server).unwrap(),Command::Generate(ids,2) if ids == [3,4]));
-        client.write_all(&u32::MAX.to_le_bytes()).unwrap();
-        assert!(matches!(
-            receive::<Command>(&mut server),
-            Err(Error::Invalid(_))
-        ));
-    }
-}
-
 struct Client {
     desc: Descriptor,
     path: PathBuf,
@@ -579,5 +561,23 @@ impl Shared {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framed_controls_check_peer_and_reject_oversize_input() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        authorize(&server).unwrap();
+        send(&mut client, &Command::Generate(vec![3, 4], 2)).unwrap();
+        assert!(matches!(receive(&mut server).unwrap(),Command::Generate(ids,2) if ids == [3,4]));
+        client.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        assert!(matches!(
+            receive::<Command>(&mut server),
+            Err(Error::Invalid(_))
+        ));
     }
 }
