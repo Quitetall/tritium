@@ -109,9 +109,6 @@ tracing-opentelemetry = { version = "=0.34.0", default-features = false }
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "std"] }
 # cpu
 rayon = "1"
-# cuda
-cudarc = "0.13"
-cc = "1"
 # ffi (C ABI): cbindgen regenerates include/tritium.h in a dev-only drift test
 cbindgen = "0.29"
 # wgpu backend (WGSL mpGEMM over Vulkan); exact pin keeps cargo-deny wildcards=deny meaningful

@@ -715,8 +715,9 @@ fn add_rotations(dir: &Path, q8: bool) {
     let fa = &config.full_attention;
     let query_width = (fa.num_heads * fa.head_dim) as usize;
     let mut layers = serde_json::Map::new();
-    for layer in 0..LAYERS {
-        let deltanet = matches!(config.layer_types[layer], Qwen4MoeLayerType::DeltaNet);
+    assert_eq!(config.layer_types.len(), LAYERS);
+    for (layer, kind) in config.layer_types.iter().enumerate() {
+        let deltanet = matches!(kind, Qwen4MoeLayerType::DeltaNet);
         let mixer_in_block = if layer % 2 == 0 { H } else { 128 };
         let down_block = if layer % 2 == 0 { 64 } else { INTER };
         // (stem, rows, width, block, site)
