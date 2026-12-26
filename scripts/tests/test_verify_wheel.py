@@ -210,6 +210,149 @@ class VerifyWheelTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.WheelError, "unsupported compatibility target"):
             MODULE.qualify_target("linux-aarch64-cpu", "manylinux_2_28_aarch64")
 
+    def test_same_wheel_tag_does_not_make_cpu_and_cuda_interchangeable(self):
+        source = "a" * 40
+        cpu = {"backends": ["cpu"], "source": "source-git:" + source}
+        cuda = {**cpu, "backends": ["cpu", "cuda"]}
+        for target in ("linux-x86_64-cpu", "macos-arm64-cpu", "windows-x86_64-cpu"):
+            MODULE.check_install(cpu, target, source)
+            with self.assertRaisesRegex(MODULE.WheelError, "backend"):
+                MODULE.check_install(cuda, target, source)
+        target = "linux-x86_64-cuda13-sm89"
+        MODULE.check_install(cuda, target, source)
+        for backends in (["cpu"], ["cuda"], ["cpu", "cuda", "cuda"], "cpu,cuda", None):
+            with (
+                self.subTest(backends=backends),
+                self.assertRaisesRegex(MODULE.WheelError, "backend"),
+            ):
+                MODULE.check_install({**cuda, "backends": backends}, target, source)
+        for identity in (
+            None,
+            source,
+            "source-git:" + "b" * 40,
+            cuda["source"] + "+dirty",
+        ):
+            with (
+                self.subTest(identity=identity),
+                self.assertRaisesRegex(MODULE.WheelError, "source"),
+            ):
+                MODULE.check_install({**cuda, "source": identity}, target, source)
+
+    def test_target_checks_use_the_native_extension_and_reject_mixed_ptx(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            native = "tritium/_tritium.abi3.so"
+            header = b"\n.version 7.8\n.target sm_89\n.address_size 64\n"
+            build_wheel(wheel, extra={native: header * 2})
+            MODULE.check_image_target(wheel, MODULE.CUDA_TARGET)
+            with self.assertRaisesRegex(MODULE.WheelError, "CPU wheel"):
+                MODULE.check_image_target(wheel, "linux-x86_64-cpu")
+            for payload in (
+                b"",
+                b"\n.target sm_89\n",
+                header.replace(b"64", b"32"),
+                header.replace(b"89", b"75"),
+                header + header.replace(b"89", b"80"),
+                header + header.replace(b".target sm_89", b".target"),
+            ):
+                with self.subTest(payload=payload):
+                    build_wheel(wheel, extra={native: payload, "extra.dat": header})
+                    with self.assertRaisesRegex(MODULE.WheelError, "sm_89 PTX"):
+                        MODULE.check_image_target(wheel, MODULE.CUDA_TARGET)
+
+    def test_wheel_refuses_qualification_entry_and_replaced_archive(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            build_wheel(wheel)
+            result = MODULE.inspect_wheel(wheel, VERSION)
+            build_wheel(
+                wheel, extra={"extra.dat": b"tritium_qualification_poison_context"}
+            )
+            with self.assertRaisesRegex(MODULE.WheelError, "qualification entry"):
+                MODULE.inspect_wheel(wheel, VERSION)
+            with (
+                mock.patch.object(MODULE.venv, "EnvBuilder") as create,
+                self.assertRaisesRegex(MODULE.WheelError, "wheel changed"),
+            ):
+                MODULE.clean_install_smoke(wheel, Path(raw), result["sha256"], None)
+            create.assert_not_called()
+
+    def test_wheel_changed_during_inspection_or_install_is_rejected(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / f"{DIST}-cp39-abi3-linux_x86_64.whl"
+            build_wheel(wheel)
+            with (
+                mock.patch.object(MODULE, "_sha256", side_effect=["a", "b"]),
+                self.assertRaisesRegex(MODULE.WheelError, "changed during inspection"),
+            ):
+                MODULE.inspect_wheel(wheel, VERSION)
+
+            def replace(*_args):
+                build_wheel(wheel, extra={"extra.dat": b"changed"})
+                return {"source": "source-git:" + "a" * 40, "backends": ["cpu"]}
+
+            argv = ["verify-wheel.py", str(wheel), "--install-smoke"]
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(MODULE, "clean_install_smoke", side_effect=replace),
+                mock.patch.object(sys, "argv", argv),
+                mock.patch("sys.stderr", stderr),
+                self.assertRaises(SystemExit),
+            ):
+                MODULE.main()
+            self.assertIn("changed during installation", stderr.getvalue())
+
+    def test_mismatched_install_never_writes_compatibility_or_smoke_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            platform_tag = "manylinux_2_28_x86_64"
+            wheel = root / f"{DIST}-cp39-abi3-{platform_tag}.whl"
+            build_wheel(wheel, platform_tag=platform_tag)
+            output = root / "unexpected.json"
+            installed = {
+                "backends": ["cpu", "cuda"],
+                "source": "source-git:" + "a" * 40,
+            }
+            for flag, target, revision, diagnostic in (
+                ("--receipt", "linux-x86_64-cpu", "a" * 40, "backend"),
+                ("--smoke-evidence", "linux-x86_64-cuda13-sm89", "b" * 40, "source"),
+            ):
+                argv = [
+                    "verify-wheel.py",
+                    str(wheel),
+                    "--install-smoke",
+                    "--target-id",
+                    target,
+                    "--source-revision",
+                    revision,
+                    flag,
+                    str(output),
+                ]
+                stderr = io.StringIO()
+                with (
+                    self.subTest(flag=flag),
+                    mock.patch.object(
+                        MODULE, "clean_install_smoke", return_value=installed
+                    ),
+                    mock.patch.object(MODULE, "qualify_target", return_value={}),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch("sys.stderr", stderr),
+                    self.assertRaises(SystemExit),
+                ):
+                    MODULE.main()
+                self.assertIn(diagnostic, stderr.getvalue())
+                self.assertFalse(output.exists())
+
+    def test_cuda_workflow_checks_the_installed_backend_and_revision(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/wheels.yml").read_text()
+        job = workflow.split("  cuda-wheel-smoke:\n", 1)[1]
+        step = job.split("python scripts/verify-wheel.py dist-cuda", 1)[1].split(
+            "      - name:", 1
+        )[0]
+        self.assertIn("--install-smoke", step)
+        self.assertIn("--target-id linux-x86_64-cuda13-sm89", step)
+        self.assertIn('--source-revision "$TRITIUM_SOURCE_REVISION"', step)
+
     def test_evidence_modes_fail_before_wheel_io(self):
         stderr = io.StringIO()
         with mock.patch.object(
