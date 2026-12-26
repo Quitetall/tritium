@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
 """Record fixed guest build inputs and bundled dependency license texts."""
 
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 
 def digest(path):
@@ -26,13 +25,13 @@ def main():
     root = Path(__file__).resolve().parents[1]
     guest = root / "crates/tritium-nn/chat-renderer"
     destination = root / "crates/tritium-nn/src/model"
-    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=root,
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=guest,
                                      timeout=15, text=True).strip()
     validate_host_paths((destination / "chat_renderer.wasm").read_bytes(),
                         [root, Path.home(), Path(sysroot)])
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--manifest-path", str(guest / "Cargo.toml"),
-         "--format-version", "1"], cwd=root, timeout=60, text=True,
+         "--format-version", "1"], cwd=guest, timeout=60, text=True,
     ))
     licenses = {}
     dependencies = []
@@ -56,7 +55,7 @@ def main():
         dependencies.append({"name": package["name"], "version": package["version"],
                              "license": package["license"], "license_text_sha256": hashes})
     inputs = [guest / "Cargo.toml", guest / "Cargo.lock", guest / "src/lib.rs",
-              root / "rust-toolchain.toml", root / "scripts/build-chat-renderer.sh",
+              guest / "rust-toolchain.toml", root / "scripts/build-chat-renderer.sh",
               Path(__file__).resolve()]
     record = {
         "schema": "tritium.fixed-chat-renderer-build.v1",

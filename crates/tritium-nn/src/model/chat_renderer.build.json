@@ -154,10 +154,10 @@
   "inputs": {
     "crates/tritium-nn/chat-renderer/Cargo.lock": "3181429101d9e21c0a166bc08d7df6ef54e938bdf6ee636f1f2bd984d8532bdc",
     "crates/tritium-nn/chat-renderer/Cargo.toml": "19f78c44630ac15b38508be2e00f52b65fd4083d3569d9234632bba171610ff7",
+    "crates/tritium-nn/chat-renderer/rust-toolchain.toml": "055110fb09b24bda0021d470da2544cd26a28c7b33a5a5954466db32c0f2d229",
     "crates/tritium-nn/chat-renderer/src/lib.rs": "4a3ff6feb1982b52909807db0949f2055574375c5166bde3fc5d5fac84055772",
-    "rust-toolchain.toml": "0e00698d6f43fdca3f9b2a25e8bad88418a9d61a403a94d2279958737db68d07",
-    "scripts/build-chat-renderer.sh": "fbec9ac27438e1d0806393f0b219c0d98f0bd2d0003f28fdc4974234e02ce76f",
-    "scripts/generate-chat-renderer-record.py": "518aad96dff741a3dcd8bd31129691c1578a6443c0d12ff1befe9076f1f7d3d7"
+    "scripts/build-chat-renderer.sh": "0779934886206a3e8c84d3fd7ad29dde8d06465f94bddb5f3087da1705fe7a9a",
+    "scripts/generate-chat-renderer-record.py": "ea07fbf262c1efe0c4c36b70eeb72d551423f76dd58f64cac51c49cf84bbea08"
   },
   "qualified": false,
   "schema": "tritium.fixed-chat-renderer-build.v1",

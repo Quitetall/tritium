@@ -177,7 +177,9 @@ Unknown functions/extensions and unsupported `tojson` options fail closed. It is
 not a claim of universal Hugging Face compatibility or model quality.
 
 Reproduce the checked-in payload with `bash scripts/build-chat-renderer.sh --check`
-from the repository root (pinned Rust toolchain and installed Wasm target).
+from the repository root. Use rustup with the compiler and Wasm target in
+`crates/tritium-nn/chat-renderer/rust-toolchain.toml`.
+The guest keeps its own compiler when the host toolchain changes.
 `--write` deliberately regenerates it after source changes. Normal crate/wheel
 builds consume the packaged bytes and do not invoke a guest build or Python.
 Regeneration normalizes installed and virtual standard-library source paths to
