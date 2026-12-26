@@ -4,19 +4,21 @@ Real Git fixtures; Cargo is stubbed and the API generator is a recorder, so this
 is not a compilation gate.
 """
 
-import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / ".githooks" / "pre-push"
 
 CARGO = r"""#!/bin/sh
+if [ -n "$EXPECT_RUSTFLAGS" ]; then
+  [ "$RUSTFLAGS" = "$EXPECT_RUSTFLAGS" ] || { echo "caller flags changed" >&2; exit 1; }
+  [ "$CARGO_BUILD_WARNINGS" = deny ] || { echo "warnings allowed" >&2; exit 1; }
+fi
 printf '%s|%s\n' "$CARGO_TARGET_DIR" "$*" >> "$CALL_LOG"
 if [ "$1" = metadata ]; then
   printf '{"workspace_root": "%s", "packages": [{"name": "tritium-a", "manifest_path": "%s/crates/a/Cargo.toml"}, {"name": "tritium-b", "manifest_path": "%s/crates/b/Cargo.toml"}]}\n' "$PWD" "$PWD" "$PWD"
@@ -80,7 +82,7 @@ class PrePushGateTests(unittest.TestCase):
         if target is not None:
             env["CARGO_TARGET_DIR"] = target
         return subprocess.run(
-            ["bash", str(HOOK)], cwd=self.source, env=env, capture_output=True, text=True, timeout=60,
+            ["bash", str(HOOK)], check=False, cwd=self.source, env=env, capture_output=True, text=True, timeout=60,
             input=f"refs/heads/x {sha} {remote_ref} {'0' * 40}\n",
         )
 
@@ -107,6 +109,24 @@ class PrePushGateTests(unittest.TestCase):
 
     def test_explicit_project_cache_is_used_without_skipping_checks(self):
         self.run_without_base("/mnt/4tb/tmp/tritium-research-target")
+
+    def test_local_gates_preserve_compiler_flags_and_deny_warnings(self):
+        flags = "-C target-cpu=native"
+        self.env.update(RUSTFLAGS=flags, EXPECT_RUSTFLAGS=flags, CARGO_BUILD_WARNINGS="allow")
+        self.run_without_base(None)
+        self.log.unlink()
+        # Only Cargo's environment and arguments are under test here.
+        python = self.root / "bin/python3"
+        python.write_text("#!/bin/sh\nexit 0\n")
+        python.chmod(0o700)
+        result = subprocess.run(
+            ["bash", str(ROOT / "tools/green_gate.sh")], cwd=self.source, env=self.env,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        clippy = [args for _, args in self.cargo_calls() if args.startswith("clippy ")]
+        self.assertTrue(any("tritium-cuda" in args for args in clippy))
+        self.assertTrue(all(args.endswith("-- -D warnings") for args in clippy))
 
     def test_unset_cache_preserves_legacy_default(self):
         self.run_without_base(None)

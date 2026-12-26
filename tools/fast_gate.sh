@@ -31,7 +31,8 @@ WT="$CACHE/worktree"
 LOCK="$CACHE/lock"
 # Honour an explicitly selected project cache; an unset or empty value keeps the default.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CACHE/target}"
-export RUSTFLAGS="-D warnings" # match CI so the cache fingerprints line up
+# Keep the caller's compiler flags and the shared dependency cache.
+export CARGO_BUILD_WARNINGS=deny
 
 (($#)) || set -- HEAD
 tips=()

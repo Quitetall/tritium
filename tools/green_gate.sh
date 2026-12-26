@@ -9,7 +9,8 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export CUDA_VISIBLE_DEVICES=""
-export RUSTFLAGS="-D warnings"
+# Keep the caller's compiler flags and the shared dependency cache.
+export CARGO_BUILD_WARNINGS=deny
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tritium-prepush/target}"
 
 step() { printf '== %s\n' "$1"; local t=$SECONDS; shift; "$@"; printf '   %ss\n' "$((SECONDS - t))"; }
