@@ -62,6 +62,11 @@ entry has zero parameters. The audit never loads or calls it.
 
 ## Build reproduction
 
+The images below were superseded on 25 December 2026. The producer omitted
+a required compiler flag and [duplicated block barriers](../barrier-duplication-20261225/README.md)
+in 12 kernels. The replacement map and launch signatures are unchanged.
+Use the newer record for current pins and archives.
+
 The [module evidence](bundles.csv) records the PTX, assembler output and
 BLAKE3 pin for each of the 17 modules per target. The producer source
 was `37fa378f722f0cffaa5b9d8fe772a8922ddd001e` with the exact

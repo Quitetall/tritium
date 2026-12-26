@@ -31,6 +31,17 @@ fn narrow(n: usize) -> Result<u32, BackendError> {
     u32::try_from(n).map_err(|_| invalid("CUDA packed semantic payload/index exceeds u32 ABI"))
 }
 
+/// One thread per output row. The kernel needs more than 64 registers, so a
+/// 1024-thread block would exceed the register file.
+fn scalar_rows(outputs: u32) -> LaunchConfig {
+    const THREADS: u32 = 256;
+    LaunchConfig {
+        grid_dim: (outputs.div_ceil(THREADS), 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 impl Plan {
     fn b3_groups_eligible(&self) -> bool {
         // Repeated paired physical diagnostics support only these M=1 families.
@@ -904,7 +915,7 @@ impl PackedAdditive {
         } else {
             (
                 &backend.func_semantic_additive_matmul,
-                LaunchConfig::for_num_elems(narrow(outputs)?),
+                scalar_rows(narrow(outputs)?),
             )
         };
         let mut launch = backend.stream.launch_builder(function);
