@@ -1,21 +1,15 @@
-//! Bit-exact CPU emulation of the small-m int8 tensor-core SALT V2 GEMMs in
-//! `tritium-cuda-kernels/device/salt_mma.rs`: v1 (`salt_v2_imma_rows16_f32`, the default for
-//! `m <= 16`) and v2 (`salt_v2_imma2_split_act`, then
-//! `salt_v2_imma2_rows{8,16}_f32`; `TRITIUM_SALT_MMA_SMALL=imma2`).
+//! Independent arithmetic checks for the small-batch SALT V2 GEMMs.
 //!
-//! Each kernel is replayed lane by lane: the same base-3 digit arithmetic on the
-//! same payload words, the same K permutation into `mma.m16n8k32` A and B
-//! fragments (laid out as the PTX ISA defines them), wrapping int32 sums, v2's
-//! fragment buffer written and read at the kernels' own word offsets, and every
-//! f32 operation in the kernel's order with its rounding (`mul_add` is the fused
-//! `fmaf`, `as f32` rounds to nearest even like `I2F.RN`).
+//! The prepared fragment test emulates the Rust kernel's signed trits,
+//! natural column order, three-limb packing and FP32 accumulation, and
+//! compares them with scalar group dots. The earlier v1 and v2 checks
+//! below preserve the historical permutation, unsigned digits, row sums,
+//! and fused scaling as independent arithmetic controls. Their private
+//! scratch layouts differ from those of the Rust kernels.
 //!
-//! What this pins, without a GPU: v2 is bit-identical to v1 for every m from 1
-//! to 16 (the fast tier runs m in {1, 3, 8, 9, 16}; the full sweep is ignored
-//! and runs in release), both n-tile instantiations, ragged plane counts,
-//! K-splits and odd shapes; both stay within the fast tier's 1e-5 of an f64
-//! reference; and two activation limbs instead of three would not. It does not
-//! test the compiled kernels: `salt_v2_stream.rs` compares them on a GPU.
+//! The historical controls agree bit for bit at each m from 1 to 16
+//! and test the need for all three limbs. The integration tests in
+//! salt_v2_stream.rs compare both compiled integer kernels on CUDA.
 
 // The emulation indexes lanes, rows, limbs and k slots the way the kernels do,
 // so its loops say which index they walk instead of zipping iterators.
@@ -928,6 +922,164 @@ fn both_k_permutations_cover_every_column_once() {
             .collect();
         let mixed = groups.contains(&0) && groups.contains(&1);
         assert_eq!(mixed, (2..5).contains(&s), "step {s}");
+    }
+}
+
+/// Emulate the signed, natural-order Rust fragments without using the
+/// historical base-three permutation or its activation row sums. Build the
+/// activation scatter by source column, then gather by MMA fragment index.
+fn prepared_fragments(launch: &Launch<'_>) -> Vec<f32> {
+    let tiles = launch.weights.tiles_per_row();
+    let batches = launch.m.div_ceil(8);
+    let mut frags = vec![None; tiles * 3072];
+    let mut meta = vec![0.0; tiles * 32];
+    for tile in 0..tiles {
+        for row in 0..8 * batches {
+            let data = quantize_tile_row(launch.act_tile(row, tile));
+            for group in 0..2 {
+                meta[tile * 32 + row * 2 + group] = data.down[group];
+                for column in (0..128).step_by(4) {
+                    let values = std::array::from_fn(|i| data.values[128 * group + column + i]);
+                    let lane = column / 4;
+                    let pair = (row % 8 * 4 + lane % 4) * 2;
+                    for limb in 0..3 {
+                        let at = tile * 3072
+                            + (row / 8 * 2 + group) * 768
+                            + (lane / 8) * 192
+                            + pair
+                            + (lane / 4) % 2
+                            + limb * 64;
+                        assert!(frags[at].replace(limb_word(values, limb)).is_none());
+                    }
+                }
+            }
+        }
+    }
+    launch.run(|launch, warp, split| {
+        let mut outputs = vec![vec![[0.0; 4]; batches]; 32];
+        for tile in launch.tile_range(split) {
+            for group in 0..2 {
+                for plane in 0..launch.most(warp, tile) {
+                    let weights =
+                        |row: usize| launch.weights.tile(warp * 16 + row, tile).get(plane);
+                    let a: [AFrag; 4] = std::array::from_fn(|step| {
+                        std::array::from_fn(|lane| {
+                            std::array::from_fn(|word| {
+                                let row = lane / 4 + word % 2 * 8;
+                                let Some(w) = weights(row) else { return 0 };
+                                let col = 128 * group + step * 32 + word / 2 * 16 + lane % 4 * 4;
+                                u32::from_le_bytes(std::array::from_fn(|i| {
+                                    let byte = (col + i) / 5;
+                                    let b = w.words[byte / 4].to_le_bytes()[byte % 4];
+                                    (base3_digits(u32::from(b))[(col + i) % 5] as i8 - 1) as u8
+                                }))
+                            })
+                        })
+                    });
+                    for batch in 0..batches {
+                        let mut accum = [[0; 4]; 32];
+                        for limb in 0..3 {
+                            if limb != 0 {
+                                shift8(&mut accum);
+                            }
+                            for step in 0..4 {
+                                let b: BFrag = std::array::from_fn(|lane| {
+                                    let base = tile * 3072
+                                        + batch * 1536
+                                        + group * 768
+                                        + step * 192
+                                        + limb * 64
+                                        + lane * 2;
+                                    [frags[base].unwrap(), frags[base + 1].unwrap()]
+                                });
+                                mma(&mut accum, &a[step], &b);
+                            }
+                        }
+                        for lane in 0..32 {
+                            for j in 0..4 {
+                                let row = lane / 4 + (j / 2) * 8;
+                                let token = batch * 8 + lane % 4 * 2 + j % 2;
+                                if let Some(w) = weights(row) {
+                                    let x = meta[(tile * 16 + token) * 2 + group];
+                                    outputs[lane][batch][j] +=
+                                        (accum[lane][j] as f32 * x) * w.scales[group];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        outputs
+    })
+}
+
+/// Independent integer dot and f32 accumulation. This deliberately skips
+/// register assembly, lane permutations and per-limb matrix products.
+fn scalar_groups(launch: &Launch<'_>) -> Vec<f32> {
+    let rows = launch.weights.rows;
+    let mut partial = vec![0.; launch.splits * rows * launch.m];
+    for split in 0..launch.splits {
+        for tile in launch.tile_range(split) {
+            for token in 0..launch.m {
+                let activation = launch.act_tile(token, tile).unwrap();
+                for group in 0..2 {
+                    let x = &activation[group * 128..(group + 1) * 128];
+                    let peak = x.iter().fold(0.0f32, |v, t| v.max(t.abs()));
+                    let exp = if peak == 0. {
+                        126
+                    } else {
+                        (21 - peak.log2().floor() as i32).min(126)
+                    };
+                    let scale = 2.0_f64.powi(exp);
+                    let q: [i64; 128] =
+                        std::array::from_fn(|i| (f64::from(x[i]) * scale).round_ties_even() as i64);
+                    for row in 0..rows {
+                        for w in launch.weights.tile(row, tile) {
+                            let mut dot = 0i64;
+                            for (i, v) in q.iter().enumerate() {
+                                let j = i + 128 * group;
+                                let offset = j / 5;
+                                let byte = w.words[offset / 4].to_le_bytes()[offset % 4];
+                                let digit = byte / [1, 3, 9, 27, 81][j % 5] % 3;
+                                dot += v * (i64::from(digit) - 1);
+                            }
+                            let contribution =
+                                i32::try_from(dot).unwrap() as f32 * scale.recip() as f32;
+                            partial[(split * launch.m + token) * rows + row] +=
+                                contribution * w.scales[group];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    launch.reduce(&partial)
+}
+
+#[test]
+fn native_fragments_match_signed_dots_at_all_small_batch_sizes() {
+    for (columns, splits) in [(256, 1), (1792, 3), (5120, 7)] {
+        let w = weights(32, columns, |tile| (tile * 7) % 3 + 1);
+        let mut x = spiky_activation(16, columns);
+        x[128..256].fill(0.);
+        x[0] = 1.;
+        x[1] = 1.5 / 2097152.;
+        x[2] = -2.5 / 2097152.;
+        for m in 1..=16 {
+            let launch = Launch {
+                weights: &w,
+                act: &x[..m * columns],
+                m,
+                splits,
+            };
+            let got = prepared_fragments(&launch);
+            let want = scalar_groups(&launch);
+            assert_eq!(got.len(), want.len());
+            for (i, (g, r)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.to_bits(), r.to_bits(), "k={columns} m={m} at {i}");
+            }
+        }
     }
 }
 

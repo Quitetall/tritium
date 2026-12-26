@@ -373,8 +373,8 @@ fn spiky_activation(batch: usize, columns: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The int8 tensor-core GEMM (`salt_v2_imma_rows16_f32`, every `m <= 16` by
-/// default) against an f64 reference, for every m from 1 to 16 over ragged,
+/// Check the inline and prepared int8 GEMMs against an f64 reference
+/// for every batch size from 1 to 16 over ragged,
 /// three-plane, rank-crossing, multi-split and unsplit shapes, on smooth and on spiky
 /// activations. Its error is reported next to the f16 kernel's on the same
 /// inputs; it must stay within the fast tier's 1e-5 of each row's peak (the f16
@@ -495,10 +495,10 @@ fn int8_tensor_core_gemm_propagates_non_finite_activations() {
 }
 
 /// A/B timing of the small-m tensor-core kernels at Bonsai 2's projection
-/// shapes: the int8 kernel (v1, the default), its v2
+/// shapes: the inline int8 kernel (v1), its v2
 /// (`TRITIUM_SALT_MMA_SMALL=imma2`) and the f16 kernel, for m in {1, 2, 4, 8,
 /// 16}, on single-plane weights (Bonsai 2) and on 1.28 planes per tile (the
-/// Qwen3.6 bundle's mean). A timed launch is one whole projection: the
+/// synthetic mixed case). Each timed launch includes the
 /// activation split where the kernel has one, the GEMM and the K-split reduce.
 ///
 /// A verification streams every layer's weights from DRAM once, so each case
@@ -509,7 +509,7 @@ fn int8_tensor_core_gemm_propagates_non_finite_activations() {
 /// rotated order, so clock or thermal drift over a case does not favour one.
 /// Reports the minimum and median over repeats of the mean microseconds per
 /// launch, and checks v2 against v1 bit for bit on every case. Run it alone on
-/// an otherwise idle GPU (`research/evidence/bonsai-imma-v2/README.md`):
+/// an otherwise idle GPU.
 ///
 /// ```text
 /// cargo test --release --locked -p tritium-cuda --features cuda --test salt_v2_stream \

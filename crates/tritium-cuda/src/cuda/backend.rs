@@ -9432,59 +9432,19 @@ impl SaltMmaKernels {
                 .load_function(name)
                 .map_err(|e| driver_err("resolve tensor-core SALT V2 kernel", &e))
         };
-        let rows64 = get(KERNEL_NAME_SALT_V2_MMA_ROWS64)?;
-        // The 64-row variant stages its activation tile above the 48 KiB default.
-        rows64
-            .set_attribute(
-                sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                salt_v2_mma_shared_bytes(SALT_V2_MMA_ROWS_MAX) as i32,
-            )
-            .map_err(|e| driver_err("raise tensor-core SALT V2 shared memory", &e))?;
-        let rows16 = get(KERNEL_NAME_SALT_V2_MMA_ROWS16)?;
-        // Half the unified L1/shared array as shared memory: two blocks' staged
-        // activation tiles fit, and the rest caches payload words.
-        rows16
-            .set_attribute(
-                sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                50,
-            )
-            .map_err(|e| driver_err("set tensor-core SALT V2 carveout", &e))?;
-        // The v2 int8 GEMM uses no shared memory: all of the unified array as L1,
-        // which caches the fragments every block of a launch reads.
-        let imma2 = |name: &str| {
-            let function = get(name)?;
-            function
-                .set_attribute(
-                    sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                    0,
-                )
-                .map_err(|e| driver_err("set int8 tensor-core SALT V2 carveout", &e))?;
-            Ok::<_, BackendError>(function)
-        };
+        // The Rust kernels use a static lookup table. No dynamic
+        // staging or architecture-specific carveout is needed.
         Ok(Self {
             split_act: get(KERNEL_NAME_SALT_V2_MMA_SPLIT_ACT)?,
-            rows16,
-            rows64,
+            rows16: get(KERNEL_NAME_SALT_V2_MMA_ROWS16)?,
+            rows64: get(KERNEL_NAME_SALT_V2_MMA_ROWS64)?,
             imma16: get(KERNEL_NAME_SALT_V2_IMMA_ROWS16)?,
             imma2_split: get(KERNEL_NAME_SALT_V2_IMMA2_SPLIT_ACT)?,
-            imma2_rows8: imma2(KERNEL_NAME_SALT_V2_IMMA2_ROWS8)?,
-            imma2_rows16: imma2(KERNEL_NAME_SALT_V2_IMMA2_ROWS16)?,
+            imma2_rows8: get(KERNEL_NAME_SALT_V2_IMMA2_ROWS8)?,
+            imma2_rows16: get(KERNEL_NAME_SALT_V2_IMMA2_ROWS16)?,
             reduce: get(KERNEL_NAME_SALT_V2_MMA_REDUCE)?,
             _module: module,
         })
-    }
-}
-
-/// Dynamic shared memory of the tensor-core GEMM variant that serves `rows`
-/// activation rows: one staged activation tile of 16 or 64 rows. Mirrors
-/// `mma_rows` in `salt_mma.rs`.
-pub(super) const fn salt_v2_mma_shared_bytes(rows: u32) -> u32 {
-    // kActStride halves per staged row, hi and lo, two bytes each.
-    let row_bytes = (256 + 16) * 2 * 2;
-    if rows <= 16 {
-        16 * row_bytes
-    } else {
-        64 * row_bytes
     }
 }
 
