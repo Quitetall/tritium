@@ -84,7 +84,7 @@ struct Admission;
 impl Admission {
     fn acquire() -> Result<Self, NnError> {
         ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_CONCURRENT).then_some(count + 1)
             })
             .map_err(|_| error("renderer concurrency limit reached"))?;

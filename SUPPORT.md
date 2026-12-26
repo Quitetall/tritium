@@ -28,8 +28,8 @@ rather than an aspiration.
 
 Two things this deliberately is not:
 
-- **It is not the toolchain we build with.** `rust-toolchain.toml` pins that separately and
-  moves ahead of the floor. Conflating the two once held the build back a full year and
+- **It is not the toolchain we build with.** `rust-toolchain.toml` follows `stable` separately and
+  stays ahead of the floor. Conflating the two once held the build back a full year and
   blocked dependencies for no benefit.
 - **It is not a promise of indefinite support for old compilers.** Tritium tracks a moving
   research frontier and its dependencies do too; a floor that never moves quietly becomes a

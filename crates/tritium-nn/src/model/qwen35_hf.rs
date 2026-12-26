@@ -159,56 +159,6 @@ fn validate_public_schema_config(config: &Qwen35TextConfig) -> Result<(), NnErro
     Ok(())
 }
 
-#[cfg(test)]
-mod public_schema_tests {
-    use super::*;
-
-    #[test]
-    fn public_language_mtp_schema_retains_roles_ranks_and_order() {
-        let config = Qwen35CheckpointConfig::pinned_qwen36_27b();
-        let schema = qwen35_language_mtp_tensor_schema(&config.text).unwrap();
-        assert!(schema.windows(2).all(|pair| pair[0].name < pair[1].name));
-        assert_eq!(schema.len(), 866);
-        assert_eq!(
-            schema
-                .iter()
-                .filter(|tensor| tensor.role == Qwen35TensorSchemaRole::Matrix)
-                .count(),
-            506
-        );
-
-        let embedding = schema
-            .iter()
-            .find(|tensor| tensor.name == "model.language_model.embed_tokens.weight")
-            .unwrap();
-        assert_eq!(embedding.shape, [248_320, 5_120]);
-        assert_eq!(embedding.role, Qwen35TensorSchemaRole::Matrix);
-
-        let convolution = schema
-            .iter()
-            .find(|tensor| tensor.name == "model.language_model.layers.0.linear_attn.conv1d.weight")
-            .unwrap();
-        assert_eq!(convolution.shape, [10_240, 1, 4]);
-        assert_eq!(convolution.role, Qwen35TensorSchemaRole::Preserved);
-        assert!(schema.iter().any(|tensor| tensor.name == "mtp.fc.weight"));
-        assert!(!schema.iter().any(|tensor| tensor.name.contains("vision")));
-
-        let mutations: [fn(&mut Qwen35TextConfig); 4] = [
-            |config: &mut Qwen35TextConfig| config.hidden_size = 0,
-            |config: &mut Qwen35TextConfig| config.tied_embeddings = true,
-            |config: &mut Qwen35TextConfig| config.mtp.num_hidden_layers = 2,
-            |config: &mut Qwen35TextConfig| {
-                config.layer_types.pop();
-            },
-        ];
-        for mutate in mutations {
-            let mut invalid = config.text.clone();
-            mutate(&mut invalid);
-            assert!(qwen35_language_mtp_tensor_schema(&invalid).is_err());
-        }
-    }
-}
-
 pub(super) trait Qwen35HfTensorSource {
     fn tensor_f32_exact(&self, name: &str, expected: &[usize]) -> Result<Vec<f32>, NnError>;
 
@@ -1302,4 +1252,54 @@ fn checked_product(left: usize, right: usize, label: &str) -> Result<usize, NnEr
 
 fn invalid_geometry(reason: impl Into<String>) -> NnError {
     NnError::MissingConfig(reason.into())
+}
+
+#[cfg(test)]
+mod public_schema_tests {
+    use super::*;
+
+    #[test]
+    fn public_language_mtp_schema_retains_roles_ranks_and_order() {
+        let config = Qwen35CheckpointConfig::pinned_qwen36_27b();
+        let schema = qwen35_language_mtp_tensor_schema(&config.text).unwrap();
+        assert!(schema.windows(2).all(|pair| pair[0].name < pair[1].name));
+        assert_eq!(schema.len(), 866);
+        assert_eq!(
+            schema
+                .iter()
+                .filter(|tensor| tensor.role == Qwen35TensorSchemaRole::Matrix)
+                .count(),
+            506
+        );
+
+        let embedding = schema
+            .iter()
+            .find(|tensor| tensor.name == "model.language_model.embed_tokens.weight")
+            .unwrap();
+        assert_eq!(embedding.shape, [248_320, 5_120]);
+        assert_eq!(embedding.role, Qwen35TensorSchemaRole::Matrix);
+
+        let convolution = schema
+            .iter()
+            .find(|tensor| tensor.name == "model.language_model.layers.0.linear_attn.conv1d.weight")
+            .unwrap();
+        assert_eq!(convolution.shape, [10_240, 1, 4]);
+        assert_eq!(convolution.role, Qwen35TensorSchemaRole::Preserved);
+        assert!(schema.iter().any(|tensor| tensor.name == "mtp.fc.weight"));
+        assert!(!schema.iter().any(|tensor| tensor.name.contains("vision")));
+
+        let mutations: [fn(&mut Qwen35TextConfig); 4] = [
+            |config: &mut Qwen35TextConfig| config.hidden_size = 0,
+            |config: &mut Qwen35TextConfig| config.tied_embeddings = true,
+            |config: &mut Qwen35TextConfig| config.mtp.num_hidden_layers = 2,
+            |config: &mut Qwen35TextConfig| {
+                config.layer_types.pop();
+            },
+        ];
+        for mutate in mutations {
+            let mut invalid = config.text.clone();
+            mutate(&mut invalid);
+            assert!(qwen35_language_mtp_tensor_schema(&invalid).is_err());
+        }
+    }
 }

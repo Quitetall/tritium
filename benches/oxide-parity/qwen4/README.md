@@ -13,7 +13,7 @@ Python 3.11+ and NumPy. Put LLVM's `opt`, `llc` and `llvm-link` on PATH.
 Use a clean [CUDA Rust checkout](../README.md) at
 `6450374d9b346a46c0de11f283ebd4d8db036622` and a trusted backend built
 from that checkout. The device compiler uses 1.99.1 with rustc-dev; the
-cuTile compiler uses Rust 1.98.0. Never export bootstrap to the host build.
+cuTile compiler uses Rust 1.100.1. Never export bootstrap to the host build.
 
 ```bash
 # Set CUDA_RUST and WORK to absolute external source and build directories.

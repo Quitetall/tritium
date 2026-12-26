@@ -999,9 +999,9 @@ fn wire_bytes_follow_the_declared_little_endian_frames_not_only_roundtrip() {
     expected.extend_from_slice(&4u64.to_le_bytes());
     expected.extend_from_slice(&1u64.to_le_bytes());
     expected.extend_from_slice(&(scales as u64).to_le_bytes());
-    for ordinal in 0..4 {
+    for (ordinal, training) in request.training.iter().enumerate().take(4) {
         let mut frame = (ordinal as u64).to_le_bytes().to_vec();
-        frame.extend_from_slice(&request.training[ordinal].content);
+        frame.extend_from_slice(&training.content);
         for index in 0..scales {
             frame
                 .extend_from_slice(&(((index + ordinal) % 7) as f32 * 0.125 - 0.375).to_le_bytes());

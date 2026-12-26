@@ -15,15 +15,20 @@ DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _ver(text: str) -> tuple[int, ...]:
-    """`1.98.0` -> (1, 98, 0), zero-padded so `1.96` and `1.96.0` compare equal."""
+    """`1.100.1` -> (1, 98, 0), zero-padded so `1.96` and `1.96.0` compare equal."""
     parts = tuple(int(p) for p in text.split("."))
     return parts + (0,) * (3 - len(parts))
 
 
 def TOOLCHAIN_CHANNEL() -> str:
-    """The toolchain CI and the images build with, from rust-toolchain.toml."""
-    text = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
-    return re.search(r'(?m)^channel\s*=\s*"([^"]+)"', text).group(1)
+    """The exact toolchain the release images and wheels build with.
+
+    Development builds and fast CI follow `stable` (rust-toolchain.toml); release and packaging
+    builds keep an exact pin so published artifacts are reproducible. The pin is read from the
+    manylinux wheel build script, the release contract's single source.
+    """
+    text = (ROOT / "scripts/build-cpu-manylinux-wheel.sh").read_text(encoding="utf-8")
+    return re.search(r'(?m)^\s*(?:readonly\s+)?RUST_TOOLCHAIN=["\']?([0-9][0-9.]*)', text).group(1)
 
 
 def WORKSPACE_MSRV() -> str:
@@ -203,7 +208,7 @@ class OciContractTests(unittest.TestCase):
         self.assertGreaterEqual(
             _ver(channel),
             _ver(msrv),
-            f"rust-toolchain.toml pins {channel}, below the workspace MSRV {msrv}",
+            f"release Rust pin {channel} is below the workspace MSRV {msrv}",
         )
         for flavor in ("cpu", "cuda"):
             text = self.dockerfile(flavor)
@@ -213,7 +218,7 @@ class OciContractTests(unittest.TestCase):
                 self.assertEqual(
                     got,
                     channel,
-                    f"Dockerfile.{flavor} builds with {got} but rust-toolchain.toml pins {channel}",
+                    f"Dockerfile.{flavor} builds with {got} but the release pin is {channel}",
                 )
             # The base image must carry that same toolchain, or RUSTUP_TOOLCHAIN silently
             # triggers a download at build time and the digest pin stops meaning anything.

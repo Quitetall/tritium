@@ -73,8 +73,7 @@ fn tape_model_matches_modelrunner_on_smollm2() {
     );
     let mut hidden = t.embed_gather(embd, &tokens, vocab, n_embd);
 
-    for li in 0..n_layers {
-        let b = &w.layers[li];
+    for b in w.layers.iter().take(n_layers) {
         let an = t.leaf(b.attn_norm.clone());
         let xn = t.rmsnorm(hidden, an, seq, n_embd, eps);
         let wq = t.leaf(dense(&b.q_proj).0.to_vec());

@@ -8,7 +8,7 @@ ARG SOURCE_DATE_EPOCH
 # pinned Rust; the shipped container building at the floor is a standing proof that the
 # floor actually works for a real artifact. Moving it means resolving a new base-image
 # digest and re-qualifying the image, which is its own change.
-FROM docker.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS build
+FROM docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 ARG SOURCE_REVISION
 ARG SOURCE_CREATED
 ARG SOURCE_DATE_EPOCH
@@ -19,7 +19,7 @@ ENV CARGO_NET_OFFLINE=${CARGO_NET_OFFLINE} \
     TRITIUM_CUDA_BACKEND=rust \
     TRITIUM_NVCC_FREE=rust \
     TRITIUM_CUDA_IMAGES=/opt/tritium-ptx \
-    RUSTUP_TOOLCHAIN=1.98.0 \
+    RUSTUP_TOOLCHAIN=1.100.1 \
     TRITIUM_SOURCE_ID=source-git:${SOURCE_REVISION}
 WORKDIR /src
 COPY . .

@@ -25,6 +25,6 @@ path = {json.dumps(str(src / "cutile-rs/cutile"))}
 """)
 PY
 /usr/bin/cp "$here/tile.lock" "$out/tile/Cargo.lock"
-env -u RUSTC_BOOTSTRAP RUSTUP_TOOLCHAIN=1.98.0 cargo run --locked \
+env -u RUSTC_BOOTSTRAP RUSTUP_TOOLCHAIN=1.100.1 cargo run --locked \
     --manifest-path "$out/tile/Cargo.toml" -- "$out/tile.bc"
 tileiras --gpu-name sm_89 --opt-level 3 -o "$out/tile.cubin" "$out/tile.bc"

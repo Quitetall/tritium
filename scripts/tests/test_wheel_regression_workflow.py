@@ -74,7 +74,7 @@ class WheelRegressionWorkflowTests(unittest.TestCase):
                 self.assertIn(required, step)
         before = job.split(marker, 1)[0]
         self.assertIn("dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c", before)
-        self.assertIn('toolchain: "1.98.0"', before)
+        self.assertIn('toolchain: "1.100.1"', before)
         self.assertLess(job.index("install exact Tritium wheel without dependency resolution"), job.index(marker))
         self.assertNotIn("maturin", step)
 
