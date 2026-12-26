@@ -91,3 +91,11 @@ the acceptance test.
 
 See the [conditional comparison](../../../docs/research/bitnet-conditional-2026-12-22.md)
 for the activation mismatch found at the pinned external revision.
+
+## Microsoft GPU comparison
+
+Use the [pinned external environment and reproduction steps](../../../docs/experiments/bitnet/external-gpu-20261223/README.md).
+The [client](ms_gpu.py) times fixed-length generation separately from
+self replay, teacher forcing and a dense decode diagnostic. Its report
+mode needs only Python and the saved data. Do not compare rates as
+matched quality when the generated IDs or weight formats differ.
