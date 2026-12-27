@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools import cuda_runtime as gate
 
@@ -318,6 +319,84 @@ class RuntimeGate(unittest.TestCase):
             ]:
                 with self.subTest(records=records), self.assertRaises(ValueError):
                     gate.executable(records)
+
+    @staticmethod
+    def sanitizer_output(target):
+        cases = gate.REGRESSIONS[target]
+        passed = "\n".join(f"test {case} ... ok" for case in cases)
+        if target == "qwen4_resident":
+            passed += "\nQwen4 Oxide resident active\n" + "greedy agreement 20/20\n" * 3
+            passed += "batched prefill logits bit-identical to token-by-token"
+        summary = f"test result: ok. {len(cases)} passed; 0 failed; 0 ignored; 0 measured"
+        return f"========= COMPUTE-SANITIZER\n{passed}\n{summary}\n========= ERROR SUMMARY: 0 errors"
+
+    def test_sanitizer_reports_cannot_skip_or_hide_errors(self):
+        for target, cases in gate.REGRESSIONS.items():
+            clean = "========= ERROR SUMMARY: 0 errors"
+            output = self.sanitizer_output(target)
+            gate.sanitizer_passed(target, output)
+            if target == "qwen4_resident":
+                for marker in ("resident active", "greedy agreement 20/20", "bit-identical"):
+                    with self.subTest(marker=marker), self.assertRaises(ValueError):
+                        gate.sanitizer_passed(target, output.replace(marker, "", 1))
+            for bad in (
+                output + "\nskipping: CUDA device unavailable",
+                output.replace("0 errors", "4224 errors"),
+                output.replace("0 errors", "1 error"),
+                output.replace("COMPUTE-SANITIZER", "unknown"),
+                output.replace(clean, ""),
+                output + "\n" + clean,
+                output.replace(cases[0], "other"),
+                output.replace(" ... ok", " ... ignored"),
+                output.replace(clean, "========= ERROR SUMMARY: 2 errors\n" + clean),
+            ):
+                with self.subTest(target=target, bad=bad[-90:]), self.assertRaises(ValueError):
+                    gate.sanitizer_passed(target, bad)
+
+    def test_regressions_use_release_integration_programs_and_both_tools(self):
+        self.assertEqual(set(gate.REGRESSIONS), {"qwen4_resident", "training_adapter"})
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            commands = []
+
+            def run(args, **kwargs):
+                self.assertGreater(kwargs["timeout"], 0)
+                commands.append(args)
+                if args[0] == "cargo":
+                    self.assertIn("--release", args)
+                    self.assertIn("--no-run", args)
+                    self.assertIn("tritium-nn", args)
+                    target = args[args.index("--test") + 1]
+                    binary = directory / target
+                    binary.touch()
+                    row = {
+                        "reason": "compiler-artifact",
+                        "target": {"name": target, "kind": ["test"]},
+                        "profile": {"test": True},
+                        "features": ["cuda"],
+                        "executable": str(binary),
+                    }
+                    kwargs["stdout"].write(json.dumps(row) + "\n")
+                    return gate.subprocess.CompletedProcess(args, 0)
+                self.assertEqual(args[:4], ["compute-sanitizer", "--target-processes", "all", "--tool"])
+                self.assertEqual(args[5:7], ["--error-exitcode", "42"])
+                self.assertEqual(kwargs["env"]["TRITIUM_NVCC_FREE"], "rust")
+                target = Path(args[7]).name
+                cases = gate.REGRESSIONS[target]
+                self.assertIn("--exact", args)
+                self.assertIn("--show-output", args)
+                self.assertEqual(args[-len(cases):], list(cases))
+                self.assertEqual(kwargs["env"]["TRITIUM_QWEN4_VERIFY"], "1")
+                self.assertEqual(kwargs["env"]["TRITIUM_REQUIRE_CUDA"], "1")
+                output = self.sanitizer_output(target)
+                return gate.subprocess.CompletedProcess(args, 0, stdout=output)
+
+            with patch.object(gate.subprocess, "run", side_effect=run), patch("builtins.print"):
+                gate.sanitizer_regressions({"TRITIUM_NVCC_FREE": "rust"})
+            self.assertCountEqual(
+                [(Path(c[7]).name, c[4]) for c in commands if c[0] != "cargo"],
+                [(test, tool) for test in gate.REGRESSIONS for tool in ("memcheck", "synccheck")],
+            )
 
 
 if __name__ == "__main__":

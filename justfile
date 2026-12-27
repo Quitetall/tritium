@@ -76,6 +76,10 @@ nvcc-free mode="rust":
 cuda-runtime:
     python3 -B tools/cuda_runtime.py
 
+# Check small Qwen4 and training adapter cases with Compute Sanitizer.
+cuda-sanitizers:
+    python3 -B tools/cuda_runtime.py --sanitizer-regressions
+
 # Build and verify both Ada Qwen4 variants in an empty external directory.
 qwen4-oxide cuda_rust out:
     bash benches/oxide-parity/qwen4/gate.sh "$1" "$2"
