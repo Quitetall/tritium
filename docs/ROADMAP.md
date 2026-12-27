@@ -29,8 +29,10 @@ For the packed P2 + Q8 + T2 candidate see [ADR 0196](adr/0196-qwen4-inference-op
 and the [ten inference work orders](plans/0061-qwen4-inference-optimization.md).
 [Work order 0062](plans/0062-cuda-rust-milestones.md) tracks CUDA Rust
 migration and inference performance separately. Both can finish on the
-RTX 4090. Milestone A requires complete CUDA C++ removal. Physical Turing
-and Ampere qualification has its own gate under
+RTX 4090. The [source retirement evidence](experiments/cuda/retirement-20261227/README.md)
+links each historical CUDA C++ file to its Rust replacement, tested images
+and reference checks. Throughput needs separate measurements. Physical
+Turing and Ampere qualification has its own gate under
 [ADR 0205](adr/0205-ada-migration-criteria.md).
 
 Foundation starts on Linux x86-64. Follow [plan 0059](plans/0059-tritium-foundation.md)

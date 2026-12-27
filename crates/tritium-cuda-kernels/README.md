@@ -260,26 +260,24 @@ The temporary traces are deleted after the check. This is a Linux
 development check on those paths. Retain the separate full CUDA suite,
 sanitizer runs, model comparisons and architecture qualification.
 
-The static source check also runs in CI. The
-[SHA-256 inventory](../../scripts/tests/legacy_cuda.sha256) pins the
-historical comparison files at `2462e1ab`. No other files belong under
-the excluded kernel directory. The check rejects any change to their
-bytes, new helpers, links and other tracked CUDA C++ sources. These
-controls are excluded from consumer packages and are never build inputs.
+### Source policy and rollback
 
-### Complete source removal
+Run `just cuda-source-free` at the root of a clean Git checkout. CI
+enforces this after checkout. The guard checks HEAD, the index and
+non-ignored paths, rejects the retired directory and inventory, and
+scans content for kernel declarations, launches and compiler calls.
+The same content checks cover source crates and wheel payloads.
+These static checks complement the compiler and execution traces.
 
-Run `just cuda-source-free` at the root of a clean Git checkout. This
-stricter check must fail while any historical control remains, even if
-`just nvcc-free` passes. It checks HEAD, the index and non-ignored
-untracked paths for `.cu` and `.cuh`, plus the archive and its inventory.
-Keep the compiler traces and package checks alongside this filename check.
-
-Follow the [milestone A checklist](../../docs/plans/0062-cuda-rust-milestones.md#milestone-a)
-before removing each control and its inventory entry together. Retire
-the inventory and the package exclusion with the last control, then
-enforce the empty source set in CI. Preserve the baseline in Git history.
-Physical Turing and Ampere runs are separate from milestones A and B.
+[Historical controls](https://github.com/Quitetall/tritium/tree/2462e1abfa71880c58834982d122157662b0d6d7/crates/tritium-cuda/kernels)
+are available in Git. The [retirement report](../../docs/experiments/cuda/retirement-20261227/README.md)
+links the declaration map, counterexamples and independently checked
+runs for the corrected images. Routine comparisons
+use the CPU Rust references and two different Rust bundles. For a
+regression restore a previously verified revision and the matching
+bundle together, invalidate affected tuning caches and replay the
+failing input. See [ADR 0205](../../docs/adr/0205-ada-migration-criteria.md)
+for rollback and the separate physical hardware requirements.
 
 ### Packed graph selection
 

@@ -1,9 +1,7 @@
 # API stability tiers
 
-Tritium publishes 23 crates. They are not all the same kind of thing: some are a
-contract other people build against, some are an engine that changes when the
-measurements say it should, and some are backend adapters that track a moving
-upstream. Freezing all three alike would freeze accidents as if they were design.
+Tritium assigns separate stability promises to the public contracts,
+the inference and training engine, and the backend adapters.
 
 This document assigns every published crate to a tier and states what that tier
 promises. It is the answer to a question the codebase previously left implicit:
@@ -58,7 +56,8 @@ names, flags and output formats — not a Rust API.
 
 ### Tier 3 — Backend and interop
 
-`tritium-cuda`, `tritium-metal`, `tritium-rocm`, `tritium-wgpu`, `tritium-wasm`,
+`tritium-cuda`, `tritium-cuda-kernels`, `tritium-metal`, `tritium-rocm`,
+`tritium-wgpu`, `tritium-wasm`,
 `tritium-onnx`, `tritium-burn`, `tritium-candle`, `tritium-mcu`,
 `tritium-build-info`
 
@@ -82,25 +81,18 @@ recorded against the release-candidate section of `CHANGELOG.md` instead of
 failing CI, because deliberate API changes are the point of a release candidate.
 It returns to blocking when 1.1.0 ships.
 
-Two properties matter more than the blocking behaviour:
+The normal comparison uses a published baseline. The
+[semver script](../scripts/check-semver.sh) lists the exact crates and
+features it checks. It excludes `tritium-cuda` because the published
+RC baseline required NVCC. The current CUDA consumer checks
+[prebuilt Rust images](../crates/tritium-cuda-kernels/README.md).
+The kernel crate also falls outside the current comparison list.
 
-- The baseline is a **published** version. Comparing against a git tag that was
-  never published guards a contract that does not exist.
-- Coverage is **every published library crate**, not a hand-picked subset. A
-  crate excluded from the gate cannot break loudly; it can only break silently.
-  A Tier 3 break is expected — but it should still be visible. The gate went
-  from 7 crates to 21 on 2026-09-03.
-
-Two honest gaps remain, both recorded in the script's own header rather than
-left for someone to discover:
-
-- **`tritium-cuda` is still excluded.** Its `cuda` feature needs an nvcc that CI
-  does not have. It is Tier 3, so it promises nothing — but it is also the
-  largest public surface nobody is watching, which is a different problem from
-  promising nothing.
-- **`tritium-serve` is checked with default features only**, and its surface
-  lives behind `serve`/`cuda`. The check therefore sees very little of it. That
-  is a gap, not a pass.
+The check compares default features on both sides. This leaves
+opt-in features such as `serve`, `cuda`, `rocm` and `nccl` outside its
+coverage. The script rejects a later published baseline until the
+feature restriction is revisited. A default-feature result gives no
+assurance about a feature-specific API or the CUDA launch contract.
 
 ## Adding a crate
 
