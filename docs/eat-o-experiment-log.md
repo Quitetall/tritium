@@ -478,3 +478,16 @@ per edge and reversed direction less often. Keeping half the excess
 evidence gave mixed results. All 132 jobs used training files only.
 These observations on reused validation splits do not change the
 public optimizer.
+
+## 2026-12-27 · Locked test of direct bin credit
+
+The [official test split comparison](experiments/eat-o/p2-bin-test-20261227/results.md)
+covered 120 models and 1.2 million predictions. The five prior seeds
+retained the clothing advantage over the joint STE. On the ten new
+seeds the direct bin rule won only three clothing pairs and trailed STE
+by 0.168 points on average. It lost all ten digit pairs by 0.513 points
+on average. It beat the earlier direct probe in every new pair and made
+82.46% fewer weight reversals on digits and 83.70% fewer on clothing
+than the joint STE. Both used 16 bits per edge. All rates were frozen
+before testing. Keep these results separate from GPU and production
+claims.
