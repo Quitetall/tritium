@@ -465,3 +465,16 @@ moved by at most one level. The eight-level probe gained 2.510 points
 on clothing and remained 0.410 below STE. Wider probes cost CPU time.
 None of the 112 runs used a test file. Keep this research separate from
 the public optimizer and its CUDA checkpoint contract.
+
+## 2026-12-27 · Average the loss across one activation bin
+
+The [bin-credit study](experiments/eat-o/p2-bin-credit-20261227/results.md)
+averaged legal finite loss changes over all 768 integer remainders in
+the current nonnegative hidden bin. With the previous probe's shifts
+it gained 0.930 percentage points on clothing and lost 0.520 on digits.
+The validation-selected bin rule beat the matched joint STE by 0.590
+points on Fashion-MNIST and trailed by 0.425 on MNIST. It used 16 bits
+per edge and reversed direction less often. Keeping half the excess
+evidence gave mixed results. All 132 jobs used training files only.
+These observations on reused validation splits do not change the
+public optimizer.

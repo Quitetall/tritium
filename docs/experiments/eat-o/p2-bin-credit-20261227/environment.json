@@ -1,0 +1,19 @@
+{
+  "commit": "396c0c7a54a256839b3222cbaaf62f58f9de1bd6",
+  "controls": "53ec782cfba72032886f9b9a7a61b61ed5589408f92ec9c75a02682c9d68c6fa",
+  "cpu": "Intel(R) Core(TM) i9-14900K",
+  "data": {
+    "fashion/train-images-idx3-ubyte": "c59f468a2f672dc815687fe0f83887768d799fd8a3f3276145d20f83aa44d888",
+    "fashion/train-labels-idx1-ubyte": "bad3541b69d912435c50bb6ba87bec294ff4f6a2e1246121d8633921760443d9",
+    "mnist/train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "mnist/train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "executable": "18c0e29811d1ba3c7fb1b6777f6f284c4aab76a2c93614f464f3f117637da120",
+  "host": "Linux-7.4.0-5-cachyos-x86_64-with-glibc2.44",
+  "protocol": "d0d604fa22d7d24c173ea66060bcc821dd39cae120515883f6e6c3f0c5254bd1",
+  "runner": "e02580595b4fe61ecf9f43a9a320a8d045fb2cee8d420591401acc8bde469977",
+  "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)\nbinary: rustc\ncommit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8",
+  "status": "",
+  "tree": "187025e6f82865ee098985d22bfdb129259e0625",
+  "workers": 2
+}
