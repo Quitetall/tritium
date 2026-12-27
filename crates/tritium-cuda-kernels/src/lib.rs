@@ -3,6 +3,12 @@
 //! Host builds never import compiler internals or require a GPU.
 use std::path::Path;
 
+// Cargo can reuse older include_str! inputs when two worktrees share a build
+// directory. Track the checkout root and, for builds mounted at a fixed path,
+// the release source identity. Neither value selects a digest or enters PTX.
+const _: Option<&str> = option_env!("TRITIUM_KERNEL_WORKSPACE");
+const _: Option<&str> = option_env!("TRITIUM_SOURCE_ID");
+
 /// Pinned module names and retired override names rejected by the consumer.
 #[doc(hidden)]
 pub const MODULES: &str = include_str!("../modules.txt");

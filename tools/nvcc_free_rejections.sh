@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Reject missing, altered, partial and legacy images in a real Rust build.
 set -euo pipefail
+timeout 730 python3 -B tools/check_cuda_pin_cache.py
 work=$(mktemp -d "${TMPDIR:-/tmp}/tritium-rejections.XXXXXXXX")
 trap '/usr/bin/rm -rf -- "$work"' EXIT
 reject() {

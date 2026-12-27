@@ -11,3 +11,8 @@ runner = "wasmtime --dir=."
 # remaining envelope.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "link-arg=--max-memory=201326592"]
+
+# A shared build directory can contain newer objects from another checkout.
+# Give the host kernel crate a Cargo-tracked input that changes across roots.
+[env]
+TRITIUM_KERNEL_WORKSPACE = { value = ".", relative = true, force = true }

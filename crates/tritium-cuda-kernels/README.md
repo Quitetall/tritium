@@ -62,6 +62,21 @@ and Ampere qualification each require matching hardware. See
 and [ADR 0205](../../docs/adr/0205-ada-migration-criteria.md) for retirement
 and rollback.
 
+### Shared Cargo caches
+
+Run Cargo from inside the checkout so it reads the workspace configuration.
+The host kernel crate tracks the checkout directory and the release source
+identity. Switching worktrees can otherwise reuse a build script compiled
+with another worktree's pins when the input files predate the cached objects.
+For a fixed mount such as `/io`, release builders supply the verified source
+identity. Neither input can override a pin.
+
+Use a fresh build directory when restoring older files into the same path
+without a new source identity. Keep a bundle immutable once installed.
+Changing files in place with preserved timestamps can evade Cargo's ordinary
+change detection. Consumers outside the workspace should keep their build
+directories separate across source revisions.
+
 ## Build and install a target bundle
 
 Use Linux x86-64, CUDA 13, NVIDIA/cuda-rust at
@@ -204,7 +219,10 @@ in each process, including helpers. It rejects incomplete records and excludes t
 qualification-only image from the expected set. Check-only stubs,
 compiler fallback, a runtime compiler library and CUDA source reads fail
 the gate. Test rejection paths with `bash tools/nvcc_free_rejections.sh`
-and `bash tools/ada_policy.sh` against a matching Ada bundle.
+and `bash tools/ada_policy.sh` against a matching Ada bundle. The first
+command also tests warm Cargo builds. Run that part on its own with
+`python3 -B tools/check_cuda_pin_cache.py` in a build slot after fetching
+the locked dependencies. It uses a temporary workspace without a GPU.
 
 ### Trace execution on hardware
 
