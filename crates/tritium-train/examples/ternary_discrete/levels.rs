@@ -11,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "locked.rs"]
+mod locked;
+pub(super) use locked::run as locked_run;
+
 const LIMIT: i32 = 4;
 const THRESHOLD: i64 = 64;
 
@@ -471,6 +475,10 @@ impl<R: Rule> Network<R> {
         }
     }
     fn evaluate(&self, examples: &[Example]) -> Value {
+        self.score(examples, |_| {})
+    }
+
+    fn score(&self, examples: &[Example], mut emit: impl FnMut(usize)) -> Value {
         let mut correct = 0;
         let mut loss = 0i64;
         for x in examples {
@@ -483,6 +491,7 @@ impl<R: Rule> Network<R> {
                 let e = i64::from(v) - if k == x.label { 256 } else { 0 };
                 loss += e * e;
             }
+            emit(best);
             correct += usize::from(best == x.label);
         }
         let mut model = blake3::Hasher::new();

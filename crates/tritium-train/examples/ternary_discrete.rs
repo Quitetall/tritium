@@ -120,6 +120,11 @@ fn main() -> Result<(), String> {
     {
         return replay::export(root, out, seed, steps);
     }
+    if let [mode, root, dir, arm, seed, stage] = args.as_slice()
+        && mode == "--locked-levels"
+    {
+        return levels::locked_run(root, dir, arm, seed, stage);
+    }
     if let [mode, root, arm, shift, seed] = args.as_slice()
         && mode == "--levels"
     {
