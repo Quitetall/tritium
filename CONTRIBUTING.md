@@ -81,9 +81,10 @@ cache under `$XDG_CACHE_HOME/tritium-prepush` (default `~/.cache/tritium-prepush
 and is slow; later runs are incremental.
 
 Code behind the GPU-toolkit features (`cuda`, `nccl`, `rocm`, `wgpu`) can be
-type-checked and linted **without any GPU toolkit installed**: set
-`TRITIUM_CHECK_ONLY=1` and the kernel build scripts emit placeholder artifacts
-instead of invoking `nvcc`/`hipcc`. For example:
+type-checked and linted **without any GPU toolkit installed**.
+`TRITIUM_CHECK_ONLY=1` lets the kernel build scripts emit placeholders
+for these checks. To build and run the CUDA backend, follow the
+[CUDA Rust bundle guide](crates/tritium-cuda-kernels/README.md).
 
 ```sh
 TRITIUM_CHECK_ONLY=1 cargo clippy -p tritium-rocm --features rocm --all-targets -- -D warnings

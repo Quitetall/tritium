@@ -6,8 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
-# Historical differential fixtures stay outside the consumer package.
-exclude = ["/kernels/**"]
 repository.workspace = true
 authors.workspace = true
 keywords.workspace = true

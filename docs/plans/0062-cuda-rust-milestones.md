@@ -49,9 +49,11 @@ The following checks apply to the candidate revision.
    invalidation and safe fallback, update installation and reference
    documentation, and recheck the integrated revision on yellow.
 
-The ordinary source inventory check protects controls while they remain.
-The stricter source check reports every remaining CUDA source path.
-Neither static check alone establishes compiler independence or execution.
+The [retirement report](../experiments/cuda/retirement-20261227/README.md)
+records the per-target checks behind deletion. The [replacement map](../experiments/cuda/ada-replacements-20261224/README.md)
+preserves the historical interfaces outside the consumer. The clean-tree
+source check is required in CI. Run the build and runtime traces separately
+to establish compiler independence and device execution.
 
 ## Milestone B
 
