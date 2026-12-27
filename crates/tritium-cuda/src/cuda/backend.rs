@@ -1181,6 +1181,13 @@ impl CudaBackend {
     pub fn new(ordinal: usize) -> Result<Self, BackendError> {
         result::init().map_err(|e| driver_err("initialize CUDA driver", &e))?;
         let _context = CurrentContextRestore::capture()?;
+        let devices =
+            CudaContext::device_count().map_err(|e| driver_err("count CUDA devices", &e))?;
+        if usize::try_from(devices).is_ok_and(|count| ordinal >= count) {
+            return Err(BackendError::Backend(format!(
+                "open cuda device: ordinal {ordinal} is out of range, {devices} visible"
+            )));
+        }
         let ctx = CudaContext::new(ordinal).map_err(|e| driver_err("open cuda device", &e))?;
         let capability = ctx
             .compute_capability()

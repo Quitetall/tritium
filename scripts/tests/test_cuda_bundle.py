@@ -42,6 +42,7 @@ class TestBundle(unittest.TestCase):
             "#!/bin/sh\n"
             'test "$1" = rustc && test "$2" = --locked || exit 1\n'
             'echo "$CARGO_INCREMENTAL $CARGO_PROFILE_RELEASE_CODEGEN_UNITS $CARGO_PROFILE_RELEASE_LTO"\n'
+            "printf '%s\\n' \"$CARGO_ENCODED_RUSTFLAGS\"\n"
         )
         for stub in (git, cargo):
             stub.chmod(0o700)
@@ -62,9 +63,17 @@ class TestBundle(unittest.TestCase):
                             "CARGO_INCREMENTAL": parent,
                             "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1",
                             "CARGO_PROFILE_RELEASE_LTO": "fat",
+                            "RUSTFLAGS": "-D warnings",
+                            "CARGO_ENCODED_RUSTFLAGS": "-Zmir-enable-passes=+JumpThreading",
                         },
                     )
-                    self.assertEqual(result.stdout.strip(), f"{mode} 16 false")
+                    profile, flags = result.stdout.splitlines()
+                    self.assertEqual(profile, f"{mode} 16 false")
+                    # Without the first flag rustc duplicates block barriers.
+                    self.assertEqual(
+                        flags.split("\x1f"),
+                        ["-Zmir-enable-passes=-JumpThreading", "-Zalways-encode-mir"],
+                    )
 
     def test_portable_archive(self):
         a, b = self.root / "one.tar", self.root / "two.tar"
