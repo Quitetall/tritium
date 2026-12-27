@@ -11,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "locked.rs"]
+mod locked;
+pub(super) use locked::run as locked_run;
+
 const LIMIT: i32 = 4;
 const THRESHOLD: i64 = 64;
 
@@ -44,6 +48,24 @@ impl Benefit {
         Self {
             up: -x * (e + x),
             down: x * (e - x),
+        }
+    }
+    // Across all sums in a nonnegative bin exactly x of 768 remainders
+    // cross the upper boundary. Only a positive bin can move down.
+    fn bin(raw: i32, x: i32, linear: i64, square: i64) -> Self {
+        debug_assert!((0..=255).contains(&x));
+        let x = i64::from(x);
+        Self {
+            up: if raw >= 0 {
+                x * (-linear - square) / 768
+            } else {
+                0
+            },
+            down: if raw >= 768 {
+                x * (linear - square) / 768
+            } else {
+                0
+            },
         }
     }
     fn slope(self, q: i32) -> i64 {
@@ -125,6 +147,8 @@ fn pair_delta(signal: i64, shift: u32) -> i64 {
 
 #[derive(Default)]
 struct Counters {
+    seeded: u64,
+    excess_kept: u64,
     signals: u64,
     rounded: u64,
     clamps: u64,
@@ -183,6 +207,8 @@ impl Counters {
 trait Rule {
     const STE: bool = false;
     const RADIUS: i32 = 0;
+    const BIN: bool = false;
+    const KEEP: bool = false;
     fn initial(q: i32) -> u16;
     fn valid(word: u16) -> bool;
     fn level(word: u16) -> i32;
@@ -233,11 +259,19 @@ impl<const STE: bool> Rule for Carry<STE> {
 // contain pending benefits only for legal transitions from that level.
 // There is no latent weight. Losing evidence cannot move the level.
 // Decay is in informative events, not elapsed training examples.
-struct Pair<const DECAY: bool, const COMPETE: bool, const RADIUS: i32 = 0>;
-impl<const DECAY: bool, const COMPETE: bool, const RADIUS: i32> Rule
-    for Pair<DECAY, COMPETE, RADIUS>
+struct Pair<
+    const DECAY: bool,
+    const COMPETE: bool,
+    const RADIUS: i32 = 0,
+    const KEEP: bool = false,
+    const BIN: bool = false,
+>;
+impl<const DECAY: bool, const COMPETE: bool, const RADIUS: i32, const KEEP: bool, const BIN: bool>
+    Rule for Pair<DECAY, COMPETE, RADIUS, KEEP, BIN>
 {
     const RADIUS: i32 = RADIUS;
+    const KEEP: bool = KEEP;
+    const BIN: bool = BIN;
     fn initial(q: i32) -> u16 {
         (q + 4) as u16
     }
@@ -281,11 +315,24 @@ impl<const DECAY: bool, const COMPETE: bool, const RADIUS: i32> Rule
         // Only one direction can have positive benefit in one observation.
         if a >= THRESHOLD || b >= THRESHOLD {
             debug_assert!((a >= THRESHOLD) ^ (b >= THRESHOLD));
-            return Self::initial(level + if a >= THRESHOLD { 1 } else { -1 });
+            let dir = if a >= THRESHOLD { 1 } else { -1 };
+            let next = level + dir;
+            let cleared = Self::initial(next);
+            if !KEEP || next == dir * LIMIT {
+                return cleared;
+            }
+            // Retain at most half a threshold. Neither the old counter
+            // nor the unused opposing credit belongs to the next level.
+            let seed = ((a.max(b) - THRESHOLD) / 2).min(THRESHOLD / 2) as u16;
+            stats.seeded += u64::from(seed != 0);
+            stats.excess_kept += u64::from(seed);
+            return cleared | (seed << if dir == 1 { 4 } else { 10 });
         }
         (word & 15) | ((a as u16) << 4) | ((b as u16) << 10)
     }
 }
+
+type Bin<const KEEP: bool> = Pair<false, false, 0, KEEP, true>;
 
 struct Network<R> {
     words: Vec<u16>,
@@ -366,7 +413,9 @@ impl<R: Rule> Network<R> {
         let (a, b) = self.words.split_at_mut(SPLIT);
         // Even with all pixels at 255, rows below this bound cannot
         // reach a nonzero activation within the chosen radius.
-        let min_raw = if R::STE {
+        let min_raw = if R::BIN {
+            0
+        } else if R::STE {
             768
         } else {
             768 - 255 * R::RADIUS.max(1)
@@ -388,7 +437,10 @@ impl<R: Rule> Network<R> {
                     continue;
                 }
                 let edge = j * INPUTS + i;
-                if R::RADIUS == 0 {
+                if R::BIN {
+                    let gain = Benefit::bin(r, i32::from(p), linear, square);
+                    Self::change(edge, w, gain, 0, shift[0], stats);
+                } else if R::RADIUS == 0 {
                     let gain = Benefit::hidden(r, i32::from(p), linear, square);
                     Self::change(edge, w, gain, linear * i64::from(p) / 216, shift[0], stats);
                 } else {
@@ -423,6 +475,10 @@ impl<R: Rule> Network<R> {
         }
     }
     fn evaluate(&self, examples: &[Example]) -> Value {
+        self.score(examples, |_| {})
+    }
+
+    fn score(&self, examples: &[Example], mut emit: impl FnMut(usize)) -> Value {
         let mut correct = 0;
         let mut loss = 0i64;
         for x in examples {
@@ -435,6 +491,7 @@ impl<R: Rule> Network<R> {
                 let e = i64::from(v) - if k == x.label { 256 } else { 0 };
                 loss += e * e;
             }
+            emit(best);
             correct += usize::from(best == x.label);
         }
         let mut model = blake3::Hasher::new();
@@ -470,11 +527,16 @@ fn trial<R: Rule>(dataset: &[Example], arm: &str, rates: Rates, seed: u64) -> Re
             }
             elapsed += now.elapsed();
         }
-        curve.push(json!({
+        let mut point = json!({
             "at": b*5000, "train_us": elapsed.as_micros(),
             "eval": net.evaluate(eval), "stats": stats.summary(),
             "numerator_reversals": stats.numerator.reversals, "probes": stats.probes.report()
-        }));
+        });
+        if R::KEEP {
+            point["seeded"] = json!(stats.seeded);
+            point["excess_kept"] = json!(stats.excess_kept);
+        }
+        curve.push(point);
         if b * 2 == blocks {
             let bytes = net.bytes();
             drop(net);
@@ -544,6 +606,9 @@ pub(super) fn run(root: &str, arm: &str, shift: &str, seed: &str) -> Result<(), 
         "probe1" => trial::<Pair<false, false, 1>>(&data, arm, shift, seed),
         "probe3" => trial::<Pair<false, false, 3>>(&data, arm, shift, seed),
         "probe8" => trial::<Pair<false, false, 8>>(&data, arm, shift, seed),
+        "probe8_keep" => trial::<Pair<false, false, 8, true>>(&data, arm, shift, seed),
+        "bin" => trial::<Bin<false>>(&data, arm, shift, seed),
+        "bin_keep" => trial::<Bin<true>>(&data, arm, shift, seed),
         "decay" => trial::<Pair<true, false>>(&data, arm, shift, seed),
         "compete" => trial::<Pair<false, true>>(&data, arm, shift, seed),
         _ => Err("unknown nine-level rule".into()),
@@ -554,6 +619,101 @@ pub(super) fn run(root: &str, arm: &str, shift: &str, seed: &str) -> Result<(), 
 mod tests {
     use super::*;
     type Direct = Pair<false, false>;
+
+    #[test]
+    fn bin_average_equals_exhaustive_finite_losses() {
+        for h in [0, 1, 3, 128, 1041] {
+            for (error, weight) in [(-1536_i64, 4_i64), (257, -3), (0, 2), (503, 0)] {
+                let loss = |s: i32| {
+                    let diff = i64::from(s.max(0) / 768 - h);
+                    (error + diff * weight).pow(2)
+                };
+                for x in 0..=255 {
+                    let average = |sign| {
+                        (0..768)
+                            .map(|r| {
+                                let s = 768 * h + r;
+                                loss(s) - loss(s + sign * x)
+                            })
+                            .sum::<i64>()
+                            / 768
+                    };
+                    let exact = Benefit {
+                        up: average(1),
+                        down: average(-1),
+                    };
+                    for r in [0, 1, 767] {
+                        assert_eq!(
+                            Benefit::bin(768 * h + r, x, 2 * error * weight, weight * weight),
+                            exact
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(Benefit::bin(-1, 255, 12345, 77), Benefit { up: 0, down: 0 });
+    }
+
+    #[test]
+    fn excess_never_skips_levels_or_points_outward() {
+        let mut stats = Counters::default();
+        for bits in 0..=u16::MAX {
+            if !Direct::valid(bits) {
+                continue;
+            }
+            let q = Direct::level(bits);
+            for (dir, offset) in [(1, 4), (-1, 10)] {
+                let prev = (bits >> offset) & 63u16;
+                for delta in [0u16, 1, 63, 64, 65, 66, 127, 255] {
+                    let up = 9 * i64::from(delta);
+                    let gain = if dir == 1 {
+                        Benefit { up, down: 0 }
+                    } else {
+                        Benefit { up: 0, down: up }
+                    };
+                    let next = Bin::<true>::apply(bits, gain, i64::MAX, 0, &mut stats);
+                    let ordinary = Direct::apply(bits, gain, 0, 0, &mut stats);
+                    assert!(Direct::valid(next));
+                    assert_eq!(Direct::level(next), Direct::level(ordinary));
+                    if q == dir * LIMIT || delta + prev < 64 {
+                        assert_eq!(ordinary, next);
+                    } else {
+                        assert_eq!(Direct::level(next), q + dir);
+                        let kept = if q + dir == dir * LIMIT {
+                            0
+                        } else {
+                            ((prev + delta - 64) / 2).min(32)
+                        };
+                        assert_eq!(next, ordinary | (kept << offset));
+                        assert_eq!(
+                            next,
+                            Bin::<true>::apply(next, Benefit { up: 0, down: 0 }, 0, 0, &mut stats)
+                        );
+                    }
+                }
+            }
+        }
+        assert!(stats.seeded > 0 && stats.excess_kept <= 32 * stats.seeded);
+    }
+
+    #[test]
+    fn bin_restart_discards_all_diagnostics() {
+        let mut seed = Rng(147);
+        let mut net = Network::<Bin<true>>::new(4);
+        let mut stats = Counters::new();
+        for _ in 0..6 {
+            let x = Example {
+                pixels: (0..INPUTS).map(|_| seed.below(256) as u8).collect(),
+                label: seed.below(OUTPUTS as u64) as usize,
+            };
+            let mut copy = Network::<Bin<true>>::read(&net.bytes()).unwrap();
+            copy.step(&x, [5, 6], &mut Counters::new());
+            net.step(&x, [5, 6], &mut stats);
+            assert_eq!(copy.bytes(), net.bytes());
+        }
+        assert!(stats.seeded > 0);
+        assert_eq!(net.bytes().len(), 2 * COUNT);
+    }
 
     #[test]
     fn roundtrip_all_words_and_levels() {

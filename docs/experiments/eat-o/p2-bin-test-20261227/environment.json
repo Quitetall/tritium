@@ -1,0 +1,55 @@
+{
+  "completed": "ebd7671a9db6d16f702a3729a3c5451801a4ca52cb228f7555a5550e4d2b5feb",
+  "earliest_scoring_start": 1798343936.5514562,
+  "latest_training_end": 1798343935.344242,
+  "scoring": {
+    "blake3": "1.0.12",
+    "data": {
+      "fashion/t10k-images-idx3-ubyte": "5b4141f0afbad91edebe8549f8fcffe087ea10ca49f1dbef5c9a5cd8815ce37b",
+      "fashion/t10k-labels-idx1-ubyte": "0402a96d92fd2663957122ceb108a494c5af83dab82d92729df917d7dec38c34",
+      "fashion/train-images-idx3-ubyte": "c59f468a2f672dc815687fe0f83887768d799fd8a3f3276145d20f83aa44d888",
+      "fashion/train-labels-idx1-ubyte": "bad3541b69d912435c50bb6ba87bec294ff4f6a2e1246121d8633921760443d9",
+      "mnist/t10k-images-idx3-ubyte": "0fa7898d509279e482958e8ce81c8e77db3f2f8254e26661ceb7762c4d494ce7",
+      "mnist/t10k-labels-idx1-ubyte": "ff7bcfd416de33731a308c3f266cc351222c34898ecbeaf847f06e48f7ec33f2",
+      "mnist/train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+      "mnist/train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+    },
+    "manifest": "5c171003692cafb43e14b0b9bd12e7a6b6e1e23e44628e8314df142f1ab7265c",
+    "numpy": "2.4.4"
+  },
+  "training": {
+    "commit": "c389474902d82c20a065b1eb358591322f334764",
+    "data": {
+      "fashion/train-images-idx3-ubyte": "c59f468a2f672dc815687fe0f83887768d799fd8a3f3276145d20f83aa44d888",
+      "fashion/train-labels-idx1-ubyte": "bad3541b69d912435c50bb6ba87bec294ff4f6a2e1246121d8633921760443d9",
+      "mnist/train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+      "mnist/train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+    },
+    "executable": "5f423caec5ac7d5503dfc61cae5f8e6393c3262b901ff869d8aed8972d50647e",
+    "host": "Linux-7.4.0-5-cachyos-x86_64-with-glibc2.44",
+    "protocol": "bb1f41cf00f54013d59c195ccfbbe78202754ded6b112fea075ccb482ad22fa3",
+    "rates": {
+      "bin": [
+        6,
+        7
+      ],
+      "carry": [
+        1,
+        1
+      ],
+      "probe8": [
+        7,
+        7
+      ],
+      "ste": [
+        1,
+        1
+      ]
+    },
+    "runner": "e1ec12da1331e7f8daa89c40cf2e3e53435b10967e3ef68c314708eb6d91f2ee",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)\nbinary: rustc\ncommit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8",
+    "tree": "d5e8da035070321ae6a679646fd49901089ba505",
+    "validation": "11e04177fb989cd4a79728ee6966438a6af7aeac0f1dc8624af186f790c03dd8",
+    "workers": 2
+  }
+}

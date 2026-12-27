@@ -1,4 +1,4 @@
-"""Freeze hidden-layer finite probes and replay the adjacent controls on training files only."""
+"""Compare direct hidden credits and replay frozen controls using only training images."""
 
 import argparse
 import csv
@@ -18,30 +18,36 @@ PREVIOUS = ROOT / "p2-layer-rates-20261223" / "curve.csv"
 ARMS = ("pair", "probe1", "probe3", "probe8")
 CONTROL = {"ste": (1, 1), "carry": (1, 1)}
 RADII = {"probe1": 1, "probe3": 3, "probe8": 8}
+BIN_ARMS = ("probe8", "probe8_keep", "bin", "bin_keep")
+BIN_STUDY = ROOT / "p2-bin-credit-20261227"
+RADII["probe8_keep"] = 8
 GRID = tuple((h, 7) for h in range(12))
 require, digest, write, tool = (
     LEVELS[k] for k in ("require", "digest", "write", "tool")
 )
 
 
-def selection(rows):
+def selection(rows, arms=ARMS):
     scores = {}
     for r in rows:
         key = r["arm"], tuple(r["shift"])
         require(key not in scores and r["seed"] == 101, "repeated tuning input")
         scores[key] = r["curve"][-1]["eval"]["loss_sum"]
     require(
-        scores.keys() == {(arm, s) for arm in ARMS for s in GRID}, "incomplete grid"
+        scores.keys() == {(arm, s) for arm in arms for s in GRID}, "incomplete grid"
     )
-    choices = {a: min(GRID, key=lambda s: (scores[a, s], s)) for a in ARMS}
-    require(choices["probe1"] == choices["pair"], "adjacent rate changed")
+    choices = {a: min(GRID, key=lambda s: (scores[a, s], s)) for a in arms}
+    if arms == ARMS:
+        require(choices["probe1"] == choices["pair"], "adjacent rate changed")
+    else:
+        require(arms == BIN_ARMS and choices["probe8"] == (7, 7), "probe8 rate changed")
     return choices
 
 
-def jobs(choices):
+def jobs(choices, arms=ARMS):
     plans = list(
         dict.fromkeys(
-            [(a, s) for a in ARMS for s in (choices[a], (7, 7))] + list(CONTROL.items())
+            [(a, s) for a in arms for s in (choices[a], (7, 7))] + list(CONTROL.items())
         )
     )
     for ds in ("mnist", "fashion"):
@@ -60,14 +66,16 @@ def compare(result, expected):
             require(p[field] == q[field], f"replay mismatch in {field}")
         if result["arm"] == expected["arm"]:
             require(p["probes"] == q["probes"], "probe replay mismatch")
+            for field in ("seeded", "excess_kept"):
+                require(p.get(field) == q.get(field), f"replay mismatch in {field}")
 
 
 def control_id(ds, arm, shifts, seed, step):
     return ds, arm, shifts[0], shifts[1], seed, step
 
 
-def references():
-    with PREVIOUS.open() as stream:
+def references(previous=PREVIOUS):
+    with previous.open() as stream:
         source = list(csv.DictReader(stream))
     old = {
         control_id(
@@ -79,11 +87,43 @@ def references():
         ): r
         for r in source
     }
-    require(len(old) == len(source) == 1496, "layer rate archive")
+    size = 1496 if previous == PREVIOUS else 444
+    require(len(old) == len(source) == size, "reference archive")
     return old
 
 
-def verify(result, item, refs, old):
+def retained(arm, point, before):
+    fields = ("seeded", "excess_kept")
+    if not arm.endswith("_keep"):
+        require(not any(k in point for k in fields), "unexpected excess")
+        return before
+    n, value = (point.get(k) for k in fields)
+    require(type(n) is int and type(value) is int, "missing excess")
+    transitions = point["stats"]["transitions"]
+    dn = n - before[0]
+    require(
+        0 <= dn <= transitions - before[2] and dn <= value - before[1] <= 32 * dn,
+        "retention bounds",
+    )
+    return n, value, transitions
+
+
+def match_probe(r, point):
+    fields = (
+        point["eval"]
+        | point["stats"]
+        | {
+            "numerator_reversals": point["numerator_reversals"],
+            **{k: " ".join(map(str, v)) for k, v in point["probes"].items()},
+        }
+    )
+    require(
+        r is not None and all(str(v) == r[k] for k, v in fields.items()),
+        "probe control drift",
+    )
+
+
+def verify(result, item, refs, old, *, bins=False):
     ds, arm, shifts, seed = item
     original = arm if arm in CONTROL else "pair"
     radius = RADII.get(arm, 0)
@@ -95,8 +135,10 @@ def verify(result, item, refs, old):
     )
     prior = {}
     previous_reversals = 0
+    excess = (0, 0, 0)
     for point in result["curve"]:
         step = point["at"]
+        excess = retained(arm, point, excess)
         stats, probes = point["stats"], point["probes"]
         rev = point["numerator_reversals"]
         require(previous_reversals <= rev <= stats["transitions"], "numerator movement")
@@ -133,6 +175,10 @@ def verify(result, item, refs, old):
                 sum(probes["retained"]) <= stats["signals"] - stats["rounded"],
                 "rounded probes",
             )
+        if bins:
+            if arm in CONTROL or arm == "probe8":
+                match_probe(old.get(control_id(ds, arm, shifts, seed, step)), point)
+            continue
         ref = old.get(control_id(ds, original, shifts, seed, step))
         if arm in ("pair", "probe1", "carry", "ste") and ref is not None:
             for k, v in (point["eval"] | stats).items():
@@ -150,11 +196,16 @@ def main():
     for name in ("executable", "datasets", "output"):
         cli.add_argument(name, type=Path)
     cli.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    cli.add_argument("--study", choices=("probes", "bins"), default="probes")
     args = cli.parse_args()
+    bins = args.study == "bins"
+    arms = BIN_ARMS if bins else ARMS
+    study = BIN_STUDY if bins else STUDY
+    previous = STUDY / "curve.csv" if bins else PREVIOUS
     exe, root, out = (
         x.resolve() for x in (args.executable, args.datasets, args.output)
     )
-    refs, old = LEVELS["controls"](), references()
+    refs, old = LEVELS["controls"](), references(previous)
     files = ROOT / "transfer-20261222/input.sha256"
     data = {
         n: h
@@ -172,8 +223,8 @@ def main():
         "status": tool("git", "status", "--porcelain"),
         "executable": digest(exe),
         "runner": digest(Path(__file__)),
-        "controls": digest(PREVIOUS),
-        "protocol": digest(STUDY / "protocol.md"),
+        "controls": digest(previous),
+        "protocol": digest(study / "protocol.md"),
         "workers": args.workers,
         "host": platform.platform(),
         "rustc": tool("rustc", "-Vv"),
@@ -190,7 +241,7 @@ def main():
     def run(job, repeat=False):
         ds, arm, shifts, seed = job
         name = f"{ds}-{arm}-{shifts[0]}-{shifts[1]}-{seed}"
-        previous = out / (name + ".json")
+        previous_result = out / (name + ".json")
         if repeat:
             name += "-repeat"
         cmd = [
@@ -222,9 +273,11 @@ def main():
                 stderr=raw.stderr,
                 result=json.loads(raw.stdout),
             )
-            verify(rec["result"], job, refs, old)
+            verify(rec["result"], job, refs, old, bins=bins)
             if repeat:
-                compare(rec["result"], json.loads(previous.read_bytes())["result"])
+                compare(
+                    rec["result"], json.loads(previous_result.read_bytes())["result"]
+                )
             write(out / (name + ".json"), rec)
         except Exception as exc:
             rec.update(
@@ -246,17 +299,17 @@ def main():
         grid = [
             ("mnist", a, s, 101)
             for i, s in enumerate(GRID)
-            for a in ARMS[i % len(ARMS) :] + ARMS[: i % len(ARMS)]
+            for a in arms[i % len(arms) :] + arms[: i % len(arms)]
         ]
         tune = dict(zip(grid, pool.map(run, grid), strict=True))
         adjacent(tune)
-        choices = selection(tune.values())
+        choices = selection(tune.values(), arms)
         write(out / "selected.json", choices)
         print("fixed", choices, flush=True)
-        plan = list(jobs(choices))
+        plan = list(jobs(choices, arms))
         validation = dict(zip(plan, pool.map(run, plan), strict=True))
         adjacent(validation)
-        for arm in ARMS:
+        for arm in arms:
             run(("fashion", arm, choices[arm], 5), repeat=True)
     require(
         meta["executable"] == digest(exe) and meta["runner"] == digest(Path(__file__)),
@@ -267,12 +320,15 @@ def main():
         and not tool("git", "status", "--porcelain"),
         "source changed",
     )
+    require(
+        all(digest(root / n) == h for n, h in data.items()), "training inputs changed"
+    )
     write(
         out / "completed.json",
         {
             "tuning": len(tune),
             "validation": len(plan),
-            "repeated": len(ARMS),
+            "repeated": len(arms),
             "end": time.time(),
         },
     )
