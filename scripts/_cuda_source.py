@@ -1,6 +1,7 @@
 """Detect CUDA C++ in checkout files, crate members and wheel payloads."""
 
 import re
+import shlex
 from typing import BinaryIO
 
 # HIP shares device attributes and launch syntax. The two ROCm sources
@@ -25,6 +26,16 @@ CUDA_BUILD = re.compile(
     rb"|\b(?i:enable_language)\s*\(\s*CUDA\b"
     rb"|\b(?i:project)\s*\(\s*[^\s()]+\s+[^()]*\bCUDA\b"
     rb"|\b(?i:cuda_add_(?:library|executable))\s*\("
+    rb"""|(?:-D|\b)CMAKE_CUDA_COMPILER(?::\w+)?(?:\s*=\s*|\s+)["']?(?:[^\s"']*[/\\])?nvcc(?:\.exe)?(?=["'\s)]|$)"""
+    # Explicit runtime compiler dependencies. A cudarc feature or a PTX
+    # loader alone does not imply linkage against the compiler library.
+    rb"""|(?:\bcargo::?rustc-link-lib=(?:\w+=)?|(?<!\w)-l\s*|\bCUDA::)nvrtc(?:_static)?\b"""
+    rb'|#\s*\[\s*link\s*\(\s*name\s*=\s*"nvrtc(?:_static)?"'
+    rb"""|\b(?:dlopen|Library::new|CDLL|LoadLibrary[AW]?)\s*\(\s*L?["'](?:[^"'\n]*[/\\])?(?:libnvrtc(?:\.so(?:\.\d+)*|\.dylib)|nvrtc64_[\d_]+\.dll)["']"""
+    # Literal Python argv and Rust Command wrappers.
+    rb"""|\b(?:subprocess\.\w+\s*\(\s*[\[(]|Command::new\s*\()\s*["'](?:[^"'\n]*/)?(?:env|s?ccache)["']"""
+    rb"""(?:\s*,\s*|\s*\)\s*\.arg\s*\(\s*)(?:["'](?:\w+=[^"'\n]*|-i|--|s?ccache)["']\s*,\s*)*"""
+    rb"""["'](?:[^"'\n]*/)?(?:nvcc|cicc|cudafe\+\+)(?:\.exe)?["']"""
     rb"""|\b(?i:command)\s+["']?(?:[^\s"']*/)?nvcc(?:\.exe)?(?=["'\s)]|$)"""
     # Clang accepts both -xLANG and separate arguments. Check shell words,
     # argv lists and chained Rust Command::arg calls even after other flags.
@@ -35,6 +46,51 @@ CUDA_BUILD = re.compile(
     re.MULTILINE,
 )
 HIP_KERNELS = {"kernels/tq2_0_add.hip", "kernels/gqa_attention_v3.hip"}
+
+
+def _wrapped_compiler(data: bytes) -> bool:
+    """Inspect command prefixes only. Arguments of echo and which are data."""
+    compilers = (b"nvcc", b"NVCC", b"cicc", b"cudafe++")
+    if not any(word in data for word in compilers):
+        return False
+    for line in data.replace(b"\\\n", b"").splitlines():
+        if not any(word in line for word in compilers):
+            continue
+        for part in re.split(rb"&&|[;|]", line):
+            if not re.match(
+                rb"""\s*(?:(?:RUN|exec|command)\s+|\w+=|["']?(?:[^\s"']*/)?(?:env|s?ccache)\b)""",
+                part,
+            ):
+                continue
+            try:
+                words = iter(shlex.split(part.decode("utf-8", "replace")))
+            except ValueError:
+                continue
+            env = False
+            for word in words:
+                name = word.rsplit("/", 1)[-1].removesuffix(".exe")
+                if name == "env":
+                    env = True
+                elif env and word in ("-u", "--unset", "-C", "--chdir"):
+                    next(words, None)
+                elif (env and word.startswith("-")) or re.match(
+                    r"^[a-zA-Z_]\w*=", word
+                ):
+                    continue
+                elif name in ("RUN", "exec", "ccache", "sccache", "command"):
+                    env = False
+                elif name in (
+                    "nvcc",
+                    "cicc",
+                    "cudafe++",
+                    "$NVCC",
+                    "${NVCC}",
+                    "$(NVCC)",
+                ):
+                    return True
+                else:
+                    break
+    return False
 
 
 def has_cuda_source(data: bytes, *, markdown: bool = False, hip: bool = False) -> bool:
@@ -61,7 +117,7 @@ def has_cuda_source(data: bytes, *, markdown: bool = False, hip: bool = False) -
             b"",
             data,
         )
-    elif CUDA_BUILD.search(data):
+    elif CUDA_BUILD.search(data) or _wrapped_compiler(data):
         return True
     if CUDA_ONLY.search(data):
         return True

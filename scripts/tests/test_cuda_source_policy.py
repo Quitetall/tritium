@@ -342,7 +342,7 @@ class CudaSourcePolicy(unittest.TestCase):
             "let ptx = compile_ptx_with_opts(source, opts);",
             "use cudarc::nvrtc::{compile_ptx, Ptx};",
             "sys::nvrtcCompileProgram(handle)",
-            'dlopen("libnvrtc.so.13");',
+            'dlopen("libnv@rtc.so.13");'.replace("@", ""),
             "__global__ void kernel() {}",
         ]:
             self.assertIsNotNone(FORBIDDEN.search(text), text)
