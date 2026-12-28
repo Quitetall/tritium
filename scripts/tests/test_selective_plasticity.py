@@ -77,3 +77,19 @@ def test_fixed_and_rotating_masks():
     assert choose("rotate-random", score, rotate, 2, g) is rotate
     later = choose("rotate-random", score, rotate, 26, g)
     assert len(later.unique()) == len(rotate) and not torch.equal(later, rotate)
+
+
+def test_delta_roundtrip_and_malformed():
+    import correction_probe as probe
+
+    x = torch.zeros(sp.N, dtype=torch.int8)
+    for idx in [0, 255, sp.N - 1]:
+        x[idx] = -1 if idx == 0 else 1
+    ids, codes = probe.encode(x)
+    assert len(ids) == 2 and codes.nbytes == 128
+    assert torch.equal(probe.decode(ids, codes), x)
+    with pytest.raises(ValueError):
+        probe.decode(ids[::-1], codes)
+    codes[0] = 255
+    with pytest.raises(ValueError):
+        probe.decode(ids, codes)

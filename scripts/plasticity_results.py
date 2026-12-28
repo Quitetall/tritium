@@ -27,6 +27,8 @@ def adaptation(root):
     baseline = pre[-2]["bpb"]
     records = {}
     for k in ARMS[1:]:
+        if k == "fixed-random":
+            continue
         group = []
         for seed in [41] if k == "none" else [41, 42, 43]:
             first, *curve, last = read(root / "arms" / f"{seed}-{k}.jsonl")

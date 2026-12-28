@@ -30,6 +30,7 @@ ARMS = (
     "dynamic",
     "random",
     "only8",
+    "fixed-random",
 )
 
 
@@ -80,7 +81,13 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("arm", choices=ARMS)
     p.add_argument("seed", type=int)
+    p.add_argument("--freeze-shared", action="store_true")
+    p.add_argument(
+        "--save", type=Path, help="new inference checkpoint, verified by reload"
+    )
     a = p.parse_args()
+    if a.freeze_shared and a.arm in ("none", "pretrain", "shared"):
+        p.error("requested arm needs shared parameters or has no updates")
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     torch.manual_seed(a.seed)
@@ -182,7 +189,7 @@ def transfer(old, ids, new):
 def adapt_base(model, w, text, y, meta, a, baseline):
     rng = torch.Generator().manual_seed(a.seed + 800)
     rnd = torch.Generator().manual_seed(a.seed + 900)
-    train_shared = a.arm not in ("none", "only8")
+    train_shared = not a.freeze_shared and a.arm not in ("none", "only8")
     change = a.arm not in ("none", "shared")
     opt = (
         torch.optim.AdamW(model.parameters(), lr=0.0003, weight_decay=0.0)
@@ -202,6 +209,7 @@ def adapt_base(model, w, text, y, meta, a, baseline):
         "random": 8,
         "joint": 8,
         "dynamic": 8,
+        "fixed-random": 8,
     }.get(a.arm, 32)
     state = pack(torch.zeros_like(extra), bits) if change else torch.empty(0)
     if a.arm == "ste":
@@ -210,7 +218,9 @@ def adapt_base(model, w, text, y, meta, a, baseline):
         state = torch.empty(0)
     coarse = torch.zeros_like(w) if a.arm == "joint" else torch.empty(0)
     ids = score = torch.empty(0)
-    if a.arm == "dynamic":
+    sparse = a.arm in ("dynamic", "fixed-random")
+    masks = torch.Generator().manual_seed(a.seed + 1000)
+    if sparse:
         score = torch.zeros(N // BLOCK)
         ids = torch.arange(N // BLOCK // 4)
         state = torch.zeros((len(ids), BLOCK), dtype=torch.int8)
@@ -228,6 +238,7 @@ def adapt_base(model, w, text, y, meta, a, baseline):
         checkpoint=hashlib.sha256(a.checkpoint.read_bytes()).hexdigest(),
         initial=initial,
         reference=baseline,
+        train_shared=train_shared,
         meta=meta,
     )
     target = baseline - 0.02
@@ -255,11 +266,18 @@ def adapt_base(model, w, text, y, meta, a, baseline):
                 old = w
                 w, coarse = carry(w, grad, coarse, 8, 16, rnd)
                 coarse_moves += int((w != old).sum())
-            if a.arm == "dynamic":
+            if sparse:
                 gradients = g.view(-1, BLOCK)
-                score.lerp_(gradients.square().mean(1), 0.1)
-                if (i - 1) % 25 == 0:
-                    new = active_mask(score)
+                if a.arm == "dynamic":
+                    score.lerp_(gradients.square().mean(1), 0.1)
+                if i == 1 or (a.arm == "dynamic" and (i - 1) % 25 == 0):
+                    new = (
+                        active_mask(score)
+                        if a.arm == "dynamic"
+                        else torch.randperm(len(score), generator=masks)[: len(ids)]
+                        .sort()
+                        .values
+                    )
                     if i != 1:
                         switches += int((~torch.isin(new, ids)).sum())
                     state = transfer(state, ids, new)
@@ -298,10 +316,15 @@ def adapt_base(model, w, text, y, meta, a, baseline):
         if opt
         else 0
     )
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    saved_hash = None
+    if a.save:
+        saved_hash = save_and_verify(a, model, w, extra, y, bpb, train_shared)
     emit(
         arm=a.arm,
         seed=a.seed,
         final=bpb,
+        saved_hash=saved_hash,
         base_end=hash_tensor(w),
         extra_end=hash_tensor(extra),
         base_moves=coarse_moves,
@@ -314,8 +337,39 @@ def adapt_base(model, w, text, y, meta, a, baseline):
         shared_state=shared,
         projection_bytes=w.nbytes + extra.nbytes,
         elapsed=elapsed,
-        peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        peak_kib=peak,
     )
+
+
+def save_and_verify(a, model, w, extra, y, bpb, train_shared):
+    if not train_shared:
+        source = torch.load(a.checkpoint, weights_only=True, map_location="cpu")
+        if any(
+            not torch.equal(t, source["model"][k])
+            for k, t in model.state_dict().items()
+        ):
+            raise ValueError("shared parameter drift")
+    with a.save.open("xb") as stream:
+        torch.save(
+            {
+                "arm": a.arm,
+                "seed": a.seed,
+                "trits": w,
+                "correction": extra,
+                "model": model.state_dict(),
+                "bpb": bpb,
+            },
+            stream,
+        )
+    loaded = torch.load(a.save, map_location="cpu", weights_only=True)
+    restored = Transformer(WIDTH, DEPTH)
+    restored.load_state_dict(loaded["model"])
+    projection = loaded["trits"].float()
+    if loaded["correction"].numel():
+        projection = projection + 0.5 * loaded["correction"]
+    if evaluate(restored, projection * (1 / math.sqrt(WIDTH)), y) != bpb:
+        raise ValueError("checkpoint replay drift")
+    return hashlib.sha256(a.save.read_bytes()).hexdigest()
 
 
 if __name__ == "__main__":
