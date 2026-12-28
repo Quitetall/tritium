@@ -88,13 +88,25 @@ def loss(model, w, batches):
     )
 
 
-def run(arm, seed, train, test, steps):
+def run(
+    arm,
+    seed,
+    train,
+    test,
+    steps,
+    *,
+    factory=Block,
+    width=D,
+    depth=1,
+    context=CONTEXT,
+    batch=16,
+):
     torch.manual_seed(seed)
-    model = Block()
+    model = factory()
     opt = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.0)
     schedule = torch.Generator().manual_seed(12345 + seed)
     rng = torch.Generator().manual_seed(98765 + seed)
-    n = 8 * D * D
+    n = 8 * width * width * depth
     bits = int(arm[3:]) if arm.startswith("eat") else 32
     w = torch.randint(-1, 2, (n,), dtype=torch.int8)
     state = pack(torch.zeros_like(w), bits)
@@ -109,7 +121,7 @@ def run(arm, seed, train, test, steps):
     second = torch.empty(0, dtype=torch.int32)
     moves = rev = aux_moves = 0
     last = torch.zeros(n, dtype=torch.int8)
-    mult = 1 / math.sqrt(D)
+    mult = 1 / math.sqrt(width)
     lr = 16.0
 
     def weights():
@@ -117,8 +129,8 @@ def run(arm, seed, train, test, steps):
 
     @torch.no_grad()
     def eval_bpb():
-        chunks = test[: len(test) // (CONTEXT + 1) * (CONTEXT + 1)].view(
-            -1, CONTEXT + 1
+        chunks = test[: len(test) // (context + 1) * (context + 1)].view(
+            -1, context + 1
         )
         return (
             sum(float(loss(model, weights(), b)) * len(b) for b in chunks.split(32))
@@ -137,8 +149,8 @@ def run(arm, seed, train, test, steps):
             if arm == "random-grow":
                 extra.random_(-1, 2, generator=rng)
             second = torch.zeros(n, dtype=torch.int32)
-        starts = torch.randint(len(train) - CONTEXT, (16,), generator=schedule)
-        data = train[starts[:, None] + torch.arange(CONTEXT + 1)]
+        starts = torch.randint(len(train) - context, (batch,), generator=schedule)
+        data = train[starts[:, None] + torch.arange(context + 1)]
         opt.zero_grad(set_to_none=True)
         active = weights().requires_grad_()
         value = loss(model, active, data)
@@ -179,8 +191,8 @@ def run(arm, seed, train, test, steps):
         "arm": arm,
         "seed": seed,
         "steps": steps,
-        "batch": 16,
-        "context": CONTEXT,
+        "batch": batch,
+        "context": context,
         "lr": lr,
         "initial": initial,
         "bpb": curve,
