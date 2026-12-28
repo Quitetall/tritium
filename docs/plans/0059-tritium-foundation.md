@@ -128,3 +128,9 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
   history, retry and Qwen4 tokenizer agreement. This leaves full profile,
   token and stop-ID parity on CUDA, concurrent startup, memory refusal and
   distribution acceptance open. See the [study guide](../research/ternary-paper-series.md).
+- 2026-12-28, local RTX 4090. The opt-in BitNet direct CUDA cancellation
+  test matched the CPU response, finish reason and counts. A separate
+  Torch-free CUDA wheel checked context refusal and buffered versus
+  streamed delivery. These are shared-device correctness checks. The
+  [study notes](../research/paper-findings.md) retain the adaptive expert
+  serving refusal and the outstanding cross-interface requirements.
