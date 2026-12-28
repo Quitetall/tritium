@@ -20,7 +20,28 @@ def require(ok, reason):
 def load(root, name):
     rates = json.loads((root / "rates.json").read_bytes())
     dense = json.loads((root / "dense-rates.json").read_bytes())
-    if name == "sized":
+    if name == "low":
+        grid = []
+        for size in (1, 2, 3, 4):
+            pilots = [
+                json.loads(
+                    (root / "low-tune" / f"60-fixed-{size}-{rate}.json").read_bytes()
+                )
+                for rate in (64.0, 256.0, 1024.0)
+            ]
+            require(
+                all(
+                    x["seed"] == 60
+                    and x["size"] == size
+                    and x["pilot"]
+                    and x["steps"] == 200
+                    for x in pilots
+                ),
+                "invalid low pilot",
+            )
+            best = min(pilots, key=lambda x: x["final"])["rate"]
+            grid.extend((s, "fixed", size, best) for s in (62, 63, 64))
+    elif name == "sized":
         selected = select(root)
         require(
             selected == json.loads((root / "size-rates.json").read_bytes()),
@@ -54,7 +75,7 @@ def load(root, name):
     output = []
     known = set()
     for seed, k, size, rate in grid:
-        suffix = f"-{rate}" if name == "sized" else ""
+        suffix = f"-{rate}" if name in ("sized", "low") else ""
         path = root / name / f"{seed}-{k}-{size}{suffix}.json"
         known.add(path.name)
         row = json.loads(path.read_bytes())
@@ -185,11 +206,21 @@ def report(root):
             ),
             "confirmation drift",
         )
+    sized = load(root, "sized") + load(root, "low")
+    require(
+        all(
+            x["base"] == wiki[0]["base"]
+            and x["train_hash"] == wiki[0]["train_hash"]
+            and x["eval_hash"] == wiki[0]["eval_hash"]
+            for x in sized
+        ),
+        "sweep drift",
+    )
     data = {
         "fine": fine,
         "matched": matched,
         "transfer": transfer,
-        "sized": load(root, "sized"),
+        "sized": sized,
         "wiki": wiki,
         "tuned": discovery,
         "held": held,

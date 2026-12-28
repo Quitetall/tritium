@@ -105,3 +105,17 @@ def test_compact_subset_update():
         x = w.float()
         x[ids] += 0.5 * compact
         assert torch.equal(w.float() + 0.5 * dense, x)
+
+
+def test_confirmation_inventory_and_fail_closed():
+    import frontier_followup as follow
+    import frontier_quality as quality
+    import frontier_tuned as tuned
+
+    cells = list(
+        follow.cells({"lora": 0.003, "fixed": 1024}, {"fixed": 256, "continuous": 64})
+    )
+    assert len(cells) == len(set(cells)) == 42
+    assert sum(map(len, tuned.ARMS.values())) == 15
+    with pytest.raises(ValueError, match="item inventory"):
+        quality.verify({"cases": ["mmlu/x/1"]}, [], {})

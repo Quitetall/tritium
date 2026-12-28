@@ -30,7 +30,7 @@ def trial(a, sub, arm, size, rate, seed):
         str(rate),
         str(seed),
     ]
-    if sub == "tuning":
+    if sub in ("tuning", "low-tune"):
         cmd += ["--pilot", "--steps", "200"]
     print(path.name, flush=True)
     if not path.exists():
@@ -44,7 +44,7 @@ def trial(a, sub, arm, size, rate, seed):
         record["size"],
         record["rate"],
         record["pilot"],
-    ) != (seed, arm, size, rate, sub == "tuning"):
+    ) != (seed, arm, size, rate, sub in ("tuning", "low-tune")):
         raise ValueError("study drift")
     return record
 
