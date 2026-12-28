@@ -64,14 +64,39 @@ def main():
     p.add_argument("root", type=Path)
     p.add_argument("--steps", type=int, default=500)
     p.add_argument("--seeds", type=int, nargs="+", default=[11, 12, 13])
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--freeze-base", action="store_true")
+    g.add_argument(
+        "--long",
+        action="store_true",
+        help="include frozen controls with continuous and STE references",
+    )
+    g.add_argument(
+        "--fast-controls", action="store_true", help="single-plane projection step 80"
+    )
+    g.add_argument("--residual-controls", action="store_true")
+    g.add_argument(
+        "--confirm", action="store_true", help="five fresh matched residual seeds"
+    )
     a = p.parse_args()
+    arms = ("p2-16x", "frozen32", "frozen8") if a.freeze_base else ARMS
+    if a.long:
+        arms = ("sgd-fast", "ste", "eat8", "p2-16x", "frozen32", "frozen8")
+    if a.fast_controls:
+        arms = ("ste", "eat8", "eat32")
+    if a.residual_controls:
+        arms = ("frozen-ste", "frozen-sgd", "frozen8")
+    if a.confirm:
+        if a.steps != 2000 or a.seeds != list(range(14, 19)):
+            p.error("use --steps 2000 --seeds 14 15 16 17 18")
+        arms = ("sgd-fast", "p2-16x", "frozen-ste", "frozen32", "frozen8")
     if a.steps < 2 or len(set(a.seeds)) != len(a.seeds):
         p.error("invalid run")
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     raw, source = corpus(a.root, "train")
     val, target = corpus(a.root, "validation")
-    if raw == val or min(len(raw), len(val)) < 65536:
+    if raw == val or min(len(raw), len(val)) < 1024 * (CONTEXT + 1):
         raise ValueError("invalid splits")
     # Systematic coverage of the entire validation split with nonoverlapping windows.
     x = torch.frombuffer(bytearray(raw), dtype=torch.uint8).long()
@@ -92,14 +117,14 @@ def main():
                 "heads": HEADS,
                 "depth": DEPTH,
                 "eval_targets": 1024 * CONTEXT,
-                "arms": ARMS,
+                "arms": arms,
                 "seeds": a.seeds,
             }
         ),
         flush=True,
     )
     for seed in a.seeds:
-        for arm in ARMS:
+        for arm in arms:
             record = train.run(
                 arm,
                 seed,
@@ -111,6 +136,7 @@ def main():
                 depth=DEPTH,
                 context=CONTEXT,
                 batch=BATCH,
+                projection_lr=80.0 if a.fast_controls else 16.0,
             )
             print(json.dumps(record, allow_nan=False), flush=True)
 

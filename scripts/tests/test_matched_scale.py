@@ -65,3 +65,74 @@ def test_large_transformer_causal_and_trainable():
         weights.grad.isfinite().all()
         and (weights.grad.view(w.DEPTH, -1).abs().sum(1) > 0).all()
     )
+
+
+def test_freezing_inactive_base_preserves_loss():
+    data = torch.arange(180) % 32
+    args = (11, data[:100], data[100:], 2)
+    a = w.train.run("p2-16x", *args)
+    b = w.train.run("frozen32", *args)
+    assert a["moves"] == 0 and b["moves"] == 0
+    assert a["bpb"] == b["bpb"]
+    assert b["projection_state_bytes"] * 2 == a["projection_state_bytes"]
+
+
+def test_results_require_complete_runs():
+    import matched_results as results
+
+    with pytest.raises(ValueError, match="inventory"):
+        results.training({"arms": ["ste"], "seeds": [11]}, [])
+    with pytest.raises(ValueError, match="panel"):
+        results.quality({"cases": ["missing"]}, [])
+
+
+@pytest.mark.parametrize(
+    ("arm", "bytes_per_weight"), [("frozen-ste", 4), ("frozen-sgd", 0), ("frozen8", 1)]
+)
+def test_frozen_controls(arm, bytes_per_weight):
+    data = torch.arange(250) % 32
+    r = w.train.run(arm, 13, data[:150], data[150:], 3)
+    assert r["moves"] == 0 and r["first_base_move"] is None
+    assert r["projection_state_bytes"] == bytes_per_weight * r["projection_params"]
+    assert all(0 < loss < 20 for loss in r["bpb"])
+
+
+def test_held_seed_matrix():
+    import matched_results as results
+
+    seeds = list(range(14, 19))
+    arms = ["sgd-fast", "p2-16x", "frozen-ste", "frozen32", "frozen8"]
+    meta = {
+        "arms": arms,
+        "seeds": seeds,
+        "width": 96,
+        "heads": 4,
+        "depth": 3,
+        "eval_targets": 65536,
+        "train": {"split": "train", "sha256": "train"},
+        "evaluation": {"split": "validation", "sha256": "val"},
+    }
+    rows = [
+        {
+            "seed": s,
+            "arm": k,
+            "batch": 8,
+            "context": 64,
+            "steps": 2000,
+            "lr": 16,
+            "projection_params": 221184,
+            "other_params": 56896,
+            "bpb": [5.0, 4.0],
+            "initial": 8.0,
+            "moves": 0,
+            "extra_moves": 1,
+            "reversals": 0,
+            "projection_state_bytes": 0,
+            "shared_adam_bytes": 455240,
+        }
+        for s in seeds
+        for k in arms
+    ]
+    assert results.training(meta, rows, "confirm")["frozen8"]["delta_frozen-ste"] == 0
+    with pytest.raises(ValueError, match="duplicate"):
+        results.training(meta, rows[:-1] + [rows[0]], "confirm")

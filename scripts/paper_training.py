@@ -100,6 +100,7 @@ def run(
     depth=1,
     context=CONTEXT,
     batch=16,
+    projection_lr=16.0,
 ):
     torch.manual_seed(seed)
     model = factory()
@@ -109,7 +110,9 @@ def run(
     n = 8 * width * width * depth
     bits = int(arm[3:]) if arm.startswith("eat") else 32
     w = torch.randint(-1, 2, (n,), dtype=torch.int8)
-    state = pack(torch.zeros_like(w), bits)
+    frozen = arm in ("frozen32", "frozen8", "frozen-ste", "frozen-sgd")
+    second_bits = 8 if arm == "frozen8" else 32
+    state = torch.empty(0) if frozen else pack(torch.zeros_like(w), bits)
     if arm == "ste":
         state = w.float()
     if arm in ("ema", "ema-sign"):
@@ -122,7 +125,7 @@ def run(
     moves = rev = aux_moves = 0
     last = torch.zeros(n, dtype=torch.int8)
     mult = 1 / math.sqrt(width)
-    lr = 16.0
+    lr = projection_lr
 
     def weights():
         return (w.float() + (extra.float() * 0.5 if extra.numel() else 0.0)) * mult
@@ -140,15 +143,21 @@ def run(
 
     initial = eval_bpb()
     curve = []
+    first_base_move = None
     start = time.monotonic()
     for i in range(steps):
-        if (arm in ("p2", "p2-16x") and i == 0) or (
+        if ((arm in ("p2", "p2-16x") or frozen) and i == 0) or (
             arm in ("grow", "random-grow", "grow4x", "grow16x") and i == steps // 2
         ):
             extra = torch.zeros(n, dtype=torch.int8)
             if arm == "random-grow":
                 extra.random_(-1, 2, generator=rng)
-            second = torch.zeros(n, dtype=torch.int32)
+            if arm == "frozen-ste":
+                second = torch.zeros(n)
+            elif arm == "frozen-sgd":
+                extra = extra.float()
+            else:
+                second = pack(torch.zeros_like(extra), second_bits)
         starts = torch.randint(len(train) - context, (batch,), generator=schedule)
         data = train[starts[:, None] + torch.arange(context + 1)]
         opt.zero_grad(set_to_none=True)
@@ -174,15 +183,32 @@ def run(
             if arm == "ema":
                 state.masked_fill_(hit, 0)
         else:
-            w, state = carry(w, g, state, bits, lr, rng, bounded=arm == "bounded32")
+            if not frozen:
+                w, state = carry(w, g, state, bits, lr, rng, bounded=arm == "bounded32")
             if extra.numel():
                 prev = extra
                 multiplier = {"grow4x": 4, "grow16x": 16, "p2-16x": 16}.get(arm, 1)
-                extra, second = carry(extra, g * 0.5, second, 32, lr * multiplier, rng)
+                if arm == "frozen-ste":
+                    second -= lr * 16 * g * 0.5
+                    extra = second.round().clamp(-1, 1).to(torch.int8)
+                elif arm == "frozen-sgd":
+                    extra = (extra - lr * 16 * g * 0.5).clamp(-1, 1)
+                else:
+                    extra, second = carry(
+                        extra,
+                        g * 0.5,
+                        second,
+                        second_bits,
+                        lr * (16 if frozen else multiplier),
+                        rng,
+                    )
                 aux_moves += int((prev != extra).sum())
         if not arm.startswith("sgd"):
             delta = (w - old).sign()
-            moves += int((delta != 0).sum())
+            moved = int((delta != 0).sum())
+            moves += moved
+            if moved and first_base_move is None:
+                first_base_move = i + 1
             rev += int((delta * last < 0).sum())
             last = torch.where(delta != 0, delta, last)
         if i + 1 in (steps // 2, steps):
@@ -197,6 +223,7 @@ def run(
         "initial": initial,
         "bpb": curve,
         "moves": moves,
+        "first_base_move": first_base_move,
         "reversals": rev,
         "extra_moves": aux_moves,
         "projection_params": n,
