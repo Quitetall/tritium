@@ -134,3 +134,7 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
   streamed delivery. These are shared-device correctness checks. The
   [study notes](../research/paper-findings.md) retain the adaptive expert
   serving refusal and the outstanding cross-interface requirements.
+- 2026-12-28, adaptive candidate. The opt-in boundary test checked the
+  real study inventory and preserved the public refusal. The CUDA build
+  includes an idle-device cancellation and replay test. See the
+  [serving evidence and remaining requirements](../research/qwen-allocation.md#paper-iv--serving-gate).

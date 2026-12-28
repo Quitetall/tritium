@@ -111,7 +111,13 @@ def main(a):
     if len(stamps) != 4:
         raise ValueError("missing pin")
     data = torch.load(a.data / "mmlu-tokens.pt", weights_only=True, map_location="cpu")
-    idx = subset(data)
+    expanded = a.third is not None
+    if expanded:
+        import qwen_allocation as alloc
+
+        idx, cal = alloc.panel(data)
+    else:
+        idx = subset(data)
     lengths = data["lengths"][idx]
     ids = data["input_ids"][idx, : int(lengths.max())].long()
     gold = [data["gold"][x] for x in idx]
@@ -127,7 +133,21 @@ def main(a):
     source = ptq.Qwen4LayerSource(
         cfg, ptq.SafetensorsCheckpoint(a.model), ngram_rows=rows
     )
-    runner = ptq.Qwen4ChunkRunner(cfg, ids, len(idx), device)
+    batches = (
+        qb.pack_by_length(lengths.tolist(), 3000, 24)
+        if expanded
+        else [list(range(len(idx)))]
+    )
+    runners = [
+        ptq.Qwen4ChunkRunner(
+            cfg, ids[group, : int(lengths[group].max())], len(group), device
+        )
+        for group in batches
+    ]
+    if expanded:
+        cal_lengths = data["lengths"][cal]
+        cal_ids = data["input_ids"][cal, : int(cal_lengths.max())].long()
+        calibrator = ptq.Qwen4ChunkRunner(cfg, cal_ids, len(cal), device)
     manifest = a.adaptive / "tritium-ternary.json"
     stamps["adaptive"] = qb.sha256_file(manifest)
     receipt = json.loads(a.receipt.read_text().splitlines()[-1])
@@ -141,6 +161,8 @@ def main(a):
         json.dumps(
             {
                 "cases": cases,
+                "calibration": [data["ids"][x] for x in cal] if expanded else [],
+                "batches": batches,
                 "lengths": lengths.tolist(),
                 "torch": torch.__version__,
                 "transformers": transformers.__version__,
@@ -149,11 +171,23 @@ def main(a):
         ),
         flush=True,
     )
-    initial = runner.embed(
-        source.dense(ptq.LANGUAGE_PREFIX + "embed_tokens.weight", device), 0
-    )
+    table = source.dense(ptq.LANGUAGE_PREFIX + "embed_tokens.weight", device)
+    initial = [r.embed(table, 0) for r in runners]
     streams = dict.fromkeys(["bf16", "int8", "int4", "p2", "adaptive"], initial)
-    for i in range(cfg.num_hidden_layers):
+    if expanded:
+        streams.update(dict.fromkeys(alloc.TRIALS, initial))
+        calibration = calibrator.embed(table, 0)
+    del table
+    first = 0
+    if expanded and a.resume and a.resume.exists():
+        saved_state = torch.load(a.resume, weights_only=True, map_location="cpu")
+        if saved_state["inputs"] != stamps or saved_state["cases"] != cases:
+            raise ValueError("resume drift")
+        streams = saved_state.pop("streams")
+        calibration = saved_state.pop("calibration")
+        first = saved_state["next"]
+        del saved_state
+    for i in range(first, cfg.num_hidden_layers):
         if (
             int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])
             < 12000000
@@ -182,8 +216,11 @@ def main(a):
         originals = {k: params[k].data for k in names}
 
         def advance(arm, layer=layer, i=i):
-            h = runner.forward_layer(layer, streams[arm], 0)
-            if not torch.isfinite(h).all():
+            h = [
+                r.forward_layer(layer, x, 0)
+                for r, x in zip(runners, streams[arm], strict=True)
+            ]
+            if not all(torch.isfinite(z).all() for z in h):
                 raise ValueError((i, arm))
             streams[arm] = h
 
@@ -192,10 +229,68 @@ def main(a):
             for k, v in originals.items():
                 params[k].data = integer(v, bits)
             advance(f"int{bits}")
+        diagnostics = {}
         for arm, source_path, extra in [
             ("p2", path, []),
             ("adaptive", adaptive, selected[i]),
         ]:
+            if expanded and arm == "adaptive":
+                if i <= 23:
+                    captured = []
+
+                    def capture(
+                        module,
+                        args,
+                        cl=cal_lengths,
+                        seq=cal_ids.shape[1],
+                        dest=captured,
+                    ):
+                        mask = (torch.arange(seq)[None, :] < cl[:, None]).flatten()
+                        dest.append(tuple(x[mask] for x in args))
+
+                    hook = (
+                        layer.mlp.experts.register_forward_pre_hook(capture)
+                        if extra
+                        else None
+                    )
+                    calibration = calibrator.forward_layer(layer, calibration, 0)
+                    if hook:
+                        hook.remove()
+                if extra:
+                    before = streams["adaptive"]
+                    diagnostics = alloc.update(
+                        layer,
+                        originals,
+                        params,
+                        a.third / name,
+                        i,
+                        extra,
+                        lambda got=captured: got[0],
+                        advance,
+                    )
+                    diagnostics["third_sha256"] = qb.sha256_file(a.third / name)
+                    for k, t in weights(adaptive, i, extra, params):
+                        if k.startswith("mlp.experts."):
+                            # Check that the restored P2 source differs only on upgraded experts.
+                            cold = sorted(set(range(256)) - set(extra))
+                            if not torch.equal(params[k].data[cold], t[cold]):
+                                raise ValueError("cold drift")
+                        params[k].data = t
+                    replay = streams["adaptive"]
+                    streams["adaptive"] = before
+                    advance("adaptive")
+                    if not all(
+                        torch.equal(x, y)
+                        for x, y in zip(replay, streams["adaptive"], strict=True)
+                    ):
+                        raise ValueError("adaptive replay drift")
+                else:
+                    for trial in ("adaptive", *alloc.TRIALS):
+                        if i < 11:
+                            streams[trial] = streams["p2"]
+                        else:
+                            advance(trial)
+                continue
             if arm == "adaptive" and not extra:
                 if i < 11:
                     streams[arm] = streams["p2"]
@@ -213,6 +308,7 @@ def main(a):
             json.dumps(
                 {
                     "layer": i,
+                    **diagnostics,
                     "elapsed": time.monotonic() - start,
                     "targets": sorted(names),
                     "p2_sha256": qb.sha256_file(path),
@@ -222,12 +318,28 @@ def main(a):
         )
         del params, originals, advance, value, v
         gc.collect()
+        if expanded and a.resume and i in (9, 10, 11, 21, 22, 23, 30, 36, 39):
+            temp = a.resume.with_suffix(".tmp")
+            torch.save(
+                {
+                    "streams": streams,
+                    "calibration": calibration,
+                    "inputs": stamps,
+                    "cases": cases,
+                    "next": i + 1,
+                },
+                temp,
+            )
+            temp.replace(a.resume)
     mixer, head = source.head(device)
     letters = data["letter_ids"]
-    logits = {
-        k: mixer(h)[torch.arange(len(idx)), lengths - 1].float() @ head.float().T
-        for k, h in streams.items()
-    }
+    head = head.float()
+    logits = {}
+    for k, parts in streams.items():
+        last = torch.empty((len(idx), head.shape[1]), dtype=torch.float32)
+        for group, h in zip(batches, parts, strict=True):
+            last[group] = mixer(h)[torch.arange(len(group)), lengths[group] - 1].float()
+        logits[k] = last @ head.T
     result = {}
     for k, x in logits.items():
         if not torch.isfinite(x).all():
@@ -252,4 +364,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("model", "p2", "adaptive", "data", "inputs", "receipt"):
         parser.add_argument(key, type=Path)
+    parser.add_argument(
+        "--third", type=Path, help="run expanded matched allocation panel with P3 fits"
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        help="trusted local restart state for the same immutable campaign",
+    )
     main(parser.parse_args())

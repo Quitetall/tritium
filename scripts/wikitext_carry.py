@@ -19,28 +19,30 @@ ARMS = ("sgd", "sgd-fast", "ste", "eat8", "eat32", "p2-16x", "grow16x")
 
 
 class Transformer(nn.Module):
-    def __init__(self):
+    def __init__(self, width=WIDTH, depth=DEPTH, heads=HEADS):
         super().__init__()
-        self.embed = nn.Embedding(256, WIDTH)
-        self.pos = nn.Parameter(torch.randn(CONTEXT, WIDTH) * 0.1)
-        self.norms = nn.ModuleList([nn.LayerNorm(WIDTH) for _ in range(DEPTH * 2)])
-        self.end = nn.LayerNorm(WIDTH)
-        self.head = nn.Linear(WIDTH, 256)
+        self.width, self.depth, self.heads = width, depth, heads
+        self.embed = nn.Embedding(256, width)
+        self.pos = nn.Parameter(torch.randn(CONTEXT, width) * 0.1)
+        self.norms = nn.ModuleList([nn.LayerNorm(width) for _ in range(depth * 2)])
+        self.end = nn.LayerNorm(width)
+        self.head = nn.Linear(width, 256)
 
     def forward(self, x, w):
+        width, heads = self.width, self.heads
         b, t = x.shape
         x = self.embed(x) + self.pos[:t]
-        for i, block in enumerate(w.reshape(DEPTH, 8, WIDTH, WIDTH)):
-            qkv = F.linear(self.norms[2 * i](x), block[:3].reshape(3 * WIDTH, WIDTH))
+        for i, block in enumerate(w.reshape(self.depth, 8, width, width)):
+            qkv = F.linear(self.norms[2 * i](x), block[:3].reshape(3 * width, width))
             q, k, v = (
-                qkv.view(b, t, 3, HEADS, WIDTH // HEADS).permute(2, 0, 3, 1, 4).unbind()
+                qkv.view(b, t, 3, heads, width // heads).permute(2, 0, 3, 1, 4).unbind()
             )
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-            x = x + F.linear(y.transpose(1, 2).reshape(b, t, WIDTH), block[3])
+            x = x + F.linear(y.transpose(1, 2).reshape(b, t, width), block[3])
             y = F.gelu(
-                F.linear(self.norms[2 * i + 1](x), block[4:6].reshape(2 * WIDTH, WIDTH))
+                F.linear(self.norms[2 * i + 1](x), block[4:6].reshape(2 * width, width))
             )
-            x = x + F.linear(y, block[6:].reshape(WIDTH, 2 * WIDTH))
+            x = x + F.linear(y, block[6:].reshape(width, 2 * width))
         return self.head(self.end(x))
 
 
