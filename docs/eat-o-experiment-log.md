@@ -535,3 +535,13 @@ when the first plane began to move. On five follow-up seeds, frozen 8-bit
 carry averaged 3.08304 bits/byte versus 3.09000 for its matching STE master.
 The difference changed sign between discovery and follow-up. Continuous
 SGD remained ahead. Use the linked panel definitions and paired differences.
+
+## 2026-12-28 · Pretrained projections and selective plasticity
+
+See [the pretrained-base study](research/pretrained-plasticity.md) for
+two independent million-position checkpoints, discovery and held seeds,
+frozen shared-parameter controls, process peaks and exported corrections.
+Fixed random quarters beat the rotating gradient policy across the held
+pairs. When every original parameter was frozen, the fixed quarter trailed
+dense carry and STE slightly. Persistent optimizer savings greatly exceeded
+the measured process RSS reduction.

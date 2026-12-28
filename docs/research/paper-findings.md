@@ -1,5 +1,7 @@
 # Writing guide and results by paper
 
+Read the [57-question allocation comparison](qwen-allocation.md) and [pretrained selective plasticity study](pretrained-plasticity.md) for the follow-up experiments.
+
 See the follow-up on [matched Qwen4](qwen-matched.md) and [WikiText-2 training](wikitext-carry.md).
 
 Use this alongside the [paper outlines](ternary-paper-series.md). The tables
