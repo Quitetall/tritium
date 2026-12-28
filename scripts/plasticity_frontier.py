@@ -79,6 +79,8 @@ def run(a):
         or src["meta"] != meta
     ):
         raise ValueError("base identity")
+    # Match the pretraining reduction order for the exact replay check.
+    torch.set_num_threads(2 if width == 512 else 1)
     model = sp.Transformer(width, depth, 8 if width == 512 else 4)
     model.load_state_dict(src["model"])
     model.requires_grad_(False)
@@ -110,11 +112,15 @@ def run(a):
     rounding = torch.Generator().manual_seed(a.seed + 900)
     masks = torch.Generator().manual_seed(a.seed + 1000)
     lowrank = a.method == "lora"
-    active = allocation(n, a.size) if not lowrank else 0
+    compact = a.method == "compact"
+    active = a.size if compact else allocation(n, a.size) if not lowrank else 0
+    if active > n // BLOCK:
+        raise ValueError("mask exceeds model")
     retain = a.method == "retain"
     rotating = a.method in ("rotate", "retain")
     correction = torch.zeros(
-        n, dtype=torch.float32 if a.method == "continuous" else torch.int8
+        active * BLOCK if compact else n,
+        dtype=torch.float32 if a.method == "continuous" else torch.int8,
     )
     if lowrank:
         adapter = LoRA(width, depth, a.size)
@@ -128,6 +134,10 @@ def run(a):
         model_bytes = correction.nbytes
 
     def effective():
+        if compact:
+            x = w.float().view(-1, BLOCK)
+            x[ids] += correction.view(-1, BLOCK) * 0.5
+            return x.flatten() * scale
         return base + adapter() if lowrank else (w.float() + 0.5 * correction) * scale
 
     if not torch.equal(effective(), base):
@@ -176,7 +186,7 @@ def run(a):
                 ids = new
             g = (weight.grad.view(-1, BLOCK)[ids] * scale) * 0.5
             matrix = correction.view(-1, BLOCK)
-            prev = matrix[ids]
+            prev = matrix if compact else matrix[ids]
             if a.method == "continuous":
                 updated = (prev - a.rate * g).clamp(-1, 1)
             else:
@@ -188,7 +198,10 @@ def run(a):
                 else:
                     state = s
                 moves += int((prev != updated).sum())
-            matrix[ids] = updated
+            if compact:
+                matrix.copy_(updated)
+            else:
+                matrix[ids] = updated
         elapsed += time.monotonic() - started
         if (i + 1) % 100 == 0 or i + 1 == a.steps:
             with torch.no_grad():
@@ -233,7 +246,8 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("base", type=Path)
     p.add_argument(
-        "method", choices=["fixed", "reset", "rotate", "retain", "lora", "continuous"]
+        "method",
+        choices=["fixed", "reset", "rotate", "retain", "lora", "continuous", "compact"],
     )
     p.add_argument("size", type=int)
     p.add_argument("rate", type=float)

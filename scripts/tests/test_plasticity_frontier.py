@@ -56,3 +56,52 @@ def test_calibration_is_disjoint():
     old, _ = qa.panel(data)
     new, cal = qa.panel(data, True)
     assert len(new) == 57 and not set(new) & (set(old) | set(cal))
+
+
+def test_compact_budget_pairs():
+    import frontier_confirm as c
+    from frontier_results import threshold
+
+    assert len(list(c.grid("matched"))) == 21
+    assert 117 * 256 == 4 * 12 * 208 * 3
+    assert 234 * 256 == 8 * 12 * 208 * 3
+    assert 173 * (512 + 8) == 89960
+    data = [
+        {
+            "seed": 42,
+            "method": "fixed",
+            "size": k,
+            "initial": 3.0,
+            "final": loss,
+            "trainable": 0,
+            "adapter_bytes": 0,
+            "state": 0,
+            "payload": 0,
+            "seconds": 1,
+            "peak_kib": 1024,
+            "wiki_after": None,
+        }
+        for k, loss in [(1, 2.95), (5, 2.89), (10, 2.88), (100, 2.90)]
+    ]
+    assert threshold(data)["min_vs_dense"] == 5
+    data[-1]["final"] = 3.1
+    assert threshold(data)["min_vs_dense"] is None
+    assert threshold(data)["min_vs_best"] == 5
+
+
+def test_compact_subset_update():
+    import selective_plasticity as sp
+
+    w = torch.arange(4 * 256).view(-1, 256) % 3 - 1
+    ids = torch.tensor([1, 3])
+    compact = torch.zeros(2, 256, dtype=torch.int8)
+    state = torch.zeros_like(compact)
+    dense = torch.zeros_like(w, dtype=torch.int8)
+    gen = torch.Generator().manual_seed(2)
+    for _ in range(5):
+        g = torch.randn(2, 256, generator=gen)
+        compact, state = sp.carry(compact, g, state, 8, 256, gen)
+        dense[ids] = compact
+        x = w.float()
+        x[ids] += 0.5 * compact
+        assert torch.equal(w.float() + 0.5 * dense, x)
