@@ -114,3 +114,44 @@ fn qwen4_chat_matches_hf() {
         ]
     );
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires real CUDA and the pinned BitNet 2B4T GGUF"]
+fn bitnet_cuda_matches_cpu_after_cancellation() {
+    let path = std::env::var("TRITIUM_BITNET_GGUF").unwrap();
+    let run = |device| {
+        let model = Model::builder()
+            .device(device)
+            .execution(tritium_ai::Execution::Direct)
+            .context_length(256)
+            .load(&path)
+            .unwrap();
+        assert_eq!(model.device(), device);
+        let mut session = model.chat();
+        assert!(session.stream("Hello", 2, |_| false, &|| false).is_err());
+        assert!(session.messages().is_empty());
+        let mut text = String::new();
+        let reply = session
+            .stream(
+                "Hello",
+                2,
+                |s| {
+                    text.push_str(s);
+                    true
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(text, reply.text);
+        assert!(!text.is_empty());
+        (
+            text,
+            reply.finish_reason,
+            reply.prompt_tokens,
+            reply.completion_tokens,
+        )
+    };
+    let cpu = run(Device::Cpu);
+    assert_eq!(run(Device::Cuda(0)), cpu);
+}
