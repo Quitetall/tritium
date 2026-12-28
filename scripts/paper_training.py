@@ -102,7 +102,7 @@ def run(arm, seed, train, test, steps):
         state = w.float()
     if arm in ("ema", "ema-sign"):
         state = torch.zeros(n)
-    if arm == "sgd":
+    if arm in ("sgd", "sgd-wide", "sgd-fast"):
         w = w.float()
         state = torch.empty(0)
     extra = torch.empty(0, dtype=torch.int8)
@@ -146,8 +146,9 @@ def run(arm, seed, train, test, steps):
         opt.step()
         g = active.grad * mult
         old = w
-        if arm == "sgd":
-            w = (w - lr * g).clamp(-1, 1)
+        if arm in ("sgd", "sgd-wide", "sgd-fast"):
+            bound = 1.0 if arm == "sgd" else 1.5
+            w = (w - lr * (5 if arm == "sgd-fast" else 1) * g).clamp(-bound, bound)
         elif arm == "ste":
             state -= lr * g
             w = state.round().clamp(-1, 1).to(torch.int8)
@@ -167,7 +168,7 @@ def run(arm, seed, train, test, steps):
                 multiplier = {"grow4x": 4, "grow16x": 16, "p2-16x": 16}.get(arm, 1)
                 extra, second = carry(extra, g * 0.5, second, 32, lr * multiplier, rng)
                 aux_moves += int((prev != extra).sum())
-        if arm != "sgd":
+        if not arm.startswith("sgd"):
             delta = (w - old).sign()
             moves += int((delta != 0).sum())
             rev += int((delta * last < 0).sum())
@@ -217,6 +218,11 @@ def main():
         action="store_true",
         help="repeat matched growth with larger second-plane steps",
     )
+    group.add_argument(
+        "--range-check",
+        action="store_true",
+        help="match two-plane output range and continuous step on seeds 6-10",
+    )
     args = parser.parse_args()
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
@@ -244,6 +250,9 @@ def main():
     if args.replicate:
         first = 6
         arms = ("sgd", "ste", "eat8", "eat32", "p2-16x", "grow", "grow16x")
+    if args.range_check:
+        first = 6
+        arms = ("sgd-wide", "sgd-fast", "p2-16x")
     for seed in range(first, first + args.seeds):
         for arm in arms:
             print(

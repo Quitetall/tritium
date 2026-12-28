@@ -104,12 +104,17 @@ def training(rows, study="training"):
         matched = ("eat32", "grow", "grow16x")
         seeds = range(6, 11)
 
+    if study == "range":
+        arms = ["sgd-wide", "sgd-fast", "p2-16x"]
+        matched = ()
+        control = "sgd-fast"
+        seeds = range(6, 11)
     if len(rows) != len(runs) or set(runs) != {(a, s) for a in arms for s in seeds}:
         raise ValueError("incomplete experiment")
     for seed in seeds:
         if len({runs[a, seed]["initial"] for a in arms}) != 1:
             raise ValueError("initialization differs")
-        if len({runs[a, seed]["bpb"][0] for a in matched}) != 1:
+        if matched and len({runs[a, seed]["bpb"][0] for a in matched}) != 1:
             raise ValueError("growth baseline drift")
     out = {}
     for arm in arms:
@@ -166,7 +171,7 @@ def qwen(root):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "study", choices=["quality", "training", "qwen", "growth", "replicate"]
+        "study", choices=["quality", "training", "qwen", "growth", "replicate", "range"]
     )
     p.add_argument("source", type=Path)
     a = p.parse_args()

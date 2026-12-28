@@ -115,3 +115,21 @@ def test_saturated_residual_never_wraps():
         after, packed = train.carry(w, g, state, bits, 16, torch.Generator())
         assert torch.equal(w, after)
         assert train.unpack(packed, bits).sign().tolist() == [1, -1]
+
+
+def test_splice_preserves_bf16(tmp_path):
+    from safetensors.torch import load_file as load
+    from safetensors.torch import save_file as save
+
+    prefix = "model.language_model.layers.23.mlp.experts"
+    frozen = torch.arange(32, dtype=torch.bfloat16)
+    for n in (2, 3):
+        tensors = {
+            f"{prefix}.{proj}.{kind}": torch.zeros((n, 256, 2, 1), dtype=dtype)
+            for proj in ("down_proj", "gate_up_proj")
+            for kind, dtype in (("trits_d2", torch.uint8), ("scales", torch.float16))
+        }
+        save(tensors | {"preserved": frozen}, tmp_path / str(n))
+    salt.build_layer(tmp_path / "2", tmp_path / "3", 23, [1], tmp_path / "out")
+    got = load(tmp_path / "out")["preserved"]
+    assert got.dtype == torch.bfloat16 and torch.equal(got, frozen)
