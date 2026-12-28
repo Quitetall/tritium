@@ -261,3 +261,55 @@ pub fn open(
         embedding_bytes,
     })
 }
+
+#[cfg(test)]
+mod adaptive_candidate {
+    use super::*;
+
+    // Preserve the public refusal until device and profile qualification.
+    #[test]
+    #[ignore = "requires the 64-expert Qwen4 study and its local base"]
+    fn check_adaptive_serving_boundary() {
+        let study = std::env::var("TRITIUM_ADAPTIVE_STUDY").unwrap();
+        let model = std::env::var("TRITIUM_STUDY_BASE").unwrap();
+        let root = Path::new(&study);
+        let base = open(Path::new(&model), None, None).unwrap();
+        let candidate = Qwen4TernaryCheckpoint::open(root, None).unwrap();
+        assert_eq!(candidate.source().canonicalize().unwrap(), base.source);
+        assert_eq!(candidate.text().num_hidden_layers, base.layers);
+        assert_eq!(
+            candidate.text().vocab_size,
+            base.checkpoint.text().vocab_size
+        );
+        let mut extra_bytes = 0;
+        for i in 0..40 {
+            assert_eq!(candidate.layer_planes(i), base.checkpoint.layer_planes(i));
+            let expected = match i {
+                11 => 2,
+                23 => 62,
+                _ => 0,
+            };
+            let extra = candidate.expert_extra_planes(i).unwrap();
+            assert_eq!(candidate.extra_plane_experts(i).len(), expected);
+            if expected == 0 {
+                assert!(extra.is_none());
+                let name = format!("layer-{i:02}.safetensors");
+                assert_eq!(
+                    root.join(&name).canonicalize().unwrap(),
+                    Path::new(&model).join(&name).canonicalize().unwrap()
+                );
+            } else {
+                let e = extra.unwrap();
+                assert_eq!(e.slots.len(), expected);
+                extra_bytes += 4 * e.slots.expert_count();
+                for v in [e.gate_up, e.down] {
+                    extra_bytes += v.trits_d2.len() + 2 * v.scales.len();
+                }
+            }
+        }
+        assert_eq!(extra_bytes, 53_479_424);
+        assert!(
+            matches!(open(root,None,None),Err(Qwen4Error::Invalid(msg)) if msg.contains("two-plane checkpoint"))
+        );
+    }
+}
