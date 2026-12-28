@@ -45,8 +45,25 @@ fn qwen4_cuda_stream_matches_buffered() {
 #[ignore = "requires local BitNet 2B4T GGUF"]
 fn bitnet_cancel_and_retry() {
     let path = std::env::var("TRITIUM_BITNET_GGUF").unwrap();
-    let model = Model::builder().device(Device::Cpu).load(path).unwrap();
+    let model = Model::builder()
+        .device(Device::Cpu)
+        .execution(tritium_ai::Execution::Direct)
+        .context_length(256)
+        .load(path)
+        .unwrap();
     let mut session = model.chat();
+    for limit in [0, 256] {
+        let err = session
+            .stream(
+                "Hello",
+                limit,
+                |_| panic!("invalid request emitted a token"),
+                &|| false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("must fit 256"));
+        assert!(session.messages().is_empty());
+    }
     assert!(session.stream("Hello", 2, |_| false, &|| false).is_err());
     assert!(session.messages().is_empty());
     let mut text = String::new();
@@ -63,6 +80,11 @@ fn bitnet_cancel_and_retry() {
         .unwrap();
     assert_eq!(result.text, text);
     assert!(!text.is_empty());
+    let independent = model.stream("Hello", 2, |_| true).unwrap();
+    assert_eq!(independent.text, result.text);
+    assert_eq!(independent.finish_reason, result.finish_reason);
+    assert_eq!(independent.prompt_tokens, result.prompt_tokens);
+    assert_eq!(independent.completion_tokens, result.completion_tokens);
     assert_eq!(session.messages().len(), 2);
     assert!(model.chat().messages().is_empty());
     assert_eq!(session.retry(2, |_| true, &|| false).unwrap().text, text);
