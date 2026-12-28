@@ -125,7 +125,7 @@ def batch(text, rng):
 def train_base(model, w, text, y, meta, a):
     rng = torch.Generator().manual_seed(a.seed + 700)
     master = w.float()
-    scale = 1 / math.sqrt(WIDTH)
+    scale = 1 / math.sqrt(model.width)
     opt = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.0)
     initial = w.clone()
     start = time.monotonic()
@@ -134,7 +134,7 @@ def train_base(model, w, text, y, meta, a):
         arm=a.arm,
         seed=a.seed,
         torch=torch.__version__,
-        params=N + sum(p.numel() for p in model.parameters()),
+        params=w.numel() + sum(p.numel() for p in model.parameters()),
         initial=evaluate(model, w.float() * scale, y),
     )
     for i in range(1, 3001):
@@ -197,7 +197,7 @@ def adapt_base(model, w, text, y, meta, a, baseline):
         else None
     )
     model.requires_grad_(train_shared)
-    scale = 1 / math.sqrt(WIDTH)
+    scale = 1 / math.sqrt(model.width)
     initial_hash = hash_tensor(w)
     extra = torch.zeros_like(w) if change else torch.empty(0)
     if a.arm == "sgd":

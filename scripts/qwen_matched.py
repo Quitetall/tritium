@@ -112,10 +112,14 @@ def main(a):
         raise ValueError("missing pin")
     data = torch.load(a.data / "mmlu-tokens.pt", weights_only=True, map_location="cpu")
     expanded = a.third is not None
+    frontier = getattr(a, "frontier", False)
+    if frontier and not expanded:
+        raise ValueError("--frontier requires --third")
     if expanded:
         import qwen_allocation as alloc
 
-        idx, cal = alloc.panel(data)
+        idx, cal = alloc.panel(data, frontier)
+        trials = alloc.FRONTIER if frontier else alloc.TRIALS
     else:
         idx = subset(data)
     lengths = data["lengths"][idx]
@@ -175,7 +179,7 @@ def main(a):
     initial = [r.embed(table, 0) for r in runners]
     streams = dict.fromkeys(["bf16", "int8", "int4", "p2", "adaptive"], initial)
     if expanded:
-        streams.update(dict.fromkeys(alloc.TRIALS, initial))
+        streams.update(dict.fromkeys(trials, initial))
         calibration = calibrator.embed(table, 0)
     del table
     first = 0
@@ -267,6 +271,7 @@ def main(a):
                         extra,
                         lambda got=captured: got[0],
                         advance,
+                        frontier,
                     )
                     diagnostics["third_sha256"] = qb.sha256_file(a.third / name)
                     for k, t in weights(adaptive, i, extra, params):
@@ -285,7 +290,7 @@ def main(a):
                     ):
                         raise ValueError("adaptive replay drift")
                 else:
-                    for trial in ("adaptive", *alloc.TRIALS):
+                    for trial in ("adaptive", *trials):
                         if i < 11:
                             streams[trial] = streams["p2"]
                         else:
@@ -371,5 +376,10 @@ if __name__ == "__main__":
         "--resume",
         type=Path,
         help="trusted local restart state for the same immutable campaign",
+    )
+    parser.add_argument(
+        "--frontier",
+        action="store_true",
+        help="third-item panel and joint versus five random draws",
     )
     main(parser.parse_args())
