@@ -514,3 +514,14 @@ loss. Every arm also used a 1 MiB f32 model buffer and a 1 MiB gradient
 or credit buffer. No training memory saving was demonstrated. This small
 additive model uses floating-point softmax. It cannot establish performance
 on transformers or integer-only training.
+
+## 2026-12-28 · Transformer carry and plane schedules
+
+See [the study tables and reproduction commands](research/paper-findings.md)
+for the 60-run precision sweep, 15-run growth sweep, 35-run follow-up and
+15-run range control. The latter three include ten repeat controls in
+total. Eight-bit carry was competitive with STE on this small corpus.
+The second plane needed a much larger update to move regularly. Starting
+both planes together beat delayed growth in the matched 16× comparison.
+Continuous SGD won with matched range and increased step. The shared
+AdamW parameters and the research implementation limit generalization.
