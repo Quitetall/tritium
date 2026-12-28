@@ -3,7 +3,7 @@ use std::path::Path;
 use tritium_nn::Qwen4TernaryCheckpoint;
 
 #[test]
-#[ignore = "requires the Qwen4 51 MiB expert study checkpoint"]
+#[ignore = "requires the Qwen4 64-expert study checkpoint"]
 fn adaptive_expert_inventory() {
     let root = std::env::var("TRITIUM_ADAPTIVE_STUDY").unwrap();
     let checkpoint = Qwen4TernaryCheckpoint::open(Path::new(&root), None).unwrap();
@@ -34,5 +34,5 @@ fn adaptive_expert_inventory() {
             bytes += projection.trits_d2.len() + 2 * projection.scales.len();
         }
     }
-    assert_eq!(bytes, 51 * 1024 * 1024);
+    assert_eq!(bytes, 51 * 1024 * 1024 + 2 * 256 * 4);
 }

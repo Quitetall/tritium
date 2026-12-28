@@ -1,5 +1,7 @@
 # Tritium research papers and experiment guide
 
+See the [paper-by-paper findings and controls](paper-findings.md).
+
 Write the measurement paper first. It supplies the evaluation method for
 the allocation study. The training study can proceed independently.
 Keep the service acceptance matrix and compiler migration in the systems
@@ -149,8 +151,8 @@ bytes PSS and 3,758,731,264 bytes RSS high-water mark during the local
 reload experiment. See [Foundation progress](../plans/0059-tritium-foundation.md).
 
 The expert experiment compared the existing P2 and mixed P3 layer fits
-with their original BF16 routed projections on CPU. The 51 MiB budget
-paid for 64 experts and two slot maps. Fitting the selection on even rows
+with their original BF16 routed projections on CPU. The 53,479,424-byte budget
+paid for 51 MiB of expert planes and two 1 KiB slot maps. Fitting the selection on even rows
 picked two experts in layer 11 and 62 in layer 23. On odd rows the squared
 error reduction was 2,560.20 from a P2 total of 19,473.30. Uniform random
 selection within layers at the same counts has expected reduction
