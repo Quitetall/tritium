@@ -138,3 +138,9 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
   real study inventory and preserved the public refusal. The CUDA build
   includes an idle-device cancellation and replay test. See the
   [serving evidence and remaining requirements](../research/qwen-allocation.md#paper-iv--serving-gate).
+
+### 2026-12-28 · Adaptive candidate
+
+[Paper IV receipts](../research/frontier-systems.md) cover host validation
+of adaptive-v2 and the ordinary loader's refusal. CUDA cancellation,
+deterministic replay and admission for production remain open.

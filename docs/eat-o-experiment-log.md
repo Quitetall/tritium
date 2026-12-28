@@ -545,3 +545,13 @@ Fixed random quarters beat the rotating gradient policy across the held
 pairs. When every original parameter was frozen, the fixed quarter trailed
 dense carry and STE slightly. Persistent optimizer savings greatly exceeded
 the measured process RSS reduction.
+
+## 2026-12-28 · Frozen-base plasticity and matched LoRA
+
+See the [writing guide and run inventory](research/plasticity-frontier.md)
+and [device checks](research/frontier-systems.md). The 1.16M WikiText
+panel crossed 90% of retuned dense gain at 5% on average and 6% across
+all three final seeds. The larger base and Rust transfer required more.
+LoRA led at 29,952 trainable values. Compact carry led at matched adapter
+plus optimizer bytes on the final WikiText panel. Preserve the weaker
+initial dense control, rate changes and all failed launches in the guide.

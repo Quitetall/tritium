@@ -1,5 +1,16 @@
 # Writing guide and results by paper
 
+## 2026-12-28 · Follow-up writing guides
+
+- [Papers I and II — joint SALT and five random controls](joint-allocation.md)
+- [Papers III and V — plasticity thresholds, LoRA, forgetting and scale](plasticity-frontier.md)
+- [Paper IV — packed updates, serving and performance admission](frontier-systems.md)
+
+Use the local writing kit in
+`/mnt/data/artifacts/Tritium/keep/plasticity-frontier-1228/writing-kit.zip`
+for the underlying tables, figures and protocols. Keep the previous
+experiments below as distinct panels.
+
 Read the [57-question allocation comparison](qwen-allocation.md) and [pretrained selective plasticity study](pretrained-plasticity.md) for the follow-up experiments.
 
 See the follow-up on [matched Qwen4](qwen-matched.md) and [WikiText-2 training](wikitext-carry.md).

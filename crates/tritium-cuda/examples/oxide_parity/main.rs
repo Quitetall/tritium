@@ -12,6 +12,7 @@ mod eat;
 mod gemv;
 mod general;
 mod residual;
+mod sparse;
 
 const MAX: usize = 1 << 24;
 const SIZES: [usize; 13] = [
@@ -132,6 +133,11 @@ fn paired(
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [command, path] = args.as_slice()
+        && command == "sparse"
+    {
+        return sparse::run(&Driver::open()?, path);
+    }
     if let [command, name] = args.as_slice()
         && command == "general-cpu"
     {
