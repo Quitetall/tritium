@@ -1,5 +1,7 @@
 # Writing guide and results by paper
 
+See the follow-up on [matched Qwen4](qwen-matched.md) and [WikiText-2 training](wikitext-carry.md).
+
 Use this alongside the [paper outlines](ternary-paper-series.md). The tables
 are local exploratory results. Start with the question in each section and
 use the figure suggestions as a checklist. Do a prior-art review before
