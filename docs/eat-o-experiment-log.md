@@ -525,3 +525,13 @@ The second plane needed a much larger update to move regularly. Starting
 both planes together beat delayed growth in the matched 16× comparison.
 Continuous SGD won with matched range and increased step. The shared
 AdamW parameters and the research implementation limit generalization.
+
+## 2026-12-28 · Larger transformer and fresh text
+
+The [WikiText-2 study](research/wikitext-carry.md) covers a three-layer,
+278,080-position byte transformer, 91 executions including six repeats,
+and the frozen-base control. Earlier 500-step observations did not predict
+when the first plane began to move. On five follow-up seeds, frozen 8-bit
+carry averaged 3.08304 bits/byte versus 3.09000 for its matching STE master.
+The difference changed sign between discovery and follow-up. Continuous
+SGD remained ahead. Use the linked panel definitions and paired differences.
