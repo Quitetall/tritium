@@ -1,5 +1,16 @@
 # Tritium research papers and experiment guide
 
+## 2026-12-28 · Follow-up writing guides
+
+- [Papers I and II — joint SALT and five random controls](joint-allocation.md)
+- [Papers III and V — plasticity thresholds, LoRA, forgetting and scale](plasticity-frontier.md)
+- [Paper IV — packed updates, serving and performance admission](frontier-systems.md)
+
+Use the local writing kit in
+`/mnt/data/artifacts/Tritium/keep/plasticity-frontier-1228/writing-kit.zip`
+for the underlying tables, figures and protocols. Keep the previous
+experiments below as distinct panels.
+
 See the [paper-by-paper findings and controls](paper-findings.md).
 
 Write the measurement paper first. It supplies the evaluation method for
