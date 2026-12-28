@@ -491,3 +491,26 @@ on average. It beat the earlier direct probe in every new pair and made
 than the joint STE. Both used 16 bits per edge. All rates were frozen
 before testing. Keep these results separate from GPU and production
 claims.
+
+## 2026-12-28 · Four-lag byte prediction
+
+The [study guide](research/ternary-paper-series.md) gives the CPU command,
+corpus construction, estimator and limitations for `74f60a03`. The Rust
+example has 262,144 parameters and uses batches of 128 for 1,500 updates
+per seed. Evaluation covers 17,056 bytes minus four initial context bytes.
+All four modes used the same five initializations and batches.
+
+| Method | Mean bits per byte ↓ | Moves across five seeds | Reversals | Optimizer or master bytes |
+|---|---:|---:|---:|---:|
+| Bounded continuous SGD | 5.53690 | — | — | 0 |
+| Public Eat | 5.78163 | 10,566 | 5,682 | 1,048,576 |
+| STE with float master | 5.78961 | 10,561 | 5,743 | 1,048,576 |
+| Eat with finite secants | 5.79754 | 6,994 | 2,293 | 1,048,576 |
+
+A reversal changes direction relative to the last move of that coordinate.
+Finite credit reduced the reversal fraction from 54.4% of moves under STE
+to 32.8%, while its mean loss rose slightly. Bounded SGD had the lowest
+loss. Every arm also used a 1 MiB f32 model buffer and a 1 MiB gradient
+or credit buffer. No training memory saving was demonstrated. This small
+additive model uses floating-point softmax. It cannot establish performance
+on transformers or integer-only training.

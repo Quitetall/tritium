@@ -116,3 +116,15 @@ backlog under ADR 0192. No stage completion implies release or quality approval.
 - P9: open. The book builds with the pinned link checker. Exercise a clean
   pinned download and published-format installs and attach device receipts. These
   development checks do not clear any v1.1 release or model-quality gate.
+
+- 2026-12-28, Linux x86-64 local development. On `a3b19c9b` the CPU CLI
+  completed a clean pinned BitNet pull, repeat verification and local Qwen4
+  registration without loader flags. The private manylinux CPU wheel built
+  from `847df209` ran without Torch. At context 256 the same BitNet greeting
+  matched across connected CLI, Python streaming, HTTP and SSE before and
+  after eight-second idle eviction. The managed instance stopped and alias
+  removal preserved the verified download. The [Foundation tests](../../crates/tritium-ai/tests/foundation.rs)
+  at `74f60a03` also checked both invalid token budgets, cancellation, isolated
+  history, retry and Qwen4 tokenizer agreement. This leaves full profile,
+  token and stop-ID parity on CUDA, concurrent startup, memory refusal and
+  distribution acceptance open. See the [study guide](../research/ternary-paper-series.md).
