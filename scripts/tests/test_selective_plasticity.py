@@ -62,3 +62,18 @@ def test_large_model_geometry():
     b[0, -1] = 3
     w = torch.randn(sp.N)
     torch.testing.assert_close(model(a, w)[:, :2], model(b, w)[:, :2], rtol=0, atol=0)
+
+
+def test_fixed_and_rotating_masks():
+    from mask_controls import choose
+
+    g = torch.Generator().manual_seed(1)
+    score = torch.arange(128).float()
+    ids = torch.arange(32)
+    fixed = choose("fixed-first", score, ids, 1, g)
+    assert fixed.tolist() == list(range(96, 128))
+    assert choose("fixed-first", -score, fixed, 26, g) is fixed
+    rotate = choose("rotate-random", score, ids, 1, g)
+    assert choose("rotate-random", score, rotate, 2, g) is rotate
+    later = choose("rotate-random", score, rotate, 26, g)
+    assert len(later.unique()) == len(rotate) and not torch.equal(later, rotate)

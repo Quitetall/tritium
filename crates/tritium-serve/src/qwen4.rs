@@ -312,4 +312,62 @@ mod adaptive_candidate {
             matches!(open(root,None,None),Err(Qwen4Error::Invalid(msg)) if msg.contains("two-plane checkpoint"))
         );
     }
+
+    #[cfg(feature = "qwen4-cuda")]
+    #[test]
+    #[ignore = "requires an idle CUDA device and the validated adaptive Qwen4 study"]
+    fn adaptive_candidate_cancel_and_replay() {
+        use crate::{GenRequest, Generator, Sampling};
+        use tritium_nn::Tokenizer;
+        check_adaptive_serving_boundary();
+        for name in ["TRITIUM_QWEN4_PREPACK", "TRITIUM_QWEN4_MTP_PROFILE"] {
+            assert!(
+                std::env::var_os(name).is_none(),
+                "cannot reuse a uniform execution image or MTP profile"
+            );
+        }
+        let study = std::env::var("TRITIUM_ADAPTIVE_STUDY").unwrap();
+        let model = std::env::var("TRITIUM_STUDY_BASE").unwrap();
+        let assets = open(Path::new(&model), None, None).unwrap();
+        let candidate = Qwen4TernaryCheckpoint::open(Path::new(&study), None).unwrap();
+        let prompt = assets
+            .tokenizer
+            .render_chat_prompt_with_options(
+                &[("user", "Hello")],
+                tritium_nn::ChatRenderOptions::default().with_thinking(false),
+                1 << 20,
+            )
+            .unwrap()
+            .unwrap();
+        let request = GenRequest {
+            prompt_tokens: assets.tokenizer.encode(&prompt).unwrap(),
+            max_new: 12,
+            sampling: Sampling::Greedy,
+            stop_eos: true,
+            logprobs: None,
+        };
+        let mut generator = Qwen4Resident::load(
+            Box::new(candidate),
+            assets.table,
+            0,
+            256,
+            assets.stop_ids,
+            assets.tokenizer.eos(),
+        )
+        .unwrap();
+        let mut collect = |stop: bool| {
+            let mut steps = Vec::new();
+            generator
+                .generate(&request, &mut |step| {
+                    steps.push((step.token, step.finish_reason));
+                    !stop
+                })
+                .unwrap();
+            steps
+        };
+        let first = collect(false);
+        assert!(first.len() > 1 && first.last().unwrap().1.is_some());
+        assert_eq!(collect(true), first[..1]);
+        assert_eq!(collect(false), first);
+    }
 }
