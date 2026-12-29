@@ -9,7 +9,7 @@ from itertools import accumulate
 from pathlib import Path
 from statistics import mean
 
-from joint_plasticity import ARMS, BASE, CAP, REPLAY, N, lengths, replay
+from joint_plasticity import BASE, CAP, INITIAL, REPLAY, N, lengths, replay
 from plasticity_results import check
 
 
@@ -33,16 +33,19 @@ FRESH = (
 )
 
 
-DECISION = ("joint", "random", "off", "always")
+DECISION = ("joint", "random", "off", "always", "rate", "mask", "up")
 
 
 def verify(root, folder="runs"):
     fresh = folder == "window"
     seeds = (94, 95, 96) if fresh else (91, 92, 93)
-    arms = FRESH if fresh else ARMS
+    arms = FRESH if fresh else INITIAL
     if folder == "decision":
         seeds = (97, 98, 99)
         arms = DECISION
+    if folder == "online":
+        seeds = (100, 101, 102)
+        arms = ("joint", "online", "small")
     paths = {
         (seed, k): root / folder / f"{seed}-{k}.json" for seed in seeds for k in arms
     }
@@ -59,7 +62,7 @@ def verify(root, folder="runs"):
         check(d.get("scenario", "switch") == (k if steady else "switch"), "stream type")
         check(
             d.get("window", False)
-            == (folder != "runs" and k not in ("off", "oracle", "flat")),
+            == (folder != "runs" and k not in ("off", "oracle", "flat", "up")),
             "detector",
         )
         check(
@@ -67,8 +70,17 @@ def verify(root, folder="runs"):
             == ("joint" if steady or k == "always" else k, seed, BASE, lengths(seed)),
             "identity",
         )
+        if folder == "online":
+            check(
+                d["harder"]
+                and d["events"] == [i for i, r in d["detected"] if r > 1.05],
+                "online decision",
+            )
         if folder == "decision":
-            check(d["harder"] == (k in ("joint", "random")), "decision mode")
+            check(
+                d["harder"] == (k in ("joint", "random", "rate", "mask")),
+                "decision mode",
+            )
             if k in ("joint", "always"):
                 check(
                     d["events"]
@@ -124,7 +136,7 @@ def verify(root, folder="runs"):
     return rows
 
 
-def report(rows, seeds=(91, 92, 93), arms=ARMS):
+def report(rows, seeds=(91, 92, 93), arms=INITIAL):
     out = {}
     for k in arms:
         panel = [rows[s, k] for s in seeds]
@@ -235,10 +247,16 @@ if __name__ == "__main__":
     rows = verify(a.root)
     new = verify(a.root, "window")
     decision = verify(a.root, "decision")
+    online = verify(a.root, "online")
     if a.index:
         combined = {
             (group, s, k): v
-            for group, data in [("runs", rows), ("window", new), ("decision", decision)]
+            for group, data in [
+                ("runs", rows),
+                ("window", new),
+                ("decision", decision),
+                ("online", online),
+            ]
             for (s, k), v in data.items()
         }
         write_index(a.root, combined, a.index)
@@ -246,6 +264,7 @@ if __name__ == "__main__":
         json.dumps(
             {
                 "initial": report(rows),
+                "online": report(online, (100, 101, 102), ("joint", "online", "small")),
                 "decision": report(decision, (97, 98, 99), DECISION),
                 "repeat": report(new, arms=("joint",)),
                 "fresh": report(new, (94, 95, 96), FRESH),

@@ -14,7 +14,7 @@ from consolidation import pack, unpack
 from plasticity_frontier import windows
 
 BASE = "116de9aa9a7a0631e26c6fe824690746be59184185fa8b5c633dce9295ad1130"
-ARMS = (
+INITIAL = (
     "joint",
     "random",
     "rate",
@@ -26,6 +26,7 @@ ARMS = (
     "up",
     "residual",
 )
+ARMS = INITIAL + ("online", "small")
 REPLAY = ("random", "rate", "mask", "residual")
 N = sp.N // 256
 FLOOR = round(0.06 * N)
@@ -238,6 +239,10 @@ def run(a):
                     if ref["step"] != i:
                         raise ValueError("period mismatch")
                     count, rate = replay(a.arm, ref["count"], ref["rate"])
+                if a.arm in ("online", "small"):
+                    fixed = CAP if a.arm == "online" else round(0.12 * N)
+                    rate = min(1024.0, rate * count / fixed)
+                    count = fixed
                 if a.arm == "flat":
                     count, rate = FLOOR, 1024.0
                 score = None

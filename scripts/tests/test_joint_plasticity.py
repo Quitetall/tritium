@@ -64,3 +64,19 @@ def test_window_waits_for_disjoint_samples_and_resets():
     for _ in range(40):
         assert not detector.observe(2 * x)[0]
     assert detector.observe(x)[0]
+
+
+def test_campaign_inventory(tmp_path):
+    from joint_campaign import commands
+
+    runs = [
+        item
+        for s in range(91, 103)
+        for item in commands(tmp_path, tmp_path, tmp_path, tmp_path, s)
+    ]
+    assert len(runs) == len({p for p, _ in runs}) == 93
+    seen = set()
+    for p, cmd in runs:
+        if "--reference" in cmd:
+            assert Path(cmd[-1]) in seen
+        seen.add(p)
