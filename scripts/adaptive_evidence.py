@@ -29,6 +29,10 @@ ARMS = (
     "guided",
     "warm",
     "rms8",
+    "probe",
+    "replay",
+    "static",
+    "aligned",
 )
 
 
@@ -97,6 +101,14 @@ def run(a):
     base = w.float() * scale
     if sp.evaluate(model, base, wiki) != src["bpb"]:
         raise ValueError("replay mismatch")
+    probing = a.arm in ("probe", "replay", "static", "aligned")
+    objectives = []
+    if probing:
+        if a.domain:
+            raise ValueError("probe expects WikiText")
+        cut = len(text) * 9 // 10
+        text, held = text[:cut], text[cut:]
+        probe_rng = torch.Generator().manual_seed(a.seed + 1200)
     stages = [text]
     tests = [wiki]
     if a.domain:
@@ -127,10 +139,14 @@ def run(a):
     correction = torch.zeros_like(w).view(-1, BLOCK)
     digest = hashlib.sha256(a.base.read_bytes()).hexdigest()
     plan = []
-    if a.arm in ("matched", "guided", "fresh"):
+    if a.arm in ("matched", "guided", "fresh", "replay"):
         ref = json.loads(a.plan.read_bytes())
         if (ref["arm"], ref["seed"], ref["steps"], ref["base"], ref["domain"]) != (
-            "adaptive" if a.arm == "matched" else "feedback",
+            "adaptive"
+            if a.arm == "matched"
+            else "probe"
+            if a.arm == "replay"
+            else "feedback",
             a.seed,
             steps,
             digest,
@@ -203,7 +219,25 @@ def run(a):
                     last_moves = moves
                 if a.arm == "fresh" and i:
                     order = torch.randperm(n, generator=mask)
-                if a.arm == "warm" and i != PERIOD:
+                if a.arm == "probe" or (a.arm == "aligned" and i == 0):
+                    from adaptive_probe import project
+
+                    probe_weight = effective().requires_grad_()
+                    sp.loss(model, probe_weight, sp.batch(held, probe_rng)).backward()
+                    priority, budget, values = project(
+                        grad, probe_weight.grad.view_as(grad), score, order, i == 0
+                    )
+                    objectives.append(values)
+                    new = (
+                        priority[: budget if a.arm == "probe" else round(0.06 * n)]
+                        .sort()
+                        .values
+                    )
+                elif a.arm == "aligned":
+                    new = ids
+                elif a.arm == "replay":
+                    new = order[: plan[i // PERIOD]].sort().values
+                elif a.arm == "warm" and i != PERIOD:
                     new = ids if i else order[: round(0.06 * n)].sort().values
                 else:
                     new = choose(a.arm, score, order, i, steps, plan, ids)
@@ -225,7 +259,16 @@ def run(a):
                     + (
                         score.nbytes
                         if a.arm
-                        in ("ranked", "adaptive", "sticky", "narrow", "guided", "warm")
+                        in (
+                            "probe",
+                            "aligned",
+                            "ranked",
+                            "adaptive",
+                            "sticky",
+                            "narrow",
+                            "guided",
+                            "warm",
+                        )
                         else 0
                     ),
                 )
@@ -266,6 +309,7 @@ def run(a):
         "counts": counts,
         "changes": changes,
         "masks": masks,
+        "objectives": objectives,
         "union": int(union.sum()),
         "moves": moves,
         "curve": curve,
@@ -286,6 +330,8 @@ if __name__ == "__main__":
     for arg in ("plan", "domain", "ptx"):
         p.add_argument("--" + arg, type=Path)
     a = p.parse_args()
-    if a.steps < 1 or (a.arm in ("matched", "guided", "fresh")) != (a.plan is not None):
+    if a.steps < 1 or (a.arm in ("matched", "guided", "fresh", "replay")) != (
+        a.plan is not None
+    ):
         p.error("invalid steps or missing paired schedule")
     print(json.dumps(run(a), allow_nan=False))

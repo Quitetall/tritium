@@ -74,3 +74,17 @@ def test_rms_improves_resolution_for_small_second_moments():
     direct = decode(*quantize(v, False), v)
     rms = decode(*quantize(v.sqrt(), False), v).square()
     assert (rms - v).abs().sum() < (direct - v).abs().sum()
+
+
+def test_alignment_uses_independent_gradient_and_stable_priority():
+    from adaptive_probe import project
+
+    train = torch.ones(100, 4)
+    other = -train.clone()
+    other[:4] = 1
+    order = torch.arange(100)
+    score = torch.zeros(100)
+    ids, n, _ = project(train, other, score, order, True)
+    assert n == 4 and torch.equal(ids, order)
+    assert project(train, train, score, order, True)[1] == 10
+    assert project(train, train * 0, score, order, True)[1] == 2
