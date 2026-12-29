@@ -1,5 +1,14 @@
 # Tritium research papers and experiment guide
 
+## 2026-12-29 · Consolidation and controlled reopening
+
+[Results, figures, failure ledger and reproduction guide](consolidation.md).
+Lead Paper V with the rate crossover and the paired second opening.
+Paper III includes tuned BF16 LoRA and extended 33M pretraining.
+Papers I, II and IV include the projected SALT comparison and resident
+training checks. Local kit and tables are in
+`/mnt/data/artifacts/Tritium/keep/consolidation-1230/writing-kit.zip`.
+
 ## 2026-12-29 · Adaptive plasticity
 
 Read the [five-paper update and experiment ledger](adaptive-evidence.md).

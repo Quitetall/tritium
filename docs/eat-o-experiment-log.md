@@ -565,3 +565,12 @@ paired order study. The ranking rules failed to beat stable random
 membership consistently. Preserve the unstable 8-bit moment result,
 the zero-change 33M pilot and the four-thread replay discrepancy.
 The checked CUDA training bridge completed 30 monitored updates.
+
+## 2026-12-29 · Plasticity versus rate decay and controlled reactivation
+
+[Full five-paper ledger](research/consolidation.md). 155 adapter runs
+including six pilots. The preferred decay mechanism changed with starting
+rate. A loss trigger detected entry into Rust on three seeds. Forcing a
+second opening improved prose recovery while sacrificing Rust retention.
+The 33M single-seed residual ranking reversed the small-model ordering.
+Packed CPU parity and 30 resident CUDA updates passed. Timing remains open.

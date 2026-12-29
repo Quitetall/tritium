@@ -113,6 +113,9 @@ def main(a):
     data = torch.load(a.data / "mmlu-tokens.pt", weights_only=True, map_location="cpu")
     expanded = a.third is not None
     frontier = getattr(a, "frontier", False)
+    projected = getattr(a, "projected", False)
+    if projected and (not expanded or frontier or a.resume):
+        raise ValueError("projected pilot requires --third and no other modes")
     if frontier and not expanded:
         raise ValueError("--frontier requires --third")
     if expanded:
@@ -120,6 +123,20 @@ def main(a):
 
         idx, cal = alloc.panel(data, frontier)
         trials = alloc.FRONTIER if frontier else alloc.TRIALS
+        if projected:
+            idx = [
+                [j for j, s in enumerate(data["subjects"]) if s == data["subjects"][i]][
+                    3
+                ]
+                for i in idx[::5]
+            ]
+            if (
+                len(idx) != 12
+                or len({data["subjects"][i] for i in idx}) != 12
+                or set(idx) & set(cal)
+            ):
+                raise ValueError("projected panel")
+            trials = ("weighted", "projected", "random")
     else:
         idx = subset(data)
     lengths = data["lengths"][idx]
@@ -175,9 +192,17 @@ def main(a):
         ),
         flush=True,
     )
+    directions = None
+    if projected:
+        directions = source.head(device)[1][data["letter_ids"]].clone()
     table = source.dense(ptq.LANGUAGE_PREFIX + "embed_tokens.weight", device)
     initial = [r.embed(table, 0) for r in runners]
-    streams = dict.fromkeys(["bf16", "int8", "int4", "p2", "adaptive"], initial)
+    streams = dict.fromkeys(
+        ["bf16", "p2", "adaptive"]
+        if projected
+        else ["bf16", "int8", "int4", "p2", "adaptive"],
+        initial,
+    )
     if expanded:
         streams.update(dict.fromkeys(trials, initial))
         calibration = calibrator.embed(table, 0)
@@ -229,7 +254,7 @@ def main(a):
             streams[arm] = h
 
         advance("bf16")
-        for bits in (8, 4):
+        for bits in () if projected else (8, 4):
             for k, v in originals.items():
                 params[k].data = integer(v, bits)
             advance(f"int{bits}")
@@ -272,6 +297,7 @@ def main(a):
                         lambda got=captured: got[0],
                         advance,
                         frontier,
+                        directions,
                     )
                     diagnostics["third_sha256"] = qb.sha256_file(a.third / name)
                     for k, t in weights(adaptive, i, extra, params):
@@ -321,7 +347,9 @@ def main(a):
             ),
             flush=True,
         )
-        del params, originals, advance, value, v
+        del params, originals, advance, value
+        if not projected:
+            del v
         gc.collect()
         if expanded and a.resume and i in (9, 10, 11, 21, 22, 23, 30, 36, 39):
             temp = a.resume.with_suffix(".tmp")
@@ -382,4 +410,5 @@ if __name__ == "__main__":
         action="store_true",
         help="third-item panel and joint versus five random draws",
     )
+    parser.add_argument("--projected", action="store_true")
     main(parser.parse_args())

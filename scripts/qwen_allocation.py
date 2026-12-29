@@ -88,8 +88,31 @@ def score(inputs, source, base, third, act, joint=None):
     return torch.tensor(scores) if joint is None else (torch.tensor(scores), residual)
 
 
+def projected_gain(residual, deltas, directions):
+    """Marginal mixture SSE reduction in a fixed output-head subspace."""
+    basis = directions.float()
+    basis = F.normalize(basis - basis.mean(0), dim=1)
+    r = residual @ basis.T
+    gains = []
+    for rows, d in deltas:
+        delta = d @ basis.T
+        gains.append(float((2 * r[rows] * delta - delta.square()).sum()))
+    if not all(torch.isfinite(torch.tensor(gains))):
+        raise ValueError("invalid projected gain")
+    return torch.tensor(gains)
+
+
 def update(
-    layer, orig, params, path, layer_id, choices, run_cal, run_trial, frontier=False
+    layer,
+    orig,
+    params,
+    path,
+    layer_id,
+    choices,
+    run_cal,
+    run_trial,
+    frontier=False,
+    directions=None,
 ):
     from qwen_matched import decode
     from safetensors import safe_open
@@ -108,7 +131,7 @@ def update(
             for j in range(0, 256, 4):
                 t[j : j + 4] = decode(d[:, j : j + 4], s[:, j : j + 4])
             third.append(t)
-    deltas = [] if frontier else None
+    deltas = [] if frontier or directions is not None else None
     values = score(
         run_cal(),
         [orig[k] for k in stems],
@@ -118,7 +141,17 @@ def update(
         deltas,
     )
     details = {}
-    if frontier:
+    if directions is not None:
+        values, residual = values
+        count = len(choices)
+        options = select(values, count, layer_id)
+        plans = {k: options[k] for k in ("random", "weighted")}
+        projected = projected_gain(residual, deltas, directions)
+        plans["projected"] = sorted(
+            projected.argsort(descending=True, stable=True)[:count].tolist()
+        )
+        details["projected_gain"] = projected.tolist()
+    elif frontier:
         values, residual = values
         count = len(choices)
         plans = {"weighted": select(values, count, layer_id)["weighted"]}
