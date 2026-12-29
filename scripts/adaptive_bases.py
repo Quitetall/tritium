@@ -12,6 +12,7 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--large", action="store_true")
+    parser.add_argument("--extended", action="store_true")
     parser.add_argument("--projection-rate", type=int, choices=(80, 800), default=80)
     a = parser.parse_args()
     width, depth, heads = (768, 7, 12) if a.large else (208, 3, 4)
@@ -31,8 +32,8 @@ def main():
         meta,
         a,
         projection_rate=a.projection_rate,
-        steps=500 if a.large else 3000,
-        snapshots=() if a.large else (500, 1500),
+        steps=(2000 if a.extended else 500) if a.large else 3000,
+        snapshots=((500, 1000, 1500) if a.extended else ()) if a.large else (500, 1500),
     )
 
 

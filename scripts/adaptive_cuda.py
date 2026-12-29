@@ -59,6 +59,19 @@ class DeviceUpdate:
             ids.int().contiguous().cuda(),
             draws.contiguous().cuda(),
         ]
+        self._launch(buffers, count, rate)
+        raw = self.packed.cpu()
+        trits = (
+            (raw[:, None] >> torch.tensor([0, 2, 4, 6], dtype=torch.uint8)) & 3
+        ).to(torch.int8).view_as(correction) - 1
+        ref = correction.clone()
+        ref[ids] = expected
+        result = r.cpu()
+        if not torch.equal(ref, trits) or not torch.equal(result, residual):
+            raise ValueError("CUDA update mismatch")
+        return trits[ids], result
+
+    def _launch(self, buffers, count, rate):
         args = [c.c_void_p(t.data_ptr()) for t in buffers] + [
             c.c_uint(count),
             c.c_double(rate * 128),
@@ -70,16 +83,28 @@ class DeviceUpdate:
                 self.kernel, (count + 3) // 4, 1, 1, 256, 1, 1, 0, stream, params, None
             )
         )
-        raw = self.packed.cpu()
-        trits = (
-            (raw[:, None] >> torch.tensor([0, 2, 4, 6], dtype=torch.uint8)) & 3
-        ).to(torch.int8).view_as(correction) - 1
-        ref = correction.clone()
-        ref[ids] = expected
-        result = r.cpu()
-        if not torch.equal(ref, trits) or not torch.equal(result, residual):
-            raise ValueError("CUDA update mismatch")
-        return trits[ids], result
+
+    def resident(self, ids, gradient, state, draws, rate):
+        """Device-resident update with a trusted, prevalidated mask."""
+        n = ids.numel()
+        arrays = [self.packed, state, gradient, ids, draws]
+        if (
+            not n
+            or ids.shape != (n,)
+            or ids.dtype != torch.int32
+            or state.shape != (n, 256)
+            or state.dtype != torch.int8
+            or gradient.shape != (self.packed.numel() // 64, 256)
+            or gradient.dtype != torch.float32
+            or draws.shape != (n, 256)
+            or draws.dtype != torch.float64
+            or any(
+                x.device != self.packed.device or not x.is_contiguous() for x in arrays
+            )
+            or torch.cuda.current_device() != self.packed.device.index
+        ):
+            raise ValueError("resident ABI mismatch")
+        self._launch(arrays, n, rate)
 
     def close(self):
         check(self.lib.cuModuleUnload(self.module))
