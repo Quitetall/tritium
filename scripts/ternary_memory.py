@@ -13,7 +13,17 @@ import torch
 from consolidation import pack, unpack
 from plasticity_frontier import LoRA, windows
 
-ARMS = ("shared", "matched", "oracle", "auto", "lora", "reset", "erase")
+ARMS = (
+    "shared",
+    "matched",
+    "oracle",
+    "auto",
+    "lora",
+    "reset",
+    "erase",
+    "lora-bank",
+    "lora-clear",
+)
 CAPS = {208: 368640, 768: 3145728}
 BASES = {
     208: (
@@ -32,9 +42,12 @@ BASES = {
 HEADER = 128
 
 
-def fingerprint(batch):
+def fingerprint(batch, pairs=False):
     # Unscored context only. Never inspect scored targets.
-    freq = torch.bincount(batch[:, :64].flatten(), minlength=256).float()
+    x = batch[:, :64]
+    if pairs:
+        x = (x[:, :-1] * 31 + x[:, 1:]) % 256
+    freq = torch.bincount(x.flatten(), minlength=256).float()
     return freq / freq.sum()
 
 
@@ -127,7 +140,7 @@ class Bank:
         vars(self).update(data)
 
 
-def streams(root, folder, count, pilot):
+def streams(root, folder, count, pilot, pairs=False):
     _, text, val, meta = sp.inputs(root)
     train = [text]
     tests = [val]
@@ -143,7 +156,7 @@ def streams(root, folder, count, pilot):
     if pilot:
         tests = [windows(x[len(x) * 9 // 10 :], 1024) for x in train]
         train = [x[: len(x) * 9 // 10] for x in train]
-    contexts = [fingerprint(t[:8]) for t in tests]
+    contexts = [fingerprint(t[:8], pairs) for t in tests]
     return train, [t[8 : 8 + count] for t in tests], contexts, meta, val
 
 
@@ -157,7 +170,7 @@ def run(a):
     if hashlib.sha256(a.base.read_bytes()).hexdigest() != digest:
         raise ValueError("checkpoint identity")
     train, tests, contexts, meta, val = streams(
-        a.root, a.data, 64 if width == 768 or a.pilot else 512, a.pilot
+        a.root, a.data, 64 if width == 768 or a.pilot else 512, a.pilot, a.pairs
     )
     w = src["trits"].float()
     model = sp.Transformer(width, depth, heads)
@@ -172,22 +185,35 @@ def run(a):
         order = order + order[1:] * (a.cycles - 1)
     rng = torch.Generator().manual_seed(a.seed + 800)
     rounding = torch.Generator().manual_seed(a.seed + 900)
-    lora = a.arm == "lora"
+    lora = a.arm.startswith("lora")
+    split = a.arm == "lora-bank"
     if lora:
-        adapter = LoRA(width, depth, a.rank).bfloat16()
+        adapters = [
+            LoRA(width, depth, a.rank).bfloat16() for _ in range(3 if split else 1)
+        ]
+        adapter = adapters[0]
         opt = torch.optim.AdamW(adapter.parameters(), lr=a.rate, weight_decay=0.0)
-        predicted = HEADER + sum(p.nbytes * 3 + 4 for p in adapter.parameters())
+        predicted = HEADER + sum(
+            p.nbytes * (len(adapters) + 2) + 4 for p in adapter.parameters()
+        )
         if predicted > cap:
             raise ValueError("LoRA cap")
     else:
         bank = Bank(len(w) // 256, cap, a.arm, a.seed, a.slots, a.threshold)
 
     def effective(slot):
-        return w * scale + adapter().float() if lora else bank.effective(slot, w, scale)
+        return (
+            w * scale + adapters[slot]().float()
+            if lora
+            else bank.effective(slot, w, scale)
+        )
 
     @torch.no_grad()
     def evaluate():
-        routes = [0 if lora else bank.route(d, c)[0] for d, c in enumerate(contexts)]
+        routes = [
+            d if split else 0 if lora else bank.route(d, c)[0]
+            for d, c in enumerate(contexts)
+        ]
         return routes, [
             sp.evaluate(model, effective(k), test)
             for k, test in zip(routes, tests, strict=True)
@@ -197,17 +223,31 @@ def run(a):
     stages = []
     initial = evaluate()[1]
     for j, d in enumerate(order):
+        if a.lookahead > 1:
+            twin = torch.Generator().set_state(rng.get_state())
+            preview = torch.cat([sp.batch(train[d], twin) for _ in range(a.lookahead)])
         moves = 0
         for i in range(a.steps):
             batch = sp.batch(train[d], rng)
             stream.update(batch.numpy().tobytes())
             if not i:
                 if lora:
-                    slot, evicted, distance = 0, False, 0.0
+                    slot, evicted, distance = d if split else 0, False, 0.0
+                    if a.arm != "lora":
+                        opt.zero_grad(set_to_none=True)
+                        del opt
+                        adapter = adapters[slot]
+                        opt = torch.optim.AdamW(
+                            adapter.parameters(), lr=a.rate, weight_decay=0.0
+                        )
                 else:
                     if a.arm == "reset":
                         bank.payload.fill_(85)
-                    slot, evicted, distance = bank.route(d, fingerprint(batch), True)
+                    slot, evicted, distance = bank.route(
+                        d,
+                        fingerprint(preview if a.lookahead > 1 else batch, a.pairs),
+                        True,
+                    )
                     frozen = [sp.hash_tensor(x) for x in bank.payload]
             if lora:
                 opt.zero_grad(set_to_none=True)
@@ -223,7 +263,7 @@ def run(a):
         if lora:
             used = (
                 HEADER
-                + sum(p.nbytes for p in adapter.parameters())
+                + sum(p.nbytes for m in adapters for p in m.parameters())
                 + sum(
                     v.nbytes
                     for s in opt.state.values()
@@ -275,6 +315,8 @@ def run(a):
         "width": width,
         "seed": a.seed,
         "arm": a.arm,
+        "lookahead": a.lookahead,
+        "pairs": a.pairs,
         "rate": a.rate,
         "steps": a.steps,
         "pilot": a.pilot,
@@ -282,7 +324,7 @@ def run(a):
         "cap": cap,
         "threshold": a.threshold,
         "blocks": 0 if lora else len(bank.ids),
-        "slots": 0 if lora else bank.slots,
+        "slots": len(adapters) if lora else bank.slots,
         "initial": initial,
         "stages": stages,
         "final": sum(scores) / 3,
@@ -307,6 +349,8 @@ if __name__ == "__main__":
     p.add_argument("--cycles", type=int, default=1)
     p.add_argument("--pilot", action="store_true")
     p.add_argument("--save", type=Path)
+    p.add_argument("--lookahead", type=int, choices=(1, 8), default=1)
+    p.add_argument("--pairs", action="store_true")
     a = p.parse_args()
     if min(a.steps, a.cycles, a.rank, a.rate) <= 0:
         p.error("nonpositive parameter")
