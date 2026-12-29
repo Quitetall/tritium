@@ -555,3 +555,13 @@ all three final seeds. The larger base and Rust transfer required more.
 LoRA led at 29,952 trainable values. Compact carry led at matched adapter
 plus optimizer bytes on the final WikiText panel. Preserve the weaker
 initial dense control, rate changes and all failed launches in the guide.
+
+## 2026-12-29 · Adaptive evidence, reduced-precision LoRA and schedule order
+
+[Writing guide, methods and run ledger](research/adaptive-evidence.md).
+Across 154 adapter runs, the most consistent finding was the advantage
+of gradual freezing over equal-work flat and growing schedules in the
+paired order study. The ranking rules failed to beat stable random
+membership consistently. Preserve the unstable 8-bit moment result,
+the zero-change 33M pilot and the four-thread replay discrepancy.
+The checked CUDA training bridge completed 30 monitored updates.

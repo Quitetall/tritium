@@ -1,5 +1,14 @@
 # Writing guide and results by paper
 
+## 2026-12-29 · Adaptive plasticity
+
+Read the [five-paper update and experiment ledger](adaptive-evidence.md).
+Lead Paper V with the equal-work freezing comparison. Paper III now
+includes reduced-precision LoRA and a 33M pilot. Papers I, II and IV
+cover downstream plan selection and checked CUDA training updates.
+Figures and tables are in
+`/mnt/data/artifacts/Tritium/keep/adaptive-evidence-1229/writing-kit.zip`.
+
 ## 2026-12-28 · Follow-up writing guides
 
 - [Papers I and II — joint SALT and five random controls](joint-allocation.md)
