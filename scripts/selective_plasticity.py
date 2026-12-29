@@ -122,7 +122,13 @@ def batch(text, rng):
     return text[starts[:, None] + torch.arange(CONTEXT + 1)]
 
 
-def train_base(model, w, text, y, meta, a):
+def train_base(model, w, text, y, meta, a, *, steps=3000, snapshots=()):
+    if (
+        steps <= 0
+        or steps % 500
+        or any(i <= 0 or i >= steps or i % 500 for i in snapshots)
+    ):
+        raise ValueError("invalid checkpoint interval")
     rng = torch.Generator().manual_seed(a.seed + 700)
     master = w.float()
     scale = 1 / math.sqrt(model.width)
@@ -137,7 +143,7 @@ def train_base(model, w, text, y, meta, a):
         params=w.numel() + sum(p.numel() for p in model.parameters()),
         initial=evaluate(model, w.float() * scale, y),
     )
-    for i in range(1, 3001):
+    for i in range(1, steps + 1):
         opt.zero_grad(set_to_none=True)
         active = (w.float() * scale).requires_grad_()
         value = loss(model, active, batch(text, rng))
@@ -153,20 +159,28 @@ def train_base(model, w, text, y, meta, a):
                 changed=int((w != initial).sum()),
                 seconds=time.monotonic() - start,
             )
-    with a.checkpoint.open("xb") as f:
+            if i in snapshots:
+                save_base(
+                    a.checkpoint.with_suffix(f".{i}.pt"), model, w, bpb, meta, a.seed
+                )
+    save_base(a.checkpoint, model, w, bpb, meta, a.seed)
+
+
+def save_base(path, model, w, bpb, meta, seed):
+    with path.open("xb") as f:
         torch.save(
             {
                 "model": model.state_dict(),
                 "trits": w,
                 "bpb": bpb,
                 "meta": meta,
-                "seed": a.seed,
+                "seed": seed,
             },
             f,
         )
     emit(
         trits=hash_tensor(w),
-        checkpoint=hashlib.sha256(a.checkpoint.read_bytes()).hexdigest(),
+        checkpoint=hashlib.sha256(path.read_bytes()).hexdigest(),
         peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
     )
 

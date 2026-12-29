@@ -1,0 +1,59 @@
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from adaptive_evidence import choose, support
+from adaptive_moments import BlockAdam, decode, quantize
+
+
+def test_effective_support_and_limits():
+    x = torch.zeros(100)
+    assert support(x) == 1
+    x[:10] = 10
+    assert support(x) == support(x / 100) == 10
+    assert support(torch.ones_like(x)) == 25
+    for bad in [float("nan"), -1.0, float("inf")]:
+        with pytest.raises(ValueError):
+            support(torch.tensor([bad]))
+
+
+def test_budget_replay():
+    x = torch.zeros(100)
+    x[32:42] = 1
+    order = torch.arange(100)
+
+    def select(k, i=0):
+        return choose(k, x, order, i, 500, [10], torch.tensor([42]))
+
+    assert select("adaptive").tolist() == list(range(32, 42))
+    assert select("matched").tolist() == list(range(10))
+    assert len(select("anneal")) == 100
+    assert len(select("anneal", 475)) == 6
+    assert len(select("narrow")) == 6
+    x[42] = 0.6
+    assert 42 in select("sticky")
+    assert 42 not in select("ranked")
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_quantized_moments(signed):
+    x = torch.linspace(-1 if signed else 0, 1, 513)
+    x[:256] = 0
+    q, s = quantize(x, signed)
+    assert s.shape == (3, 1)
+    assert (decode(q, s, x) - x).abs().max() < 0.0041
+
+
+def test_first_step_and_byte_storage():
+    x = torch.nn.Parameter(torch.zeros(512))
+    opt = BlockAdam([x])
+    x.grad = torch.ones_like(x)
+    opt.step()
+    assert torch.allclose(x, torch.full_like(x, -0.003))
+    assert opt.state[x]["m"].dtype == torch.int8
+    assert opt.state[x]["v"].dtype == torch.uint8
+    opt.step()
+    assert torch.allclose(x, torch.full_like(x, -0.006))
