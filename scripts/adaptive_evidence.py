@@ -24,6 +24,11 @@ ARMS = (
     "int8",
     "sticky",
     "narrow",
+    "feedback",
+    "fresh",
+    "guided",
+    "warm",
+    "rms8",
 )
 
 
@@ -37,6 +42,13 @@ def support(scores):
     return max(1, round(0.01 * n), min(round(value), round(0.25 * n)))
 
 
+def feedback(count, n, moves):
+    """Grow under high transition pressure, shrink during quiet periods."""
+    fraction = moves / (PERIOD * BLOCK * count)
+    factor = min(1.25, max(0.75, math.sqrt(fraction / 0.01)))
+    return max(round(0.01 * n), min(round(0.25 * n), round(count * factor)))
+
+
 def choose(arm, score, order, step, steps, plan, old):
     n = len(score)
     count = round(n * 0.06)
@@ -44,7 +56,7 @@ def choose(arm, score, order, step, steps, plan, old):
         count = n
     elif arm == "anneal":
         count = round(n * (1 - 0.94 * step / max(1, ((steps - 1) // PERIOD) * PERIOD)))
-    elif arm == "matched":
+    elif arm in ("matched", "feedback", "guided", "fresh"):
         count = plan[step // PERIOD]
     elif arm in ("adaptive", "sticky", "narrow"):
         count = support(score)
@@ -52,7 +64,7 @@ def choose(arm, score, order, step, steps, plan, old):
             count = min(count, round(n * 0.06))
     if not 0 < count <= n:
         raise ValueError("invalid budget")
-    if arm in ("ranked", "adaptive", "sticky", "narrow"):
+    if arm in ("ranked", "adaptive", "sticky", "narrow", "guided", "warm"):
         key = score.clone()
         if arm == "sticky":
             key[old] *= 2
@@ -115,10 +127,10 @@ def run(a):
     correction = torch.zeros_like(w).view(-1, BLOCK)
     digest = hashlib.sha256(a.base.read_bytes()).hexdigest()
     plan = []
-    if a.arm == "matched":
+    if a.arm in ("matched", "guided", "fresh"):
         ref = json.loads(a.plan.read_bytes())
         if (ref["arm"], ref["seed"], ref["steps"], ref["base"], ref["domain"]) != (
-            "adaptive",
+            "adaptive" if a.arm == "matched" else "feedback",
             a.seed,
             steps,
             digest,
@@ -126,15 +138,15 @@ def run(a):
         ):
             raise ValueError("unpaired schedule")
         plan = ref["counts"]
-    lora = a.arm in ("lora", "bf16", "int8")
+    lora = a.arm in ("lora", "bf16", "int8", "rms8")
     if lora:
         adapter = LoRA(width, depth, 8)
         if a.arm == "bf16":
             adapter.bfloat16()
-        if a.arm == "int8":
+        if a.arm in ("int8", "rms8"):
             from adaptive_moments import BlockAdam
 
-            optimizer = BlockAdam(list(adapter.parameters()))
+            optimizer = BlockAdam(list(adapter.parameters()), rms=a.arm == "rms8")
         else:
             optimizer = torch.optim.AdamW(
                 adapter.parameters(), lr=0.003, weight_decay=0.0
@@ -165,6 +177,7 @@ def run(a):
     masks = []
     curve = [assess()]
     peak = 0
+    last_moves = 0
     moves = 0
     for i in range(steps):
         if lora:
@@ -178,10 +191,22 @@ def run(a):
             optimizer.step()
         else:
             grad = active.grad.view(-1, BLOCK)
-            if a.arm in ("ranked", "adaptive", "sticky", "narrow"):
+            if a.arm in ("ranked", "adaptive", "sticky", "narrow", "guided", "warm"):
                 score.lerp_(grad.square().mean(1), 0.1)
             if i % PERIOD == 0:
-                new = choose(a.arm, score, order, i, steps, plan, ids)
+                if a.arm == "feedback":
+                    plan.append(
+                        feedback(len(ids), n, moves - last_moves)
+                        if i
+                        else round(0.06 * n)
+                    )
+                    last_moves = moves
+                if a.arm == "fresh" and i:
+                    order = torch.randperm(n, generator=mask)
+                if a.arm == "warm" and i != PERIOD:
+                    new = ids if i else order[: round(0.06 * n)].sort().values
+                else:
+                    new = choose(a.arm, score, order, i, steps, plan, ids)
                 if ids.numel():
                     state = sp.transfer(state, ids, new)
                 else:
@@ -199,7 +224,8 @@ def run(a):
                     + ids.nbytes
                     + (
                         score.nbytes
-                        if a.arm in ("ranked", "adaptive", "sticky", "narrow")
+                        if a.arm
+                        in ("ranked", "adaptive", "sticky", "narrow", "guided", "warm")
                         else 0
                     ),
                 )
@@ -260,6 +286,6 @@ if __name__ == "__main__":
     for arg in ("plan", "domain", "ptx"):
         p.add_argument("--" + arg, type=Path)
     a = p.parse_args()
-    if a.steps < 1 or (a.arm == "matched") != (a.plan is not None):
+    if a.steps < 1 or (a.arm in ("matched", "guided", "fresh")) != (a.plan is not None):
         p.error("invalid steps or missing paired schedule")
     print(json.dumps(run(a), allow_nan=False))

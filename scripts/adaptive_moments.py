@@ -18,7 +18,8 @@ def decode(codes, scale, like):
 
 
 class BlockAdam:
-    def __init__(self, params):
+    def __init__(self, params, rms=False):
+        self.rms = rms
         self.params = params
         self.state = {}
 
@@ -36,10 +37,12 @@ class BlockAdam:
             t = int(s["step"])
             m = decode(s["m"], s["ms"], p) if t > 1 else torch.zeros_like(p)
             v = decode(s["v"], s["vs"], p) if t > 1 else torch.zeros_like(p)
+            if self.rms:
+                v.square_()
             m.lerp_(p.grad, 0.1)
             v.mul_(0.999).addcmul_(p.grad, p.grad, value=0.001)
             p.addcdiv_(
                 m, (v / (1 - 0.999**t)).sqrt().add_(1e-8), value=-0.003 / (1 - 0.9**t)
             )
             s["m"], s["ms"] = quantize(m, True)
-            s["v"], s["vs"] = quantize(v, False)
+            s["v"], s["vs"] = quantize(v.sqrt() if self.rms else v, False)

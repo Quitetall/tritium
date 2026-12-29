@@ -57,3 +57,20 @@ def test_first_step_and_byte_storage():
     assert opt.state[x]["v"].dtype == torch.uint8
     opt.step()
     assert torch.allclose(x, torch.full_like(x, -0.006))
+
+
+def test_feedback_clamps_and_direction():
+    from adaptive_evidence import feedback
+
+    assert feedback(100, 1000, 0) == 75
+    assert feedback(100, 1000, 6400) == 100
+    assert feedback(100, 1000, 64000) == 125
+    assert feedback(250, 1000, 64000) == 250
+    assert feedback(10, 1000, 0) == 10
+
+
+def test_rms_improves_resolution_for_small_second_moments():
+    v = torch.tensor([1.0, 0.001])
+    direct = decode(*quantize(v, False), v)
+    rms = decode(*quantize(v.sqrt(), False), v).square()
+    assert (rms - v).abs().sum() < (direct - v).abs().sum()
