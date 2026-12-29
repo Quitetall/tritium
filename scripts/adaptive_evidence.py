@@ -18,6 +18,11 @@ ARMS = (
     "adaptive",
     "matched",
     "anneal",
+    "reverse",
+    "equal",
+    "freeze",
+    "pressure",
+    "dense",
     "full",
     "lora",
     "bf16",
@@ -79,13 +84,24 @@ def choose(arm, score, order, step, steps, plan, old):
 def run(a):
     torch.manual_seed(a.seed)
     torch.use_deterministic_algorithms(True)
-    torch.set_num_threads(1)
-    _, text, wiki, meta = sp.inputs(a.root)
     src = torch.load(a.base, map_location="cpu", weights_only=True)
     w = src["trits"]
     width = src["model"]["pos"].shape[1]
     depth, heads, threads = {208: (3, 4, 1), 768: (7, 12, 4)}[width]
+    expected = src["bpb"]
+    if a.serial:
+        ref = json.loads(a.serial.read_bytes())
+        if (
+            width != 768
+            or ref["base"] != hashlib.sha256(a.base.read_bytes()).hexdigest()
+            or ref["original"] != expected
+            or ref["threads"] != 1
+        ):
+            raise ValueError("serial identity")
+        expected = ref["serial"]
+        threads = 1
     torch.set_num_threads(threads)
+    _, text, wiki, meta = sp.inputs(a.root)
     if (
         src["meta"] != meta
         or w.shape != (8 * depth * width**2,)
@@ -99,8 +115,9 @@ def run(a):
     model.requires_grad_(False)
     scale = 1 / math.sqrt(width)
     base = w.float() * scale
-    if sp.evaluate(model, base, wiki) != src["bpb"]:
-        raise ValueError("replay mismatch")
+    replay = sp.evaluate(model, base, wiki)
+    if replay != expected:
+        raise ValueError(("replay mismatch", replay, src["bpb"]))
     probing = a.arm in ("probe", "replay", "static", "aligned")
     objectives = []
     if probing:
@@ -139,6 +156,16 @@ def run(a):
     correction = torch.zeros_like(w).view(-1, BLOCK)
     digest = hashlib.sha256(a.base.read_bytes()).hexdigest()
     plan = []
+    tracker = None
+    schedule_arms = ("reverse", "equal", "freeze", "pressure")
+    if a.arm in schedule_arms:
+        from adaptive_freeze import Reversals, schedule
+
+        if steps % PERIOD:
+            raise ValueError("expected whole periods")
+        plan = schedule(n, steps // PERIOD, a.arm)
+        if a.arm in ("freeze", "pressure"):
+            tracker = Reversals(n)
     if a.arm in ("matched", "guided", "fresh", "replay"):
         ref = json.loads(a.plan.read_bytes())
         if (ref["arm"], ref["seed"], ref["steps"], ref["base"], ref["domain"]) != (
@@ -233,6 +260,14 @@ def run(a):
                         .sort()
                         .values
                     )
+                elif a.arm == "dense":
+                    new = order.sort().values
+                elif a.arm in schedule_arms:
+                    target = plan[i // PERIOD]
+                    if tracker and i:
+                        new = tracker.select(ids, target if a.arm == "freeze" else None)
+                    else:
+                        new = order[:target].sort().values
                 elif a.arm == "aligned":
                     new = ids
                 elif a.arm == "replay":
@@ -285,6 +320,8 @@ def run(a):
                     ids, g, rate, previous, draws, updated, state, correction
                 )
             correction[ids] = updated
+            if tracker:
+                tracker.observe(ids, prev, updated)
             moves += int((prev != updated).sum())
         if (i + 1) % a.steps == 0:
             curve.append(assess())
@@ -313,7 +350,7 @@ def run(a):
         "union": int(union.sum()),
         "moves": moves,
         "curve": curve,
-        "peak_state": peak,
+        "peak_state": peak + (tracker.nbytes if tracker else 0),
         "adapter": sum(p.nbytes for p in adapter.parameters()) if lora else w.nbytes,
         "cuda": bool(a.ptx),
         "final": curve[-1][0],
@@ -327,7 +364,7 @@ if __name__ == "__main__":
     p.add_argument("arm", choices=ARMS)
     p.add_argument("seed", type=int)
     p.add_argument("--steps", type=int, default=500)
-    for arg in ("plan", "domain", "ptx"):
+    for arg in ("plan", "domain", "ptx", "serial"):
         p.add_argument("--" + arg, type=Path)
     a = p.parse_args()
     if a.steps < 1 or (a.arm in ("matched", "guided", "fresh", "replay")) != (

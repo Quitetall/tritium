@@ -122,7 +122,9 @@ def batch(text, rng):
     return text[starts[:, None] + torch.arange(CONTEXT + 1)]
 
 
-def train_base(model, w, text, y, meta, a, *, steps=3000, snapshots=()):
+def train_base(
+    model, w, text, y, meta, a, *, steps=3000, snapshots=(), projection_rate=80
+):
     if (
         steps <= 0
         or steps % 500
@@ -149,7 +151,7 @@ def train_base(model, w, text, y, meta, a, *, steps=3000, snapshots=()):
         value = loss(model, active, batch(text, rng))
         value.backward()
         opt.step()
-        master -= 80 * scale * active.grad
+        master -= projection_rate * scale * active.grad
         w = master.round().clamp(-1, 1).to(torch.int8)
         if i % 500 == 0:
             bpb = evaluate(model, w.float() * scale, y)

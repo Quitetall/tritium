@@ -88,3 +88,20 @@ def test_alignment_uses_independent_gradient_and_stable_priority():
     assert n == 4 and torch.equal(ids, order)
     assert project(train, train, score, order, True)[1] == 10
     assert project(train, train * 0, score, order, True)[1] == 2
+
+
+def test_equal_work_and_reversal_state():
+    from adaptive_freeze import Reversals, schedule
+
+    a = schedule(4056, 20, "anneal")
+    assert a == schedule(4056, 20, "reverse")[::-1]
+    assert sum(a) == sum(schedule(4056, 20, "equal"))
+    ids = torch.arange(3)
+    t = Reversals(3)
+    z = torch.zeros(3, 256, dtype=torch.int8)
+    t.observe(ids, z, z + 1)
+    t.observe(ids, z + 1, z + 1)
+    t.observe(ids[:1], z[:1] + 1, z[:1])
+    assert t.flips.tolist() == [256, 0, 0]
+    assert t.select(ids, 2).tolist() == [1, 2]
+    assert not t.moves.any()
