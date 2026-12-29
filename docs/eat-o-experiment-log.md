@@ -574,3 +574,11 @@ rate. A loss trigger detected entry into Rust on three seeds. Forcing a
 second opening improved prose recovery while sacrificing Rust retention.
 The 33M single-seed residual ranking reversed the small-model ordering.
 Packed CPU parity and 30 resident CUDA updates passed. Timing remains open.
+
+## 2026-12-29 · Joint continual adaptation
+
+[Four combined questions, 93 runs, full controls and evidence ledger](research/joint-plasticity.md).
+Window detection found both switch directions, but reopening on every
+event hurt retention. Selective joint adaptation beat fixed 12% on final
+two-domain BPB, and fixed 25% beat joint on three standalone pairs.
+The historical index now covers 730 rows across four campaigns.
