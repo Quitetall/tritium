@@ -22,6 +22,7 @@ ARMS = (
     "equal",
     "freeze",
     "pressure",
+    "pressure_replay",
     "dense",
     "full",
     "lora",
@@ -166,10 +167,12 @@ def run(a):
         plan = schedule(n, steps // PERIOD, a.arm)
         if a.arm in ("freeze", "pressure"):
             tracker = Reversals(n)
-    if a.arm in ("matched", "guided", "fresh", "replay"):
+    if a.arm in ("matched", "guided", "fresh", "replay", "pressure_replay"):
         ref = json.loads(a.plan.read_bytes())
         if (ref["arm"], ref["seed"], ref["steps"], ref["base"], ref["domain"]) != (
-            "adaptive"
+            "pressure"
+            if a.arm == "pressure_replay"
+            else "adaptive"
             if a.arm == "matched"
             else "probe"
             if a.arm == "replay"
@@ -270,7 +273,7 @@ def run(a):
                         new = order[:target].sort().values
                 elif a.arm == "aligned":
                     new = ids
-                elif a.arm == "replay":
+                elif a.arm in ("replay", "pressure_replay"):
                     new = order[: plan[i // PERIOD]].sort().values
                 elif a.arm == "warm" and i != PERIOD:
                     new = ids if i else order[: round(0.06 * n)].sort().values
@@ -307,7 +310,7 @@ def run(a):
                         else 0
                     ),
                 )
-            rate = 256 if a.arm == "full" else 1024
+            rate = 256 if a.arm == "full" else a.rate
             prev = correction[ids]
             g = grad * scale * 0.5
             if device_update:
@@ -363,12 +366,13 @@ if __name__ == "__main__":
         p.add_argument(arg, type=Path)
     p.add_argument("arm", choices=ARMS)
     p.add_argument("seed", type=int)
+    p.add_argument("--rate", type=int, choices=(256, 1024), default=1024)
     p.add_argument("--steps", type=int, default=500)
     for arg in ("plan", "domain", "ptx", "serial"):
         p.add_argument("--" + arg, type=Path)
     a = p.parse_args()
-    if a.steps < 1 or (a.arm in ("matched", "guided", "fresh", "replay")) != (
-        a.plan is not None
-    ):
+    if a.steps < 1 or (
+        a.arm in ("matched", "guided", "fresh", "replay", "pressure_replay")
+    ) != (a.plan is not None):
         p.error("invalid steps or missing paired schedule")
     print(json.dumps(run(a), allow_nan=False))
