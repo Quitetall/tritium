@@ -30,6 +30,11 @@ ARMS = (
     "restart",
     "bf16",
     "packed",
+    "trigger",
+    "timed",
+    "opposite",
+    "mix",
+    "mixffn",
 )
 
 
@@ -149,6 +154,8 @@ def run(a):
         torch.Generator().manual_seed(a.seed + i) for i in (800, 900, 1000)
     ]
     order = torch.randperm(n, generator=mask)
+    if a.arm == "mixffn":
+        order = family_order(order, width, depth, "ffn")
     if a.arm in ("first", "last", "attention", "ffn"):
         order = family_order(order, width, depth, a.arm)
     plan = schedule(a.shape, n, a.steps // PERIOD)
@@ -182,15 +189,20 @@ def run(a):
     opened = []
     flips = 0
     curve = [evaluate()]
+    ema = None
+    events = []
+    since = 6
+    trigger_order = order
+    ratios = []
     for stage, stream in enumerate(stages):
         for i in range(a.steps):
             j = i // PERIOD
             count = plan[j]
-            rate = (
-                a.rate * count / n
-                if a.arm in ("lr", "both") or (lora and a.decay)
-                else a.rate
-            )
+            rate = a.rate * count / n if a.arm in ("lr", "both") or a.decay else a.rate
+            if a.arm in ("mix", "mixffn"):
+                original = count
+                count = round(math.sqrt(n * count))
+                rate = a.rate * original / count
             if lora:
                 opt.zero_grad(set_to_none=True)
                 opt.param_groups[0]["lr"] = rate
@@ -198,6 +210,10 @@ def run(a):
             loss = sp.loss(model, active, sp.batch(stream, rng))
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite")
+            if a.arm in ("trigger", "timed", "opposite"):
+                value = float(loss.detach())
+                ratio = value / ema if ema is not None else 1.0
+                ema = value if ema is None else 0.95 * ema + 0.05 * value
             loss.backward()
             if lora:
                 opt.step()
@@ -210,7 +226,39 @@ def run(a):
                     count = n
                 if stage and a.arm == "closed":
                     count = plan[-1]
-                if stage and a.arm in ("reopen", "random"):
+                if a.arm in ("trigger", "timed", "opposite"):
+                    period = len(counts)
+                    ratios.append(ratio)
+                    if (
+                        period >= 1
+                        and (
+                            ratio > 1.25
+                            if a.arm == "trigger"
+                            else period in (6, 12)
+                            if a.arm == "timed"
+                            else period == 6
+                        )
+                        and since >= 6
+                        and len(ids) <= round(0.25 * n)
+                    ):
+                        events.append(period * PERIOD)
+                        since = 0
+                        core = order[: plan[-1]]
+                        rest = order[plan[-1] :]
+                        if a.arm == "opposite":
+                            rest = rest.flip(0)
+                        trigger_order = torch.cat(
+                            (core, rest[torch.randperm(len(rest), generator=mask)])
+                        )
+                    if since < 6:
+                        count = round(
+                            plan[-1] + (round(0.25 * n) - plan[-1]) * (1 - since / 5)
+                        )
+                        since += 1
+                    elif period >= len(plan):
+                        count = plan[-1]
+                    new = trigger_order[:count].sort().values
+                elif stage and a.arm in ("reopen", "random"):
                     count = round(
                         plan[-1]
                         + (round(n * 0.25) - plan[-1]) * (1 - j / (len(plan) - 1))
@@ -279,6 +327,8 @@ def run(a):
         "blocks": n,
         "final": curve[-1][0],
         "weight_hash": sp.hash_tensor(result),
+        "events": events,
+        "ratios": ratios,
     }
 
 
@@ -304,7 +354,17 @@ if __name__ == "__main__":
             a.domain
             and (
                 a.pilot
-                or a.arm not in ("closed", "restart", "reopen", "random", "bf16")
+                or a.arm
+                not in (
+                    "closed",
+                    "restart",
+                    "reopen",
+                    "random",
+                    "bf16",
+                    "trigger",
+                    "timed",
+                    "opposite",
+                )
             )
         )
     ):

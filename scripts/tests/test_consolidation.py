@@ -53,3 +53,12 @@ def test_projected_ignores_orthogonal_changes():
     delta = [(rows, torch.tensor([[1.0, 0.0]])), (rows, torch.tensor([[0.0, 1.0]]))]
     gain = projected_gain(r, delta, torch.tensor([[1.0, 0.0], [-1.0, 0.0]]))
     assert gain.tolist() == [6.0, 0.0]
+
+
+def test_projected_budget_and_nonfinite():
+    with pytest.raises(ValueError):
+        projected_gain(
+            torch.tensor([[float("nan"), 0.0]]),
+            [(torch.tensor([0]), torch.ones(1, 2))],
+            torch.eye(2),
+        )

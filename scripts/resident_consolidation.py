@@ -26,7 +26,7 @@ def run(a):
         or w.max() > 1
     ):
         raise ValueError("checkpoint")
-    model = sp.Transformer()
+    model = sp.Transformer(sp.WIDTH, sp.DEPTH, 4)
     model.load_state_dict(src["model"])
     model.requires_grad_(False).cuda()
     kernel = DeviceUpdate(a.ptx, w.numel())

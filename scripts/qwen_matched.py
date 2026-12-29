@@ -347,7 +347,9 @@ def main(a):
             ),
             flush=True,
         )
-        del params, originals, advance, value, v
+        del params, originals, advance, value
+        if not projected:
+            del v
         gc.collect()
         if expanded and a.resume and i in (9, 10, 11, 21, 22, 23, 30, 36, 39):
             temp = a.resume.with_suffix(".tmp")
