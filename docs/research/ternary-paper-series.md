@@ -1,5 +1,13 @@
 # Tritium research papers and experiment guide
 
+## 2026-12-29 · Joint continual adaptation
+
+[Paper V controller study and Paper III comparisons](joint-plasticity.md)
+combine the four online-control questions in one 93-run campaign.
+Use the standalone controls alongside the schedule replays. The verified
+730-row experiment index, with separate endpoints, and writing kit are
+in `/mnt/data/artifacts/Tritium/keep/joint-plasticity-1230/`.
+
 ## 2026-12-29 · Consolidation and controlled reopening
 
 [Results, figures, failure ledger and reproduction guide](consolidation.md).
