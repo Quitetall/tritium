@@ -19,25 +19,68 @@ def detection(lengths, events):
     return sum(hits[::2]), sum(hits[1::2]), len(events) - sum(hits)
 
 
-def verify(root):
+FRESH = (
+    "joint",
+    "random",
+    "residual",
+    "rate",
+    "mask",
+    "off",
+    "oracle",
+    "flat",
+    "wiki",
+    "rust",
+)
+
+
+DECISION = ("joint", "random", "off", "always")
+
+
+def verify(root, folder="runs"):
+    fresh = folder == "window"
+    seeds = (94, 95, 96) if fresh else (91, 92, 93)
+    arms = FRESH if fresh else ARMS
+    if folder == "decision":
+        seeds = (97, 98, 99)
+        arms = DECISION
     paths = {
-        (seed, k): root / "runs" / f"{seed}-{k}.json"
-        for seed in (91, 92, 93)
-        for k in ARMS
+        (seed, k): root / folder / f"{seed}-{k}.json" for seed in seeds for k in arms
     }
+    if fresh:
+        for seed in (91, 92, 93):
+            paths[seed, "joint"] = root / f"window/{seed}-joint.json"
     check(
-        set((root / "runs").glob("*.json")) == set(paths.values()), "incomplete panel"
+        set((root / folder).glob("*.json")) == set(paths.values()), "incomplete panel"
     )
     rows = {}
     for (seed, k), path in paths.items():
         d = json.loads(path.read_bytes())
+        steady = k in ("wiki", "rust")
+        check(d.get("scenario", "switch") == (k if steady else "switch"), "stream type")
+        check(
+            d.get("window", False)
+            == (folder != "runs" and k not in ("off", "oracle", "flat")),
+            "detector",
+        )
         check(
             (d["arm"], d["seed"], d["base"], d["lengths"])
-            == (k, seed, BASE, lengths(seed)),
+            == ("joint" if steady or k == "always" else k, seed, BASE, lengths(seed)),
             "identity",
         )
+        if folder == "decision":
+            check(d["harder"] == (k in ("joint", "random")), "decision mode")
+            if k in ("joint", "always"):
+                check(
+                    d["events"]
+                    == [i for i, r in d["detected"] if k == "always" or r > 1.05],
+                    "event filter",
+                )
         ref = rows.get((seed, "joint"), d)
-        check(d["stream"] == ref["stream"], "input drift")
+        if not steady:
+            check(d["stream"] == ref["stream"], "input drift")
+        if fresh and seed < 94:
+            old = json.loads((root / f"runs/{seed}-joint.json").read_bytes())
+            check(old["stream"] == d["stream"], "repeat drift")
         check(
             len(d["curve"]) == 5
             and len(d["scores"]) == 2
@@ -74,14 +117,17 @@ def verify(root):
         )
         d["stage"] = mean(x[i % 2] for i, x in enumerate(d["curve"]))
         d["hits"] = detection(d["lengths"], d["events"])
+        if steady:
+            d["hits"] = (0, 0, len(d["events"]))
+            d["stage"] = mean(x[int(k == "rust")] for x in d["curve"])
         rows[seed, k] = d
     return rows
 
 
-def report(rows):
+def report(rows, seeds=(91, 92, 93), arms=ARMS):
     out = {}
-    for k in ARMS:
-        panel = [rows[s, k] for s in (91, 92, 93)]
+    for k in arms:
+        panel = [rows[s, k] for s in seeds]
         out[k] = {
             name: mean(d[name] for d in panel) for name in ("active", "final", "stage")
         }
@@ -164,12 +210,12 @@ def write_index(root, rows, path):
             ]
         )
         w.writerows(archive(root))
-        for (s, k), d in rows.items():
-            p = f"runs/{s}-{k}.json"
+        for (folder, s, k), d in rows.items():
+            p = f"{folder}/{s}-{k}.json"
             w.writerow(
                 [
                     root.name,
-                    "joint",
+                    folder,
                     k,
                     s,
                     BASE,
@@ -187,6 +233,24 @@ if __name__ == "__main__":
     p.add_argument("--index", type=Path)
     a = p.parse_args()
     rows = verify(a.root)
+    new = verify(a.root, "window")
+    decision = verify(a.root, "decision")
     if a.index:
-        write_index(a.root, rows, a.index)
-    print(json.dumps(report(rows), indent=2, allow_nan=False))
+        combined = {
+            (group, s, k): v
+            for group, data in [("runs", rows), ("window", new), ("decision", decision)]
+            for (s, k), v in data.items()
+        }
+        write_index(a.root, combined, a.index)
+    print(
+        json.dumps(
+            {
+                "initial": report(rows),
+                "decision": report(decision, (97, 98, 99), DECISION),
+                "repeat": report(new, arms=("joint",)),
+                "fresh": report(new, (94, 95, 96), FRESH),
+            },
+            indent=2,
+            allow_nan=False,
+        )
+    )

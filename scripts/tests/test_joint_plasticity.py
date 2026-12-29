@@ -52,3 +52,15 @@ def test_retention_and_reopening():
     keep = j.select(torch.tensor([1, 2]), 1, order, torch.tensor([2.0, 1.0]))
     assert keep.tolist() == [1]
     assert j.select(keep, 3, order, None).tolist() == [1, 2, 3]
+
+
+def test_window_waits_for_disjoint_samples_and_resets():
+    detector = j.Window()
+    x = torch.ones(8, 65, dtype=torch.long)
+    for _ in range(40):
+        assert not detector.observe(x)[0]
+    assert detector.observe(2 * x)[0]
+    assert not detector.history
+    for _ in range(40):
+        assert not detector.observe(2 * x)[0]
+    assert detector.observe(x)[0]

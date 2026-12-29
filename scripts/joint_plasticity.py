@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import random
+from collections import deque
 from pathlib import Path
 
 import selective_plasticity as sp
@@ -33,9 +34,31 @@ PERIOD = 10
 
 
 def lengths(seed):
-    sizes = [65, 80, 95, 110, 125]
+    sizes = [65, 80, 95, 110, 125] if seed < 94 else [52, 73, 99, 118, 133]
     random.Random(seed).shuffle(sizes)
     return sizes
+
+
+class Window:
+    """Compare adjacent disjoint byte samples without access to boundaries."""
+
+    def __init__(self):
+        self.history = deque(maxlen=28)
+
+    def observe(self, batch):
+        self.history.append(
+            torch.bincount(batch[:, 1:].flatten(), minlength=256).float()
+        )
+        if len(self.history) < 28:
+            return False, 0.0
+        x = torch.stack(list(self.history))
+        recent = x[-4:].mean(0)
+        old = x[:-4].mean(0)
+        tv = float((recent - old).abs().sum() / (2 * recent.sum()))
+        if tv > 0.18:
+            self.history.clear()
+            return True, tv
+        return False, tv
 
 
 class Detector:
@@ -159,6 +182,9 @@ def run(a):
     correction = torch.full((N, 64), 85, dtype=torch.uint8)
     state = torch.empty((0, 256), dtype=torch.int8)
     detector = Detector()
+    window = Window()
+    recent = deque(maxlen=28)
+    detected = []
     evidence = None
     i = 0
     last = 0
@@ -176,7 +202,10 @@ def run(a):
     stream = hashlib.sha256()
     for stage, size in enumerate(sizes):
         for j in range(size):
-            batch = sp.batch(train[stage % 2], rng)
+            batch = sp.batch(
+                train[stage % 2 if a.stream == "switch" else int(a.stream == "rust")],
+                rng,
+            )
             stream.update(batch.numpy().tobytes())
             weight = effective().requires_grad_()
             loss = sp.loss(model, weight, batch)
@@ -184,6 +213,14 @@ def run(a):
                 raise ValueError("nonfinite")
             loss.backward()
             event, ratio, tv = detector.observe(i, float(loss.detach()), batch, a.arm)
+            if a.window:
+                event, tv = window.observe(batch)
+                recent.append(float(loss.detach()))
+                if event:
+                    ratio = (sum(list(recent)[-4:]) / 4) / (sum(list(recent)[:-4]) / 24)
+                    detected.append([i, ratio])
+                    if a.harder:
+                        event = ratio > 1.05
             if a.arm == "oracle":
                 event = i > 0 and j == 0
             if a.arm == "flat":
@@ -257,6 +294,10 @@ def run(a):
         "stream": stream.hexdigest(),
         "lengths": sizes,
         "events": events,
+        "scenario": a.stream,
+        "detected": detected,
+        "harder": a.harder,
+        "window": a.window,
         "records": records,
         "union": int(seen.sum()),
         "curve": curve,
@@ -274,6 +315,9 @@ if __name__ == "__main__":
     p.add_argument("seed", type=int)
     p.add_argument("arm", choices=ARMS)
     p.add_argument("--reference", type=Path)
+    p.add_argument("--harder", action="store_true")
+    p.add_argument("--window", action="store_true")
+    p.add_argument("--stream", choices=("switch", "wiki", "rust"), default="switch")
     a = p.parse_args()
     if (a.arm in REPLAY) != bool(a.reference):
         p.error("incorrect replay arguments")
