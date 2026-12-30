@@ -1,5 +1,14 @@
 # Writing guide and results by paper
 
+## 2026-12-30 · Direct ternary factors and autonomous routing
+
+[Paper III, V and IV results and reproduction ledger](autonomous-rank.md)
+compare low-rank EAT-O, BF16 LoRA, sparse and mixed corrections on
+anonymous streams. The 265-run campaign includes matched-coordinate
+controls, capacity failures, checked device routing and CPU timing.
+Local kit and 1,217-row index are in
+`/mnt/data/artifacts/Tritium/keep/autonomous-rank-1230/`.
+
 ## 2026-12-30 · Persistent memory at fixed capacity
 
 [Combined Papers V, III and IV guide](ternary-memory.md) covers the

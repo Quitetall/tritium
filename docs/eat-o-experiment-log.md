@@ -591,3 +591,11 @@ reproduced the original routing and final losses. Protected corrections
 helped retention on the small model. Separate BF16 LoRA adapters led
 at the two smaller ceilings and on the larger models. Stage boundaries
 were supplied. No production admission or throughput change.
+
+## 2026-12-30 · Ternary factors and autonomous routing
+
+[Paper guide and 265-row ledger](research/autonomous-rank.md).
+Direct rank-24 EAT-O improved over rank 4, but trailed BF16 on the
+automatic main panels. Preserve the failed high-rate pilot, destructive
+merge results and the seed-128 eviction. Nine cold images reproduced
+their scores. The SM89 synthetic route and update test passed 144 steps.
