@@ -67,3 +67,9 @@ def test_matched_count_and_capacity():
     assert matched.bytes() < oracle.bytes()
     with pytest.raises(ValueError):
         Bank(4056, 100, "auto", 1)
+
+
+def test_code_bank_shares_languages_only():
+    b = Bank(4056, 368640, "code", 1)
+    assert [b.route(k, torch.eye(256)[k])[0] for k in range(3)] == [0, 1, 1]
+    assert b.bytes() <= 368640

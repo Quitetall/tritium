@@ -23,6 +23,7 @@ ARMS = (
     "erase",
     "lora-bank",
     "lora-clear",
+    "code",
 )
 CAPS = {208: 368640, 768: 3145728}
 BASES = {
@@ -55,7 +56,9 @@ class Bank:
     def __init__(self, n, cap, arm, seed, slots=3, threshold=0.20):
         self.arm = arm
         self.threshold = threshold
-        self.slots = slots if arm in ("oracle", "auto", "erase") else 1
+        self.slots = (
+            2 if arm == "code" else slots if arm in ("oracle", "auto", "erase") else 1
+        )
         self.cap = cap
         reserve = slots if arm == "matched" else self.slots
         count = min(n, (cap - HEADER - 1024 * reserve) // (260 + 64 * reserve))
@@ -94,7 +97,7 @@ class Bank:
                 slot = int(self.age.argmin())
                 replaced = bool(used[slot])
         else:
-            slot = domain % self.slots
+            slot = int(domain != 0) if self.arm == "code" else domain % self.slots
         if learn:
             if replaced or self.arm == "erase":
                 self.payload[slot].fill_(85)

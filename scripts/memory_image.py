@@ -11,7 +11,7 @@ from ternary_memory import BASES, HEADER, Bank
 
 # 32-byte base and 32-byte record digest, 24 bytes of slot metadata.
 FORMAT = struct.Struct("<4s32sIIIiIdBB6i")
-KINDS = ("shared", "matched", "oracle", "auto", "erase", "reset")
+KINDS = ("shared", "matched", "oracle", "auto", "erase", "reset", "code")
 
 
 def encode(bank, base, seed):
