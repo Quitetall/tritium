@@ -43,7 +43,12 @@ def overhead(slots):
 def layout(width, depth, slots, cap, kind, rank):
     n = 8 * depth * width**2 // 256
     f = 0 if kind == "sparse" else factor_size(width, depth, rank)
-    if kind not in KINDS or rank < 1 or not 1 <= slots <= 8 or f % 256:
+    if (
+        kind not in KINDS
+        or rank < 1
+        or not 1 <= slots <= 8
+        or (kind != "bf16" and f % 256)
+    ):
         raise ValueError("configuration")
     used = overhead(slots)
     if kind == "bf16":
