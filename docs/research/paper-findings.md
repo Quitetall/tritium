@@ -1,5 +1,12 @@
 # Writing guide and results by paper
 
+## 2026-12-30 · Persistent memory at fixed capacity
+
+[Combined Papers V, III and IV guide](ternary-memory.md) covers the
+three-domain bank, eviction, paired shared and labeled controls, 33M
+replication and 67M pilot. The local writing kit and verified 952-row
+index are under `/mnt/data/artifacts/Tritium/keep/ternary-memory-1230/`.
+
 ## 2026-12-29 · Joint continual adaptation
 
 [Paper V controller study and Paper III comparisons](joint-plasticity.md)
