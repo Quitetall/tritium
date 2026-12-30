@@ -85,3 +85,18 @@ def test_balanced_tune():
     assert len(list(cells(181, {"eat24": 128, "bf4": 0.003}))) == 7
     b = Panel(True, "joint", 800).bank(768, 7, 2, 3145728, "rank", 24, 181)
     assert b.used == 3113488
+
+
+def test_validate_joint_trace():
+    from timescale_results import validate_trace
+
+    b = EvidenceBank(64, 7, 2, 368640, "rank", 4, 181, arm="joint")
+    b.activate(0, 128)
+    b.correction(0, True)
+    b.live.grad = torch.linspace(-0.00003, 0.00003, b.f)
+    b.step(128, torch.Generator())
+    d = {"activations": b.activations, "factors": b.f, "trace": b.trace}
+    validate_trace(d, "joint", 128, [])
+    b.trace[0]["threshold"][0] = 3
+    with pytest.raises(ValueError, match="threshold"):
+        validate_trace(d, "joint", 128, [])
