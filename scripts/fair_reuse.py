@@ -8,8 +8,8 @@ import time
 from pathlib import Path
 from statistics import mean
 
-import torch
 import selective_plasticity as sp
+import torch
 from control_router import ControlRouter
 from control_study import schedule
 from plasticity_frontier import windows
@@ -138,34 +138,34 @@ def run(root, base, folder, seed, name, rate, policy):
             moves += update(bank, rate * router.multiplier, rounding)
             t += 1
         elapsed += time.monotonic() - started
-        per_stage.append(dict(domain=j, steps=n, moves=moves, after=score(j)))
+        per_stage.append({"domain": j, "steps": n, "moves": moves, "after": score(j)})
         if len(per_stage) % 8 == 0:
             cycles.append([score(i) for i in range(8)])
     if any(not torch.equal(v, src["model"][k]) for k, v in model.state_dict().items()):
         raise ValueError("base drift")
-    return dict(
-        seed=seed,
-        name=name,
-        rate=rate,
-        arm=policy,
-        base=digest,
-        stream=stream.hexdigest(),
-        used=bank.used,
-        factors=bank.f,
-        steps=t,
-        start=start,
-        size=size,
-        frozen=frozen,
-        stages=per_stage,
-        cycles=cycles,
-        read=[score(i, True) for i in range(8)],
-        final=mean(cycles[-1]),
-        probes=router.probes,
-        events=router.events,
-        policy=router.details,
-        seconds=elapsed,
-        torch=torch.__version__,
-    )
+    return {
+        "seed": seed,
+        "name": name,
+        "rate": rate,
+        "arm": policy,
+        "base": digest,
+        "stream": stream.hexdigest(),
+        "used": bank.used,
+        "factors": bank.f,
+        "steps": t,
+        "start": start,
+        "size": size,
+        "frozen": frozen,
+        "stages": per_stage,
+        "cycles": cycles,
+        "read": [score(i, True) for i in range(8)],
+        "final": mean(cycles[-1]),
+        "probes": router.probes,
+        "events": router.events,
+        "policy": router.details,
+        "seconds": elapsed,
+        "torch": torch.__version__,
+    }
 
 
 if __name__ == "__main__":
