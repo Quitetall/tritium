@@ -582,3 +582,12 @@ Window detection found both switch directions, but reopening on every
 event hurt retention. Selective joint adaptation beat fixed 12% on final
 two-domain BPB, and fixed 25% beat joint on three standalone pairs.
 The historical index now covers 730 rows across four campaigns.
+
+## 2026-12-30 · Persistent correction banks
+
+[Combined fixed-budget study and writing guide](research/ternary-memory.md).
+222 adapter runs including 33 pilots. Serial replay of 30 packed banks
+reproduced the original routing and final losses. Protected corrections
+helped retention on the small model. Separate BF16 LoRA adapters led
+at the two smaller ceilings and on the larger models. Stage boundaries
+were supplied. No production admission or throughput change.

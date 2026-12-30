@@ -79,7 +79,7 @@ def test_absence_gap_excludes_relearning():
     from memory_results import measures
 
     stages = [
-        dict(domain=d, scores=s, used=1, evicted=False)
+        {"domain": d, "scores": s, "used": 1, "evicted": False}
         for d, s in [
             (0, [2, 4, 4]),
             (1, [3, 2, 4]),
@@ -88,7 +88,7 @@ def test_absence_gap_excludes_relearning():
             (0, [1, 2, 2]),
         ]
     ]
-    m = measures(dict(stages=stages, peak_kib=1024, final=5 / 3))
+    m = measures({"stages": stages, "peak_kib": 1024, "final": 5 / 3})
     assert m["gap"] == (3 + 1 + 1 + 0) / 4
     assert m["worst"] == 2
 
