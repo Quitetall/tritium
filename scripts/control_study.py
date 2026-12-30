@@ -191,8 +191,12 @@ if __name__ == "__main__":
     allowed = POLICIES if a.mode in ("memory", "transfer") else VARIANTS
     if a.mode == "memory" and a.seed >= 159:
         allowed = ("lru", "history", "continuous", "slow", "restart", "resume")
-    if a.mode == "small" and a.arms == ["rounding"]:
-        allowed = ("rounding",)
+    if a.mode == "memory" and a.seed >= 162:
+        allowed = ("lru", "history", "continuous", "fixed", "current", "recency")
+    elif a.mode == "memory" and a.seed < 159:
+        allowed = (*POLICIES, "fixed", "current", "recency")
+    if a.mode == "small" and not a.rate:
+        allowed = (*VARIANTS, "rounding")
     target = a.folder / (f"rate{a.rate}" if a.rate else a.mode)
     target.mkdir(exist_ok=True)
     for arm in a.arms or allowed:

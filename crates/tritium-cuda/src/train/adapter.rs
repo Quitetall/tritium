@@ -34,7 +34,25 @@ pub struct ResidentAdapter<'a> {
     input: CudaFunction,
 }
 
+impl std::fmt::Debug for ResidentAdapter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResidentAdapter")
+            .field("shape", &[self.rows, self.cols, self.rank])
+            .field("gain", &self.gain)
+            .field("resident_bytes", &self.resident_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> ResidentAdapter<'a> {
+    /// Payload bytes in owned resident allocations, excluding driver overhead and scratch.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.weight.len() * size_of::<f32>()
+            + self.packed.len()
+            + self.slots.len() * size_of::<u32>()
+    }
+
     /// Upload an N×K base and two packed slots, each containing B[N,R] then A[R,K].
     /// Low two bits first, codes 0, 1 and 2 denote negative, zero and positive.
     /// # Errors
@@ -223,6 +241,7 @@ mod tests {
         let w = [1., 0., 0., 1.];
         let p = [0xaa, 0x00]; // two all-positive / all-negative rank-one factorizations
         let a = ResidentAdapter::upload(&backend, &w, &p, [2, 2, 1], 0.5)?;
+        assert_eq!(a.resident_bytes(), 30);
         let x = DeviceTensor::upload(&backend, &[1., 3., 2., 4.])?;
         let dy = DeviceTensor::upload(&backend, &[1., 1., 1., 1.])?;
         for slot in 0..3 {

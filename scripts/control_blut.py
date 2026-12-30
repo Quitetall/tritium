@@ -13,6 +13,10 @@ PANELS = {
     "large": range(148, 151),
     "memory": range(151, 154),
     "transfer": range(154, 156),
+    "fresh": range(156, 159),
+    "recovery": range(159, 162),
+    "ablation": range(162, 165),
+    **{f"rate{r}": range(145, 148) for r in (16, 32, 64)},
 }
 
 
@@ -51,10 +55,18 @@ def plan(corpus, models, folder, group, slot):
             str((models / base).resolve()),
             str(folder.resolve()),
             str(seed),
-            group,
+            "small"
+            if group == "fresh" or group.startswith("rate")
+            else "memory"
+            if group in ("ablation", "recovery")
+            else group,
         ]
         if group == "transfer":
-            cmd.extend(["lru", "history", "joint"])
+            cmd.extend(["lru", "history", "joint", "continuous"])
+        elif group == "fresh":
+            cmd.extend(["rounding", "base", "norm", "bf16"])
+        elif group.startswith("rate"):
+            cmd.extend(["base", "gain", "combined", "feedback", "--rate", group[4:]])
         nodes.append(
             {
                 "stage": "command",
@@ -95,8 +107,12 @@ def main():
     spec = plan(a.corpus, a.models, a.folder, a.group, a.slot)
     a.folder.mkdir(exist_ok=True, parents=True)
     dest = a.folder / (a.group + "-plan.json")
-    with dest.open("x") as f:
-        json.dump(spec, f, indent=2)
+    if dest.exists():
+        if json.loads(dest.read_text()) != spec:
+            raise ValueError("plan drift")
+    else:
+        with dest.open("x") as f:
+            json.dump(spec, f, indent=2)
     command = [
         "blut",
         "plan",

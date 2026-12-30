@@ -26,11 +26,14 @@ def inventory():
                 for arm in ("base", "gain", "combined", "feedback"):
                     yield f"rate{rate}", seed, arm
     for seed in range(151, 154):
-        for arm in POLICIES:
+        for arm in (*POLICIES, "fixed", "current", "recency"):
             yield "memory", seed, arm
     for seed in (154, 155):
-        for arm in ("lru", "history", "joint"):
+        for arm in ("lru", "history", "joint", "continuous"):
             yield "transfer", seed, arm
+    for seed in range(162, 165):
+        for arm in ("lru", "history", "continuous", "fixed", "current", "recency"):
+            yield "memory", seed, arm
     for seed in range(159, 162):
         for arm in ("lru", "history", "continuous", "slow", "restart", "resume"):
             yield "memory", seed, arm
@@ -138,7 +141,15 @@ def verify(root):
                 d["first"][0] > 0 and (d["first"][1] > 0) == (arm == "pair"),
                 "initial gradient",
             )
-        label = "recovery" if seed >= 159 else "fresh" if seed >= 156 else group
+        label = (
+            "ablation"
+            if seed >= 162
+            else "recovery"
+            if seed >= 159
+            else "fresh"
+            if seed >= 156
+            else group
+        )
         records[label, seed, arm] = d, p
     return records
 

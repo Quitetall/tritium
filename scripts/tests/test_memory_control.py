@@ -89,3 +89,72 @@ def test_zero_start_and_bounds(arm):
         assert b.active_rank(0) == 24
     if b.learn:
         assert ((b.gains >= 0.125) & (b.gains <= 2)).all()
+
+
+def test_replay_plan_matches_inventory(tmp_path, monkeypatch):
+    import control_blut
+    from control_results import inventory
+    from control_study import POLICIES, VARIANTS
+
+    monkeypatch.setattr(control_blut.shutil, "which", lambda _: "/bin/true")
+    cells = set()
+    for g in control_blut.PANELS:
+        spec = control_blut.plan(tmp_path, tmp_path, tmp_path, g, "heavy")
+        for n in spec["nodes"]:
+            cmd = n["args"]["argv"]
+            seed = int(n["args"]["node_id"][4:])
+            pos = cmd.index(str(seed))
+            mode = cmd[pos + 1]
+            arms = cmd[pos + 2 :]
+            if "--rate" in arms:
+                arms = arms[:-2]
+            if not arms:
+                arms = {
+                    "memory": (*POLICIES, "fixed", "current", "recency"),
+                    "recovery": (
+                        "lru",
+                        "history",
+                        "continuous",
+                        "slow",
+                        "restart",
+                        "resume",
+                    ),
+                    "ablation": (
+                        "lru",
+                        "history",
+                        "continuous",
+                        "fixed",
+                        "current",
+                        "recency",
+                    ),
+                    "small": (*VARIANTS, "rounding"),
+                    "large": VARIANTS,
+                }[g]
+            cells.update((g if g.startswith("rate") else mode, seed, k) for k in arms)
+    assert cells == set(inventory())
+
+
+def test_rollback_rejection_resumes_low_rate():
+    bank = ControlBank(208, 3, 2, 368640, "base", 30)
+    r = ControlRouter("restart", bank)
+    r.visits = [1, 1]
+    r.values = [1.0, 0.5]
+    r.centres[:] = torch.eye(256)[:2]
+    r.change(10, torch.eye(256)[2], 0.6, bank, 128.0, lambda: [1.0, 3.0, 2.0])
+    r.observe(
+        18, torch.ones(8, 65, dtype=torch.long), bank, 128.0, lambda: [1.0, 3.0, 2.0]
+    )
+    assert r.current == bank.active == 0 and r.multiplier == 0.15
+    assert r.snapshot is None
+
+
+def test_unrecognized_services_are_not_suppressed():
+    names = ["blut-other.service", "gh-runner@lamquant.service"]
+
+    def read(_):
+        return [1], ["worker"], 5
+
+    assert classify(names, None, Path("/"), read=read, pause=lambda _: None) == (
+        names,
+        {},
+    )

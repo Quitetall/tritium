@@ -86,12 +86,14 @@ class ControlRouter(Router):
             return
         costs = self.costs(t)
         victim = min(range(2), key=lambda i: (costs[i], self.last[i]))
-        if self.policy == "lru":
+        if self.policy in ("lru", "recency"):
             victim = self.last.index(min(self.last))
         scores = predict()
         best = min(range(2), key=lambda j: scores[j])
         gain = scores[-1] - scores[best]
         confidence = max(0.0, gain) / (max(0.0, gain) + 0.10 + costs[best])
+        if self.policy == "current":
+            confidence = max(0.0, gain) / (max(0.0, gain) + 0.10)
         self.multiplier = 1.0
         action = "evict"
         k = victim
@@ -118,10 +120,16 @@ class ControlRouter(Router):
             k = best
             action = "admit"
             self.multiplier = 0.15
-        elif self.policy in ("continuous", "joint", "resume") and gain > 0:
+        elif (
+            self.policy
+            in ("continuous", "joint", "resume", "fixed", "current", "recency")
+            and gain > 0
+        ):
             k = best
             action = "admit"
-            self.multiplier = 0.10 + 0.90 * confidence
+            self.multiplier = (
+                1.0 if self.policy == "fixed" else 0.10 + 0.90 * confidence
+            )
             if self.trial:
                 self.trial["risk"] = costs[k]
         elif self.policy in ("future", "joint", "resume"):
