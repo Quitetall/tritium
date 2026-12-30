@@ -305,3 +305,23 @@ Use a separately retained reference with verified provenance. The
 compiler-free build test does not execute kernels. Driver availability,
 runtime library tracing, model quality, performance and the armed
 device-loss test each require separate evidence.
+
+### Optional value module
+
+The default 17-module inventory is unchanged. To use the opt-in
+`tritium-cuda/value-adapter` feature, copy a complete target-specific
+bundle to a fresh external directory, set the pinned CUDA Oxide backend
+as for device.sh, and build the extension into that copy.
+
+```sh
+export TRITIUM_OXIDE_TARGET=sm_89
+bash crates/tritium-cuda-kernels/build-value.sh "$OXIDE_TREE" "$NEW_ROOT"
+TRITIUM_CUDA_IMAGES="$NEW_ROOT" cargo build -p tritium-cuda --features value-adapter
+```
+
+The extension has a separate five-entry inventory in value-launches.txt.
+The build script verifies the original bundle ABI and new module ABI.
+The consumer checks all required digests including the value module.
+The normal installer does not distribute this optional module. Use a
+new copy when rebuilding. No device compiler runs inside Cargo's host
+build. Physical SM75 and SM80 qualification remains separate.

@@ -57,3 +57,20 @@ with host launch/synchronization and CUDA-event samples kept separate. Medians
 use the midpoint of the sorted middle pair for even counts, rounded down to a
 nanosecond without overflowing. Older upper-middle-only logs remain historical
 observations; their missing raw samples cannot be reconstructed or reclassified.
+
+### Opt-in packed low-rank projection
+
+The `value-adapter` feature enables `train::ResidentAdapter` on a CUDA
+backend with an extended bundle. See [ADR 0206](../../docs/adr/0206-value-adapter.md).
+It is a development API. The default bundle, serving routes and training
+optimizer selection do not change. The feature requires the [additional
+image build](../tritium-cuda-kernels/README.md#optional-value-module).
+
+Upload one FP32 base in row-major order and two equally shaped packed
+factor slots with shape [output width, input width, rank]. Each slot is
+B followed by A, four trits per byte, low bits first, codes 0/1/2 for
+−1/0/+1. The adapter accepts rank 1–32 when a whole slot ends on a byte
+boundary. `forward` and `backward` take device-resident tensors. Pass
+slot 0 or 1 to use learned weights, 2 to bypass. Backward returns the
+input derivative and a flat [dB, dA] tensor for an external optimizer.
+Keep the same input and slot across a forward/backward pair.

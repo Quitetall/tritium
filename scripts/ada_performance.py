@@ -14,6 +14,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+BLUT_DEVELOPMENT = False
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "benches/oxide-parity/qwen4"))
 
@@ -89,6 +90,13 @@ def observe(prev, group=None):
         )
         // 1024
     )
+    raw_services = [s.split()[0] for s in services.splitlines() if s.strip()]
+    blockers = raw_services
+    classification = {}
+    if BLUT_DEVELOPMENT:
+        from blut_admission import development_services
+
+        blockers, classification = development_services(raw_services)
     tick = cpu()
     idle = 100 * (tick[1] - prev[1]) / max(1, tick[0] - prev[0])
     return tick, {
@@ -107,7 +115,10 @@ def observe(prev, group=None):
         "io": pressure("io"),
         "other": other,
         "ours": ours,
-        "services": [s.split()[0] for s in services.splitlines() if s.strip()],
+        "services": blockers,
+        "raw_services": raw_services,
+        "service_classification": classification,
+        "blut_development": BLUT_DEVELOPMENT,
         "stress": stress.returncode == 0,
     }
 
@@ -456,6 +467,10 @@ def replay(root):
         inputs["device"][0] == "NVIDIA GeForce RTX 4090"
         and inputs["device"][2] == "8.9",
         "wrong GPU",
+    )
+    check(
+        not inputs.get("blut_development") or BLUT_DEVELOPMENT,
+        "development evidence requires explicit replay mode",
     )
     if inputs["mode"] == "bitnet":
         check(inputs["model"] == BITNET, "different model")
@@ -963,6 +978,8 @@ def git(*args):
 
 
 def main(args):
+    global BLUT_DEVELOPMENT
+    BLUT_DEVELOPMENT = getattr(args, "blut_development", False)
     if args.mode == "replay":
         print(json.dumps(replay(args.output), indent=2))
         return
@@ -1005,6 +1022,7 @@ def main(args):
         try:
             pin = {
                 "mode": args.mode,
+                "blut_development": BLUT_DEVELOPMENT,
                 "device": info,
                 "revision": git("rev-parse", "HEAD"),
                 "tree": git("rev-parse", "HEAD^{tree}"),
@@ -1063,8 +1081,10 @@ def absolute(name):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="mode", required=True)
-    sub.add_parser("probe")
-    sub.add_parser("replay").add_argument("output", type=absolute)
+    sub.add_parser("probe").add_argument("--blut-development", action="store_true")
+    replay_cli = sub.add_parser("replay")
+    replay_cli.add_argument("output", type=absolute)
+    replay_cli.add_argument("--blut-development", action="store_true")
     for mode, opts in [
         ("bitnet", "model binary"),
         (
@@ -1073,6 +1093,7 @@ if __name__ == "__main__":
         ),
     ]:
         cmd = sub.add_parser(mode)
+        cmd.add_argument("--blut-development", action="store_true")
         for k in ("images lock output " + opts).split():
             cmd.add_argument(
                 "--" + k, required=True, type=Path if k == "lock" else absolute
