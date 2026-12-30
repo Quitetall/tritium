@@ -51,3 +51,18 @@ def test_carry_half_trit_and_activation(keep):
 
 def test_unique_cells():
     assert len({(s, k) for s, k, *_ in inventory()}) == 34
+
+
+def test_adam_age_follows_parameters():
+    from scale_repeat import AdamProbe
+
+    b = AdamProbe(64, 1, 2, 368640, "bf16", 4, 177, preserve=True)
+    for i in range(3):
+        if i == 2:
+            b.reset(0)
+        b.activate(0, 0.003)
+        b.correction(0, True).sum().backward()
+        b.step(0.003, None)
+    assert [x["age"] for x in b.trace] == [1, 2, 1]
+    b.activate(1, 0.003)
+    assert not b.activations[-1]["keep"]
