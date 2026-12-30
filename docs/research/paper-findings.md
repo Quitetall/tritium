@@ -1,5 +1,13 @@
 # Writing guide and results by paper
 
+## 2026-12-30 · Initialization and memory valuation
+
+[Combined Papers III, V and IV guide](evidence-value.md) covers paired
+trits, normalization, historical utility, six-domain stress, the failed
+small-model replication, CUDA Rust parity and BLUT scheduling.
+Local writing kit and 1,373-row index are under
+`/mnt/data/artifacts/Tritium/keep/evidence-value-1230/`.
+
 ## 2026-12-30 · Direct ternary factors and autonomous routing
 
 [Paper III, V and IV results and reproduction ledger](autonomous-rank.md)

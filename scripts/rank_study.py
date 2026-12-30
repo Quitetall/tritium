@@ -21,7 +21,7 @@ def data(root, folder, domains, pilot):
     _, wiki, valid, meta = sp.inputs(root)
     train = [wiki]
     test = [valid]
-    for name in ("rust", "python", "docs")[: domains - 1]:
+    for name in ("rust", "python", "docs", "manual", "headers")[: domains - 1]:
 
         def read(split, name=name):
             return torch.frombuffer(
@@ -37,6 +37,17 @@ def data(root, folder, domains, pilot):
 
 
 def sequence(seed, mode):
+    if mode == "extended":
+        rng = random.Random(seed)
+        first = list(range(6))
+        second = first.copy()
+        rng.shuffle(first)
+        rng.shuffle(second)
+        if first[-1] == second[0]:
+            second[0], second[1] = second[1], second[0]
+        lengths = list(range(60, 127, 6))
+        rng.shuffle(lengths)
+        return first + second, lengths
     if mode == "stress":
         lengths = [45, 57, 69, 81, 93, 105, 117, 129, 141]
         random.Random(seed).shuffle(lengths)
@@ -46,7 +57,7 @@ def sequence(seed, mode):
     return order, [length] * len(order)
 
 
-def run(a):
+def run(a, bank_type=Bank, router_type=Router, variant=None):
     torch.manual_seed(a.seed)
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
@@ -65,10 +76,19 @@ def run(a):
     if src["meta"] != meta or sp.evaluate(model, w, valid) != bpb:
         raise ValueError("replay")
     cap = a.cap or CAPS[width]
-    bank = Bank(width, depth, a.slots, cap, a.kind, a.rank, a.seed)
+    bank = bank_type(
+        width,
+        depth,
+        a.slots,
+        cap,
+        a.kind,
+        a.rank,
+        a.seed,
+        **({} if variant is None else {"variant": variant}),
+    )
     bank.sparse_rate = a.sparse_rate
     bank.gain = a.gain
-    router = Router(a.slots, a.policy)
+    router = router_type(a.slots, a.policy)
     if a.restrict:
         if a.kind not in ("rank", "bf16") or (
             a.rank != 4 and not (a.kind == "rank" and a.rank == 24)
@@ -97,6 +117,8 @@ def run(a):
     rng, rounding = [torch.Generator().manual_seed(a.seed + i) for i in (800, 900)]
     t = 0
     stream = hashlib.sha256()
+    if variant is not None and bank.correction(0).count_nonzero():
+        raise ValueError("initial drift")
     start = time.monotonic()
     moves = 0
     bypassed = 0
@@ -117,7 +139,7 @@ def run(a):
                     ] + [float(sp.loss(model, w, x))]
 
                 router.observe(t, batch, bank, a.rate, predict)
-            if a.policy == "protect" and router.current < 0:
+            if a.policy in ("protect", "guard", "retry") and router.current < 0:
                 bypassed += 1
                 t += 1
                 continue
@@ -144,12 +166,19 @@ def run(a):
     readouts = []
     routes = []
     coverage = []
+    magnitude = []
     with torch.no_grad():
         for d, x in enumerate(tests):
             h = torch.bincount(x[:8, :64].flatten(), minlength=256).float() / 512
             slot = d if a.policy == "label" else router.nearest(h)[1]
             routes.append(slot)
             delta = correction(slot)
+            magnitude.append(
+                [
+                    float((delta.abs() >= threshold).float().mean())
+                    for threshold in (1e-4, 1e-3)
+                ]
+            )
             coverage.append(float((delta != 0).float().mean()))
             scores.append(sp.evaluate(model, w + delta, x[8 : 8 + size]))
             if a.read:
@@ -178,6 +207,10 @@ def run(a):
 
         diagnostic = benchmark(model, w, bank, router, tests)
     return {
+        "probes": getattr(router, "probes", 0),
+        "variant": variant,
+        "first": getattr(bank, "first", None),
+        "merge_errors": getattr(bank, "merge_errors", []),
         "bench": diagnostic,
         "bypassed": bypassed,
         "readouts": readouts,
@@ -208,6 +241,7 @@ def run(a):
         "final": sum(scores) / domains,
         "routes": routes,
         "coverage": coverage,
+        "magnitude": magnitude,
         "torch": torch.__version__,
     }
 
