@@ -1,5 +1,13 @@
 # Tritium research papers and experiment guide
 
+## 2026-12-30 · Evidence resets at scale
+
+[Paper III and V guide](scale-probe.md) separates gradient size,
+exposure length and repeated optimizer resets. Preserving same-slot
+state improved EAT-O acquisition. BF16 still led on fresh orders.
+Local figures and 1,674-row ledger are in
+`/mnt/data/artifacts/Tritium/keep/scale-probe-1230/`.
+
 ## 2026-12-30 · Matched adaptive reuse
 
 [Paper III and V guide](fair-reuse.md) compares EAT-O with BF16

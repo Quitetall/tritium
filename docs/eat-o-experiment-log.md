@@ -13,6 +13,14 @@ verification, matched-work comparisons, and release qualification remain distinc
 No failed or inconclusive run should be silently dropped. Corrections should be
 new entries referencing the original run, not edits to frozen receipts.
 
+## 2026-12-30 · Evidence resets at scale
+
+[Paper III and V guide](research/scale-probe.md) separates gradient size,
+exposure length and repeated optimizer resets. Preserving same-slot
+state improved EAT-O acquisition. BF16 still led on fresh orders.
+Local figures and 1,674-row ledger are in
+`/mnt/data/artifacts/Tritium/keep/scale-probe-1230/`.
+
 ## 2026-12-30 · Matched adaptive reuse
 
 [Paper III and V guide](research/fair-reuse.md) compares EAT-O with BF16
