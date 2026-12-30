@@ -165,7 +165,7 @@ def measures(d):
         "hits": hits,
         "switches": len(edges),
         "other": len(events) - hits,
-        "probes": d["probes"]
+        "probes": (d.get("probes", 0) if d["mode"] == "pilot" else d["probes"])
         + sum(e.get("losses") is not None and "decision" not in e for e in events),
         "tokens_s": (d["tokens"] - 512 * d["bypassed"]) / d["seconds"],
         "rss": d["peak_kib"] / 1024,

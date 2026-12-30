@@ -599,3 +599,11 @@ Direct rank-24 EAT-O improved over rank 4, but trailed BF16 on the
 automatic main panels. Preserve the failed high-rate pilot, destructive
 merge results and the seed-128 eviction. Nine cold images reproduced
 their scores. The SM89 synthetic route and update test passed 144 steps.
+
+## 2026-12-30 · Counterfactual value and paired factors
+
+[156-run methods, controls, failures and outcomes](research/evidence-value.md).
+Both factors received first-step gradients. Initial validation gains
+did not replicate. Historical value improved ternary eviction decisions
+over LRU on the first panel and two of three follow-up pairs. Native
+projection and gradient correctness passed. Quiet timing remains open.
