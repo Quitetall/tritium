@@ -60,11 +60,11 @@ def filename(seed, name, rate, policy):
     return f"{seed}-{name}-{rate}-{policy}.json"
 
 
-def run(root, base, folder, seed, name, rate, policy):
+def run(root, base, folder, seed, name, rate, policy, *, study=None):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
-    width = 768 if seed >= 173 else 208
+    width = study.width if study else (768 if seed >= 173 else 208)
     digest, bpb, depth, heads = BASES[width]
     if hashlib.sha256(base.read_bytes()).hexdigest() != digest:
         raise ValueError("base")
@@ -85,13 +85,15 @@ def run(root, base, folder, seed, name, rate, policy):
     kind, rank = (
         ("bf16", int(name[2:])) if name.startswith("bf") else ("rank", int(name[3:]))
     )
-    bank = Bank(width, depth, 2, CAPS[width], kind, rank, seed)
+    bank_type = study.bank if study else Bank
+    bank = bank_type(width, depth, 2, CAPS[width], kind, rank, seed)
     router = ControlRouter(policy, bank)
     if any(bank.correction(j).count_nonzero() for j in range(2)):
         raise ValueError("nonzero initial product")
-    order, lengths = schedule(seed, "transfer" if width == 768 else "memory")
-    start = 0 if seed <= 166 else 256
-    size = 64 if width == 768 else 128
+    mode = study.mode if study else ("transfer" if width == 768 else "memory")
+    order, lengths = schedule(seed, mode)
+    start = study.start if study else (0 if seed <= 166 else 256)
+    size = 64 if study or width == 768 else 128
     ctx = [z[start : start + 8] for z in test]
     targets = [z[start + 8 : start + 8 + size] for z in test]
 
@@ -144,6 +146,7 @@ def run(root, base, folder, seed, name, rate, policy):
     if any(not torch.equal(v, src["model"][k]) for k, v in model.state_dict().items()):
         raise ValueError("base drift")
     return {
+        **({"trace": bank.trace, "activations": bank.activations} if study else {}),
         "seed": seed,
         "name": name,
         "rate": rate,
