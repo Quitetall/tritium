@@ -42,7 +42,11 @@ use tritium_train::{AdamState, AdamW, LrSchedule, Optimizer, TrainGemm};
 
 use crate::cuda::{CudaBackend, EmbedSegments, TrainingSaltLinear};
 
+#[cfg(feature = "value-adapter")]
+mod adapter;
 mod eat;
+#[cfg(feature = "value-adapter")]
+pub use adapter::ResidentAdapter;
 mod portable;
 pub use eat::ResidentTrits;
 

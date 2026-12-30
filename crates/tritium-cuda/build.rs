@@ -134,6 +134,19 @@ fn main() {
             root.display()
         );
     }
+    if env::var_os("CARGO_FEATURE_VALUE_ADAPTER").is_some() {
+        let digest = match target {
+            "sm_75" => "6046a88cebdc42380128921076e380a229d1cb5c2b01d592121b381570aeb073",
+            "sm_80" => "cdb7fac97d2f6a616f854757ebc266196095bab9a72908a89aecdb99e0399895",
+            "sm_89" => "618d7dae4693968a84139d495f26e945c74126cbe0ab6931e9c786dd44a7e1e7",
+            _ => unreachable!(),
+        };
+        if let Some(root) = &bundle {
+            embed_image(&out, "value", &root.join("value/ptx/value.ptx"), digest);
+        } else {
+            std::fs::write(out.join("value.ptx"), []).expect("write check-only value image");
+        }
+    }
     assert_eq!(pins.lines().count(), MODULES.lines().count());
     for (row, pin) in MODULES.lines().zip(pins.lines()) {
         let (name, _) = row.split_once(' ').unwrap();

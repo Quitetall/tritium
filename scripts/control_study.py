@@ -38,7 +38,7 @@ def schedule(seed, mode):
     ] * 5
 
 
-def run(root, base, folder, seed, mode, arm):
+def run(root, base, folder, seed, mode, arm, override=None):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
@@ -80,7 +80,7 @@ def run(root, base, folder, seed, mode, arm):
         router = Router(3, "lru")
     if bank.correction(0).count_nonzero():
         raise ValueError("initial drift")
-    rate = 0.003 if variant == "bf16" else 128
+    rate = override or (0.003 if variant == "bf16" else 128)
     rng, rounding = [torch.Generator().manual_seed(stream_seed + x) for x in (800, 900)]
     digest_stream = hashlib.sha256()
     i = moves = 0
@@ -184,9 +184,16 @@ if __name__ == "__main__":
     p.add_argument("seed", type=int)
     p.add_argument("mode", choices=("small", "large", "memory", "transfer"))
     p.add_argument("arms", nargs="*")
+    p.add_argument("--rate", type=int, choices=(16, 32, 64))
     a = p.parse_args()
+    if a.rate and a.mode != "small":
+        p.error("rates are small-panel controls")
     allowed = POLICIES if a.mode in ("memory", "transfer") else VARIANTS
-    target = a.folder / a.mode
+    if a.mode == "memory" and a.seed >= 159:
+        allowed = ("lru", "history", "continuous", "slow", "restart", "resume")
+    if a.mode == "small" and a.arms == ["rounding"]:
+        allowed = ("rounding",)
+    target = a.folder / (f"rate{a.rate}" if a.rate else a.mode)
     target.mkdir(exist_ok=True)
     for arm in a.arms or allowed:
         if arm not in allowed:
@@ -195,7 +202,7 @@ if __name__ == "__main__":
         if path.exists():
             raise FileExistsError(path)
         print("start", a.mode, a.seed, arm, flush=True)
-        record = run(a.root, a.base, a.folder / "data", a.seed, a.mode, arm)
+        record = run(a.root, a.base, a.folder / "data", a.seed, a.mode, arm, a.rate)
         with path.open("x") as f:
             json.dump(record, f, allow_nan=False)
         print("done", a.mode, a.seed, arm, record["final"], flush=True)

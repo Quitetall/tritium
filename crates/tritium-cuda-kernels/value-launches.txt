@@ -1,0 +1,5 @@
+value_admission loss:*constf32 history:*mutf32 decision:*mutu32 mode:u32
+value_factors x:*constf32 dy:*constf32 h:*constf32 g:*constf32 out:*mutf32 rows:u32 cols:u32 rank:u32 batch:u32 gain:f32
+value_hidden x:*constf32 dy:*constf32 bank:*constu8 slot:*constu32 hidden:*mutf32 credit:*mutf32 rows:u32 cols:u32 rank:u32 batch:u32 gain:f32
+value_input w:*constf32 dy:*constf32 bank:*constu8 slot:*constu32 g:*constf32 out:*mutf32 rows:u32 cols:u32 rank:u32 batch:u32
+value_project x:*constf32 w:*constf32 bank:*constu8 slot:*constu32 y:*mutf32 rows:u32 cols:u32 rank:u32 gain:f32

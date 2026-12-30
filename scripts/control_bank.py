@@ -33,6 +33,9 @@ class ControlBank(ValueBank):
         self.stats = []
         self.initial_gradient = None
         self.reserve = 0
+        if variant == "rounding":
+            self.error = torch.zeros(self.f // 256, 1)
+            self.used += self.error.nbytes
         if self.learn:
             self.used += self.gains.nbytes
         if self.used > cap:
@@ -44,6 +47,11 @@ class ControlBank(ValueBank):
             self.age[k] = 0
             if self.learn:
                 self.gains[k].fill_(1.0)
+
+    def activate(self, k, rate):
+        super().activate(k, rate)
+        if self.control == "rounding":
+            self.error.zero_()
 
     def active_rank(self, k):
         return min(self.rank, 4 + self.age[k] // 3) if self.progressive else self.rank
@@ -89,7 +97,15 @@ class ControlBank(ValueBank):
             g = g - 0.5 * error.clamp(-rate * g.abs(), rate * g.abs()) / rate
         if self.learn:
             self.gains[k].sub_(self.gain_tensor.grad * 2).clamp_(0.125, 2.0)
+        if self.control == "rounding":
+            g = g + self.error
+            before = prev.float() * 128 + self.state
         new, self.state = carry(prev, g, self.state, 8, rate, rng)
+        if self.control == "rounding":
+            effective = before - (new.float() * 128 + self.state)
+            self.error = (g * rate * 128 - effective).clamp(-1, 1).mean(
+                1, keepdim=True
+            ) / (128 * rate)
         moves = int((new != prev).sum())
         if self.age[k] in (0, 1, 9, 29, 59, 99):
             self.stats.append(self.diagnostic(k, prev, new, grad))

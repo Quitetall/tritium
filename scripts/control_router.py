@@ -13,7 +13,7 @@ class ControlRouter(Router):
         self.multiplier = 1.0
         self.trial = None
         self.confidence = 1.0
-        if policy in ("trial", "future", "joint"):
+        if policy in ("trial", "future", "joint", "restart", "resume"):
             bank.reserve = bank.payload.nbytes + (
                 self.centres.nbytes if policy != "future" else 0
             )
@@ -42,7 +42,8 @@ class ControlRouter(Router):
             proposed = bank.payload
             bank.payload = previous
             try:
-                old = min(predict())
+                previous_losses = predict()
+                old = min(previous_losses)
                 self.probes += 1
             finally:
                 bank.payload = proposed
@@ -58,6 +59,10 @@ class ControlRouter(Router):
                 }
             )
             self.resolve(bank, current + margin < old)
+            if self.multiplier == 0 and self.policy in ("restart", "resume"):
+                self.current = min(range(2), key=lambda i: previous_losses[i])
+                bank.activate(self.current, rate)
+                self.multiplier = 0.15
             losses = None
         super().observe(t, batch, bank, rate, probe)
         if t % 8 == 0:
@@ -100,7 +105,7 @@ class ControlRouter(Router):
                 "victim": victim,
             }
         )
-        if self.policy in ("trial", "joint"):
+        if self.policy in ("trial", "joint", "restart", "resume"):
             self.snapshot = {
                 "payload": bank.payload.clone(),
                 "centres": self.centres.clone(),
@@ -109,13 +114,17 @@ class ControlRouter(Router):
                 "values": self.values.copy(),
             }
             self.trial = {"step": t, "risk": costs[k]}
-        if self.policy in ("continuous", "joint") and gain > 0:
+        if self.policy == "slow":
+            k = best
+            action = "admit"
+            self.multiplier = 0.15
+        elif self.policy in ("continuous", "joint", "resume") and gain > 0:
             k = best
             action = "admit"
             self.multiplier = 0.10 + 0.90 * confidence
             if self.trial:
                 self.trial["risk"] = costs[k]
-        elif self.policy in ("future", "joint"):
+        elif self.policy in ("future", "joint", "resume"):
             # Estimate loss of a future return by historical advantage times
             # fractional distortion of each merged correction, capped at one.
             original = (
