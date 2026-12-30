@@ -13,6 +13,14 @@ verification, matched-work comparisons, and release qualification remain distinc
 No failed or inconclusive run should be silently dropped. Corrections should be
 new entries referencing the original run, not edits to frozen receipts.
 
+## 2026-12-30 · Historical write control
+
+[Paper V, III and IV guide](research/value-control.md) covers 173 scored runs,
+eight-domain transfer, historical rate and eviction controls, negative
+factor results, BLUT replay and CUDA Rust adapter checks. Local figures
+and the 1,546-row ledger are in
+`/mnt/data/artifacts/Tritium/keep/value-control-1230/`.
+
 ## Earlier campaigns
 
 - September 28, 2026: [original classifier campaign](eat-o-classifier-results.md),
