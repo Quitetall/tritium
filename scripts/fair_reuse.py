@@ -92,7 +92,7 @@ def run(root, base, folder, seed, name, rate, policy, *, study=None):
         raise ValueError("nonzero initial product")
     mode = study.mode if study else ("transfer" if width == 768 else "memory")
     order, lengths = schedule(seed, mode)
-    start = 0 if seed <= 166 else 256
+    start = study.start if study else (0 if seed <= 166 else 256)
     size = 64 if study or width == 768 else 128
     ctx = [z[start : start + 8] for z in test]
     targets = [z[start + 8 : start + 8 + size] for z in test]

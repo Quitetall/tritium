@@ -66,6 +66,7 @@ class ProbeBank(Bank):
 
 @dataclass(frozen=True)
 class Study:
+    start = 256
     width: int
     rank: int = 24
     rate: int = 128
