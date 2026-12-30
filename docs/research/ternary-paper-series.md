@@ -1,5 +1,13 @@
 # Tritium research papers and experiment guide
 
+## 2026-12-30 · Matched adaptive reuse
+
+[Paper III and V guide](fair-reuse.md) compares EAT-O with BF16
+LoRA under identical routing rules. Includes retention, equal rank,
+capacity controls, tuning and exact overlap audit across 88 runs.
+Local writing kit and 1,634-row ledger are in
+`/mnt/data/artifacts/Tritium/keep/fair-reuse-1230/`.
+
 ## 2026-12-30 · Historical write control
 
 [Paper V, III and IV guide](value-control.md) covers 173 scored runs,
