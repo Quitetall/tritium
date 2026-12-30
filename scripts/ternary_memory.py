@@ -170,7 +170,11 @@ def run(a):
     if hashlib.sha256(a.base.read_bytes()).hexdigest() != digest:
         raise ValueError("checkpoint identity")
     train, tests, contexts, meta, val = streams(
-        a.root, a.data, 64 if width == 768 or a.pilot else 512, a.pilot, a.pairs
+        a.root,
+        a.data,
+        64 if width == 768 or a.pilot or a.short_eval else 512,
+        a.pilot,
+        a.pairs,
     )
     w = src["trits"].float()
     model = sp.Transformer(width, depth, heads)
@@ -348,6 +352,7 @@ if __name__ == "__main__":
     p.add_argument("--slots", type=int, choices=(1, 2, 3), default=3)
     p.add_argument("--cycles", type=int, default=1)
     p.add_argument("--pilot", action="store_true")
+    p.add_argument("--short-eval", action="store_true")
     p.add_argument("--save", type=Path)
     p.add_argument("--lookahead", type=int, choices=(1, 8), default=1)
     p.add_argument("--pairs", action="store_true")
