@@ -59,9 +59,12 @@ def layout(width, depth, slots, cap, kind, rank):
 
 class Bank:
     def __init__(self, width, depth, slots, cap, kind, rank, seed):
+        self.gain = 1.0
+        self.sparse_rate = None
         self.width = width
         self.depth = depth
         self.slots = slots
+        self.cap = cap
         self.kind = kind
         self.rank = rank
         self.seed = seed
@@ -142,7 +145,7 @@ class Bank:
             self.live = trits
         if self.f:
             x = product(trits[: self.f], self.width, self.depth, self.rank) * (
-                0.5 / math.sqrt(self.width * self.rank)
+                self.gain * 0.5 / math.sqrt(self.width * self.rank)
             )
         else:
             x = torch.zeros(self.n)
@@ -177,7 +180,15 @@ class Bank:
             return 0
         old = self.live.detach().to(torch.int8).view(-1, 256)
         grad = self.live.grad.view_as(old)
-        updated, self.state = carry(old, grad, self.state, 8, rate, rng)
+        if self.sparse_rate is not None:
+            m = self.f // 256
+            low, self.state[:m] = carry(old[:m], grad[:m], self.state[:m], 8, rate, rng)
+            high, self.state[m:] = carry(
+                old[m:], grad[m:], self.state[m:], 8, self.sparse_rate, rng
+            )
+            updated = torch.cat((low, high))
+        else:
+            updated, self.state = carry(old, grad, self.state, 8, rate, rng)
         self.payload[self.active] = pack(updated)
         del self.live
         return int((old != updated).sum())

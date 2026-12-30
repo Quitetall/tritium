@@ -66,6 +66,8 @@ def run(a):
         raise ValueError("replay")
     cap = a.cap or CAPS[width]
     bank = Bank(width, depth, a.slots, cap, a.kind, a.rank, a.seed)
+    bank.sparse_rate = a.sparse_rate
+    bank.gain = a.gain
     router = Router(a.slots, a.policy)
     if a.restrict:
         if a.kind not in ("rank", "bf16") or a.rank != 4:
@@ -95,6 +97,7 @@ def run(a):
     stream = hashlib.sha256()
     start = time.monotonic()
     moves = 0
+    bypassed = 0
     for domain, length in zip(order, lengths, strict=True):
         for j in range(length):
             batch = sp.batch(train[domain], rng)
@@ -103,7 +106,19 @@ def run(a):
                 if not j:
                     bank.activate(domain, a.rate)
             else:
-                router.observe(t, batch, bank, a.rate)
+
+                @torch.no_grad()
+                def predict(x=batch):
+                    return [
+                        float(sp.loss(model, w + correction(i), x))
+                        for i in range(a.slots)
+                    ] + [float(sp.loss(model, w, x))]
+
+                router.observe(t, batch, bank, a.rate, predict)
+            if a.policy == "protect" and router.current < 0:
+                bypassed += 1
+                t += 1
+                continue
             loss = sp.loss(model, w + correction(bank.active, True), batch)
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite loss")
@@ -111,8 +126,20 @@ def run(a):
             moves += bank.step(a.rate, rounding)
             t += 1
     elapsed = time.monotonic() - start
+    if a.save:
+        from rank_image import decode, encode
+
+        trace = router.events
+        raw = encode(bank, router, t, a.rate)
+        with a.save.open("xb") as f:
+            f.write(raw)
+        bank, router, _, _ = decode(a.save.read_bytes(), cap)
+        router.events = trace
+        if encode(bank, router, t, a.rate) != raw:
+            raise ValueError("image drift")
     size = 64 if width == 768 or a.mode in ("smoke", "pilot") else 256
     scores = []
+    readouts = []
     routes = []
     coverage = []
     with torch.no_grad():
@@ -123,9 +150,37 @@ def run(a):
             delta = correction(slot)
             coverage.append(float((delta != 0).float().mean()))
             scores.append(sp.evaluate(model, w + delta, x[8 : 8 + size]))
+            if a.read:
+                choices = [i for i, n in enumerate(router.visits) if n] + [-1]
+                losses = [
+                    float(sp.loss(model, w if i < 0 else w + correction(i), x[:8]))
+                    for i in choices
+                ]
+                chosen = choices[losses.index(min(losses))]
+                readouts.append(
+                    {
+                        "slot": chosen,
+                        "losses": losses,
+                        "bpb": sp.evaluate(
+                            model,
+                            w if chosen < 0 else w + correction(chosen),
+                            x[8 : 8 + size],
+                        ),
+                    }
+                )
     if any(not torch.equal(v, src["model"][k]) for k, v in model.state_dict().items()):
         raise ValueError("frozen drift")
+    diagnostic = None
+    if a.bench:
+        from rank_timing import benchmark
+
+        diagnostic = benchmark(model, w, bank, router, tests)
     return {
+        "bench": diagnostic,
+        "bypassed": bypassed,
+        "readouts": readouts,
+        "sparse_rate": a.sparse_rate,
+        "gain": a.gain,
         "base": digest,
         "restrict": a.restrict,
         "seed": a.seed,
@@ -169,10 +224,21 @@ if __name__ == "__main__":
     p.add_argument("--rank", type=int, default=4)
     p.add_argument("--slots", type=int, default=3)
     p.add_argument(
-        "--policy", choices=("lru", "utility", "merge", "label"), default="lru"
+        "--policy",
+        choices=("lru", "utility", "merge", "label", "admit", "protect"),
+        default="lru",
     )
     p.add_argument("--restrict", action="store_true")
+    p.add_argument("--gain", type=float, default=1.0)
+    p.add_argument("--sparse-rate", type=float)
+    p.add_argument("--bench", action="store_true")
+    p.add_argument("--save", type=Path)
+    p.add_argument("--read", action="store_true")
     a = p.parse_args()
+    if a.sparse_rate is not None and (a.kind != "mixed" or a.sparse_rate <= 0):
+        p.error("split rates require mixed")
+    if a.bench and (a.policy == "label" or a.restrict):
+        p.error("bench expects unrestricted online routing")
     if (
         a.rate <= 0
         or (a.policy == "label" and a.slots < len(set(sequence(a.seed, a.mode)[0])))

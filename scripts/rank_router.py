@@ -20,7 +20,7 @@ class Router:
         d = 0.5 * (self.centres - h).abs().sum(1)
         return min((float(d[i]), i) for i in range(self.slots) if self.visits[i])
 
-    def observe(self, t, batch, bank, rate):
+    def observe(self, t, batch, bank, rate, predict=None):
         self.history.append(
             torch.bincount(batch[:, 1:].flatten(), minlength=256).to(torch.int16)
         )
@@ -31,7 +31,7 @@ class Router:
             self.centres[0] = self.history[0].float() / 512
             bank.activate(0, rate)
             return
-        if len(self.history) == 8:
+        if len(self.history) == 8 and self.current >= 0:
             self.centres[self.current].lerp_(
                 torch.stack(list(self.history)).float().mean(0) / 512,
                 1 / self.visits[self.current],
@@ -43,17 +43,43 @@ class Router:
         tv = float((x[:-4].mean(0) - h).abs().sum() * 0.5)
         if tv <= 0.16:
             return
-        self.change(t, h, tv, bank, rate)
+        self.change(t, h, tv, bank, rate, predict)
         self.history.clear()
 
-    def change(self, t, h, tv, bank, rate):
+    def change(self, t, h, tv, bank, rate, predict=None):
         distance, k = self.nearest(h)
         action = "reuse"
         pair = None
+        losses = None
         if distance > 0.115:
             if 0 in self.visits:
                 k = self.visits.index(0)
                 action = "allocate"
+            elif self.policy in ("admit", "protect"):
+                losses = predict()
+                choice = min(range(self.slots), key=lambda i: losses[i])
+                if losses[choice] <= losses[-1] - 0.1:
+                    action = "admit"
+                    k = choice
+                else:
+                    if self.policy == "protect":
+                        self.current = -1
+                        self.events.append(
+                            {
+                                "step": t,
+                                "slot": -1,
+                                "action": "bypass",
+                                "pair": None,
+                                "tv": tv,
+                                "distance": distance,
+                                "losses": losses,
+                            }
+                        )
+                        return
+                    action = "evict"
+                    k = max(range(self.slots), key=lambda i: losses[i])
+                    self.visits[k] = 0
+                    bank.reset(k)
             else:
                 if self.policy == "merge":
                     dist, a, b = min(
@@ -97,6 +123,7 @@ class Router:
         self.events.append(
             {
                 "step": t,
+                "losses": losses,
                 "slot": k,
                 "action": action,
                 "pair": pair,
