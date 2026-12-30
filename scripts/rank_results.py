@@ -140,7 +140,13 @@ def load(root):
             if restricted and k != "sparse":
                 used += 4 * blocks
             check(
-                (d["used"], d["blocks"], d["factors"], d["restrict"], d["cap"])
+                (
+                    d["used"],
+                    d["blocks"],
+                    d["factors"],
+                    d.get("restrict", False) if panel == "pilot" else d["restrict"],
+                    d["cap"],
+                )
                 == (used, b, f, restricted and k != "sparse", cap)
                 and used <= cap,
                 "memory",
