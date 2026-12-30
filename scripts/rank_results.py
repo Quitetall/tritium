@@ -21,6 +21,8 @@ FIRST = ("small", "coverage", "labels", "stress", "large", "biglabels", "bigcove
 def expected(panel):
     if panel in FIRST:
         return [(k, r, p) for k, r, p, _ in cells(panel)]
+    if panel in ("reach", "bigreach"):
+        return [("rank", 24, "lru")]
     if panel == "long":
         return [
             (k, r, "lru")
@@ -79,9 +81,11 @@ def load(root):
         "three",
         "protect",
         "archive",
+        "reach",
+        "bigreach",
     ):
         paths = sorted((root / panel).glob("*.json"))
-        large = panel in ("large", "biglabels", "bigcoverage", "long")
+        large = panel in ("large", "biglabels", "bigcoverage", "long", "bigreach")
         width = 768 if large else 208
         digest, _, depth, _ = BASES[width]
         mode = (
@@ -128,7 +132,7 @@ def load(root):
             slots = 2 if panel in ("stress", "admit", "protect") else 3
             check(d["slots"] == slots, "slot count")
             cap = CAPS[width]
-            restricted = panel in ("coverage", "bigcoverage")
+            restricted = panel in ("coverage", "bigcoverage", "reach", "bigreach")
             blocks = 5700 if large else 700
             if restricted and k == "sparse":
                 cap = 17920 + 452 * blocks

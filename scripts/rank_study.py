@@ -70,8 +70,10 @@ def run(a):
     bank.gain = a.gain
     router = Router(a.slots, a.policy)
     if a.restrict:
-        if a.kind not in ("rank", "bf16") or a.rank != 4:
-            raise ValueError("only rank-four coverage controls")
+        if a.kind not in ("rank", "bf16") or (
+            a.rank != 4 and not (a.kind == "rank" and a.rank == 24)
+        ):
+            raise ValueError("unsupported coverage control")
         count = 700 if width == 208 else 5700
         allowed = (
             torch.randperm(

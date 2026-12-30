@@ -91,3 +91,14 @@ def test_predictive_admission():
     assert r.current == 0 and r.events[-1]["action"] == "admit"
     r.change(60, torch.eye(256)[1], 0.3, b, 32.0, lambda: [2.0, 3.0, 1.0])
     assert r.current == 1 and r.events[-1]["action"] == "evict"
+
+
+def test_protect_declines_destructive_replacement():
+    r = Router(2, "protect")
+    b = Bank(32, 1, 2, 65536, "rank", 4, 1)
+    r.visits = [1, 1]
+    original = b.payload.clone()
+    r.change(40, torch.eye(256)[0], 0.3, b, 32.0, lambda: [2.0, 3.0, 1.0])
+    assert r.current == -1 and r.events[-1]["action"] == "bypass"
+    assert torch.equal(b.payload, original)
+    assert r.visits == [1, 1]
