@@ -139,7 +139,7 @@ def run(a, bank_type=Bank, router_type=Router, variant=None):
                     ] + [float(sp.loss(model, w, x))]
 
                 router.observe(t, batch, bank, a.rate, predict)
-            if a.policy in ("protect", "guard") and router.current < 0:
+            if a.policy in ("protect", "guard", "retry") and router.current < 0:
                 bypassed += 1
                 t += 1
                 continue
@@ -166,12 +166,19 @@ def run(a, bank_type=Bank, router_type=Router, variant=None):
     readouts = []
     routes = []
     coverage = []
+    magnitude = []
     with torch.no_grad():
         for d, x in enumerate(tests):
             h = torch.bincount(x[:8, :64].flatten(), minlength=256).float() / 512
             slot = d if a.policy == "label" else router.nearest(h)[1]
             routes.append(slot)
             delta = correction(slot)
+            magnitude.append(
+                [
+                    float((delta.abs() >= threshold).float().mean())
+                    for threshold in (1e-4, 1e-3)
+                ]
+            )
             coverage.append(float((delta != 0).float().mean()))
             scores.append(sp.evaluate(model, w + delta, x[8 : 8 + size]))
             if a.read:
@@ -234,6 +241,7 @@ def run(a, bank_type=Bank, router_type=Router, variant=None):
         "final": sum(scores) / domains,
         "routes": routes,
         "coverage": coverage,
+        "magnitude": magnitude,
         "torch": torch.__version__,
     }
 

@@ -19,7 +19,8 @@ from value_cuda import Kernels
 class Fused(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, packed, decision, latent, rank, gain, kernel):
-        ctx.save_for_backward(x, w, latent, decision)
+        ctx.save_for_backward(x, w, latent, decision, packed)
+        ctx.kernel = kernel
         ctx.rank, ctx.gain = rank, gain
         y = kernel.project(
             x.flatten(0, -2).contiguous(), w, packed, decision, rank, gain
@@ -28,7 +29,18 @@ class Fused(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        x, w, latent, decision = ctx.saved_tensors
+        x, w, latent, decision, packed = ctx.saved_tensors
+        if ctx.kernel.native:
+            dx, df = ctx.kernel.backward(
+                x.flatten(0, -2).contiguous(),
+                w,
+                packed,
+                decision,
+                dy.flatten(0, -2).contiguous(),
+                ctx.rank,
+                ctx.gain,
+            )
+            return dx.view_as(x), None, None, None, df, None, None, None
         m, n = w.shape
         r = ctx.rank
         b = latent[: m * r].view(m, r)
@@ -185,6 +197,8 @@ def run(base, path, ptx):
             raise ValueError("no transitions")
         return {
             "steps": len(errors),
+            "native_backward": kernel.native,
+            "ptx": kernel.digest,
             "max_logit": diffs[0],
             "max_factor_grad": diffs[1],
             "peak": torch.cuda.max_memory_allocated(),

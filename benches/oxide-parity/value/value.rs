@@ -127,3 +127,129 @@ pub unsafe fn value_admission(loss: *const f32, history: *mut f32, decision: *mu
         }
     }
 }
+
+/// # Safety
+/// Packed geometry as in value_project. Each thread owns one (batch, rank)
+/// index. The output buffers each have batch * rank elements. Input tensors
+/// and gradients are contiguous and nonaliasing.
+#[kernel]
+pub unsafe fn value_hidden(
+    x: *const f32,
+    dy: *const f32,
+    bank: *const u8,
+    slot: *const u32,
+    hidden: *mut f32,
+    credit: *mut f32,
+    rows: u32,
+    cols: u32,
+    rank: u32,
+    batch: u32,
+    gain: f32,
+) {
+    let i = thread::index_1d().get();
+    let r = rank as usize;
+    if i >= batch as usize * r {
+        return;
+    }
+    let m = rows as usize;
+    let n = cols as usize;
+    let t = i / r;
+    let j = i % r;
+    unsafe {
+        let k = *slot as usize;
+        let mut h = 0f32;
+        let mut g = 0f32;
+        if k < 2 {
+            let data = bank.add(k * (m + n) * r / 4);
+            for v in 0..n {
+                h += *x.add(t * n + v) * trit(data, m * r + j * n + v);
+            }
+            for v in 0..m {
+                g += *dy.add(t * m + v) * trit(data, v * r + j);
+            }
+        }
+        *hidden.add(i) = h;
+        *credit.add(i) = g * gain;
+    }
+}
+
+/// # Safety
+/// Same dimensions as value_hidden. Output contains exactly (rows+cols)*rank
+/// disjoint FP32 gradients for the active packed factor block.
+#[kernel]
+pub unsafe fn value_factors(
+    x: *const f32,
+    dy: *const f32,
+    h: *const f32,
+    g: *const f32,
+    out: *mut f32,
+    rows: u32,
+    cols: u32,
+    rank: u32,
+    batch: u32,
+    gain: f32,
+) {
+    let i = thread::index_1d().get();
+    let m = rows as usize;
+    let n = cols as usize;
+    let r = rank as usize;
+    if i >= (m + n) * r {
+        return;
+    }
+    unsafe {
+        let mut z = 0f32;
+        if i < m * r {
+            for t in 0..batch as usize {
+                z += *dy.add(t * m + i / r) * *h.add(t * r + i % r);
+            }
+            z *= gain;
+        } else {
+            let j = i - m * r;
+            for t in 0..batch as usize {
+                z += *g.add(t * r + j / n) * *x.add(t * n + j % n);
+            }
+        }
+        *out.add(i) = z;
+    }
+}
+
+/// # Safety
+/// Same row-major inputs and slot contract as the forward kernel. Output
+/// extent is batch * cols. No input may alias the output.
+#[kernel]
+pub unsafe fn value_input(
+    w: *const f32,
+    dy: *const f32,
+    bank: *const u8,
+    slot: *const u32,
+    g: *const f32,
+    out: *mut f32,
+    rows: u32,
+    cols: u32,
+    rank: u32,
+    batch: u32,
+) {
+    let i = thread::index_1d().get();
+    let m = rows as usize;
+    let n = cols as usize;
+    let r = rank as usize;
+    if i >= batch as usize * n {
+        return;
+    }
+    let t = i / n;
+    let v = i % n;
+    unsafe {
+        let mut z = 0f32;
+        for j in 0..m {
+            z += *dy.add(t * m + j) * *w.add(j * n + v);
+        }
+        let k = *slot as usize;
+        if k < 2 {
+            let data = bank.add(k * (m + n) * r / 4);
+            for j in 0..r {
+                z += *g.add(t * r + j) * trit(data, m * r + j * n + v);
+            }
+        }
+        *out.add(i) = z;
+    }
+}

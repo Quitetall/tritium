@@ -76,3 +76,27 @@ def test_extended():
         assert sum(lens) == 1116 and len(order) == 12
         assert all(a != b for a, b in itertools.pairwise(order))
         assert sorted(order) == sorted(list(range(6)) * 2)
+
+
+def test_retry_does_not_stall_on_split_vote():
+    b = ValueBank(32, 1, 2, 65536, "rank", 4, 1)
+    r = ValueRouter(2, "retry")
+    r.visits = [2, 1]
+    r.last = [10, 20]
+    r.value = [0.7, 0.2]
+    r.change(50, torch.eye(256)[0], 0.25, b, 32.0, lambda: [1.0, 3.0, 2.0])
+    r.consider(51, b, 32.0, lambda: [3.0, 1.0, 2.0])
+    r.consider(52, b, 32.0, lambda: [1.0, 3.0, 2.0])
+    assert r.current == 1 and r.events[-1]["action"] == "evict"
+    assert r.value == [0.7, 0.0]
+
+
+def test_counterfactual_values_use_best_alternative():
+    b = ValueBank(32, 1, 2, 65536, "rank", 4, 1)
+    r = ValueRouter(2, "history")
+    batch = torch.ones(8, 65, dtype=torch.long)
+    r.observe(0, batch, b, 32.0, lambda: [1.0, 0.3, 2.0])
+    assert r.value[0] == pytest.approx(0.2)
+    r.visits[1] = 1
+    r.observe(8, batch, b, 32.0, lambda: [1.0, 1.5, 3.0])
+    assert r.value[0] == pytest.approx(0.26)

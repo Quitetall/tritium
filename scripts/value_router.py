@@ -21,7 +21,11 @@ class ValueRouter(Router):
             self.consider(t, bank, rate, predict)
             return
         super().observe(t, batch, bank, rate, predict)
-        if self.policy in ("history", "guard") and t % 8 == 0 and self.current >= 0:
+        if (
+            self.policy in ("history", "guard", "retry")
+            and t % 8 == 0
+            and self.current >= 0
+        ):
             losses = predict()
             self.probes += 1
             k = self.current
@@ -38,11 +42,11 @@ class ValueRouter(Router):
         if (
             distance <= 0.115
             or 0 in self.visits
-            or self.policy not in ("history", "guard", "effective")
+            or self.policy not in ("history", "guard", "effective", "retry")
         ):
             super().change(t, h, tv, bank, rate, predict)
             return
-        if self.policy == "guard":
+        if self.policy in ("guard", "retry"):
             self.pending = (h, tv, t, [])
             self.consider(t, bank, rate, predict)
             return
@@ -108,7 +112,7 @@ class ValueRouter(Router):
         elif (
             all(min(row[:-1]) >= row[-1] for row in samples)
             and self.value[self.victim(t)] < 0.05
-        ):
+        ) or self.policy == "retry":
             self.install(t, h, tv, bank, rate, self.victim(t), "evict")
         else:
             self.events.append(
