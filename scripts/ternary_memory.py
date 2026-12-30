@@ -25,7 +25,7 @@ ARMS = (
     "lora-clear",
     "code",
 )
-CAPS = {208: 368640, 768: 3145728}
+CAPS = {208: 368640, 768: 3145728, 1024: 3145728}
 BASES = {
     208: (
         "116de9aa9a7a0631e26c6fe824690746be59184185fa8b5c633dce9295ad1130",
@@ -169,13 +169,28 @@ def run(a):
     torch.manual_seed(a.seed)
     src = torch.load(a.base, map_location="cpu", weights_only=True)
     width = src["model"]["pos"].shape[1]
-    digest, expected, depth, heads = BASES[width]
+    if a.reference:
+        from memory_scale import SHAPES
+
+        ref = json.loads(a.reference.read_bytes())
+        target, depth, heads, _ = SHAPES[src["seed"]]
+        if (ref["seed"], ref["width"], ref["depth"], ref["heads"], ref["original"]) != (
+            src["seed"],
+            width,
+            depth,
+            heads,
+            src["bpb"],
+        ) or target != width:
+            raise ValueError("reference identity")
+        digest, expected = ref["base"], ref["serial"]
+    else:
+        digest, expected, depth, heads = BASES[width]
     if hashlib.sha256(a.base.read_bytes()).hexdigest() != digest:
         raise ValueError("checkpoint identity")
     train, tests, contexts, meta, val = streams(
         a.root,
         a.data,
-        64 if width == 768 or a.pilot or a.short_eval else 512,
+        64 if width >= 768 or a.pilot or a.short_eval else 512,
         a.pilot,
         a.pairs,
     )
@@ -356,6 +371,7 @@ if __name__ == "__main__":
     p.add_argument("--cycles", type=int, default=1)
     p.add_argument("--pilot", action="store_true")
     p.add_argument("--short-eval", action="store_true")
+    p.add_argument("--reference", type=Path)
     p.add_argument("--save", type=Path)
     p.add_argument("--lookahead", type=int, choices=(1, 8), default=1)
     p.add_argument("--pairs", action="store_true")

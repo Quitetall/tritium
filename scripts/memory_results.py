@@ -13,6 +13,10 @@ SMALL = (103, 104, 105)
 LARGE = (106, 107, 108)
 NEW = (110, 111, 112)
 PANELS = {
+    **{
+        k: ((115,), "auto shared oracle lora-bank")
+        for k in ("rep113_24", "rep113_100", "rep114_24")
+    },
     "small": (SMALL, "shared matched oracle auto erase reset"),
     "large": (LARGE, "shared matched oracle auto lora"),
     "bridge": (LARGE, "shared oracle auto lora"),
@@ -22,8 +26,12 @@ PANELS = {
     "overflow": (SMALL, "auto"),
     "repeat": (NEW, "shared auto oracle code lora-bank"),
     "horizon": (LARGE, "shared auto oracle code lora-bank"),
+    "lowbank92160": (SMALL, "lora-bank"),
+    "lowbank184320": (SMALL, "lora-bank"),
     "capacity": (LARGE, "auto"),
-    **{k: (SMALL + NEW, "auto") for k in ("two", "long", "pairs")},
+    **{
+        k: (SMALL + NEW, "auto") for k in ("two", "long", "pairs", "strict", "pressure")
+    },
     **{
         f"budget{cap}": (SMALL, "auto oracle shared lora")
         for cap in (92160, 184320, 368640)
@@ -31,6 +39,8 @@ PANELS = {
 }
 PILOTS = {
     "pilot": "lora",
+    "lowpilot92160": "lora-bank",
+    "lowpilot184320": "lora-bank",
     "ctlpilot": "lora-clear lora-bank",
     "pilot368640": "shared auto",
     "pilot184320": "lora shared auto",
@@ -38,7 +48,7 @@ PILOTS = {
 }
 
 
-def validate(row):
+def validate(row, ref=None):
     width = row["width"]
     arm = row["arm"]
     slots = row["slots"]
@@ -47,9 +57,9 @@ def validate(row):
     if len(stages) == 9:
         order += order[1:]
     check([s["domain"] for s in stages] == order, "domain order")
-    check(row["base"] == BASES[width][0], "base")
+    check(row["base"] == (ref["base"] if ref else BASES[width][0]), "base")
     if arm.startswith("lora"):
-        layers = BASES[width][2]
+        layers = ref["depth"] if ref else BASES[width][2]
         expected = (
             HEADER
             + 12 * width * layers * row["rank"] * 2 * (5 if arm == "lora-bank" else 3)
@@ -113,12 +123,31 @@ def load(root):
     identities = {}
     for group, (seeds, arms) in PANELS.items():
         width = 768 if group in ("large", "extra", "horizon", "capacity") else 208
+        ref = None
+        if group.startswith("rep1"):
+            key = group[3:6]
+            ref = json.loads((root / f"ref{key}.json").read_bytes())
+            logs = [
+                json.loads(s)
+                for s in (root / f"base{key}.jsonl").read_text().splitlines()
+            ]
+            check(
+                ref["base"] == logs[-1]["checkpoint"]
+                and ref["seed"] == int(key)
+                and ref["original"] == logs[-2]["bpb"],
+                "pretrain",
+            )
+            width = ref["width"]
         cap = int(group[6:]) if group.startswith("budget") else CAPS[width]
+        if group.startswith("lowbank"):
+            cap = int(group[7:])
         steps = 24 if group in ("bridge", "extra", "large") else 100
+        if ref:
+            steps = int(group.split("_")[1])
         expected = {(s, k) for s in seeds for k in arms.split()}
         for p in sorted((root / group).glob("*.json")):
             r = json.loads(p.read_bytes())
-            validate(r)
+            validate(r, ref)
             s, k = r["seed"], r["arm"]
             check((s, k) in expected, "unexpected or duplicate")
             expected.remove((s, k))
@@ -132,13 +161,27 @@ def load(root):
                 r.get("lookahead", 1)
                 == (
                     8
-                    if group in ("pairs", "two", "long")
+                    if group in ("pairs", "two", "long", "strict", "pressure")
                     or (group == "extra" and k == "auto")
                     else 1
                 )
                 and r.get("pairs", False) == (group == "pairs"),
                 "routing",
             )
+            if k == "auto":
+                check(
+                    r["slots"]
+                    == (
+                        2 if group in ("overflow", "capacity", "pressure", "two") else 3
+                    ),
+                    "slots",
+                )
+                check(
+                    r["threshold"] == (0.1 if group in ("pressure", "strict") else 0.2),
+                    "threshold",
+                )
+            if group.startswith("lowbank"):
+                check(r["rate"] == pilots[f"lowpilot{cap}", k], "LoRA bank rate")
             if group.startswith("budget"):
                 key = "auto" if k == "oracle" else k
                 pilot = "pilot" if k == "lora" and cap == 368640 else f"pilot{cap}"
@@ -185,7 +228,7 @@ def report(data):
             result[panel][arm] = {
                 **{k: mean(x[k] for x in rows) for k in rows[0]},
                 "values": values,
-                "sd": stdev(values),
+                "sd": stdev(values) if len(values) > 1 else None,
             }
     return result
 

@@ -73,3 +73,27 @@ def test_code_bank_shares_languages_only():
     b = Bank(4056, 368640, "code", 1)
     assert [b.route(k, torch.eye(256)[k])[0] for k in range(3)] == [0, 1, 1]
     assert b.bytes() <= 368640
+
+
+def test_absence_gap_excludes_relearning():
+    from memory_results import measures
+
+    stages = [
+        dict(domain=d, scores=s, used=1, evicted=False)
+        for d, s in [
+            (0, [2, 4, 4]),
+            (1, [3, 2, 4]),
+            (2, [4, 3, 2]),
+            (1, [5, 1, 2]),
+            (0, [1, 2, 2]),
+        ]
+    ]
+    m = measures(dict(stages=stages, peak_kib=1024, final=5 / 3))
+    assert m["gap"] == (3 + 1 + 1 + 0) / 4
+    assert m["worst"] == 2
+
+
+def test_bank_budget_for_both_scales():
+    for n, cap, blocks in [(4056, 368640, 808), (129024, 3145728, 6952)]:
+        b = Bank(n, cap, "auto", 7)
+        assert len(b.ids) == blocks and b.bytes() <= cap
