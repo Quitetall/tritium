@@ -158,3 +158,29 @@ def test_unrecognized_services_are_not_suppressed():
         names,
         {},
     )
+
+
+def test_policy_receipt_requires_rate_and_probe_accounting():
+    from control_results import verify_policy
+
+    record = {
+        "arm": "continuous",
+        "steps": 9,
+        "events": [{"step": 7, "action": "admit", "slot": 1, "multiplier": 0.55}],
+        "policy": [
+            {
+                "step": 7,
+                "victim": 0,
+                "losses": [2.0, 1.0, 2.0],
+                "costs": [0.0, 0.9],
+                "confidence": 0.5,
+            }
+        ],
+        "probes": 3,
+    }
+    verify_policy(record)
+    with pytest.raises(ValueError, match="probes"):
+        verify_policy(dict(record, probes=2))
+    record["events"][0]["multiplier"] = 1.0
+    with pytest.raises(ValueError, match="write decision"):
+        verify_policy(record)

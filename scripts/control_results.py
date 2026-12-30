@@ -54,6 +54,9 @@ def metrics(row):
 
     return {
         "bpb": row["final"],
+        "worst": max(row["scores"]),
+        "admit": sum(e["action"] == "admit" for e in row["events"]),
+        "evict": sum(e["action"] == "evict" for e in row["events"]),
         "read": mean(row["read"]) if row["read"] else None,
         "moves": row["moves"],
         "hits": hits,
@@ -71,6 +74,63 @@ def metrics(row):
         "targets_s": 512 * (row["steps"] - row.get("skipped", 0)) / row["seconds"],
         "rss": row["peak"] / 1024,
     }
+
+
+def verify_policy(d):
+    arm = d["arm"]
+    misses = {e["step"]: e for e in d["events"] if "multiplier" in e}
+    decisions = [p for p in d["policy"] if "victim" in p]
+    check(list(misses) == [p["step"] for p in decisions], "missing miss")
+    trials = arm in ("trial", "joint", "restart", "resume")
+    votes = [p for p in d["policy"] if "committed" in p]
+    check(
+        [v["trial_step"] for v in votes] == (list(misses) if trials else []),
+        "trial sequence",
+    )
+    check(len(decisions) + len(votes) == len(d["policy"]), "unknown decision")
+    skipped = 0
+    probes = len(range(0, d["steps"], 8))
+    for v in votes:
+        t = v["trial_step"] + 8
+        check(bool(v.get("unfinished")) == (t >= d["steps"]), "trial timing")
+        if t < d["steps"]:
+            probes += 2
+            if not v["committed"] and arm in ("trial", "joint"):
+                skipped += (
+                    next((e["step"] for e in d["events"] if e["step"] > t), d["steps"])
+                    - t
+                )
+    check(d.get("skipped", 0) == skipped, "skipped updates")
+    for p in decisions:
+        e = misses[p["step"]]
+        probes += int(p["step"] % 8 != 0)
+        best = min(range(2), key=p["losses"].__getitem__)
+        gain = max(0.0, p["losses"][-1] - p["losses"][best])
+        costs = p["costs"]
+        conf = gain / (gain + 0.10 + (0 if arm == "current" else costs[best]))
+        check(conf == p["confidence"], "confidence")
+        k = p["victim"]
+        if arm not in ("lru", "recency"):
+            check(costs[k] == min(costs), "historical eviction")
+        reuse = arm == "slow" or (
+            gain > 0
+            and arm in ("continuous", "joint", "resume", "fixed", "current", "recency")
+        )
+        merge = "merge_risk" in p and p["merge_risk"] < costs[k]
+        action = "admit" if reuse else "merge" if merge else "evict"
+        rate = (
+            0.15
+            if arm == "slow"
+            else 0.10 + 0.90 * conf
+            if reuse and arm != "fixed"
+            else 1.0
+        )
+        check(
+            (e["action"], e["slot"], e["multiplier"])
+            == (action, best if reuse else k, rate),
+            "write decision",
+        )
+    check(d["probes"] == probes, "probes")
 
 
 def verify(root):
@@ -111,6 +171,13 @@ def verify(root):
         )
         check(len(d["read"]) == (domains if memory else 0), "read controls")
         rank = 4 if arm == "bf16" else 20 if mode == "memory" else 24
+        check(d["width"] == width and d.get("rank", rank) == rank, "dimensions")
+        check(
+            all(math.isfinite(v) and v > 0 for v in d["scores"] + d["read"]),
+            "finite BPB",
+        )
+        if memory:
+            verify_policy(d)
         slots = 2 if memory else 3
         f, _, size = layout(
             width, depth, slots, CAPS[width], "bf16" if arm == "bf16" else "rank", rank
@@ -202,6 +269,8 @@ def write(root, dest):
                         "trials",
                         "accept",
                         "hits",
+                        "evict",
+                        "admit",
                         "extra",
                         "skipped",
                         "merges",
