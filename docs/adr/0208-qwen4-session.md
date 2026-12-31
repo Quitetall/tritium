@@ -54,3 +54,8 @@ matching row from device memory or falls back to the original mapped row.
 Same-stream ordering keeps writes ahead of reads. No cross-layer or
 cross-request state. The signed stage stride selects this second pass.
 Default off pending broader parity and timing.
+
+TRITIUM_QWEN4_EXPERT_GROUP selects 1, 2, 4 or 8 slots per expert
+work item in batched prefill. The default remains 8. Allocate and bound
+the launch queue with the same group limit as the grouping kernel.
+Compare hashes across group sizes before accepting any schedule change.

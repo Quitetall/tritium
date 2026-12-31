@@ -58,6 +58,11 @@ fn qsa_prefix_and_kv() {
                 .iter()
                 .map(|&id| model.step_logits(id).unwrap())
                 .collect();
+            let mut hash = blake3::Hasher::new();
+            for v in logits.iter().flatten() {
+                hash.update(&v.to_le_bytes());
+            }
+            println!("digest {case} {chunk} {}", hash.finalize());
             if let Some(old) = &reference {
                 assert!(old == &logits, "chunk mismatch");
             }

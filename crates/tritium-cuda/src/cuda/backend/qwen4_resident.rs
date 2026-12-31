@@ -1426,10 +1426,19 @@ impl CudaBackend {
         // The capture plan (a parity aid) keeps token-by-token prefill.
         let batched = !spec.capture_layers && experts < 1024;
         let chunk = if host_kv { 64 } else { QWEN4_PREFILL_CHUNK }.min(spec.max_context);
+        // The grouping kernel and both row consumers share this limit.
+        // Size the queue and its launch bound from the same value.
+        let group_rows = match std::env::var("TRITIUM_QWEN4_EXPERT_GROUP").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            Ok("4") => 4,
+            Ok("8") | Err(std::env::VarError::NotPresent) => SALT_V2_STREAM_ROWS_MAX,
+            _ => return Err(invalid("Qwen4 expert group must be 1, 2, 4 or 8")),
+        };
         let max_items = move |m: usize| {
-            (m * top_k).div_ceil(SALT_V2_STREAM_ROWS_MAX as usize)
+            (m * top_k).div_ceil(group_rows as usize)
                 + experts.min(m * top_k)
-                + m.div_ceil(SALT_V2_STREAM_ROWS_MAX as usize)
+                + m.div_ceil(group_rows as usize)
         };
         let rows_buffers = if batched {
             let n = chunk;
@@ -3630,7 +3639,7 @@ impl CudaBackend {
                         fixed(Arg::U32(to_u32(top_k, "top-k")?)),
                         fixed(Arg::U32(to_u32(experts, "experts")?)),
                         fixed(Arg::U32(u32::from(shared_q8.is_none()))),
-                        fixed(Arg::U32(SALT_V2_STREAM_ROWS_MAX)),
+                        fixed(Arg::U32(group_rows)),
                         fixed(Arg::Ptr(dptr(&rb.slot_ids, stream))),
                         fixed(Arg::Ptr(dptr(&rb.items, stream))),
                         fixed(Arg::Ptr(dptr(&rb.item_count, stream))),
