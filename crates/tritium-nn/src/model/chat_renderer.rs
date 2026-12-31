@@ -271,6 +271,88 @@ impl SourceChatTemplate {
         Ok(Some(template))
     }
 
+    pub(super) fn render_functions(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        thinking: bool,
+        limit: usize,
+    ) -> Result<String, NnError> {
+        if blake3::hash(self.text.as_bytes()).to_hex().as_str() != QWEN4_TEXT
+            || messages.is_empty()
+            || messages.len() > MAX_MESSAGES
+            || limit == 0
+            || limit > 8 << 20
+        {
+            return Err(error("unsupported Qwen4 template or render budget"));
+        }
+        // This exact template copies text verbatim (assistant bodies are
+        // trimmed). Render its structure in the bounded guest and splice long
+        // strings back once, without evaluating user content as Jinja.
+        let mut rows = messages.to_vec();
+        let mut bodies = Vec::new();
+        let prefix = "__tritium_q4_long_text_";
+        for (i, row) in rows.iter_mut().enumerate() {
+            if let Some(text) = row["content"].as_str().filter(|s| s.len() > 2048) {
+                let marker = format!("{prefix}{i}__");
+                let text = if row["role"] == "assistant" {
+                    text.trim()
+                } else {
+                    text
+                };
+                bodies.push((marker.clone(), text.to_owned()));
+                row["content"] = Value::String(marker);
+            }
+        }
+        let mut context = self.special_tokens.clone();
+        context.insert("messages".into(), Value::Array(rows));
+        context.insert("tools".into(), Value::Array(tools.to_vec()));
+        context.insert("add_generation_prompt".into(), Value::Bool(true));
+        context.insert("enable_thinking".into(), Value::Bool(thinking));
+        let guest_limit = limit.min(MAX_OUTPUT_BYTES);
+        let mut input = BoundedInput::default();
+        serde_json::to_writer(
+            &mut input,
+            &json!({"template":self.text,"context":context,"max_output_bytes":guest_limit}),
+        )
+        .map_err(error)?;
+        let fuel =
+            render_fuel(&self.text, messages.len()) + 100_000_000 + input.0.len() as u64 * 600;
+        let rendered = Renderer::shared()?.render(&input.0, guest_limit, fuel)?;
+        if bodies.is_empty() {
+            return Ok(rendered);
+        }
+        let mut spans = Vec::new();
+        let mut size = rendered.len();
+        for (marker, body) in &bodies {
+            let mut matches = rendered.match_indices(marker);
+            let (offset, _) = matches
+                .next()
+                .ok_or_else(|| error("missing message slot"))?;
+            if matches.next().is_some() {
+                return Err(error("ambiguous message slot"));
+            }
+            size = size
+                .checked_sub(marker.len())
+                .and_then(|s| s.checked_add(body.len()))
+                .ok_or_else(|| error("message size overflow"))?;
+            spans.push((offset, marker.len(), body));
+        }
+        if size > limit {
+            return Err(error("rendered prompt exceeds limit"));
+        }
+        spans.sort_unstable_by_key(|s| s.0);
+        let mut out = String::with_capacity(size);
+        let mut last = 0;
+        for (offset, len, body) in spans {
+            out.push_str(&rendered[last..offset]);
+            out.push_str(body);
+            last = offset + len;
+        }
+        out.push_str(&rendered[last..]);
+        Ok(out)
+    }
+
     pub(super) fn render(
         &self,
         messages: &[(&str, &str)],
@@ -289,6 +371,21 @@ impl SourceChatTemplate {
         options: super::ChatRenderOptions,
         max_output_bytes: usize,
     ) -> Result<String, NnError> {
+        if blake3::hash(self.text.as_bytes()).to_hex().as_str() == QWEN4_TEXT
+            && (max_output_bytes > MAX_OUTPUT_BYTES
+                || messages.iter().map(|m| m.1.len()).sum::<usize>() > 65536)
+        {
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|(role, content)| json!({"role":role,"content":content}))
+                .collect();
+            return self.render_functions(
+                &rows,
+                &[],
+                options.enable_thinking().unwrap_or(false),
+                max_output_bytes,
+            );
+        }
         if messages.is_empty()
             || messages.len() > MAX_MESSAGES
             || max_output_bytes == 0

@@ -75,6 +75,28 @@ pub trait Tokenizer {
         self.render_chat_prompt(messages, max_output_bytes)
     }
 
+    /// Render validated structured messages with a source-bound Qwen4 template.
+    ///
+    /// # Errors
+    /// Unsupported tokenizer or exceeded rendering limits.
+    fn render_functions(
+        &self,
+        _messages: &[serde_json::Value],
+        _tools: &[serde_json::Value],
+        _thinking: bool,
+        _limit: usize,
+    ) -> Result<String, NnError> {
+        Err(NnError::Tokenizer("no source tool template".into()))
+    }
+
+    /// Preserve control delimiters for a model-specific tool-call parser.
+    ///
+    /// # Errors
+    /// The same decoding errors as ordinary generation.
+    fn decode_functions(&self, tokens: &[u32]) -> Result<String, NnError> {
+        self.decode(tokens)
+    }
+
     /// Encode `text` to a sequence of token IDs.
     ///
     /// # Errors

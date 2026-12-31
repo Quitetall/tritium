@@ -727,6 +727,78 @@ struct LayerState {
     _q8: Vec<Arc<Qwen4Q8ResidentTensor>>,
     /// DeltaNet conv state, recurrent state; attention KV caches; PLE conv state.
     _states: Vec<CudaSlice<f32>>,
+    _kv: Vec<Kv>,
+}
+
+enum Kv {
+    Device(CudaSlice<f32>),
+    Half(CudaSlice<u16>),
+    Host(MappedKv),
+}
+
+struct MappedKv {
+    stream: Arc<CudaStream>,
+    _allocation: PinnedHostSlice<u16>,
+    ptr: sys::CUdeviceptr,
+}
+
+impl Drop for MappedKv {
+    fn drop(&mut self) {
+        // The raw graph pointers bypass cudarc's event tracking.
+        let _ = self.stream.synchronize();
+    }
+}
+
+impl Kv {
+    fn allocate(
+        stream: &Arc<CudaStream>,
+        n: usize,
+        half: bool,
+        host: bool,
+    ) -> Result<Self, BackendError> {
+        if host {
+            // SAFETY: n is the checked context times KV width. The executor
+            // writes each row before reading it. No CPU slice is exposed.
+            #[allow(unsafe_code)]
+            let mut allocation = unsafe {
+                stream
+                    .context()
+                    .alloc_pinned_with_flags::<u16>(n, sys::CU_MEMHOSTALLOC_DEVICEMAP)
+            }
+            .map_err(|e| driver_err("pin QSA KV", &e))?;
+            let cpu = allocation
+                .as_mut_ptr()
+                .map_err(|e| driver_err("map QSA allocation", &e))?;
+            let mut ptr = 0;
+            // SAFETY: allocation was made in this context with DEVICEMAP,
+            // and remains owned until after stream synchronization.
+            #[allow(unsafe_code)]
+            unsafe { sys::cuMemHostGetDevicePointer_v2(&mut ptr, cpu.cast(), 0).result() }
+                .map_err(|e| driver_err("map QSA KV", &e))?;
+            Ok(Self::Host(MappedKv {
+                stream: Arc::clone(stream),
+                _allocation: allocation,
+                ptr,
+            }))
+        } else if half {
+            stream
+                .alloc_zeros::<u16>(n)
+                .map(Self::Half)
+                .map_err(|e| alloc_or_backend("allocate half QSA KV", &e, n * 2))
+        } else {
+            stream
+                .alloc_zeros::<f32>(n)
+                .map(Self::Device)
+                .map_err(|e| alloc_or_backend("allocate QSA KV", &e, n * 4))
+        }
+    }
+    fn ptr(&self, stream: &CudaStream) -> sys::CUdeviceptr {
+        match self {
+            Self::Device(x) => dptr(x, stream),
+            Self::Half(x) => dptr(x, stream),
+            Self::Host(x) => x.ptr,
+        }
+    }
 }
 
 const ARGMAX_BLOCKS: u32 = 128;
@@ -953,6 +1025,8 @@ impl CudaBackend {
         options: &Qwen4ResidentOptions<'_, '_>,
     ) -> Result<Qwen4Resident, BackendError> {
         let qsa = options.qsa;
+        let half_kv = cfg!(feature = "qsa-half") && qsa.is_some() && spec.max_context > 32768;
+        let host_kv = half_kv && spec.max_context > 131072;
         let rotations = options.rotations;
         let h = spec.hidden;
         let c = spec.hc_count;
@@ -1169,7 +1243,32 @@ impl CudaBackend {
             _module: Arc::clone(&module),
             functions: Vec::new(),
         };
+        #[cfg(feature = "qsa-half")]
+        let half_module = if half_kv {
+            Some(
+                stream
+                    .context()
+                    .load_module(Ptx::from_src(include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/qsa_half.ptx"
+                    ))))
+                    .map_err(|e| driver_err("load QSA FP16 module", &e))?,
+            )
+        } else {
+            None
+        };
         let resolve = |module: &Arc<CudaModule>, name: &str| {
+            #[cfg(feature = "qsa-half")]
+            if let Some(half) = &half_module
+                && matches!(
+                    name,
+                    "q35_attn_prep" | "q35_attn_prep_rows" | "q4r_qsa_attention_rows"
+                )
+            {
+                return half
+                    .load_function(name)
+                    .map_err(|e| driver_err("resolve half KV kernel", &e));
+            }
             let module = if name.starts_with("q4r_lowrank_") || name.starts_with("q4r_qsa_") {
                 module
             } else {
@@ -2279,6 +2378,7 @@ impl CudaBackend {
             let mut tensors = Vec::new();
             let mut q8_tensors: Vec<Arc<Qwen4Q8ResidentTensor>> = Vec::new();
             let mut states = Vec::new();
+            let mut kv_allocations = Vec::new();
             let identity = Qwen4ResidentLayerRotation::default();
             let site_rotations = rotations.get(index).unwrap_or(&identity);
             let rot_mixer_in = upload_rotation(site_rotations.mixer_in.as_ref(), &mut params)?;
@@ -2804,9 +2904,12 @@ impl CudaBackend {
                     let head_dim = spec.attention_head_dim;
                     let qn = upload_f32(q_norm, head_dim, "attention q_norm")?;
                     let kn = upload_f32(k_norm, head_dim, "attention k_norm")?;
-                    let key_cache = zeros(spec.max_context * kv_width, "allocate Qwen4 key cache")?;
-                    let value_cache =
-                        zeros(spec.max_context * kv_width, "allocate Qwen4 value cache")?;
+                    let kv_elements = spec
+                        .max_context
+                        .checked_mul(kv_width)
+                        .ok_or_else(|| invalid("KV allocation overflow"))?;
+                    let key_cache = Kv::allocate(stream, kv_elements, half_kv, host_kv)?;
+                    let value_cache = Kv::allocate(stream, kv_elements, half_kv, host_kv)?;
                     let threads = to_u32(head_dim, "head dim")?;
                     planner.launch(
                         k_attn_prep,
@@ -2829,8 +2932,8 @@ impl CudaBackend {
                             planner.ptr(&buffers.inv_freq),
                             planner.ptr(&buffers.query),
                             planner.ptr(&buffers.attention_gate),
-                            planner.ptr(&key_cache),
-                            planner.ptr(&value_cache),
+                            Arg::Ptr(key_cache.ptr(stream)),
+                            Arg::Ptr(value_cache.ptr(stream)),
                             planner.ptr(&buffers.ctrl),
                             Arg::I32(to_i32(spec.attention_heads, "heads")?),
                             Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?),
@@ -2873,8 +2976,8 @@ impl CudaBackend {
                             dptr(&buffers.ctrl, stream),
                             mixed,
                             dptr(&buffers.query, stream),
-                            dptr(&key_cache, stream),
-                            dptr(&value_cache, stream),
+                            key_cache.ptr(stream),
+                            value_cache.ptr(stream),
                             dptr(&buffers.attended, stream),
                         )?;
                         planner.ops.extend(ops.iter().map(|op| op.instantiate(1)));
@@ -2886,8 +2989,8 @@ impl CudaBackend {
                             to_u32(spec.max_context * 4, "attention scores")?,
                             vec![
                                 planner.ptr(&buffers.query),
-                                planner.ptr(&key_cache),
-                                planner.ptr(&value_cache),
+                                Arg::Ptr(key_cache.ptr(stream)),
+                                Arg::Ptr(value_cache.ptr(stream)),
                                 planner.ptr(&buffers.attended),
                                 planner.ptr(&buffers.ctrl),
                                 Arg::I32(to_i32(spec.attention_heads, "heads")?),
@@ -3001,8 +3104,8 @@ impl CudaBackend {
                                 fixed(Arg::Ptr(dptr(&buffers.inv_freq, stream))),
                                 fixed(Arg::Ptr(dptr(&rb.query, stream))),
                                 fixed(Arg::Ptr(dptr(&rb.attention_gate, stream))),
-                                fixed(Arg::Ptr(dptr(&key_cache, stream))),
-                                fixed(Arg::Ptr(dptr(&value_cache, stream))),
+                                fixed(Arg::Ptr(key_cache.ptr(stream))),
+                                fixed(Arg::Ptr(value_cache.ptr(stream))),
                                 fixed(Arg::Ptr(dptr(&rb.ctrl, stream))),
                                 fixed(Arg::I32(to_i32(spec.attention_heads, "heads")?)),
                                 fixed(Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?)),
@@ -3021,8 +3124,8 @@ impl CudaBackend {
                                 dptr(&rb.ctrl, stream),
                                 dptr(&rb.mixed, stream),
                                 dptr(&rb.query, stream),
-                                dptr(&key_cache, stream),
-                                dptr(&value_cache, stream),
+                                key_cache.ptr(stream),
+                                value_cache.ptr(stream),
                                 dptr(&rb.attended, stream),
                             )?);
                         } else {
@@ -3035,8 +3138,8 @@ impl CudaBackend {
                                 shared: Box::new(move |_| score_bytes),
                                 args: vec![
                                     fixed(Arg::Ptr(dptr(&rb.query, stream))),
-                                    fixed(Arg::Ptr(dptr(&key_cache, stream))),
-                                    fixed(Arg::Ptr(dptr(&value_cache, stream))),
+                                    fixed(Arg::Ptr(key_cache.ptr(stream))),
+                                    fixed(Arg::Ptr(value_cache.ptr(stream))),
                                     fixed(Arg::Ptr(dptr(&rb.attended, stream))),
                                     fixed(Arg::Ptr(dptr(&rb.ctrl, stream))),
                                     fixed(Arg::I32(to_i32(spec.attention_heads, "heads")?)),
@@ -3090,7 +3193,7 @@ impl CudaBackend {
                         )?;
                     }
                     params.extend([qn, kn]);
-                    states.extend([key_cache, value_cache]);
+                    kv_allocations.extend([key_cache, value_cache]);
                     if let Some(layer_qsa) = qsa_layer {
                         gemvs.push(layer_qsa.qk_proj);
                         params.extend([layer_qsa.q_norm, layer_qsa.k_norm]);
@@ -3651,6 +3754,7 @@ impl CudaBackend {
                 _tensors: tensors,
                 _q8: q8_tensors,
                 _states: states,
+                _kv: kv_allocations,
             });
         }
         let body = std::mem::take(&mut planner.ops);

@@ -235,7 +235,15 @@ impl Decoder {
         let token = if policy.is_some() {
             self.model.prefill_mtp(&req.prompt_tokens)
         } else {
-            self.model.prefill(&req.prompt_tokens[start..])
+            let mut remaining = &req.prompt_tokens[start..];
+            while remaining.len() > 1024 {
+                if cancelled() {
+                    return Ok(());
+                }
+                self.model.feed_batch(&remaining[..1024]).map_err(err)?;
+                remaining = &remaining[1024..];
+            }
+            self.model.prefill(remaining)
         }
         .map_err(err)?;
         let mut batch = vec![token];
@@ -394,6 +402,33 @@ impl Qwen4Resident {
         end: Vec<u32>,
         eos: u32,
     ) -> Result<Self, Qwen4Error> {
+        if context == 0 || context > crate::identify::qwen4_limit(&ckpt) {
+            return Err(Qwen4Error::Invalid(
+                "context outside checkpoint tiers".into(),
+            ));
+        }
+        if context > 131072 {
+            let available = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|m| {
+                    m.lines().find_map(|l| {
+                        l.strip_prefix("MemAvailable:")?
+                            .split_whitespace()
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                })
+                .unwrap_or(0)
+                * 1024;
+            let required = context as u64 * 20480 + (4u64 << 30);
+            if available < required {
+                return Err(Qwen4Error::InsufficientMemory(format!(
+                    "offloaded QSA requires {} MiB available host memory",
+                    required >> 20
+                )));
+            }
+        }
         let vocab = ckpt.text().vocab_size as usize;
         let (jobs, rx) = mpsc::sync_channel::<Job>(1);
         let (ready, wait) = mpsc::sync_channel(1);
@@ -406,12 +441,17 @@ impl Qwen4Resident {
                     // The two supported 40-layer profiles allocate up to 16.51 GiB
                     // at 2048 tokens (scripts/qwen4-resident-budget.py). Allow for
                     // transient uploads and other users of the display device.
-                    let free = cuda.start_memory_telemetry()
+                    let free = cuda
+                        .start_memory_telemetry()
                         .and_then(|(_, telemetry)| telemetry.sample_synchronized())
-                        .map_err(|e| Qwen4Error::BackendInit(e.to_string()))?.device_free_bytes;
-                    if free < crate::identify::QWEN4_MIN_FREE_VRAM_BYTES {
+                        .map_err(|e| Qwen4Error::BackendInit(e.to_string()))?
+                        .device_free_bytes;
+                    let floor = crate::identify::qwen4_floor(context);
+                    if free < floor {
                         return Err(Qwen4Error::InsufficientMemory(format!(
-                            "Qwen4 needs at least 18 GiB free VRAM for this profile; {} MiB available on cuda:{ordinal}", free >> 20
+                            "Qwen4 needs {} MiB free VRAM; {} MiB available on cuda:{ordinal}",
+                            floor >> 20,
+                            free >> 20
                         )));
                     }
                     let options = Qwen4ResidentLoadOptions {
@@ -419,9 +459,15 @@ impl Qwen4Resident {
                         capture_layers: false,
                         layers: None,
                     };
-                    let mut model = Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?;
+                    let mut model = if context > crate::identify::QWEN4_SERVED_CONTEXT {
+                        Qwen4TernaryResident::load_qsa(&ckpt, &cuda, Some(table), &options)?
+                    } else {
+                        Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?
+                    };
                     let mut mtp = dispatch(&cuda, &mut model, free, context);
-                    model.executor_mut().prepare_serving_graphs()
+                    model
+                        .executor_mut()
+                        .prepare_serving_graphs()
                         .map_err(|e| Qwen4Error::Invalid(e.to_string()))?;
                     let trace_mtp = std::env::var_os("TRITIUM_QWEN4_TRACE_MTP").as_deref()
                         == Some(std::ffi::OsStr::new("1"));
@@ -457,10 +503,18 @@ impl Qwen4Resident {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for Job {req, reply, session} in rx {
-                    if let Err(e) =
-                        decoder.run(&req, session, &mut |step| reply.send(Ok(step)).is_ok(), &|| false)
-                    {
+                for Job {
+                    req,
+                    reply,
+                    session,
+                } in rx
+                {
+                    if let Err(e) = decoder.run(
+                        &req,
+                        session,
+                        &mut |step| reply.send(Ok(step)).is_ok(),
+                        &|| false,
+                    ) {
                         let _ = reply.send(Err(e));
                     }
                 }

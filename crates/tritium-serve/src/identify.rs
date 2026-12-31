@@ -35,9 +35,7 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// uploads and other users of the display device.
 pub const QWEN4_MIN_FREE_VRAM_BYTES: u64 = 18 << 30;
 
-/// Longest context the Qwen4 resident path serves today: the dense KV cache is
-/// pinned at 2,048 tokens (`QWEN4_RESIDENT_MAX_CONTEXT` in tritium-cuda) until
-/// the QSA indexer path is served.
+/// Dense Qwen4 context limit. Longer contexts require the indexer.
 pub const QWEN4_SERVED_CONTEXT: usize = 2048;
 
 /// The fast (device-resident) bundle tier's context cap. Mirrors
@@ -818,6 +816,27 @@ pub fn qwen4_served_context(cfg: &tritium_nn::Qwen4MoeTextConfig) -> usize {
         .min(cfg.max_position_embeddings as usize)
 }
 
+/// QSA tiers are only offered for complete, indexed flagship checkpoints.
+#[must_use]
+pub fn qwen4_limit(checkpoint: &tritium_nn::Qwen4TernaryCheckpoint) -> usize {
+    if cfg!(feature = "qwen4-long") && checkpoint.has_qsa_weights() {
+        (checkpoint.text().max_position_embeddings as usize).min(1 << 20)
+    } else {
+        qwen4_served_context(checkpoint.text())
+    }
+}
+
+/// Conservative device floor including index, scores and transient workspace.
+#[must_use]
+pub fn qwen4_floor(context: usize) -> u64 {
+    match context {
+        0..=2048 => QWEN4_MIN_FREE_VRAM_BYTES,
+        2049..=32768 => 19500 << 20,
+        32769..=131072 => 20736 << 20,
+        _ => 20224 << 20,
+    }
+}
+
 fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
     let manifest_path = dir.join("tritium-ternary.json");
     let manifest = read_json(&manifest_path)?;
@@ -838,7 +857,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
     id.devices = vec!["cuda"];
     id.requires.features = vec!["cuda"];
     // The Qwen4 route is greedy-only (`dto::GREEDY_ONLY_FIELDS`), refuses
-    // logprobs and tools, and honours `chat_template_kwargs.enable_thinking`.
+    // logprobs, and honours `chat_template_kwargs.enable_thinking`.
     id.capabilities = Capabilities {
         sampling: vec!["greedy"],
         thinking: true,
@@ -867,6 +886,17 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
                 source.join(asset).display()
             )));
         }
+    }
+    #[cfg(feature = "qwen4-long")]
+    if binary.cuda
+        && fs::metadata(source.join("tokenizer-compat/chat_template.jinja"))?.len() <= 32768
+    {
+        let mut raw = Vec::new();
+        fs::File::open(source.join("tokenizer-compat/chat_template.jinja"))?
+            .take(32769)
+            .read_to_end(&mut raw)?;
+        id.capabilities.tools = blake3::hash(&raw).to_hex().as_str()
+            == "9de307c30dd92f5ab5163f76fdd278119c4a535c66c29310876d8d3deea93e5c";
     }
     let cfg = checkpoint.text();
     let Some(ple) = cfg.ple.as_ref() else {
@@ -932,18 +962,32 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
         index_bytes_per_token: Some(0),
         streamed_bytes: table,
     };
+    let limit = qwen4_limit(&checkpoint);
+    let gpu = limit.min(131072);
+    if limit > 2048 {
+        id.memory.kv_bytes_per_token = Some(if gpu > 32768 { kv / 2 } else { kv });
+        id.memory.index_bytes_per_token = Some(attention * 128);
+    }
     id.context = Context {
         trained_max: Some(u64::from(cfg.max_position_embeddings)),
         tiers: vec![Tier {
             name: "gpu",
-            max_ctx: qwen4_served_context(cfg) as u64,
+            max_ctx: gpu as u64,
             // The loader's free-memory floor, which is what a launch needs;
             // resident B3 weights are smaller than the stored D2 files.
-            vram_bytes: Some(QWEN4_MIN_FREE_VRAM_BYTES),
+            vram_bytes: Some(qwen4_floor(gpu)),
             // Host use while loading and serving is not modelled yet.
             host_bytes: None,
         }],
     };
+    if limit > gpu {
+        id.context.tiers.push(Tier {
+            name: "offload",
+            max_ctx: limit as u64,
+            vram_bytes: Some(qwen4_floor(limit)),
+            host_bytes: Some((limit as u64) * kv / 2 + (4 << 30)),
+        });
+    }
     // The resident path runs on CUDA only; a cuda build of `tritium-serve`
     // serves it (`--source`), a CPU build cannot.
     if !binary.cuda {
@@ -959,9 +1003,28 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             "--backend".to_owned(),
             "cuda".to_owned(),
             "--ctx".to_owned(),
-            qwen4_served_context(cfg).to_string(),
+            gpu.to_string(),
         ],
     );
+    if limit > gpu {
+        let mut args = id.launch["gpu"].clone();
+        args.pop();
+        args.extend([
+            limit.to_string(),
+            "--max-prompt-tokens".into(),
+            limit.to_string(),
+            "--max-total-tokens".into(),
+            limit.to_string(),
+            "--max-prompt-bytes".into(),
+            "8388608".into(),
+        ]);
+        id.launch.insert("offload".into(), args);
+    }
+    if limit > 2048 {
+        for args in id.launch.values_mut() {
+            args.extend(["--max-completion-tokens".into(), "16384".into()]);
+        }
+    }
     id.supported = true;
     Ok(id)
 }
@@ -1045,6 +1108,16 @@ mod tests {
             QWEN4_SERVED_CONTEXT,
             tritium_cuda::QWEN4_RESIDENT_MAX_CONTEXT
         );
+    }
+
+    #[test]
+    fn qsa_memory_changes_only_at_boundaries() {
+        assert_eq!(qwen4_floor(1024), qwen4_floor(2048));
+        assert_eq!(qwen4_floor(2049), qwen4_floor(32768));
+        assert!(qwen4_floor(32769) > qwen4_floor(32768));
+        assert_eq!(qwen4_floor(32769), qwen4_floor(131072));
+        assert!(qwen4_floor(131073) < qwen4_floor(131072));
+        assert_eq!(qwen4_floor(131073), qwen4_floor(1048576));
     }
 
     #[test]
