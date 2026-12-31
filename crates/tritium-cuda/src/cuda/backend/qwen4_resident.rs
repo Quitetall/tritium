@@ -501,18 +501,25 @@ impl Op {
     }
 }
 
+struct StageTransfer {
+    stream: Arc<CudaStream>,
+    anchor_ready: cudarc::driver::CudaEvent,
+    rows_ready: cudarc::driver::CudaEvent,
+    stage: sys::CUfunction,
+    attention: sys::CUfunction,
+}
+
 // Both streams read the completed first row. The transfer stream writes
 // only later rows. Join before consuming them or reusing the scratch.
 fn run_overlapped(
     ops: &[Op],
     compute: &CudaStream,
-    transfer: &CudaStream,
-    stage: sys::CUfunction,
-    attention: sys::CUfunction,
+    plan: &StageTransfer,
 ) -> Result<(), BackendError> {
+    let transfer = &plan.stream;
     let mut iter = ops.iter();
     while let Some(op) = iter.next() {
-        if !matches!(op, Op::Launch{function,args,..} if *function==stage && matches!(args.last(),Some(Arg::I32(n)) if *n<0))
+        if !matches!(op, Op::Launch{function,args,..} if *function==plan.stage && matches!(args.last(),Some(Arg::I32(n)) if *n<0))
         {
             op.run(compute.cu_stream())?;
             continue;
@@ -531,7 +538,7 @@ fn run_overlapped(
         else {
             return Err(invalid("expected attention launch"));
         };
-        if *function != attention || grid.1 < 2 {
+        if *function != plan.attention || grid.1 < 2 {
             return Err(invalid("unexpected staged attention"));
         }
         let mut rest = args.clone();
@@ -550,15 +557,17 @@ fn run_overlapped(
             }
             .run(compute.cu_stream())
         };
-        transfer
-            .join(compute)
+        plan.anchor_ready
+            .record(compute)
+            .and_then(|()| transfer.wait(&plan.anchor_ready))
             .map_err(|e| driver_err("anchor ready", &e))?;
         let result = op
             .run(transfer.cu_stream())
             .and_then(|()| launch(1, args.clone()))
             .and_then(|()| {
-                compute
-                    .join(transfer)
+                plan.rows_ready
+                    .record(transfer)
+                    .and_then(|()| compute.wait(&plan.rows_ready))
                     .map_err(|e| driver_err("stage ready", &e))
             });
         if result.is_err() {
@@ -698,7 +707,7 @@ struct Prefill {
     /// Tokens a chunk takes (at most `capacity`).
     chunk: usize,
     cached: Option<(usize, Vec<Op>)>,
-    transfer: Option<(Arc<CudaStream>, sys::CUfunction, sys::CUfunction)>,
+    transfer: Option<StageTransfer>,
 }
 
 /// QSA scratch for a number of query rows (one for decode, a chunk for the
@@ -1104,6 +1113,7 @@ impl CudaBackend {
         let qsa = options.qsa;
         let packed = match std::env::var("TRITIUM_QWEN4_KV") {
             Err(std::env::VarError::NotPresent) => false,
+            Ok(v) if v == "int8" && qsa.is_none() && spec.max_context <= 2048 => false,
             Ok(v)
                 if v == "int8"
                     && qsa.is_some()
@@ -2274,13 +2284,21 @@ impl CudaBackend {
         let transfer = if host_kv && std::env::var("TRITIUM_QWEN4_QSA_ASYNC").as_deref() == Ok("1")
         {
             let k = qsa_kernels.ok_or_else(|| invalid("missing QSA"))?;
-            Some((
+            let event = || {
                 stream
+                    .context()
+                    .new_event(None)
+                    .map_err(|e| driver_err("QSA event", &e))
+            };
+            Some(StageTransfer {
+                anchor_ready: event()?,
+                rows_ready: event()?,
+                stream: stream
                     .fork()
                     .map_err(|e| driver_err("QSA transfer stream", &e))?,
-                k.stage.ok_or_else(|| invalid("missing stage"))?,
-                k.attention,
-            ))
+                stage: k.stage.ok_or_else(|| invalid("missing stage"))?,
+                attention: k.attention,
+            })
         } else {
             None
         };
@@ -4462,16 +4480,14 @@ impl Qwen4Resident {
             if let Some((_, ops)) = &prefill.cached {
                 if profile {
                     timings = Some(time_ops(&self.stream, ops.iter())?);
+                } else if let Some(plan) = &prefill.transfer
+                    && m > 1
+                {
+                    run_overlapped(ops, &self.stream, plan)?;
                 } else {
-                    if let Some((transfer, stage, attention)) = &prefill.transfer
-                        && m > 1
-                    {
-                        run_overlapped(ops, &self.stream, transfer, *stage, *attention)?;
-                    } else {
-                        let raw = self.stream.cu_stream();
-                        for op in ops {
-                            op.run(raw)?;
-                        }
+                    let raw = self.stream.cu_stream();
+                    for op in ops {
+                        op.run(raw)?;
                     }
                 }
             }

@@ -402,3 +402,22 @@ See [ADR 0208](../../docs/adr/0208-qwen4-session.md) for the optional
 encrypted slot, prefill geometry and mapped-host staging experiments.
 Run scripts/qwen4-session.py and scripts/qwen4-agent-check.py only on a
 dedicated endpoint. Both use synthetic data and simulated tool results.
+
+### Experimental QSA controls
+
+See [ADR 0209](../../docs/adr/0209-qwen4-cache.md). With the long build,
+set `TRITIUM_QWEN4_KV=int8` in both identification and server environments
+to use signed INT8 with a half-precision scale per 32 values. The dense
+tier stays FP32. At 1M the indexed KV payload would use 10.625 GiB plus
+4 GiB host headroom, before manager reserves. GPU floors are unchanged.
+Do not use with disk snapshots. Quantization can change output.
+
+`TRITIUM_QWEN4_QSA_ASYNC=1` uses a second CUDA stream during mapped-host
+prefill. It implies anchor reuse and has no effect on device-only KV.
+Unset it and `TRITIUM_QWEN4_QSA_ANCHOR` to return to basic staging.
+
+For developer verification set `TRITIUM_QWEN4_VERIFY=1` and
+`TRITIUM_QWEN4_VERIFY_QSA=1` with default FP32 QSA through 8K.
+Run the ignored qwen4_practical indexed_rollback test under GPU admission.
+Existing 2K profiles cannot enable indexed drafting. No qualified
+long-context speed profile ships with this change.
