@@ -383,5 +383,4 @@ lamu chat -m qwen4
 
 To return to interactive GPU use, set context to 32k and context_tier
 to gpu. Chat also supports /ctx 1k, /ctx 32k, /ctx 128k and /ctx max
-within the selected tier. The tier budget is conservative for shorter
-loads. The engine also enforces its own memory floor at startup.
+within the selected tier. Rescan the model after upgrading to register per-window budgets. The engine also enforces its own memory floor at startup.

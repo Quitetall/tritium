@@ -168,6 +168,23 @@ pub struct Tier {
     pub vram_bytes: Option<u64>,
     /// Host bytes the tier needs.
     pub host_bytes: Option<u64>,
+    /// Optional inclusive upper bounds for launch-specific estimates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowBudget>,
+}
+
+/// The smallest matching window replaces the tier-wide memory figures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct WindowBudget {
+    /// Largest context covered by this estimate.
+    pub max_ctx: u64,
+    /// Device memory floor.
+    pub vram_bytes: u64,
+    /// Host memory floor, zero for a device cache.
+    pub host_bytes: u64,
+    /// Cache storage precision.
+    pub kv_type: &'static str,
 }
 
 /// Context window facts.
@@ -476,6 +493,7 @@ fn bitnet(
                 max_ctx: ctx,
                 vram_bytes: Some(0),
                 host_bytes: Some(resident),
+                windows: vec![],
             },
             Tier {
                 name: "gpu",
@@ -484,6 +502,7 @@ fn bitnet(
                 // The loader reads the file into host memory, uploads and drops it;
                 // steady-state host use on CUDA is not modelled.
                 host_bytes: None,
+                windows: vec![],
             },
         ],
     };
@@ -710,6 +729,7 @@ fn bundle(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> 
             vram_bytes: Some(0),
             // The exact host forward's footprint is not modelled yet.
             host_bytes: None,
+            windows: vec![],
         },
         Tier {
             name: "gpu",
@@ -723,6 +743,7 @@ fn bundle(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> 
             // The fast tier keeps the exact host model for its fallback; its
             // host footprint is not modelled yet.
             host_bytes: None,
+            windows: vec![],
         },
     ];
     if default["present"] != Value::Bool(true) {
@@ -835,6 +856,27 @@ pub fn qwen4_floor(context: usize) -> u64 {
         32769..=131072 => 20480 << 20,
         _ => 20224 << 20,
     }
+}
+
+fn qwen4_windows(limit: usize, kv_f32: u64) -> Vec<WindowBudget> {
+    if limit <= 2048 {
+        return vec![];
+    }
+    [2048, 32768, 131072, 262144, 524288]
+        .into_iter()
+        .take_while(|&n| n < limit)
+        .chain(std::iter::once(limit))
+        .map(|n| WindowBudget {
+            max_ctx: n as u64,
+            vram_bytes: qwen4_floor(n),
+            host_bytes: if n > 131072 {
+                (n as u64) * kv_f32 / 2 + (4 << 30)
+            } else {
+                0
+            },
+            kv_type: if n > 32768 { "f16" } else { "f32" },
+        })
+        .collect()
 }
 
 fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
@@ -978,6 +1020,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             vram_bytes: Some(qwen4_floor(gpu)),
             // Host use while loading and serving is not modelled yet.
             host_bytes: None,
+            windows: qwen4_windows(gpu, kv),
         }],
     };
     if limit > gpu {
@@ -986,6 +1029,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             max_ctx: limit as u64,
             vram_bytes: Some(qwen4_floor(limit)),
             host_bytes: Some((limit as u64) * kv / 2 + (4 << 30)),
+            windows: qwen4_windows(limit, kv),
         });
     }
     // The resident path runs on CUDA only; a cuda build of `tritium-serve`
@@ -1112,6 +1156,14 @@ mod tests {
 
     #[test]
     fn qsa_memory_changes_only_at_boundaries() {
+        let windows = qwen4_windows(1048576, 40960);
+        assert_eq!(windows.len(), 6);
+        assert_eq!(windows[1].kv_type, "f32");
+        assert_eq!(windows[2].kv_type, "f16");
+        assert_eq!(windows[2].host_bytes, 0);
+        assert_eq!(windows[3].host_bytes, 9 << 30);
+        assert_eq!(windows[5].host_bytes, 24 << 30);
+        assert_eq!(qwen4_windows(32000, 40960)[1].max_ctx, 32000);
         assert_eq!(qwen4_floor(1024), qwen4_floor(2048));
         assert_eq!(qwen4_floor(2049), qwen4_floor(32768));
         assert!(qwen4_floor(32769) > qwen4_floor(32768));

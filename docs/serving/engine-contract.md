@@ -79,7 +79,7 @@ The shared route lists `greedy`, `temperature`, `top_k`, `top_p`, `min_p` and
 `seed`: `temperature` 0 is greedy, any other value samples, shaped by the
 others (see "HTTP requests (v1)" below). Qwen4 lists `greedy` only: its route
 refuses `temperature > 0` and `logprobs` (see "Greedy-only route (Qwen4)"
-below). No format serves `tools`, `vision` or `embeddings` yet.
+below). Use the reported `tools` capability for Qwen4. Vision and embeddings remain unavailable.
 
 `memory` and `context`:
 
@@ -96,18 +96,20 @@ below). No format serves `tools`, `vision` or `embeddings` yet.
 - `kv_bytes_per_token` is the K/V cache as the executor allocates it: f32 keys
   and values on every full-attention layer (BitNet: the CPU `KvCache` and the
   CUDA default `TRITIUM_KV=f32`; bundle: the fast tier; Qwen4: the resident
-  executor's dense caches).
+  executor at the GPU tier maximum).
 - `state_bytes` is fixed per-sequence state: DeltaNet convolution and recurrent
   state, the Qwen4 PLE convolution history and its MTP drafter's fixed
-  2,048-position K/V. `index_bytes_per_token` is 0 while no format serves the
-  QSA index.
+  2,048-position K/V. `index_bytes_per_token` includes the QSA index when enabled.
 - Tiers: `gpu` (everything resident on the device), `cpu` (host only; an
   addition to ADR 0200's `gpu`/`offload`, for formats a CPU build serves), and
-  `offload` (not reported yet). `vram_bytes`/`host_bytes` are
+  `offload` (mapped host KV for long Qwen4). `vram_bytes`/`host_bytes` are
   `weights_bytes + state_bytes + max_ctx * kv_bytes_per_token` on the side that
   holds the model, excluding the backend's context, scratch and allocator
   slack (a few hundred MB on CUDA). Qwen4's `gpu` tier reports the loader's
-  free-memory floor (18 GiB), which is what a launch needs. `null` marks a
+  free-memory floor at its maximum. Optional tier `windows` contain
+  `max_ctx`, `vram_bytes`, `host_bytes` and `kv_type`. Select the smallest
+  inclusive bound covering the launch context and use its budgets in
+  place of the tier estimates. With no match retain the tier estimates. `null` marks a
   footprint not modelled yet (for example host memory of a CUDA tier).
 
 ## Probe
@@ -169,12 +171,12 @@ build cannot serve exits before loading anything, with `--identify`'s `reason`:
 CPU build), `fatal[model_invalid]` (5) otherwise. An unreadable path exits 1.
 
 For Qwen4, `--ctx` sets the context the resident executor allocates, at most
-the `gpu` tier's `max_ctx` (2,048 today) and that by default; `--raw-tokens`,
+the selected tier's `max_ctx`; `--raw-tokens`,
 `--spec`, `--draft-model`, `--batch-slots` above 1 and `--kv-pool-tokens` are
 refused. The model loads on `cuda:0` of the visible devices
 (`CUDA_VISIBLE_DEVICES`). Loading fails as `backend_init` (4) when the device
 cannot be opened, `out_of_memory` (6) below the loader's free-memory floor
-(18 GiB), and `model_invalid` (5) otherwise. Requests are served by the
+for that window, and `model_invalid` (5) otherwise. Requests are served by the
 greedy-only route below. `tritium serve` (tritium-cli) runs the same loader,
 generator and route.
 
@@ -280,7 +282,7 @@ contract test keeps the two identical.
 | `verbosity` | neutral only | none (only null) |
 | `web_search_options` | neutral only | none (only null) |
 
-Tools are refused until tool calls land (ADR 0200 §4, a later change). A
+The shared route refuses tools. A
 request with `tools: []` or no tools is served.
 
 **Content.** A message's `content` is a string or an array of
@@ -314,8 +316,11 @@ unseeded requests are reproducible too. Defaults are unchanged: `temperature`
 
 Qwen4 decodes greedily only (`capabilities.sampling: ["greedy"]`). Its route
 accepts the full request shape above, with these fields reclassified; every
-other field is treated as in the shared table, including its refusals (non-empty
-`tools`, non-neutral penalties, JSON `response_format`, ...). The table is
+other field except function calls follows the shared table. When `tools`
+is advertised, the route accepts function schemas, tool messages and
+assistant call history, `parallel_tool_calls` and `tool_choice` (auto, none,
+required or named). See [native calls](../../crates/tritium-serve/README.md#qwen4-long-context-and-native-function-calls)
+for validation and streaming limits. The sampling table is
 `GREEDY_ONLY_FIELDS` in `crates/tritium-serve/src/dto.rs`; a contract test keeps
 the two identical.
 
