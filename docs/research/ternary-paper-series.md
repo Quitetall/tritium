@@ -1,5 +1,12 @@
 # Tritium research papers and experiment guide
 
+## 2026-12-31 · How long should evidence survive?
+
+[Paper III and V guide](evidence-timescale.md) reports the paired
+33.5M rate search, layer normalization, adaptive thresholds, packed
+inactive state and decay. Local writing kit and 1,713-row ledger are in
+`/mnt/data/artifacts/Tritium/keep/evidence-timescale-1230/`.
+
 ## 2026-12-30 · Evidence resets at scale
 
 [Paper III and V guide](scale-probe.md) separates gradient size,
