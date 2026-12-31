@@ -633,6 +633,7 @@ struct Prefill {
 /// QSA scratch for a number of query rows (one for decode, a chunk for the
 /// batched prefill), shared by every attention layer.
 struct QsaBuffers {
+    staged: Option<(CudaSlice<u16>, CudaSlice<u16>)>,
     /// `[rows, (heads + 1) * head_dim]`: the `index_qk_proj` output.
     qk: CudaSlice<f32>,
     /// `[rows, heads * head_dim]`: the indexer query heads, normed and rotated.
@@ -659,6 +660,7 @@ struct QsaLayer {
 /// The `q4r_qsa_*` kernels.
 #[derive(Clone, Copy)]
 struct QsaKernels {
+    stage: Option<sys::CUfunction>,
     query: sys::CUfunction,
     compress: sys::CUfunction,
     tail: sys::CUfunction,
@@ -1262,7 +1264,10 @@ impl CudaBackend {
             if let Some(half) = &half_module
                 && matches!(
                     name,
-                    "q35_attn_prep" | "q35_attn_prep_rows" | "q4r_qsa_attention_rows"
+                    "q35_attn_prep"
+                        | "q35_attn_prep_rows"
+                        | "q4r_qsa_attention_rows"
+                        | "q4r_qsa_stage"
                 )
             {
                 return half
@@ -1330,6 +1335,11 @@ impl CudaBackend {
         let k_lowrank_up = kernels.raw(resolve(&module, lowrank::LOWRANK_UP_KERNEL)?);
         let qsa_kernels = match qsa {
             Some(_) => Some(QsaKernels {
+                stage: if host_kv {
+                    Some(kernels.raw(resolve(&module, "q4r_qsa_stage")?))
+                } else {
+                    None
+                },
                 query: kernels.raw(resolve(&module, "q4r_qsa_query_rows")?),
                 compress: kernels.raw(resolve(&module, "q4r_qsa_compress_rows")?),
                 tail: kernels.raw(resolve(&module, "q4r_qsa_tail_rows")?),
@@ -1413,7 +1423,7 @@ impl CudaBackend {
 
         // The capture plan (a parity aid) keeps token-by-token prefill.
         let batched = !spec.capture_layers && experts < 1024;
-        let chunk = QWEN4_PREFILL_CHUNK.min(spec.max_context);
+        let chunk = if host_kv { 64 } else { QWEN4_PREFILL_CHUNK }.min(spec.max_context);
         let max_items = move |m: usize| {
             (m * top_k).div_ceil(SALT_V2_STREAM_ROWS_MAX as usize)
                 + experts.min(m * top_k)
@@ -1522,7 +1532,21 @@ impl CudaBackend {
                 let max_blocks = spec.max_context / qsa.compress_ratio;
                 let scratch = |rows: usize| -> Result<QsaBuffers, BackendError> {
                     let selected = rows * qsa.max_selected();
+                    let staged = if host_kv {
+                        let len = selected
+                            .checked_mul(kv_width)
+                            .ok_or_else(|| invalid("QSA staging overflow"))?;
+                        let alloc = || {
+                            stream
+                                .alloc_zeros::<u16>(len)
+                                .map_err(|e| alloc_or_backend("QSA staged KV", &e, len * 2))
+                        };
+                        Some((alloc()?, alloc()?))
+                    } else {
+                        None
+                    };
                     Ok(QsaBuffers {
+                        staged,
                         qk: zeros(
                             rows * (qsa.heads + 1) * qsa.head_dim,
                             "allocate Qwen4 QSA index_qk",
@@ -2281,6 +2305,36 @@ impl CudaBackend {
                 ],
                 phase: Qwen4ResidentPhase::AttentionCore,
             });
+            let stride = to_i32(qsa.max_selected(), "QSA selection stride")?;
+            let (key_cache, value_cache, stride) = match (&scratch.staged, kq.stage) {
+                (Some((keys, values)), Some(function)) => {
+                    let cols = to_u32(qsa.max_selected(), "QSA stage grid")?;
+                    let keys = dptr(keys, stream);
+                    let values = dptr(values, stream);
+                    ops.push(RowsOp {
+                        function,
+                        grid: Box::new(move |m| (cols, per_rows(m, 1), 1)),
+                        block: (256, 1, 1),
+                        shared: Box::new(|_| 0),
+                        args: vec![
+                            ptr(key_cache),
+                            ptr(value_cache),
+                            ptr(ctrl),
+                            ptr(dptr(&scratch.selected, stream)),
+                            ptr(keys),
+                            ptr(values),
+                            int(kv_width, "QSA KV width")?,
+                            int(ratio, "QSA ratio")?,
+                            int(qsa.block_budget(), "QSA block budget")?,
+                            fixed(Arg::I32(stride)),
+                        ],
+                        phase: Qwen4ResidentPhase::AttentionCore,
+                    });
+                    (keys, values, -stride)
+                }
+                (None, None) => (key_cache, value_cache, stride),
+                _ => return Err(invalid("missing QSA staging buffers")),
+            };
             ops.push(RowsOp {
                 function: kq.attention,
                 grid: Box::new(move |m| (attention_heads, per_rows(m, 1), 1)),
@@ -2299,7 +2353,7 @@ impl CudaBackend {
                     fixed(Arg::F32(1.0 / (spec.attention_head_dim as f32).sqrt())),
                     int(ratio, "QSA compress ratio")?,
                     int(qsa.block_budget(), "QSA block budget")?,
-                    int(qsa.max_selected(), "QSA selection stride")?,
+                    fixed(Arg::I32(stride)),
                 ],
                 phase: Qwen4ResidentPhase::AttentionCore,
             });

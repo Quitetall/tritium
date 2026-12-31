@@ -260,7 +260,9 @@ pub unsafe fn q4r_qsa_attention_rows(
     let head_dim = head_dim as usize;
     let ratio = ratio as usize;
     let block_budget = block_budget as usize;
-    let select_stride = select_stride as usize;
+    // A negative stride selects the compact device staging area.
+    let staged = select_stride < 0;
+    let select_stride = select_stride.unsigned_abs() as usize;
     static mut S: SharedArray<f32, 32> = SharedArray::UNINIT;
     let tmp = unsafe { SharedArray::as_raw_mut_ptr(&raw mut S) };
     unsafe {
@@ -276,7 +278,9 @@ pub unsafe fn q4r_qsa_attention_rows(
         let scores = DynamicSharedArray::<f32>::get();
         let mut j = tx() / 32;
         while j < count {
-            let pos = if dense {
+            let pos = if staged {
+                y() * select_stride + j
+            } else if dense {
                 j
             } else {
                 *selected.add(y() * select_stride + j) as usize
@@ -316,7 +320,9 @@ pub unsafe fn q4r_qsa_attention_rows(
         while i < head_dim {
             let mut v = 0.0;
             for j in 0..count {
-                let pos = if dense {
+                let pos = if staged {
+                    y() * select_stride + j
+                } else if dense {
                     j
                 } else {
                     *selected.add(y() * select_stride + j) as usize
@@ -325,6 +331,51 @@ pub unsafe fn q4r_qsa_attention_rows(
                     .mul_add(half(*value_cache.add((pos * n_kv + kv) * head_dim + i)), v);
             }
             *out.add(base + i) = v * f;
+            i += threads();
+        }
+    }
+}
+
+/// Fetch each selected KV row once per query, shared across all GQA heads.
+/// The host launches one block per selection slot and query row.
+#[kernel]
+pub unsafe fn q4r_qsa_stage(
+    keys: *const u16,
+    values: *const u16,
+    ctrl: *const i32,
+    selected: *const i32,
+    packed_keys: *mut u16,
+    packed_values: *mut u16,
+    width: i32,
+    ratio: i32,
+    budget: i32,
+    stride: i32,
+) {
+    unsafe {
+        let len = *ctrl.add(4 * y()) as usize + 1;
+        let ratio = ratio as usize;
+        let budget = budget as usize;
+        let dense = len / ratio <= budget;
+        let count = if dense {
+            len
+        } else {
+            budget * ratio + len % ratio
+        };
+        if bx() >= count {
+            return;
+        }
+        let j = y() * stride as usize + bx();
+        let pos = if dense {
+            bx()
+        } else {
+            *selected.add(j) as usize
+        };
+        let mut i = tx();
+        while i < width as usize {
+            let dst = j * width as usize + i;
+            let src = pos * width as usize + i;
+            *packed_keys.add(dst) = *keys.add(src);
+            *packed_values.add(dst) = *values.add(src);
             i += threads();
         }
     }

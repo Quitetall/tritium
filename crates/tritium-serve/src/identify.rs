@@ -832,7 +832,7 @@ pub fn qwen4_floor(context: usize) -> u64 {
     match context {
         0..=2048 => QWEN4_MIN_FREE_VRAM_BYTES,
         2049..=32768 => 19500 << 20,
-        32769..=131072 => 20736 << 20,
+        32769..=131072 => 20480 << 20,
         _ => 20224 << 20,
     }
 }
