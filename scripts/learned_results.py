@@ -50,7 +50,7 @@ def check_reads(d):
             )
 
 
-def check_bank(d, variant):
+def check_bank(d, variant, predictor=True):
     bf = variant in NAMES
     f, _, size = layout(
         768,
@@ -60,7 +60,8 @@ def check_bank(d, variant):
         "bf16" if bf else "rank",
         6 if variant == "bf6" else 4 if bf else 24,
     )
-    size += 2048
+    if predictor:
+        size += 2048
     if variant in BITS:
         size += 2 + f * BITS[variant] // 8
     if variant == "moments":
@@ -187,6 +188,70 @@ def verify(path, base, seed, arm):
     }
 
 
+def switches(root, ledger):
+    from learned_switch import ARMS
+
+    rows = []
+    paths = set()
+    stream = None
+    for base in (74, 113):
+        prefix = None
+        for arm in ARMS:
+            p = root / "switch" / f"{base}-{arm}.json"
+            paths.add(p)
+            d = json.loads(p.read_bytes())
+            check(
+                (d["checkpoint"], d["variant"], d["seed"], d["base"])
+                == (base, arm, 188, Study(base, arm).checkpoint()[0]),
+                "switch identity",
+            )
+            check(
+                len(d["trace"]) == 128
+                and len(d["scores"]) == 4
+                and d["final"] == mean(d["scores"][2:]),
+                "return endpoint",
+            )
+            if stream is None:
+                stream = d["stream"]
+            check(stream == d["stream"], "switch stream")
+            sig = (d["trace"][:64], d["scores"][:2])
+            if prefix is None:
+                prefix = sig
+            check(prefix == sig, "first visit drift")
+            d["events"] = [
+                {"step": i, "slot": k, "action": "allocate" if i == 32 else "reuse"}
+                for i, k in [(32, 1), (64, 0), (96, 1)]
+            ]
+            restored = check_bank(d, arm, predictor=False)
+            check(restored == (0 if arm == "rms" else 2), "return count")
+            rows.append(
+                {
+                    "base": base,
+                    "arm": arm,
+                    "scores": d["scores"],
+                    "bpb": d["final"],
+                    "restores": restored,
+                    "moves": sum(t["moves"] for t in d["trace"]),
+                    "bytes": d["used"],
+                }
+            )
+            ledger.append(
+                {
+                    "campaign": root.name,
+                    "panel": f"switch{base}",
+                    "condition": arm,
+                    "seed": 188,
+                    "base_sha256": d["base"],
+                    "endpoint": "Bash Linux 64 windows per domain",
+                    "bpb": d["final"],
+                    "source": str(p.relative_to(root)),
+                    "sha256": digest(p),
+                }
+            )
+    check(set((root / "switch").glob("*.json")) == paths, "switch inventory")
+    return rows
+
+
 def write(root, dest):
     with (root.parent / "evidence-timescale-1230/verified/all-runs.csv").open() as f:
         ledger = list(csv.DictReader(f))
@@ -250,7 +315,9 @@ def write(root, dest):
     check(
         len(paths) == 48 and paths == set((root / "runs").glob("*.json")), "inventory"
     )
+    returns = switches(root, ledger)
     dest.mkdir()
+    table(dest / "returns.csv", returns)
     table(dest / "all-runs.csv", ledger)
     table(dest / "outcomes.csv", outcomes)
     table(dest / "domains.csv", domains)
@@ -261,7 +328,7 @@ def write(root, dest):
             for arm, rows in groups.items()
         ],
     )
-    print(len(paths), len(ledger))
+    print(len(paths) + len(returns), len(ledger))
 
 
 if __name__ == "__main__":
