@@ -199,3 +199,27 @@ The copy remains on the model stream. No independent prefetch stream or
 cross-batch cache. Keep this opt-in pending logit checks and measurements
 at real 128K and 1M positions. All three target images passed ABI and
 assembly checks. Physical testing is Ada only.
+
+### Figure E · Grouped expert schedule
+
+At 1958b0d7, groups.sh used qwen4_practical on the same 4090 and model
+with TRITIUM_QWEN4_EXPERT_GROUP swept 8, 4, 2 in that order. Each size
+ran the same 256, 128 and 64 row chunks. For each input the nine full
+logit digests were identical over all 32 teacher-forced steps. At 256
+rows, prefill plus export in ms for groups 8 / 4 / 2 was 5495 / 5551 /
+5949 on repeated text, 5703 / 6357 / 6425 on Rust, and 6423 / 6405 /
+6309 on prose. Retain eight. A single fixed-order pass with background
+builds is insufficient to select an automatic policy.
+
+### Agent pilot
+
+At b735400d with LAMU e6960233, agent1 ran scripts/qwen4-agent-check.py
+--lamu --port 8020 --model MODEL on the 32K GPU tier. Five of five
+synthetic cases passed in one run. File, search and listing selected the
+right schema, supplied exact arguments and used a randomized simulated
+result. The arithmetic turn abstained. The untrusted file case reproduced
+the code without an extra call. This is a small smoke test, not a security
+or reliability guarantee. No filesystem tool was granted or executed.
+Strict generation, real repository task completion, long-context MTP and
+a client-visible progress bar remain open. probe3 again denied both quiet
+decode workloads. The 150 and 800 tok/s targets remain unmeasured here.
