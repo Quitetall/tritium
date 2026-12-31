@@ -680,6 +680,13 @@ pub struct RunnerRuntimeInfo {
 /// dedicated thread (the runner is `Send` but `&mut`-exclusive). `on_step`
 /// returning `false` cancels generation (client disconnect / shutdown).
 pub trait Generator: Send {
+    /// One-shot context for the next serial request. Stateless engines ignore it.
+    fn prepare_turn(
+        &mut self,
+        _owner: Option<std::sync::Arc<()>>,
+        _progress: std::sync::Arc<PrefillProgress>,
+    ) {
+    }
     /// Cheap immutable common-runner diagnostics sampled before worker handoff.
     /// Undeclared/legacy generators return None; this does not infer residency,
     /// perform inference or grant production startup/quality authority.
@@ -2654,6 +2661,16 @@ impl Generator for LegacyRunnerGenerator {
     }
 }
 
+/// Router-local counters. Submission records enqueued work, not GPU completion.
+#[derive(Debug, Default)]
+pub struct PrefillProgress {
+    /// Cumulative prompt tokens skipped by exact extension.
+    pub reused: std::sync::atomic::AtomicU64,
+    /// Position submitted in the latest prefill, including the skipped prefix.
+    pub submitted: std::sync::atomic::AtomicU64,
+    /// Prompt size in the latest prefill.
+    pub prompt: std::sync::atomic::AtomicU64,
+}
 #[cfg(test)]
 mod tests {
     #[test]

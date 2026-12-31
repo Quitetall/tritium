@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(serde::Deserialize)]
 pub(super) struct Wire {
     #[serde(default)]
+    pub(super) tritium_session: Option<String>,
+    #[serde(default)]
     pub(super) temperature: Option<f32>,
     messages: Vec<Value>,
     #[serde(default)]

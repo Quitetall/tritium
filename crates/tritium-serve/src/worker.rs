@@ -43,6 +43,7 @@ const PHASE_DURATION_BUCKET_US: [u64; 8] = [
 /// servers do not contaminate each other's receipts or `/metrics` output.
 #[derive(Debug, Default)]
 pub(crate) struct WorkerTelemetry {
+    pub(crate) progress: Arc<crate::generator::PrefillProgress>,
     pub(crate) queue_wait_buckets: [AtomicU64; PHASE_DURATION_BUCKET_US.len()],
     pub(crate) queue_wait_sum_us: AtomicU64,
     pub(crate) queue_wait_count: AtomicU64,
@@ -209,6 +210,7 @@ pub(crate) enum Job {
     Generate {
         /// The generation request.
         req: GenRequest,
+        session: Option<[u8; 32]>,
         /// Request span retained across the worker-thread handoff.
         request_span: tracing::Span,
         /// Admission-to-worker queue span, closed when the worker dequeues.
@@ -272,6 +274,7 @@ pub(crate) fn spawn_worker(
                     self.0.store(PHASE_IDLE, Ordering::Release);
                 }
             }
+            let mut last_owner: Option<([u8; 32], Arc<()>)> = None;
             while let Some(job) = job_rx.blocking_recv() {
                 if latch_backend_faults && backend_faulted.load(Ordering::Acquire) {
                     match job {
@@ -295,6 +298,7 @@ pub(crate) fn spawn_worker(
                 match job {
                     Job::Generate {
                         req,
+                        session,
                         request_span,
                         queue_span,
                         accepted_at,
@@ -335,6 +339,18 @@ pub(crate) fn spawn_worker(
                         // boundary.
                         let outcome = catch_unwind(AssertUnwindSafe(|| {
                             let mut final_reason = FinishReason::Stop;
+                            let previous = last_owner.take();
+                            last_owner = session.map(|key| {
+                                let owner = previous
+                                    .filter(|(k, _)| *k == key)
+                                    .map(|(_, v)| v)
+                                    .unwrap_or_default();
+                                (key, owner)
+                            });
+                            generator.prepare_turn(
+                                last_owner.as_ref().map(|(_, v)| v.clone()),
+                                telemetry.progress.clone(),
+                            );
                             let res = generator.generate_cancellable(
                                 &req,
                                 &mut |step| {
@@ -596,6 +612,7 @@ mod tests {
         );
         let (events, mut receiver) = mpsc::channel(2);
         jobs.try_send(Job::Generate {
+            session: None,
             req: GenRequest {
                 prompt_tokens: vec![1],
                 max_new: 1,
@@ -702,6 +719,7 @@ mod tests {
             2,
         );
         let job = |token, tx| Job::Generate {
+            session: None,
             req: GenRequest {
                 prompt_tokens: vec![token],
                 max_new: 1,
@@ -1002,6 +1020,7 @@ mod tests {
         );
         for (token, tx) in [(1, cancelled_tx), (2, live_tx)] {
             jobs.try_send(Job::Generate {
+                session: None,
                 req: GenRequest {
                     prompt_tokens: vec![token],
                     max_new: 1,
@@ -1060,6 +1079,7 @@ mod tests {
             stop_eos: true,
         };
         jobs.try_send(Job::Generate {
+            session: None,
             req: request.clone(),
             request_span: tracing::Span::none(),
             queue_span: tracing::Span::none(),
@@ -1068,6 +1088,7 @@ mod tests {
         })
         .unwrap();
         jobs.try_send(Job::Generate {
+            session: None,
             req: request,
             request_span: tracing::Span::none(),
             queue_span: tracing::Span::none(),

@@ -129,6 +129,9 @@ pub struct Capabilities {
     pub sampling: Vec<&'static str>,
     /// `tools` / `tool_choice`.
     pub tools: bool,
+    /// An opaque conversation hint permits exact resident prefix reuse.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session_prefix: bool,
     /// `logprobs` / `top_logprobs`.
     pub logprobs: bool,
     /// `chat_template_kwargs.enable_thinking`.
@@ -939,6 +942,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             .read_to_end(&mut raw)?;
         id.capabilities.tools = blake3::hash(&raw).to_hex().as_str()
             == "9de307c30dd92f5ab5163f76fdd278119c4a535c66c29310876d8d3deea93e5c";
+        id.capabilities.session_prefix = id.capabilities.tools;
     }
     let cfg = checkpoint.text();
     let Some(ple) = cfg.ple.as_ref() else {
