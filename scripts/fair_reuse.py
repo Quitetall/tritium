@@ -66,16 +66,23 @@ def run(root, base, folder, seed, name, rate, policy, *, study=None):
     torch.use_deterministic_algorithms(True)
     width = study.width if study else (768 if seed >= 173 else 208)
     digest, bpb, depth, heads = BASES[width]
+    experiment = getattr(study, "experiment", None)
+    if experiment:
+        digest, bpb = experiment.checkpoint()
     if hashlib.sha256(base.read_bytes()).hexdigest() != digest:
         raise ValueError("base")
     src = torch.load(base, map_location="cpu", weights_only=True)
-    train, test, meta, val = data(root, folder, 6, False)
-    for domain in ("cmake", "vim"):
-        for split, seq in (("train", train), ("eval", test)):
-            x = torch.frombuffer(
-                bytearray((folder / domain / split).read_bytes()), dtype=torch.uint8
-            ).long()
-            seq.append(windows(x, 1024) if split == "eval" else x)
+    if experiment:
+        _, _, val, meta = sp.inputs(root)
+        train, test = experiment.data(folder)
+    else:
+        train, test, meta, val = data(root, folder, 6, False)
+        for domain in ("cmake", "vim"):
+            for split, seq in (("train", train), ("eval", test)):
+                x = torch.frombuffer(
+                    bytearray((folder / domain / split).read_bytes()), dtype=torch.uint8
+                ).long()
+                seq.append(windows(x, 1024) if split == "eval" else x)
     model = sp.Transformer(width, depth, heads)
     model.load_state_dict(src["model"])
     model.requires_grad_(False)
@@ -88,6 +95,8 @@ def run(root, base, folder, seed, name, rate, policy, *, study=None):
     bank_type = study.bank if study else Bank
     bank = bank_type(width, depth, 2, CAPS[width], kind, rank, seed)
     router = ControlRouter(policy, bank)
+    if experiment:
+        experiment.attach(bank)
     if any(bank.correction(j).count_nonzero() for j in range(2)):
         raise ValueError("nonzero initial product")
     mode = study.mode if study else ("transfer" if width == 768 else "memory")
@@ -128,11 +137,17 @@ def run(root, base, folder, seed, name, rate, policy, *, study=None):
 
             @torch.no_grad()
             def predict(x=batch):
-                return [
+                scores = [
                     float(sp.loss(model, w + bank.correction(i), x)) for i in range(2)
                 ] + [float(sp.loss(model, w, x))]
 
+                if experiment:
+                    experiment.observe(x, scores, router.visits)
+                return scores
+
             router.observe(t, batch, bank, rate, predict)
+            if experiment and router.events and router.events[-1]["step"] == t:
+                experiment.event(router.events[-1])
             loss = sp.loss(model, w + bank.correction(bank.active, True), batch)
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite")
@@ -146,6 +161,11 @@ def run(root, base, folder, seed, name, rate, policy, *, study=None):
     if any(not torch.equal(v, src["model"][k]) for k, v in model.state_dict().items()):
         raise ValueError("base drift")
     return {
+        **(
+            experiment.report(model, w, bank, router, ctx, targets)
+            if experiment
+            else {}
+        ),
         **({"trace": bank.trace, "activations": bank.activations} if study else {}),
         "seed": seed,
         "name": name,
