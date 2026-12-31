@@ -89,3 +89,113 @@ free for serial and 22,450 MiB for adaptive or calibration, plus the
 host and service checks in scripts/ada_performance.py. Run cancellation
 and replay on the validated candidate separately. Do not compare the
 contended parity probe to a quiet generation run.
+
+## Resident conversation reuse and QSA diagnostics · 2026-12-31
+
+Development measurements on RTX 4090, Qwen4-35B-A3B P2 + Q8 + T2/B3,
+32K served window. See ADR 0208. Local evidence directory
+`Tritium/keep/qwen-practical-0101` under the artifact root. Each launcher
+has a matching log and exit status. The timings include whole HTTP responses,
+including tokenization and short greedy generation. They do not estimate
+decode throughput. Concurrent builds, filesystem caching and fixed ordering
+confound timing. Preserve the failures described below.
+
+### Figure A · Matched session extension
+
+Run `python scripts/qwen4-session.py --port PORT --rounds 2` on a dedicated
+server. The first prototype (session1, d98f4c25 plus dirty build 43b96011)
+and f48c401a (pack1, pinned prepack with overlap) had the same token counts.
+For pack1, 4,137 of 4,156 tokens reused, whole follow-ups 95 and 83 ms.
+Cold replays 5.514 and 5.524 s. Identical responses, including a different
+owner. Edits and owner changes had zero hits. Tool follow-ups reused
+211 of 234 tokens and reproduced ZINC-782. A single prepack startup took
+20.24 s vs 24.43 s on the earlier build. No controlled load speedup claim.
+At 128 rows (chunk128) cold replays were 5.682 and 5.715 s. Retain 256.
+Build1 failed a golden because a placeholder template advertised reuse.
+Restrict capability discovery to the pinned template. Build2 passed.
+
+With --restore, restore1 (f48c401a plus dirty build 8e68c367) inserted a
+different short conversation before each extension. Decrypted restores took
+385 and 299 ms including generation, matching cold answers. Startup with
+content hashing took 39.32 s. Writes continue on the serial worker after
+the final token. Include the next request's queue delay when comparing.
+Prototype stored 278,491,328 bytes for the final slot. The later probe saves
+only populated QSA blocks and live tail entries. No default disk caching.
+
+### Figure B · Locality, precision and phase times
+
+Use `cargo test -p tritium-serve --release --features qwen4-long --test qwen4_practical -- --ignored --nocapture`
+under GPU admission with Q pointing at the checkpoint. diag1 at 7520e705
+failed before measurement because the repeated input left a three-token
+suffix. diag2 includes the longer fixture in f3fb01a2. Binary hash starts
+1a39b2ab. Test 4,097 prefix tokens followed by 32 teacher-forced positions
+per input. Restored logits matched every bit. Chunks 256, 128 and 64
+produced equal logits. Probe only the last indexed layer's consecutive
+decode selections. Round existing FP32 prefix KV symmetrically in groups
+of 64, restore independently per arm and leave subsequent rows FP32.
+
+| Input | Adjacent overlap / 63,534 | INT8 mean KL | INT4 mean KL | Top-1 matches per arm / 32 |
+|---|---:|---:|---:|---:|
+| Repeated word | 61,139 | 0.0000074 | 0.0000549 | 32 |
+| Rust | 52,599 | 0.0010951 | 0.0070589 | 30 |
+| Prose | 52,483 | 0.0017008 | 0.0073844 | 32 |
+
+These are software rounding tests. No packed capacity or speed inference.
+Repeat with all layers, multi-document contexts, repeated random order
+and the host tier before sizing a cache. A 256-token profile at position
+3,841 attributed 149–153 ms of 350–352 ms to experts across these three
+inputs. Measure grouping by expert before changing the production kernel.
+Full timings including export and per-phase breakdown are in diag2.log.
+
+### Figure C · Installed service and cancellation
+
+LAMU e6960233 with Tritium f3fb01a2, same GPU, 32K, no disk cache.
+Run scripts/qwen4-session.py --lamu --port 8020 --model MODEL --rounds 2
+with the authenticated local API. In installed1 the 4,324-token follow-up
+took 142 and 123 ms vs 5.778 and 5.808 s cold, four output tokens each.
+Engine counter deltas were 4,305 on extension and 379 on the first tool
+follow-up (live-metrics). Cross-owner times were 5.798 and 5.814 s.
+This measures repeated-text turns with exactly preserved histories.
+Real edits, changed injected context and normalized tool syntax can miss.
+LAMU's cache_prompt flag describes a separate llama.cpp facility.
+
+For cancel1 disconnect during the first 1,024 submitted positions of
+30,025, then immediately request a short completion. It finished in
+1.693 s with zero reused tokens. These are submission counters rather
+than completed CUDA work. final1 failed the legacy drain test. f3fb01a2
+preserved existing unscoped terminal handling, and final2 passed.
+The worker cancels between batches. Client progress UI remains open.
+
+### Follow-up experiments
+
+The existing q4r_group_experts launch groups routed slots in items of up
+to eight and the uniform P2 path processes pairs. Measure item occupancy,
+projection bandwidth and occupancy at wider tile sizes. Compare 128 and
+256 rows in randomized order. Kernel profiles include instrumentation
+and do not justify a fixed tile winner. The two initial ada_performance
+probes denied serial, adaptive, calibration and BitNet. Preserve the 2K
+MTP gate until rollback covers QSA and longer contexts. A complete agent
+study still needs grammar-constrained decoding and end-to-end task scores.
+
+### Figure D · Device reuse inside a mapped-host batch
+
+Using 2e0634b9, repeat the mapped and reverse launchers with
+TRITIUM_QWEN4_QSA_ANCHOR=0 and 1, same pinned overlapped prepack, 262,144
+allocated tokens. Compare answer, input digest, prompt length and generation
+length before timing. The two codes appear before and after the filler.
+Both settings recovered ruby and navy in all cases. Each cell shows whole
+seconds in the initial order then the reverse order.
+
+| Filler | Tokens | Original stage | Reuse first query |
+|---|---:|---:|---:|
+| Repeated word | 4,182 | 12.79 / 11.99 | 7.59 / 7.51 |
+| Serving contract | 4,944 | 18.00 / 16.26 | 9.69 / 9.20 |
+| Rust | 4,291 | 13.89 / 12.71 | 8.01 / 8.30 |
+| Longer prose, reverse run only | 14,730 | 49.04 | 36.62 |
+
+The indexer selects in ascending order, so a binary search of the staged
+first query can serve a later row without rereading the mapped source.
+The copy remains on the model stream. No independent prefetch stream or
+cross-batch cache. Keep this opt-in pending logit checks and measurements
+at real 128K and 1M positions. All three target images passed ABI and
+assembly checks. Physical testing is Ada only.
