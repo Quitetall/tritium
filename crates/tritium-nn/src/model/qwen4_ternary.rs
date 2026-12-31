@@ -2539,6 +2539,26 @@ mod resident {
             self.executor.position()
         }
 
+        /// Restore authenticated state and rebuild the PLE n-gram history.
+        ///
+        /// # Errors
+        /// Rejects tokens outside the vocabulary or an incompatible device image.
+        pub fn restore_sequence(&mut self, tokens: &[u32], state: &[u8]) -> Result<(), NnError> {
+            if tokens.iter().any(|&t| t >= self.vocab) {
+                return Err(NnError::Backend("invalid Qwen4 checkpoint tokens".into()));
+            }
+            self.executor
+                .import_sequence(tokens.len(), state)
+                .map_err(backend_error)?;
+            if let Some(ple) = &mut self.ple {
+                ple.context.fill(ple.hasher.eos_token_id());
+                for (dst, &t) in ple.context.iter_mut().rev().zip(tokens.iter().rev()) {
+                    *dst = i64::from(t);
+                }
+            }
+            Ok(())
+        }
+
         /// Start a new sequence.
         ///
         /// # Errors

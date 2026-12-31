@@ -13,3 +13,30 @@ length. Submission is not a CUDA fence. Disconnect signals the CUDA thread
 between submitted batches. Already submitted work can finish. The optional
 TRITIUM_QWEN4_PREFILL_CHUNK caps batched rows within allocated capacity.
 Keep admission floors, precision and MTP admission unchanged.
+
+## Optional encrypted slot
+
+On Unix the long build may opt into one encrypted slot in an existing
+private TRITIUM_QWEN4_SNAPSHOT_DIR with a dedicated random 32-byte key
+(hex via TRITIUM_QWEN4_SNAPSHOT_KEY from a secrets manager). Leave unset
+by default. Do not share the directory between processes. Only the pinned
+T2 model path through 32K without a draft is in scope. Use a trusted flat
+checkpoint directory. The initial content hash covers the checkpoint,
+source config, tokenizer, template and executable. It adds cold load time.
+The existing caller hint binds the slot to a conversation, so restarting
+LAMU rotates the scope. Never reuse a session ID across principals.
+
+After an eligible completed turn of at least 2048 consumed tokens, seal
+a single image with ring ChaCha20-Poly1305 and a fresh random nonce.
+Atomic replacement needs room for two images on disk. Reserve an extra
+4 GiB host RAM for transient copies. Authentication or prefix mismatch
+is a cache miss. Rebuild PLE history from authenticated tokens and
+restore DeltaNet, PLE convolution, QSA and populated KV through fixed
+executor-owned ranges. No mapped KV or draft state. The format is
+experimental, version-bound, has no migration and can be discarded.
+Disable by unsetting the directory and restart to clear in-memory state.
+The slot persists until overwritten or removed by its owner.
+
+Nested tool arguments now check required properties, additionalProperties,
+array items and length, primitive types, const and enum when present.
+Strict schemas and grammar-constrained decoding remain outside this subset.

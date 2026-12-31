@@ -50,6 +50,7 @@ use super::salt_v2_runtime::{
 };
 use super::*;
 
+mod checkpoint;
 mod lowrank;
 use lowrank::{LayerCorrections, LowRank, Site};
 pub use lowrank::{
@@ -876,6 +877,7 @@ pub struct Qwen4Resident {
     _rotation: Vec<RotationScratch>,
     /// QSA scratch (decode, then the batched prefill's), when built with QSA.
     _qsa: Vec<QsaBuffers>,
+    qsa_shape: Option<(usize, usize, usize)>,
     buffers: Buffers,
     /// Every state buffer `reset` zeroes.
     resettable: Vec<(sys::CUdeviceptr, usize)>,
@@ -3956,6 +3958,7 @@ impl CudaBackend {
                 all
             },
             _rotation: rot_buffers.into_iter().chain(rot_rows).collect(),
+            qsa_shape: qsa.map(|s| (s.head_dim, s.compress_ratio, s.budget)),
             _qsa: qsa_buffers.map_or_else(Vec::new, |(decode, prefill)| {
                 let mut all = vec![decode];
                 all.extend(prefill);

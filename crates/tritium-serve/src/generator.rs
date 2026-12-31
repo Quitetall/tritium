@@ -684,6 +684,7 @@ pub trait Generator: Send {
     fn prepare_turn(
         &mut self,
         _owner: Option<std::sync::Arc<()>>,
+        _scope: Option<[u8; 32]>,
         _progress: std::sync::Arc<PrefillProgress>,
     ) {
     }

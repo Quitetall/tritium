@@ -349,6 +349,7 @@ pub(crate) fn spawn_worker(
                             });
                             generator.prepare_turn(
                                 last_owner.as_ref().map(|(_, v)| v.clone()),
+                                session,
                                 telemetry.progress.clone(),
                             );
                             let res = generator.generate_cancellable(
@@ -407,6 +408,11 @@ pub(crate) fn spawn_worker(
                             prefill_span.record("duration_us", elapsed.as_micros() as u64);
                         }
                         match outcome {
+                            Ok((Ok(()), _))
+                                if draining.load(Ordering::Acquire) && emitted_tokens == 0 =>
+                            {
+                                let _ = tx.try_send(GenEvent::Error("server draining".to_owned()));
+                            }
                             Ok((Ok(()), final_reason)) => {
                                 let _ = tx.try_send(GenEvent::Done(final_reason));
                             }

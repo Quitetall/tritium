@@ -95,6 +95,7 @@ blake3 = "1"
 ciborium = "0.2.2"
 serde_json_canonicalizer = "=0.4.1"
 getrandom = "0.4.3"
+ring = "0.17.14"
 half = "2"
 # Unix retained-source admission uses safe std OpenOptions with platform flags.
 # Reuse the already locked version; no project-owned raw FFI is introduced.

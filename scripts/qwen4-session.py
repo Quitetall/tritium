@@ -16,6 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", default="qwen4")
+    parser.add_argument("--restore", action="store_true")
     parser.add_argument("--lamu", action="store_true")
     parser.add_argument("--repeat", type=int, default=4096)
     parser.add_argument("--rounds", type=int, default=1)
@@ -88,7 +89,9 @@ def main():
             answer,
             {"role": "user", "content": "Repeat the code. One word."},
         ]
-        warm = ask("extend", extended, a, True)
+        if args.restore:
+            ask("evict", [{"role": "user", "content": "Say hello."}], b)
+        warm = ask("restore" if args.restore else "extend", extended, a, True)
         other = ask("other-owner", extended, b)
         edited = [{"role": "user", "content": text.replace("sapphire", "amber")}]
         changed = ask("edited", edited, b)

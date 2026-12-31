@@ -5231,6 +5231,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "ring",
  "serde",
  "serde_json",
  "tokenizers",
