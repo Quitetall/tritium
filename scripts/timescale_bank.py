@@ -82,6 +82,17 @@ class EvidenceBank(ProbeBank):
             return self.thresholds[k].int()
         return torch.full((self.depth, 1), 64, dtype=torch.int32)
 
+    def archive(self):
+        self.saved.copy_(encode(self.state))
+
+    def recover(self):
+        return decode(self.saved)
+
+    def rescale(self, grad, h, prior):
+        return torch.div(
+            self.state.view_as(grad).int() * h, prior, rounding_mode="trunc"
+        )
+
     def activate(self, k, rate):
         prev = self.active
         new = k in self.replaced
@@ -90,10 +101,10 @@ class EvidenceBank(ProbeBank):
             self.thresholds[k].fill_(64)
         if prev is not None and prev != k and self.saved is not None:
             if not new and self.inactive == k:
-                recovered = decode(self.saved).view(self.depth, -1)
+                recovered = self.recover().view(self.depth, -1)
                 trits = unpack(self.payload[k]).view_as(recovered)
                 restored = project(trits, recovered, self.bounds(k))
-            self.saved.copy_(encode(self.state))
+            self.archive()
             self.inactive = prev
         super().activate(k, rate)
         a = self.activations[-1]
@@ -129,9 +140,7 @@ class EvidenceBank(ProbeBank):
             h = (64 * (rms / 3e-5).sqrt()).round().clamp(40, 64).int()
             prior = self.bounds(self.active)
             old = self.live.detach().to(torch.int8).view_as(grad)
-            residual = torch.div(
-                self.state.view_as(grad).int() * h, prior, rounding_mode="trunc"
-            )
+            residual = self.rescale(grad, h, prior)
             residual = project(old, residual, h)
             new, state = adaptive_step(old, grad, residual, h, rate, rng)
             self.thresholds[self.active].copy_(h)

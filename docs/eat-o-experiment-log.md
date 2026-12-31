@@ -13,6 +13,13 @@ verification, matched-work comparisons, and release qualification remain distinc
 No failed or inconclusive run should be silently dropped. Corrections should be
 new entries referencing the original run, not edits to frozen receipts.
 
+## 2026-12-31 · Evidence identity and predictive reads
+
+[Paper III and V guide](research/learned-evidence.md) covers two bases,
+eight new domains, byte-matched LoRA, shuffled and compressed residuals,
+stochastic rescaling and learned retrieval. Local figures and 1,771-row
+ledger are under `/mnt/data/artifacts/Tritium/keep/learned-evidence-1231/`.
+
 ## 2026-12-31 · How long should evidence survive?
 
 [Paper III and V guide](research/evidence-timescale.md) reports the paired
