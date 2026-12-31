@@ -21,6 +21,8 @@ use crate::{FinishReason, GenError, GenRequest, Generator, Sampling, Step};
 #[serde(deny_unknown_fields)]
 struct Profile {
     version: u32,
+    #[serde(default)]
+    context: Option<usize>,
     device: String,
     prepack: String,
     draft: std::path::PathBuf,
@@ -104,7 +106,7 @@ fn dispatch(
     use tritium_spec::TernaryBackend;
     let path = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_MTP_PROFILE")?);
     if !path.is_absolute()
-        || context != 2048
+        || !(2048..=8192).contains(&context)
         // Match the benchmark's 22,000 MiB floor, not 22 GiB. This sample
         // is after CUDA context creation; also check current headroom below.
         || free < 22_000 << 20
@@ -118,7 +120,17 @@ fn dispatch(
     }
     let p: Profile = serde_json::from_slice(&bytes).ok()?;
     let pin = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_PREPACK")?);
-    if p.version != 1
+    let qualified = match p.version {
+        1 => context == 2048 && p.context.is_none(),
+        2 => {
+            context > 2048
+                && p.context == Some(context)
+                && !crate::identify::packed_kv()
+                && std::env::var("TRITIUM_QWEN4_VERIFY_QSA").as_deref() == Ok("1")
+        }
+        _ => false,
+    };
+    if !qualified
         || p.device != cuda.capabilities().device_name
         || pin.file_name()?.to_str()? != p.prepack
     {
@@ -475,7 +487,13 @@ impl Qwen4Resident {
                 })
                 .unwrap_or(0)
                 * 1024;
-            let required = context as u64 * 20480 + (4u64 << 30);
+            let required = context as u64
+                * (if crate::identify::packed_kv() {
+                    10880
+                } else {
+                    20480
+                })
+                + (4u64 << 30);
             if available < required {
                 return Err(Qwen4Error::InsufficientMemory(format!(
                     "offloaded QSA requires {} MiB available host memory",

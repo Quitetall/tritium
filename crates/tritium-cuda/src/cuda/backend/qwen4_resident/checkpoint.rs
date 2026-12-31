@@ -15,7 +15,7 @@ impl Qwen4Resident {
             for kv in &layer._kv {
                 let bytes = match kv {
                     Kv::Device(v) => v.len() * 4,
-                    Kv::Half(v) => v.len() * 2,
+                    Kv::Int8(v) | Kv::Half(v) => v.len() * 2,
                     Kv::Host(_) => return Err(invalid("mapped KV snapshots are not supported")),
                 };
                 regions.push((kv.ptr(&self.stream), bytes / self.max_context * position));

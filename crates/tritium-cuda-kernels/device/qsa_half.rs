@@ -83,6 +83,38 @@ fn narrow(x: f32) -> u16 {
     }
     y
 }
+// A packed row consists of 32 signed bytes followed by an FP16 scale.
+// Aligned warp groups are independent. The sign bit of the KV head count
+// marks this storage format without changing the launch layout.
+#[device]
+unsafe fn store_kv(ptr: *mut u16, i: usize, x: f32, packed: bool) {
+    unsafe {
+        if packed {
+            let peak = warp::<true>(x.abs());
+            let bits = narrow((peak / 127.0).max(0.000000059604645));
+            let base = ptr.add(i / 32 * 17);
+            if lane() == 0 {
+                *base.add(16) = bits;
+            }
+            *base.cast::<i8>().add(i % 32) = (x / half(bits)).round().max(-127.).min(127.) as i8;
+        } else {
+            *ptr.add(i) = narrow(x);
+        }
+    }
+}
+
+#[device]
+unsafe fn load_kv(ptr: *const u16, i: usize, packed: bool) -> f32 {
+    unsafe {
+        if packed {
+            let base = ptr.add(i / 32 * 17);
+            *base.cast::<i8>().add(i % 32) as f32 * half(*base.add(16))
+        } else {
+            half(*ptr.add(i))
+        }
+    }
+}
+
 #[device]
 unsafe fn prep(
     qg: *const f32,
@@ -104,6 +136,8 @@ unsafe fn prep(
     t: usize,
     tmp: *mut f32,
 ) {
+    let packed = kv & 0x80000000 != 0;
+    let kv = kv & 0x7fffffff;
     let lanes = DynamicSharedArray::<f32>::get();
     let j = tx();
     let query = bx() < heads;
@@ -120,7 +154,7 @@ unsafe fn prep(
                 *gout.add(at) = *qg.add((t * heads + h) * 2 * dim + j + dim);
             } else {
                 value = *k.add(kv_at);
-                *vc.add(dst) = narrow(*v.add(kv_at));
+                store_kv(vc, dst, *v.add(kv_at), packed);
             }
         }
         let inv = inv(reduce::<false>(value * value, tmp) / dim as f32 + eps);
@@ -148,7 +182,7 @@ unsafe fn prep(
             if query {
                 *qout.add(at) = rotated;
             } else {
-                *kc.add(dst) = narrow(rotated);
+                store_kv(kc, dst, rotated, packed);
             }
         }
     }
@@ -255,8 +289,10 @@ pub unsafe fn q4r_qsa_attention_rows(
     block_budget: i32,
     select_stride: i32,
 ) {
-    let n_head = n_head as usize;
-    let n_kv = n_kv as usize;
+    let row = y() + (n_head < 0) as usize;
+    let n_head = n_head.unsigned_abs() as usize;
+    let packed = n_kv < 0;
+    let n_kv = n_kv.unsigned_abs() as usize;
     let head_dim = head_dim as usize;
     let ratio = ratio as usize;
     let block_budget = block_budget as usize;
@@ -266,30 +302,32 @@ pub unsafe fn q4r_qsa_attention_rows(
     static mut S: SharedArray<f32, 32> = SharedArray::UNINIT;
     let tmp = unsafe { SharedArray::as_raw_mut_ptr(&raw mut S) };
     unsafe {
-        let len = *ctrl.add(4 * y()) as usize + 1;
+        let len = *ctrl.add(4 * row) as usize + 1;
         let dense = len / ratio <= block_budget;
         let count = if dense {
             len
         } else {
             block_budget * ratio + len % ratio
         };
-        let base = (y() * n_head + bx()) * head_dim;
+        let base = (row * n_head + bx()) * head_dim;
         let kv = bx() / (n_head / n_kv);
         let scores = DynamicSharedArray::<f32>::get();
         let mut j = tx() / 32;
         while j < count {
             let pos = if staged {
-                y() * select_stride + j
+                row * select_stride + j
             } else if dense {
                 j
             } else {
-                *selected.add(y() * select_stride + j) as usize
+                *selected.add(row * select_stride + j) as usize
             };
             let mut i = lane();
             let mut dot = 0.0;
             while i < head_dim {
-                dot = (*query.add(base + i))
-                    .mul_add(half(*key_cache.add((pos * n_kv + kv) * head_dim + i)), dot);
+                dot = (*query.add(base + i)).mul_add(
+                    load_kv(key_cache, (pos * n_kv + kv) * head_dim + i, packed),
+                    dot,
+                );
                 i += 32;
             }
             let v = warp::<false>(dot);
@@ -321,14 +359,16 @@ pub unsafe fn q4r_qsa_attention_rows(
             let mut v = 0.0;
             for j in 0..count {
                 let pos = if staged {
-                    y() * select_stride + j
+                    row * select_stride + j
                 } else if dense {
                     j
                 } else {
-                    *selected.add(y() * select_stride + j) as usize
+                    *selected.add(row * select_stride + j) as usize
                 };
-                v = (*scores.add(j))
-                    .mul_add(half(*value_cache.add((pos * n_kv + kv) * head_dim + i)), v);
+                v = (*scores.add(j)).mul_add(
+                    load_kv(value_cache, (pos * n_kv + kv) * head_dim + i, packed),
+                    v,
+                );
             }
             *out.add(base + i) = v * f;
             i += threads();
@@ -354,6 +394,8 @@ pub unsafe fn q4r_qsa_stage(
     stride: i32,
 ) {
     unsafe {
+        let packed = width < 0;
+        let width = width.unsigned_abs() as usize;
         let cached = stride < 0;
         let stride = stride.unsigned_abs() as usize;
         let row = y() + cached as usize;
@@ -407,11 +449,16 @@ pub unsafe fn q4r_qsa_stage(
             }
         }
         let mut i = tx();
-        while i < width as usize {
-            let dst = j * width as usize + i;
-            let src = src_row * width as usize + i;
-            *packed_keys.add(dst) = *source_keys.add(src);
-            *packed_values.add(dst) = *source_values.add(src);
+        while i < width {
+            let dst = j * width + i;
+            let src = src_row * width + i;
+            if packed && source_keys == keys {
+                *packed_keys.add(dst) = narrow(load_kv(keys, src, true));
+                *packed_values.add(dst) = narrow(load_kv(values, src, true));
+            } else {
+                *packed_keys.add(dst) = *source_keys.add(src);
+                *packed_values.add(dst) = *source_values.add(src);
+            }
             i += threads();
         }
     }

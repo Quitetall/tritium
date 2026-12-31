@@ -861,7 +861,11 @@ pub fn qwen4_floor(context: usize) -> u64 {
     }
 }
 
-fn qwen4_windows(limit: usize, kv_f32: u64) -> Vec<WindowBudget> {
+pub(crate) fn packed_kv() -> bool {
+    cfg!(feature = "qwen4-long") && std::env::var("TRITIUM_QWEN4_KV").as_deref() == Ok("int8")
+}
+
+fn qwen4_windows(limit: usize, kv_f32: u64, packed: bool) -> Vec<WindowBudget> {
     if limit <= 2048 {
         return vec![];
     }
@@ -873,11 +877,23 @@ fn qwen4_windows(limit: usize, kv_f32: u64) -> Vec<WindowBudget> {
             max_ctx: n as u64,
             vram_bytes: qwen4_floor(n),
             host_bytes: if n > 131072 {
-                (n as u64) * kv_f32 / 2 + (4 << 30)
+                (n as u64)
+                    * (if packed {
+                        kv_f32 / 128 * 34
+                    } else {
+                        kv_f32 / 2
+                    })
+                    + (4 << 30)
             } else {
                 0
             },
-            kv_type: if n > 32768 { "f16" } else { "f32" },
+            kv_type: if packed && n > 2048 {
+                "int8"
+            } else if n > 32768 {
+                "f16"
+            } else {
+                "f32"
+            },
         })
         .collect()
 }
@@ -1010,8 +1026,15 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
     };
     let limit = qwen4_limit(&checkpoint);
     let gpu = limit.min(131072);
+    let packed = packed_kv();
     if limit > 2048 {
-        id.memory.kv_bytes_per_token = Some(if gpu > 32768 { kv / 2 } else { kv });
+        id.memory.kv_bytes_per_token = Some(if packed {
+            kv / 128 * 34
+        } else if gpu > 32768 {
+            kv / 2
+        } else {
+            kv
+        });
         id.memory.index_bytes_per_token = Some(attention * 128);
     }
     id.context = Context {
@@ -1024,7 +1047,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             vram_bytes: Some(qwen4_floor(gpu)),
             // Host use while loading and serving is not modelled yet.
             host_bytes: None,
-            windows: qwen4_windows(gpu, kv),
+            windows: qwen4_windows(gpu, kv, packed),
         }],
     };
     if limit > gpu {
@@ -1032,8 +1055,10 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             name: "offload",
             max_ctx: limit as u64,
             vram_bytes: Some(qwen4_floor(limit)),
-            host_bytes: Some((limit as u64) * kv / 2 + (4 << 30)),
-            windows: qwen4_windows(limit, kv),
+            host_bytes: Some(
+                (limit as u64) * (if packed { kv / 128 * 34 } else { kv / 2 }) + (4 << 30),
+            ),
+            windows: qwen4_windows(limit, kv, packed),
         });
     }
     // The resident path runs on CUDA only; a cuda build of `tritium-serve`
@@ -1160,14 +1185,18 @@ mod tests {
 
     #[test]
     fn qsa_memory_changes_only_at_boundaries() {
-        let windows = qwen4_windows(1048576, 40960);
+        let compact = qwen4_windows(1048576, 40960, true);
+        assert_eq!(compact[0].kv_type, "f32");
+        assert_eq!(compact[1].kv_type, "int8");
+        assert_eq!(compact[5].host_bytes, (10880 << 20) + (4 << 30));
+        let windows = qwen4_windows(1048576, 40960, false);
         assert_eq!(windows.len(), 6);
         assert_eq!(windows[1].kv_type, "f32");
         assert_eq!(windows[2].kv_type, "f16");
         assert_eq!(windows[2].host_bytes, 0);
         assert_eq!(windows[3].host_bytes, 9 << 30);
         assert_eq!(windows[5].host_bytes, 24 << 30);
-        assert_eq!(qwen4_windows(32000, 40960)[1].max_ctx, 32000);
+        assert_eq!(qwen4_windows(32000, 40960, false)[1].max_ctx, 32000);
         assert_eq!(qwen4_floor(1024), qwen4_floor(2048));
         assert_eq!(qwen4_floor(2049), qwen4_floor(32768));
         assert!(qwen4_floor(32769) > qwen4_floor(32768));

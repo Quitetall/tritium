@@ -247,8 +247,15 @@ impl Qwen4Resident {
         Ok(states)
     }
 
+    /// Partial acceptance on indexed attention requires replaying the accepted
+    /// inputs after restoring the unfinished index tail.
+    #[must_use]
+    pub fn needs_index_replay(&self) -> bool {
+        self.qsa_shape.is_some()
+    }
+
     /// Start a single provisional block. KV is append-only, hence only
-    /// recurrence and convolution spans need copies; QSA is not admitted.
+    /// recurrence, convolution and unfinished QSA tails need copies.
     #[doc(hidden)]
     pub fn save_verify_state(&mut self) -> Result<(), BackendError> {
         self.prepare_snapshot()?;
@@ -318,6 +325,9 @@ impl Qwen4Resident {
     /// already correct by causality. Nothing may reuse row scratch in between.
     #[doc(hidden)]
     pub fn repair_verify_prefix(&mut self, keep: usize) -> Result<(), BackendError> {
+        if self.qsa_shape.is_some() {
+            return Err(invalid("QSA requires full committed row replay"));
+        }
         let v = self
             .verification
             .as_ref()
@@ -383,7 +393,7 @@ impl Qwen4Resident {
             .capacity;
         for n in 1..=MAX_ROWS.min(capacity) {
             self.prepare_rows(n)?;
-            if n > 1 {
+            if n > 1 && self.qsa_shape.is_none() {
                 self.prepare_repair(n - 1)?;
             }
         }

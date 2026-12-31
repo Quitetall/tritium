@@ -123,3 +123,119 @@ fn qsa_prefix_and_kv() {
         println!("profile {case} {total} {phases:?}");
     }
 }
+
+#[test]
+#[ignore = "exclusive GPU, QSA verifier and optional compact MTP draft"]
+fn indexed_rollback() {
+    let assets =
+        tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: 8192,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model =
+        Qwen4TernaryResident::load_qsa(&assets.checkpoint, &cuda, Some(assets.table), &options)
+            .unwrap();
+    let tokens = assets
+        .tokenizer
+        .encode(include_str!("../src/qwen4/resident.rs"))
+        .unwrap();
+    let prefix = &tokens[..4095];
+    model.feed_batch(prefix).unwrap();
+    let mut current = tokens[4095];
+    let mut reference = vec![];
+    for _ in 0..40 {
+        let logits = model.step_logits(current).unwrap();
+        current = best(&logits) as u32;
+        reference.push((current, logits));
+    }
+    for keep in 1..=4 {
+        model.reset().unwrap();
+        model.feed_batch(prefix).unwrap();
+        let mut input = [tokens[4095], reference[0].0, reference[1].0, reference[2].0];
+        if keep < 4 {
+            input[keep] = (input[keep] + 1) % 10000;
+        }
+        let got = model.verify_mtp(&input).unwrap();
+        assert_eq!(
+            got,
+            reference[..keep].iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+        assert_eq!(model.position(), 4095 + keep);
+        for i in keep..keep + 8 {
+            let out = model.step_logits(reference[i - 1].0).unwrap();
+            assert!(
+                out.iter()
+                    .zip(&reference[i].1)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "keep={keep} at {i}"
+            );
+        }
+        println!("rollback keep={keep} passed");
+    }
+    if let Ok(draft) = std::env::var("QKV_DRAFT") {
+        model.reset().unwrap();
+        model
+            .attach_mtp(
+                &cuda,
+                Path::new(&draft),
+                Some(Path::new(&std::env::var("QKV_COMPACT").unwrap())),
+            )
+            .unwrap();
+        let mut pending = vec![model.prefill_mtp(&tokens[..4096]).unwrap()];
+        let mut seen = 0;
+        while seen < 32 {
+            for &id in &pending {
+                assert_eq!(id, reference[seen].0);
+                seen += 1;
+            }
+            let mut chain = vec![*pending.last().unwrap()];
+            chain.extend(model.executor_mut().mtp_propose(&pending, 3).unwrap());
+            pending = model.verify_mtp(&chain).unwrap();
+        }
+        println!("draft parity {seen} tokens");
+    }
+}
+
+/// Cross-process probe for cache formats and schedules. Never saves prompts
+/// or logits. The selected cache and stream mode are set before model load.
+#[test]
+#[ignore = "exclusive GPU, QSA cache comparison"]
+fn cache_logits() {
+    let assets =
+        tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: std::env::var("CTX").unwrap().parse().unwrap(),
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model =
+        Qwen4TernaryResident::load_qsa(&assets.checkpoint, &cuda, Some(assets.table), &options)
+            .unwrap();
+    for text in [
+        include_str!("../src/qwen4/resident.rs"),
+        include_str!("../../../docs/serving/engine-contract.md"),
+    ] {
+        let tokens = assets.tokenizer.encode(text).unwrap();
+        for n in [2049, 4097] {
+            model.reset().unwrap();
+            model.feed_batch(&tokens[..n]).unwrap();
+            let mut hash = blake3::Hasher::new();
+            let mut top = Vec::new();
+            let mut nll = 0.;
+            for pair in tokens[n..n + 33].windows(2) {
+                let row = model.step_logits(pair[0]).unwrap();
+                top.push(best(&row));
+                nll -= distribution(&row)[pair[1] as usize].ln();
+                for v in row {
+                    hash.update(&v.to_le_bytes());
+                }
+            }
+            assert!(nll.is_finite());
+            println!("cache {n} {} {} {:?}", hash.finalize(), nll / 32., top);
+        }
+    }
+}

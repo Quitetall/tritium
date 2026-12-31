@@ -501,6 +501,75 @@ impl Op {
     }
 }
 
+// Both streams read the completed first row. The transfer stream writes
+// only later rows. Join before consuming them or reusing the scratch.
+fn run_overlapped(
+    ops: &[Op],
+    compute: &CudaStream,
+    transfer: &CudaStream,
+    stage: sys::CUfunction,
+    attention: sys::CUfunction,
+) -> Result<(), BackendError> {
+    let mut iter = ops.iter();
+    while let Some(op) = iter.next() {
+        if !matches!(op, Op::Launch{function,args,..} if *function==stage && matches!(args.last(),Some(Arg::I32(n)) if *n<0))
+        {
+            op.run(compute.cu_stream())?;
+            continue;
+        }
+        let att = iter
+            .next()
+            .ok_or_else(|| invalid("missing staged attention"))?;
+        let Op::Launch {
+            function,
+            grid,
+            block,
+            shared,
+            args,
+            ..
+        } = att
+        else {
+            return Err(invalid("expected attention launch"));
+        };
+        if *function != attention || grid.1 < 2 {
+            return Err(invalid("unexpected staged attention"));
+        }
+        let mut rest = args.clone();
+        let Some(Arg::I32(heads)) = rest.get_mut(6) else {
+            return Err(invalid("missing head count"));
+        };
+        *heads = -*heads;
+        let launch = |rows, args| {
+            Op::Launch {
+                function: *function,
+                grid: (grid.0, rows, grid.2),
+                block: *block,
+                shared: *shared,
+                args,
+                phase: Qwen4ResidentPhase::AttentionCore,
+            }
+            .run(compute.cu_stream())
+        };
+        transfer
+            .join(compute)
+            .map_err(|e| driver_err("anchor ready", &e))?;
+        let result = op
+            .run(transfer.cu_stream())
+            .and_then(|()| launch(1, args.clone()))
+            .and_then(|()| {
+                compute
+                    .join(transfer)
+                    .map_err(|e| driver_err("stage ready", &e))
+            });
+        if result.is_err() {
+            let _ = transfer.synchronize();
+        }
+        result?;
+        launch(grid.1 - 1, rest)?;
+    }
+    Ok(())
+}
+
 /// A launch dimension, size or argument of the batched prefill plan that depends
 /// on the chunk's token count.
 type RowsFn<T> = Box<dyn Fn(usize) -> T>;
@@ -629,6 +698,7 @@ struct Prefill {
     /// Tokens a chunk takes (at most `capacity`).
     chunk: usize,
     cached: Option<(usize, Vec<Op>)>,
+    transfer: Option<(Arc<CudaStream>, sys::CUfunction, sys::CUfunction)>,
 }
 
 /// QSA scratch for a number of query rows (one for decode, a chunk for the
@@ -736,6 +806,7 @@ struct LayerState {
 enum Kv {
     Device(CudaSlice<f32>),
     Half(CudaSlice<u16>),
+    Int8(CudaSlice<u16>),
     Host(MappedKv),
 }
 
@@ -758,7 +829,9 @@ impl Kv {
         n: usize,
         half: bool,
         host: bool,
+        packed: bool,
     ) -> Result<Self, BackendError> {
+        let n = if packed { n / 32 * 17 } else { n };
         if host {
             // SAFETY: n is the checked context times KV width. The executor
             // writes each row before reading it. No CPU slice is exposed.
@@ -786,7 +859,7 @@ impl Kv {
         } else if half {
             stream
                 .alloc_zeros::<u16>(n)
-                .map(Self::Half)
+                .map(|v| if packed { Self::Int8(v) } else { Self::Half(v) })
                 .map_err(|e| alloc_or_backend("allocate half QSA KV", &e, n * 2))
         } else {
             stream
@@ -798,7 +871,7 @@ impl Kv {
     fn ptr(&self, stream: &CudaStream) -> sys::CUdeviceptr {
         match self {
             Self::Device(x) => dptr(x, stream),
-            Self::Half(x) => dptr(x, stream),
+            Self::Half(x) | Self::Int8(x) => dptr(x, stream),
             Self::Host(x) => x.ptr,
         }
     }
@@ -1029,7 +1102,25 @@ impl CudaBackend {
         options: &Qwen4ResidentOptions<'_, '_>,
     ) -> Result<Qwen4Resident, BackendError> {
         let qsa = options.qsa;
-        let half_kv = cfg!(feature = "qsa-half") && qsa.is_some() && spec.max_context > 32768;
+        let packed = match std::env::var("TRITIUM_QWEN4_KV") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(v)
+                if v == "int8"
+                    && qsa.is_some()
+                    && cfg!(feature = "qsa-half")
+                    && spec.attention_head_dim.is_multiple_of(32)
+                    && spec.attention_kv_heads <= i32::MAX as usize =>
+            {
+                true
+            }
+            _ => {
+                return Err(invalid(
+                    "INT8 KV requires qsa-half and warp aligned QSA heads",
+                ));
+            }
+        };
+        let half_kv =
+            packed || cfg!(feature = "qsa-half") && qsa.is_some() && spec.max_context > 32768;
         let host_kv = half_kv && spec.max_context > 131072;
         let rotations = options.rotations;
         let h = spec.hidden;
@@ -2180,7 +2271,21 @@ impl CudaBackend {
         // selection, then attention from `query` over the selection into
         // `attended`. Runs after the attention prep has written the rows' keys and
         // values.
-        let anchor = host_kv && std::env::var("TRITIUM_QWEN4_QSA_ANCHOR").as_deref() == Ok("1");
+        let transfer = if host_kv && std::env::var("TRITIUM_QWEN4_QSA_ASYNC").as_deref() == Ok("1")
+        {
+            let k = qsa_kernels.ok_or_else(|| invalid("missing QSA"))?;
+            Some((
+                stream
+                    .fork()
+                    .map_err(|e| driver_err("QSA transfer stream", &e))?,
+                k.stage.ok_or_else(|| invalid("missing stage"))?,
+                k.attention,
+            ))
+        } else {
+            None
+        };
+        let anchor = transfer.is_some()
+            || host_kv && std::env::var("TRITIUM_QWEN4_QSA_ANCHOR").as_deref() == Ok("1");
         let qsa_attention_ops = |layer: &QsaLayer,
                                  scratch: &QsaBuffers,
                                  ctrl: sys::CUdeviceptr,
@@ -2198,6 +2303,7 @@ impl CudaBackend {
                 |value: usize, name: &str| to_i32(value, name).map(|value| fixed(Arg::I32(value)));
             let d = qsa.head_dim;
             let ratio = qsa.compress_ratio;
+            let fmt = if packed { -1 } else { 1 };
             let qk_width = (qsa.heads + 1) * d;
             let max_blocks = spec.max_context / ratio;
             let heads_u = to_u32(qsa.heads, "QSA heads")?;
@@ -2352,7 +2458,7 @@ impl CudaBackend {
                                 ptr(dptr(&scratch.selected, stream)),
                                 ptr(keys),
                                 ptr(values),
-                                int(kv_width, "QSA KV width")?,
+                                fixed(Arg::I32(fmt * to_i32(kv_width, "QSA KV width")?)),
                                 int(ratio, "QSA ratio")?,
                                 int(qsa.block_budget(), "QSA block budget")?,
                                 RowsArg::Rows(Box::new(move |m| {
@@ -2380,7 +2486,10 @@ impl CudaBackend {
                     ptr(ctrl),
                     ptr(dptr(&scratch.selected, stream)),
                     int(spec.attention_heads, "heads")?,
-                    int(spec.attention_kv_heads, "kv heads")?,
+                    fixed(Arg::I32(
+                        (if host_kv { 1 } else { fmt })
+                            * to_i32(spec.attention_kv_heads, "kv heads")?,
+                    )),
                     int(spec.attention_head_dim, "head dim")?,
                     fixed(Arg::F32(1.0 / (spec.attention_head_dim as f32).sqrt())),
                     int(ratio, "QSA compress ratio")?,
@@ -2994,8 +3103,10 @@ impl CudaBackend {
                         .max_context
                         .checked_mul(kv_width)
                         .ok_or_else(|| invalid("KV allocation overflow"))?;
-                    let key_cache = Kv::allocate(stream, kv_elements, half_kv, host_kv)?;
-                    let value_cache = Kv::allocate(stream, kv_elements, half_kv, host_kv)?;
+                    let key_cache = Kv::allocate(stream, kv_elements, half_kv, host_kv, packed)?;
+                    let value_cache = Kv::allocate(stream, kv_elements, half_kv, host_kv, packed)?;
+                    let kv_arg = to_i32(spec.attention_kv_heads, "kv heads")?
+                        | if packed { i32::MIN } else { 0 };
                     let threads = to_u32(head_dim, "head dim")?;
                     planner.launch(
                         k_attn_prep,
@@ -3022,7 +3133,7 @@ impl CudaBackend {
                             Arg::Ptr(value_cache.ptr(stream)),
                             planner.ptr(&buffers.ctrl),
                             Arg::I32(to_i32(spec.attention_heads, "heads")?),
-                            Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?),
+                            Arg::I32(kv_arg),
                             Arg::I32(to_i32(head_dim, "head dim")?),
                             Arg::I32(to_i32(spec.attention_rotary_dim, "rotary dim")?),
                             Arg::F32(eps),
@@ -3194,7 +3305,7 @@ impl CudaBackend {
                                 fixed(Arg::Ptr(value_cache.ptr(stream))),
                                 fixed(Arg::Ptr(dptr(&rb.ctrl, stream))),
                                 fixed(Arg::I32(to_i32(spec.attention_heads, "heads")?)),
-                                fixed(Arg::I32(to_i32(spec.attention_kv_heads, "kv heads")?)),
+                                fixed(Arg::I32(kv_arg)),
                                 fixed(Arg::I32(to_i32(head_dim, "head dim")?)),
                                 fixed(Arg::I32(to_i32(spec.attention_rotary_dim, "rotary dim")?)),
                                 fixed(Arg::F32(eps)),
@@ -3917,8 +4028,12 @@ impl CudaBackend {
         } else {
             None
         };
+        let long_verify = qsa.is_some()
+            && spec.max_context <= 8192
+            && !packed
+            && std::env::var("TRITIUM_QWEN4_VERIFY_QSA").as_deref() == Ok("1");
         let verification = if let Some(rb) = &rows_buffers
-            && qsa.is_none()
+            && (qsa.is_none() || long_verify)
             && std::env::var_os("TRITIUM_QWEN4_VERIFY").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
         {
@@ -3942,9 +4057,22 @@ impl CudaBackend {
                 Qwen4ResidentPhase::Head,
             )?;
             replay.allocate(stream, rb, conv_width, value_heads, n)?;
+            // Completed blocks are append-only and future entries are ignored.
+            // The open block tail, in contrast, is overwritten by a proposal.
+            let mut spans = resettable.clone();
+            if long_verify {
+                for layer in &layer_states {
+                    if !layer._kv.is_empty() {
+                        let [_, tail] = layer._states.as_slice() else {
+                            return Err(invalid("missing index tail"));
+                        };
+                        spans.push((dptr(tail, stream), tail.len() * 4));
+                    }
+                }
+            }
             Some(verify::Verification::new(
                 stream,
-                &resettable,
+                &spans,
                 logits,
                 (mix, projection),
                 replay,
@@ -3963,7 +4091,7 @@ impl CudaBackend {
                 && c == 4
                 && r == 256
                 && spec.vocab == 248320
-                && spec.max_context == 2048
+                && (spec.max_context == 2048 || long_verify)
                 && spec.layers.len() == 40
                 && spec.attention_heads == 16
                 && spec.attention_kv_heads == 2
@@ -3975,7 +4103,7 @@ impl CudaBackend {
                 && inter == 512
                 && experts == 256
                 && ple_dim == 2048
-                && qsa.is_none(),
+                && (qsa.is_none() || long_verify),
             stream: Arc::clone(stream),
             _kernels: kernels,
             _layers: layer_states,
@@ -4003,6 +4131,7 @@ impl CudaBackend {
             prefill: rows_buffers.map(|buffers| Prefill {
                 buffers,
                 ops: rows_ops,
+                transfer,
                 capacity: chunk,
                 chunk,
                 cached: None,
@@ -4334,9 +4463,15 @@ impl Qwen4Resident {
                 if profile {
                     timings = Some(time_ops(&self.stream, ops.iter())?);
                 } else {
-                    let raw = self.stream.cu_stream();
-                    for op in ops {
-                        op.run(raw)?;
+                    if let Some((transfer, stage, attention)) = &prefill.transfer
+                        && m > 1
+                    {
+                        run_overlapped(ops, &self.stream, transfer, *stage, *attention)?;
+                    } else {
+                        let raw = self.stream.cu_stream();
+                        for op in ops {
+                            op.run(raw)?;
+                        }
                     }
                 }
             }

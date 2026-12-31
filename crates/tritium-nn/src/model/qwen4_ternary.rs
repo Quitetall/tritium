@@ -2834,7 +2834,8 @@ mod resident {
                     .count()
             });
             let commit = keep == tokens.len();
-            if !commit && keep != 0 && !readback {
+            let replay_index = self.executor.needs_index_replay();
+            if !commit && keep != 0 && !readback && !replay_index {
                 self.executor
                     .repair_verify_prefix(keep)
                     .map_err(backend_error)?;
@@ -2848,7 +2849,12 @@ mod resident {
                     ple.context = ctx;
                 }
                 if keep != 0 {
-                    if readback {
+                    if replay_index {
+                        let (e, ple) = self.gather_rows(&tokens[..keep])?;
+                        self.executor
+                            .feed_device_hc(&e, &ple)
+                            .map_err(backend_error)?;
+                    } else if readback {
                         self.feed_batch(&tokens[..keep])?;
                     } else {
                         // Restore only the raw n-gram history. No table reads.
