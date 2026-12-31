@@ -147,8 +147,8 @@ Base 3512d371, tuning 326390c4, variants e2677bf1, verification and
 evaluation 11eb6c9d. See plan.md and variants.md for pre-result decisions.
 NAME.sh, NAME.cmd, NAME.log and NAME.exit pin launches, inputs and
 BLUT receipts. CPU PyTorch, i9-14900K, one thread per process. All
-41 BLUT jobs completed including tests and overlap audit. The earlier
-suite passed 76 tests before the final verifier test was added.
+41 BLUT jobs completed including tests and overlap audit. The targeted
+suite passed 76 tests, including a separate rerun on the final code.
 All 245 GPU checks had competing clients. No qualifying throughput
 measurements. Monitoring ended. No production defaults changed.
 
