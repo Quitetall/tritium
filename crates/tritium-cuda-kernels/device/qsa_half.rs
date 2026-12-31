@@ -337,7 +337,9 @@ pub unsafe fn q4r_qsa_attention_rows(
 }
 
 /// Fetch each selected KV row once per query, shared across all GQA heads.
-/// The host launches one block per selection slot and query row.
+/// Positive stride fills the first query (or all queries for the baseline).
+/// Negative stride starts at query one after a same-stream anchor launch.
+/// Top-k emits ascending token indices, including the incomplete tail.
 #[kernel]
 pub unsafe fn q4r_qsa_stage(
     keys: *const u16,
@@ -352,7 +354,10 @@ pub unsafe fn q4r_qsa_stage(
     stride: i32,
 ) {
     unsafe {
-        let len = *ctrl.add(4 * y()) as usize + 1;
+        let cached = stride < 0;
+        let stride = stride.unsigned_abs() as usize;
+        let row = y() + cached as usize;
+        let len = *ctrl.add(4 * row) as usize + 1;
         let ratio = ratio as usize;
         let budget = budget as usize;
         let dense = len / ratio <= budget;
@@ -364,18 +369,49 @@ pub unsafe fn q4r_qsa_stage(
         if bx() >= count {
             return;
         }
-        let j = y() * stride as usize + bx();
+        let j = row * stride + bx();
         let pos = if dense {
             bx()
         } else {
             *selected.add(j) as usize
         };
+        let mut source_keys = keys;
+        let mut source_values = values;
+        let mut src_row = pos;
+        if cached {
+            let first = *ctrl as usize + 1;
+            let dense_first = first / ratio <= budget;
+            let n = if dense_first {
+                first
+            } else {
+                budget * ratio + first % ratio
+            };
+            let mut lo = 0;
+            let mut hi = n;
+            if dense_first {
+                lo = pos;
+            } else {
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if (*selected.add(mid) as usize) < pos {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            if lo < n && (dense_first || *selected.add(lo) as usize == pos) {
+                source_keys = packed_keys;
+                source_values = packed_values;
+                src_row = lo;
+            }
+        }
         let mut i = tx();
         while i < width as usize {
             let dst = j * width as usize + i;
-            let src = pos * width as usize + i;
-            *packed_keys.add(dst) = *keys.add(src);
-            *packed_values.add(dst) = *values.add(src);
+            let src = src_row * width as usize + i;
+            *packed_keys.add(dst) = *source_keys.add(src);
+            *packed_values.add(dst) = *source_values.add(src);
             i += threads();
         }
     }

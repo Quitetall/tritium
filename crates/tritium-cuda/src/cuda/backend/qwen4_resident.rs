@@ -2171,6 +2171,7 @@ impl CudaBackend {
         // selection, then attention from `query` over the selection into
         // `attended`. Runs after the attention prep has written the rows' keys and
         // values.
+        let anchor = host_kv && std::env::var("TRITIUM_QWEN4_QSA_ANCHOR").as_deref() == Ok("1");
         let qsa_attention_ops = |layer: &QsaLayer,
                                  scratch: &QsaBuffers,
                                  ctrl: sys::CUdeviceptr,
@@ -2313,25 +2314,45 @@ impl CudaBackend {
                     let cols = to_u32(qsa.max_selected(), "QSA stage grid")?;
                     let keys = dptr(keys, stream);
                     let values = dptr(values, stream);
-                    ops.push(RowsOp {
-                        function,
-                        grid: Box::new(move |m| (cols, per_rows(m, 1), 1)),
-                        block: (256, 1, 1),
-                        shared: Box::new(|_| 0),
-                        args: vec![
-                            ptr(key_cache),
-                            ptr(value_cache),
-                            ptr(ctrl),
-                            ptr(dptr(&scratch.selected, stream)),
-                            ptr(keys),
-                            ptr(values),
-                            int(kv_width, "QSA KV width")?,
-                            int(ratio, "QSA ratio")?,
-                            int(qsa.block_budget(), "QSA block budget")?,
-                            fixed(Arg::I32(stride)),
-                        ],
-                        phase: Qwen4ResidentPhase::AttentionCore,
-                    });
+                    // Populate query zero first, then look up its sorted selection
+                    // in the same stream. A singleton never accesses a second row.
+                    let passes = if anchor && scratch.selected.len() > cols as usize {
+                        2
+                    } else {
+                        1
+                    };
+                    for pass in 0..passes {
+                        ops.push(RowsOp {
+                            function,
+                            grid: Box::new(move |m| {
+                                let rows = if passes == 1 {
+                                    m
+                                } else if pass == 0 {
+                                    1
+                                } else {
+                                    (m - 1).max(1)
+                                };
+                                (cols, per_rows(rows, 1), 1)
+                            }),
+                            block: (256, 1, 1),
+                            shared: Box::new(|_| 0),
+                            args: vec![
+                                ptr(key_cache),
+                                ptr(value_cache),
+                                ptr(ctrl),
+                                ptr(dptr(&scratch.selected, stream)),
+                                ptr(keys),
+                                ptr(values),
+                                int(kv_width, "QSA KV width")?,
+                                int(ratio, "QSA ratio")?,
+                                int(qsa.block_budget(), "QSA block budget")?,
+                                RowsArg::Rows(Box::new(move |m| {
+                                    Arg::I32(if pass == 1 && m > 1 { -stride } else { stride })
+                                })),
+                            ],
+                            phase: Qwen4ResidentPhase::AttentionCore,
+                        });
+                    }
                     (keys, values, -stride)
                 }
                 (None, None) => (key_cache, value_cache, stride),

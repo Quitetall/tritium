@@ -46,3 +46,11 @@ existing server draining error without latching a backend fault. Unscoped
 requests retain ADR 0051 terminal framing. The optional QSA probes require
 an exclusive executor, read the last indexed decode layer or simulate
 rounding populated FP32 rows in place. They are diagnostic APIs only.
+
+For mapped KV only, TRITIUM_QWEN4_QSA_ANCHOR=1 populates the first
+query's staging rows on the device before the remaining queries launch.
+Every following query binary-searches those sorted indices and reads a
+matching row from device memory or falls back to the original mapped row.
+Same-stream ordering keeps writes ahead of reads. No cross-layer or
+cross-request state. The signed stage stride selects this second pass.
+Default off pending broader parity and timing.
