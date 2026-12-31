@@ -409,7 +409,9 @@ pub(crate) fn spawn_worker(
                         }
                         match outcome {
                             Ok((Ok(()), _))
-                                if draining.load(Ordering::Acquire) && emitted_tokens == 0 =>
+                                if session.is_some()
+                                    && draining.load(Ordering::Acquire)
+                                    && emitted_tokens == 0 =>
                             {
                                 let _ = tx.try_send(GenEvent::Error("server draining".to_owned()));
                             }

@@ -40,3 +40,9 @@ The slot persists until overwritten or removed by its owner.
 Nested tool arguments now check required properties, additionalProperties,
 array items and length, primitive types, const and enum when present.
 Strict schemas and grammar-constrained decoding remain outside this subset.
+
+Scoped requests interrupted by a drain before the first token receive the
+existing server draining error without latching a backend fault. Unscoped
+requests retain ADR 0051 terminal framing. The optional QSA probes require
+an exclusive executor, read the last indexed decode layer or simulate
+rounding populated FP32 rows in place. They are diagnostic APIs only.

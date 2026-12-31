@@ -36,7 +36,7 @@ fn qsa_prefix_and_kv() {
         Qwen4TernaryResident::load_qsa(&assets.checkpoint, &cuda, Some(assets.table), &options)
             .unwrap();
     for (case, text) in [
-        ("repeat", " hello".repeat(4100)),
+        ("repeat", " hello".repeat(4200)),
         ("rust", include_str!("../src/qwen4/resident.rs").to_owned()),
         (
             "prose",
@@ -59,7 +59,7 @@ fn qsa_prefix_and_kv() {
                 .map(|&id| model.step_logits(id).unwrap())
                 .collect();
             if let Some(old) = &reference {
-                assert_eq!(old, &logits, "chunk mismatch");
+                assert!(old == &logits, "chunk mismatch");
             }
             println!(
                 "chunk {case} {chunk} prefill_and_export_ms={ms:.2} bytes={}",
