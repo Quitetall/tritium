@@ -9,7 +9,7 @@ type Addr = sys::CUdeviceptr;
 type Result<T> = std::result::Result<T, BackendError>;
 const H: usize = 2048;
 const CH: usize = 8192;
-const MAX: usize = 2048;
+
 const R: usize = 256;
 const N: usize = 256;
 
@@ -44,7 +44,7 @@ impl Draft {
             || embedding.len() != 248320 * H
         {
             return Err(invalid(
-                "native MTP requires the same CUDA backend and fresh 2048-token Qwen4-35B-A3B verifier",
+                "native MTP requires the same CUDA backend and fresh admitted Qwen4-35B-A3B verifier",
             ));
         }
         let mut ptr = HashMap::new();
@@ -214,10 +214,10 @@ impl Draft {
             .clone_htod(embedding)
             .map_err(|e| driver_err("draft embedding", &e))?;
         let keys = stream
-            .alloc_zeros::<f32>(MAX * 512)
+            .alloc_zeros::<f32>(target.max_context * 512)
             .map_err(|e| driver_err("draft keys", &e))?;
         let values = stream
-            .alloc_zeros::<f32>(MAX * 512)
+            .alloc_zeros::<f32>(target.max_context * 512)
             .map_err(|e| driver_err("draft values", &e))?;
         let ctrl = stream
             .alloc_zeros::<i32>(N * 4)
@@ -440,7 +440,7 @@ impl Draft {
             "q35_attention",
             (16, 1, 1),
             256,
-            8192,
+            to_u32(target.max_context * 4, "draft attention scratch")?,
             vec![
                 P(p(&rb.query) + last * 4096 * 4),
                 P(keys),
@@ -759,7 +759,7 @@ impl Qwen4Resident {
             .ok_or_else(|| invalid("missing draft"))?;
         if n == 0
             || n > N
-            || d.position + n > MAX
+            || d.position + n > self.max_context
             || ids.iter().any(|&id| id as usize >= self.vocab)
         {
             return Err(invalid("invalid MTP input"));
