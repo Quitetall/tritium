@@ -711,6 +711,43 @@ impl Qwen4TernaryCheckpoint {
         &self.config.text
     }
 
+    /// Whether every indexed attention layer has the flagship QSA weights.
+    /// Checks only tensor headers.
+    #[must_use]
+    pub fn has_qsa_weights(&self) -> bool {
+        let cfg = self.text();
+        cfg.indexer.budget == 2048
+            && cfg.indexer.compress_ratio == 4
+            && cfg.indexer.kv_heads == 1
+            && cfg.indexer.n_heads == 4
+            && cfg.indexer.head_dim == 128
+            && cfg.full_attention.num_key_value_heads == 2
+            && cfg.full_attention.head_dim == 256
+            && cfg
+                .layer_types
+                .iter()
+                .filter(|t| matches!(t, crate::Qwen4MoeLayerType::IndexedAttention))
+                .count()
+                == 10
+            && cfg.layer_types.iter().enumerate().all(|(i, t)| {
+                if !matches!(t, crate::Qwen4MoeLayerType::IndexedAttention) {
+                    return true;
+                }
+                let Ok(file) = self.layer(i) else {
+                    return false;
+                };
+                let check = |stem: &str, shape: &[usize]| {
+                    file.entry(&format!(
+                        "model.language_model.layers.{i}.self_attn.indexer.{stem}.weight"
+                    ))
+                    .is_ok_and(|e| e.dtype == "BF16" && e.shape == shape)
+                };
+                check("index_qk_proj", &[640, 2048])
+                    && check("q_layernorm", &[128])
+                    && check("k_layernorm", &[128])
+            })
+    }
+
     fn layer(&self, index: usize) -> Result<&SafetensorsFile, NnError> {
         self.layers
             .get(index)

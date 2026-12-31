@@ -1011,7 +1011,13 @@ fn build_router_inner(
         .with_state(state.clone())
         // Explicit request-body cap (axum's default, stated rather than
         // implied — threat-model DoS bound).
-        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024));
+        .layer(axum::extract::DefaultBodyLimit::max(
+            if cfg.qwen4_greedy && limits.max_prompt_bytes > 1 << 20 {
+                10 << 20
+            } else {
+                2 << 20
+            },
+        ));
     if cfg.request_timeout_secs > 0 {
         // Bound body extraction, handler work, queue wait and buffered
         // generation. Streaming has a second deadline inside its lazy body.
@@ -1499,17 +1505,7 @@ fn lower_sampling(req: &ChatRequest) -> Sampling {
     }
 }
 
-/// The greedy-only route's request: the shared wire DTO, except that an
-/// omitted `temperature` is 0 (greedy), not 1. This struct takes
-/// `temperature` itself and flattens every other field into the
-/// [`ChatRequest`], so the body is decoded once by axum's `Json` extractor.
-#[derive(serde::Deserialize)]
-struct Qwen4Chat {
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(flatten)]
-    request: ChatRequest,
-}
+mod functions;
 
 /// The Qwen4 route (engine contract v1, ADR 0200 §4): the shared request
 /// table, with the sampling fields reclassified by
@@ -1520,7 +1516,7 @@ struct Qwen4Chat {
 async fn qwen4_chat(
     state: State<AppState>,
     headers: axum::http::HeaderMap,
-    body: Result<Json<Qwen4Chat>, JsonRejection>,
+    body: Result<Json<functions::Wire>, JsonRejection>,
 ) -> Response {
     if !headers
         .get(header::CONTENT_TYPE)
@@ -1540,11 +1536,8 @@ async fn qwen4_chat(
             None,
         );
     }
-    let (mut req, explicit) = match body {
-        Ok(Json(Qwen4Chat {
-            temperature,
-            request,
-        })) => (request, temperature),
+    let wire = match body {
+        Ok(Json(wire)) => wire,
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1559,6 +1552,18 @@ async fn qwen4_chat(
                 "invalid_request_error",
                 "invalid chat request",
                 None,
+            );
+        }
+    };
+    let explicit = wire.temperature;
+    let (mut req, functions) = match wire.prepare() {
+        Ok(x) => x,
+        Err((field, msg)) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                msg,
+                Some(field),
             );
         }
     };
@@ -1579,7 +1584,7 @@ async fn qwen4_chat(
     let mut controls = req.chat_template_kwargs.unwrap_or_default();
     controls.enable_thinking.get_or_insert(false);
     req.chat_template_kwargs = Some(controls);
-    chat_completions(state, Ok(Json(req))).await
+    complete(state.0, req, functions).await
 }
 
 async fn chat_completions(
@@ -1590,6 +1595,14 @@ async fn chat_completions(
         Ok(Json(req)) => req,
         Err(rejection) => return json_rejection(rejection),
     };
+    complete(st, req, None).await
+}
+
+async fn complete(
+    st: AppState,
+    req: ChatRequest,
+    functions: Option<functions::Functions>,
+) -> Response {
     if st.runtime.draining.load(Ordering::Relaxed) {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1796,30 +1809,37 @@ async fn chat_completions(
     } else {
         "messages"
     };
-    let prompt_text =
-        match st
-            .tok
+    let rendered = if let Some(f) = &functions {
+        f.render(
+            st.tok.as_ref(),
+            thinking.unwrap_or(false),
+            st.max_prompt_bytes,
+        )
+    } else {
+        st.tok
             .render_chat_prompt_with_options(&messages, render_options, st.max_prompt_bytes)
-        {
-            Ok(Some(prompt)) => prompt,
-            Ok(None) if thinking.is_none() => st.chat_template.render(messages.iter().copied()),
-            Ok(None) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "explicit chat_template_kwargs require a source-rendered prompt",
-                    Some("chat_template_kwargs"),
-                );
-            }
-            Err(error) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                    Some(render_param),
-                );
-            }
-        };
+            .map_err(|e| e.to_string())
+    };
+    let prompt_text = match rendered {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) if thinking.is_none() => st.chat_template.render(messages.iter().copied()),
+        Ok(None) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "explicit chat_template_kwargs require a source-rendered prompt",
+                Some("chat_template_kwargs"),
+            );
+        }
+        Err(error) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                error.to_string(),
+                Some(render_param),
+            );
+        }
+    };
     let tokenization_span = tracing::info_span!("model.tokenize");
     let tokenized = {
         let _entered = tokenization_span.enter();
@@ -1949,6 +1969,11 @@ async fn chat_completions(
         }
     }
 
+    if let Some(f) = functions {
+        return f
+            .response(&st, rx, req, prompt_len, generation_started)
+            .await;
+    }
     if req.stream {
         let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
         stream_response(

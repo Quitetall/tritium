@@ -287,6 +287,35 @@ impl Tokenizer for HfJsonTokenizer {
             .transpose()
     }
 
+    fn render_functions(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        thinking: bool,
+        limit: usize,
+    ) -> Result<String, NnError> {
+        for (token, id) in [
+            ("<tool_call>", 248058),
+            ("</tool_call>", 248059),
+            ("<think>", 248068),
+            ("</think>", 248069),
+        ] {
+            if self.inner.token_to_id(token) != Some(id) {
+                return Err(NnError::Tokenizer("Qwen4 control token mismatch".into()));
+            }
+        }
+        self.chat_template
+            .as_ref()
+            .ok_or_else(|| NnError::Tokenizer("missing tool template".into()))?
+            .render_functions(messages, tools, thinking, limit)
+    }
+
+    fn decode_functions(&self, tokens: &[u32]) -> Result<String, NnError> {
+        self.inner
+            .decode(tokens, false)
+            .map_err(|e| NnError::Tokenizer(format!("tool decode: {e}")))
+    }
+
     fn encode(&self, text: &str) -> Result<Vec<u32>, NnError> {
         self.inner
             .encode(text, false)
@@ -345,6 +374,29 @@ mod tests {
             7
         );
         assert!(text.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Qwen4 tokenizer-compat directory"]
+    fn qwen4_long_content_and_tools() {
+        let _serial = super::super::chat_renderer::TEST_SERIAL.lock().unwrap();
+        let root = std::env::var_os("TRITIUM_QWEN4_TOKENIZER").unwrap();
+        let tok = HfJsonTokenizer::from_chat_files(std::path::Path::new(&root), 248320).unwrap();
+        let content = " hello".repeat(1_048_400);
+        let rows = [serde_json::json!({"role":"user","content":content})];
+        let text = tok.render_functions(&rows, &[], false, 8 << 20).unwrap();
+        assert!(text.contains(&content));
+        assert!(tok.render_functions(&rows, &[], false, 1 << 20).is_err());
+        let rows = [serde_json::json!({"role":"user","content":"Call lookup"})];
+        let tools = [
+            serde_json::json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}),
+        ];
+        let rendered = tok.render_functions(&rows, &tools, false, 1 << 20).unwrap();
+        assert!(rendered.contains("<tools>") && rendered.contains("lookup"));
+        assert_eq!(
+            tok.decode_functions(&[248058, 248059]).unwrap(),
+            "<tool_call></tool_call>"
+        );
     }
 
     #[test]

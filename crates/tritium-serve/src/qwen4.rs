@@ -247,7 +247,7 @@ pub fn open(
             .len();
     }
     let layers = cfg.num_hidden_layers;
-    let context_limit = crate::identify::qwen4_served_context(cfg);
+    let context_limit = crate::identify::qwen4_limit(&checkpoint);
     Ok(Qwen4Assets {
         checkpoint: Box::new(checkpoint),
         tokenizer: tok,

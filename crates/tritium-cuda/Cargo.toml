@@ -88,6 +88,7 @@ half = { workspace = true, optional = true }
 default = []
 cuda = ["dep:cudarc", "dep:blake3", "dep:bytemuck", "dep:tritium-format", "dep:tritium-train", "dep:linkme", "dep:serde", "dep:serde_json", "dep:half"]
 value-adapter = ["cuda"]
+qsa-half = ["cuda"]
 # Explicitly opt-in destructive release gate. Normal CUDA consumers cannot arm
 # or resolve the context-poison API.
 device-loss-qualification = ["cuda"]

@@ -147,6 +147,24 @@ fn main() {
             std::fs::write(out.join("value.ptx"), []).expect("write check-only value image");
         }
     }
+    if env::var_os("CARGO_FEATURE_QSA_HALF").is_some() {
+        let digest = match target {
+            "sm_75" => "923e35a4866aaabbf70dde0c8b4362622dee012fea2d0c0e160e4bc142e7dabf",
+            "sm_80" => "aa2ed7d9195ec6ddef38abc251124994edea82f0e0eb299e73b2a2c0f3027be7",
+            "sm_89" => "453e7bb30fc26441e87ee855919c7b78c8b2f31d6557f29613d18c9bc081d175",
+            _ => unreachable!(),
+        };
+        if let Some(root) = &bundle {
+            embed_image(
+                &out,
+                "qsa_half",
+                &root.join("qsa_half/ptx/qsa_half.ptx"),
+                digest,
+            );
+        } else {
+            std::fs::write(out.join("qsa_half.ptx"), []).expect("write check-only image");
+        }
+    }
     assert_eq!(pins.lines().count(), MODULES.lines().count());
     for (row, pin) in MODULES.lines().zip(pins.lines()) {
         let (name, _) = row.split_once(' ').unwrap();

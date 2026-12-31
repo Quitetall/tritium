@@ -335,3 +335,52 @@ server uses parent-based always-on sampling: root requests are sampled, while a
 valid incoming W3C `traceparent` sampling decision is preserved. Export shutdown
 is bounded to five seconds. Prompts, completions, auth tokens, and model names
 are not emitted as trace attributes.
+
+## Qwen4 long context and native function calls
+
+The experimental `qwen4-long` feature extends the normal CUDA Rust build
+for complete 35B-A3B checkpoints with QSA index tensors. Build the extra
+FP16 module in a fresh copy of the pinned image bundle. Use the same
+compiler and environment as the normal CUDA Rust producer.
+
+```sh
+bash crates/tritium-cuda-kernels/build-qsa-half.sh "$OXIDE" "$TRITIUM_CUDA_IMAGES"
+cargo build --release --locked -p tritium-serve --features qwen4-long
+tritium-serve-cuda --identify "$MODEL"
+```
+
+Install the resulting tritium-serve binary as tritium-serve-cuda for LAMU.
+Use the engine's identify launch arguments. The GPU tier serves through
+131,072 tokens. Dense attention runs through 2,048, indexed attention
+above that. KV changes from FP32 to FP16 above 32,768. Above 131,072 the
+FP16 KV is mapped host memory. At 1,048,576 tokens reserve 20 GiB pinned
+plus 4 GiB host headroom. The index and arithmetic stay on the GPU.
+Direct launches above 128K must also raise --max-prompt-tokens and
+--max-total-tokens to the selected context and --max-prompt-bytes to
+8388608. Input and output share the window. Expect long prefill times.
+The loader refuses missing indexers, insufficient memory or a context
+above the supported tier. Never infer the served limit from trained_max.
+
+With the recorded Qwen4 template, function requests use the OpenAI
+chat-completions shape. Send tools with type function, a unique name and
+object parameters. The engine supports auto, none, required and named
+function choice. It emits validated complete calls as tool_calls in a
+whole message or indexed SSE deltas, with finish_reason tool_calls.
+Return one tool message with the matching tool_call_id per call.
+Execution and permission checks belong to the client. Validate arguments
+against the application's full schema before executing them. The parser
+checks top-level parameter types, required names, enum and extra keys.
+Strict JSON Schema mode is refused. This remains greedy text generation.
+
+In LAMU select the offload tier explicitly before requesting 1m. Use
+the full model ID if qwen4 is ambiguous. Reload after changing tiers.
+
+```sh
+lamu model set qwen4 context_tier offload
+lamu model set qwen4 context 1m
+lamu chat -m qwen4
+```
+
+To return to interactive GPU use, set context to 32k and context_tier
+to gpu. Chat also supports /ctx 1k, /ctx 32k, /ctx 128k and /ctx max
+within the selected tier. Rescan the model after upgrading to register per-window budgets. The engine also enforces its own memory floor at startup.

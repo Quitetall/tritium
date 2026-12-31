@@ -679,7 +679,7 @@ fn resolve_source(path: &str) -> Result<ResolvedSource, Box<dyn std::error::Erro
                 .context
                 .tiers
                 .iter()
-                .find(|tier| tier.name == "gpu")
+                .max_by_key(|tier| tier.max_ctx)
                 .and_then(|tier| usize::try_from(tier.max_ctx).ok())
                 .ok_or_else(|| format!("--source {path}: Qwen4 identity has no gpu tier"))?;
             Ok(ResolvedSource::Qwen4 {
@@ -986,7 +986,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ResolvedSource::Bundle(dir) => bundle_path = Some(dir),
             ResolvedSource::Qwen4 { dir, max_ctx } => {
                 // The resident executor allocates exactly this context.
-                let context = ctx.unwrap_or(max_ctx);
+                let context = ctx.unwrap_or(max_ctx.min(32768));
                 if context == 0 || context > max_ctx {
                     return Err(format!(
                         "--ctx must be in 1..={max_ctx} for Qwen4 (the served context tier)"
@@ -1337,7 +1337,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         eprintln!(
             "tritium-serve: WARNING — binding {host} (non-loopback). Bearer auth is \
-             enforced; requests and streams time out after 600s; body limit 2 MiB."
+             enforced. Request deadline {}s, body limit {} MiB.",
+            if serving_qwen4 && max_total_tokens > 131072 {
+                14400
+            } else {
+                600
+            },
+            if serving_qwen4 && max_prompt_bytes > 1 << 20 {
+                10
+            } else {
+                2
+            }
         );
     }
     if rate_limit_rpm > 0 && rate_limit_burst == 0 {
@@ -1364,6 +1374,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         c.chat_template = chat_template;
         // The greedy-only route (ADR 0200 §4), shared with `tritium serve`.
         c.qwen4_greedy = serving_qwen4;
+        if serving_qwen4 && max_total_tokens > 131072 {
+            c.request_timeout_secs = 14400;
+        }
         c
     };
     let request_limits = RequestLimits {
