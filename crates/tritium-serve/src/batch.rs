@@ -1763,6 +1763,7 @@ pub(crate) fn run_batched(
             }
             match job {
                 Job::Generate {
+                    session,
                     req,
                     request_span,
                     queue_span,
@@ -1812,6 +1813,7 @@ pub(crate) fn run_batched(
                             park_job(
                                 &mut parked,
                                 Job::Generate {
+                                    session,
                                     req,
                                     request_span,
                                     queue_span: tracing::Span::none(),
@@ -1887,6 +1889,7 @@ pub(crate) fn run_batched(
                         park_job(
                             &mut parked,
                             Job::Generate {
+                                session,
                                 req,
                                 request_span,
                                 queue_span: tracing::Span::none(),
@@ -1928,6 +1931,7 @@ pub(crate) fn run_batched(
                             park_job(
                                 &mut parked,
                                 Job::Generate {
+                                    session,
                                     req,
                                     request_span,
                                     queue_span: tracing::Span::none(),

@@ -1555,6 +1555,20 @@ async fn qwen4_chat(
             );
         }
     };
+    let session = match wire.tritium_session.as_deref() {
+        None => None,
+        Some(key) if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(*blake3::hash(key.as_bytes()).as_bytes())
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "expected 64 hex digits",
+                Some("tritium_session"),
+            );
+        }
+    };
     let explicit = wire.temperature;
     let (mut req, functions) = match wire.prepare() {
         Ok(x) => x,
@@ -1584,7 +1598,7 @@ async fn qwen4_chat(
     let mut controls = req.chat_template_kwargs.unwrap_or_default();
     controls.enable_thinking.get_or_insert(false);
     req.chat_template_kwargs = Some(controls);
-    complete(state.0, req, functions).await
+    complete(state.0, req, functions, session).await
 }
 
 async fn chat_completions(
@@ -1595,13 +1609,14 @@ async fn chat_completions(
         Ok(Json(req)) => req,
         Err(rejection) => return json_rejection(rejection),
     };
-    complete(st, req, None).await
+    complete(st, req, None, None).await
 }
 
 async fn complete(
     st: AppState,
     req: ChatRequest,
     functions: Option<functions::Functions>,
+    session: Option<[u8; 32]>,
 ) -> Response {
     if st.runtime.draining.load(Ordering::Relaxed) {
         return api_error(
@@ -1936,6 +1951,7 @@ async fn complete(
     );
     match st.jobs.try_send(Job::Generate {
         req: gen_req,
+        session,
         request_span,
         queue_span,
         accepted_at: Some(generation_started),
@@ -2563,6 +2579,9 @@ async fn metrics(State(st): State<AppState>) -> Response {
          tritium_tokens_out_total {}\n\
          # HELP tritium_tokens_in_total Prompt tokens accepted into the generation queue.\n\
          # TYPE tritium_tokens_in_total counter\n\
+         tritium_tokens_reused_total {}\n\
+         tritium_prefill_submitted_tokens {}\n\
+         tritium_prefill_prompt_tokens {}\n\
          tritium_tokens_in_total {}\n\
          # HELP tritium_decode_tokens_total Decode-token intervals observed by the worker.\n\
          # TYPE tritium_decode_tokens_total counter\n\
@@ -2694,6 +2713,9 @@ async fn metrics(State(st): State<AppState>) -> Response {
         st.metrics.queue_rejections.load(Ordering::Relaxed),
         st.metrics.rate_rejections.load(Ordering::Relaxed),
         st.metrics.tokens_out.load(Ordering::Relaxed),
+        worker.progress.reused.load(Ordering::Relaxed),
+        worker.progress.submitted.load(Ordering::Relaxed),
+        worker.progress.prompt.load(Ordering::Relaxed),
         st.metrics.tokens_in.load(Ordering::Relaxed),
         worker.decode_token_count.load(Ordering::Relaxed),
         worker.decode_token_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0,

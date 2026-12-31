@@ -2,7 +2,9 @@
 //! model, its graphs and its decode state (moved from `tritium-ai`, so the
 //! `tritium-serve` binary and `tritium-ai` share it).
 
+use crate::generator::PrefillProgress;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
 use tritium_nn::Qwen4MtpPolicy;
@@ -169,7 +171,13 @@ impl Prefix {
     }
 }
 
+#[cfg(all(feature = "qwen4-long", unix))]
+mod snapshot;
 struct Decoder {
+    #[cfg(all(feature = "qwen4-long", unix))]
+    cache: Option<snapshot::Cache>,
+    #[cfg(all(feature = "qwen4-long", unix))]
+    scope: Option<[u8; 32]>,
     prefix: Option<Prefix>,
     mtp: Option<Dispatch>,
     trace_mtp: bool,
@@ -185,6 +193,7 @@ impl Decoder {
         &mut self,
         req: &GenRequest,
         session: Option<Arc<()>>,
+        progress: &PrefillProgress,
         emit: &mut dyn FnMut(Reply) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
@@ -219,8 +228,24 @@ impl Decoder {
             position
         } else {
             self.model.reset().map_err(err)?;
-            0
+            #[cfg(all(feature = "qwen4-long", unix))]
+            if let Some((n, state)) = self
+                .cache
+                .as_ref()
+                .zip(self.scope.as_ref())
+                .and_then(|(cache, key)| cache.read(key, &req.prompt_tokens))
+            {
+                self.model
+                    .restore_sequence(&req.prompt_tokens[..n], &state)
+                    .map_err(err)?;
+            }
+            self.model.position()
         };
+        progress
+            .prompt
+            .store(req.prompt_tokens.len() as u64, Ordering::Relaxed);
+        progress.submitted.store(start as u64, Ordering::Relaxed);
+        progress.reused.fetch_add(start as u64, Ordering::Relaxed);
         let mut policy = self
             .mtp
             .as_ref()
@@ -242,10 +267,19 @@ impl Decoder {
                 }
                 self.model.feed_batch(&remaining[..1024]).map_err(err)?;
                 remaining = &remaining[1024..];
+                progress
+                    .submitted
+                    .store(self.model.position() as u64, Ordering::Relaxed);
+            }
+            if cancelled() {
+                return Ok(());
             }
             self.model.prefill(remaining)
         }
         .map_err(err)?;
+        progress
+            .submitted
+            .store(req.prompt_tokens.len() as u64, Ordering::Relaxed);
         let mut batch = vec![token];
         let mut next = session.map(|owner| Prefix {
             owner,
@@ -287,6 +321,20 @@ impl Decoder {
                 prefix.consumed.extend_from_slice(&batch[..fed]);
             }
             if finish.is_some() {
+                #[cfg(all(feature = "qwen4-long", unix))]
+                if let (Some(cache), Some(scope), Some(prefix)) = (&self.cache, &self.scope, &next)
+                    && prefix.consumed.len() >= 2048
+                    && prefix.consumed.len() == self.model.position()
+                {
+                    let bytes = self
+                        .model
+                        .executor_mut()
+                        .export_sequence()
+                        .map_err(|e| GenError::Backend(e.to_string()))?;
+                    if cache.save(scope, &prefix.consumed, bytes).is_err() {
+                        eprintln!("Qwen4 optional snapshot write failed");
+                    }
+                }
                 self.prefix = next;
                 break;
             }
@@ -357,6 +405,9 @@ struct Job {
     req: GenRequest,
     session: Option<Arc<()>>,
     reply: SyncSender<Result<Reply, GenError>>,
+    scope: Option<[u8; 32]>,
+    progress: Arc<PrefillProgress>,
+    abort: Arc<AtomicBool>,
 }
 /// Qwen4-35B-A3B resident on one CUDA device, decoding greedily.
 ///
@@ -366,6 +417,9 @@ struct Job {
 /// [`Sampling::Greedy`] without logprobs; anything else is a
 /// [`GenError::Backend`], so the HTTP route refuses it first.
 pub struct Qwen4Resident {
+    scope: Option<[u8; 32]>,
+    owner: Option<Arc<()>>,
+    progress: Arc<PrefillProgress>,
     jobs: Option<SyncSender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     context: usize,
@@ -429,7 +483,18 @@ impl Qwen4Resident {
                 )));
             }
         }
+        #[cfg(all(feature = "qwen4-long", unix))]
+        let cache = snapshot::Cache::open(&ckpt, context)?;
         let vocab = ckpt.text().vocab_size as usize;
+        let chunk = std::env::var("TRITIUM_QWEN4_PREFILL_CHUNK")
+            .ok()
+            .map(|s| {
+                s.parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=256).contains(n))
+                    .ok_or_else(|| Qwen4Error::invalid("expected a prefill chunk from 1 to 256"))
+            })
+            .transpose()?;
         let (jobs, rx) = mpsc::sync_channel::<Job>(1);
         let (ready, wait) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -464,6 +529,9 @@ impl Qwen4Resident {
                     } else {
                         Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?
                     };
+                    if let Some(chunk) = chunk {
+                        model.executor_mut().set_prefill_chunk(chunk);
+                    }
                     let mut mtp = dispatch(&cuda, &mut model, free, context);
                     model
                         .executor_mut()
@@ -486,6 +554,10 @@ impl Qwen4Resident {
                             mtp,
                             trace_mtp,
                             prefix: None,
+                            #[cfg(all(feature = "qwen4-long", unix))]
+                            cache,
+                            #[cfg(all(feature = "qwen4-long", unix))]
+                            scope: None,
                             context,
                             vocab,
                             end,
@@ -506,14 +578,24 @@ impl Qwen4Resident {
                 for Job {
                     req,
                     reply,
+                    scope,
                     session,
+                    progress,
+                    abort,
                 } in rx
                 {
+                    #[cfg(all(feature = "qwen4-long", unix))]
+                    {
+                        decoder.scope = scope;
+                    }
+                    #[cfg(not(all(feature = "qwen4-long", unix)))]
+                    let _ = scope;
                     if let Err(e) = decoder.run(
                         &req,
                         session,
+                        &progress,
                         &mut |step| reply.send(Ok(step)).is_ok(),
-                        &|| false,
+                        &|| abort.load(Ordering::Acquire),
                     ) {
                         let _ = reply.send(Err(e));
                     }
@@ -523,6 +605,9 @@ impl Qwen4Resident {
             .map_err(|_| Qwen4Error::invalid("Qwen4 worker exited during load"))??;
         Ok(Self {
             jobs: Some(jobs),
+            scope: None,
+            owner: None,
+            progress: Arc::default(),
             thread: Some(thread),
             context,
             vocab,
@@ -538,6 +623,16 @@ impl Drop for Qwen4Resident {
     }
 }
 impl Generator for Qwen4Resident {
+    fn prepare_turn(
+        &mut self,
+        owner: Option<Arc<()>>,
+        scope: Option<[u8; 32]>,
+        progress: Arc<PrefillProgress>,
+    ) {
+        self.owner = owner;
+        self.scope = scope;
+        self.progress = progress;
+    }
     fn n_ctx(&self) -> usize {
         self.context
     }
@@ -557,7 +652,8 @@ impl Generator for Qwen4Resident {
         emit: &mut dyn FnMut(Step) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), GenError> {
-        self.generate_in_session(req, emit, cancelled, None)
+        let owner = self.owner.take();
+        self.generate_in_session(req, emit, cancelled, owner)
     }
 }
 
@@ -582,6 +678,7 @@ impl Qwen4Resident {
         if cancelled() || req.max_new == 0 {
             return Ok(());
         }
+        let abort = Arc::new(AtomicBool::new(false));
         let offline = || GenError::Backend("Qwen4 worker exited".into());
         let (tx, rx) = mpsc::sync_channel(1);
         self.jobs
@@ -590,13 +687,20 @@ impl Qwen4Resident {
             .send(Job {
                 req: req.clone(),
                 reply: tx,
+                scope: self.scope.take(),
+                abort: abort.clone(),
+                progress: self.progress.clone(),
                 session,
             })
             .map_err(|_| offline())?;
         while !cancelled() {
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(result) => {
-                    if !result?.deliver(emit, cancelled) {
+                    let reply = result?;
+                    if !reply.deliver(emit, cancelled) {
+                        if reply.finish.is_none() || cancelled() {
+                            abort.store(true, Ordering::Release);
+                        }
                         return Ok(());
                     }
                 }
@@ -604,6 +708,7 @@ impl Qwen4Resident {
                 Err(_) => return Err(offline()),
             }
         }
+        abort.store(true, Ordering::Release);
         Ok(())
     }
 }

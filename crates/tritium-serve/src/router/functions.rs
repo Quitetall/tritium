@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(serde::Deserialize)]
 pub(super) struct Wire {
     #[serde(default)]
+    pub(super) tritium_session: Option<String>,
+    #[serde(default)]
     pub(super) temperature: Option<f32>,
     messages: Vec<Value>,
     #[serde(default)]
@@ -169,32 +171,67 @@ impl Wire {
     }
 }
 
+// Validate the supported subset recursively before emitting a whole call.
+// Strict mode is still refused: this is not a full JSON Schema implementation.
+fn matches_schema(value: &Value, schema: &Value) -> bool {
+    if let Some(allowed) = schema.as_bool() {
+        return allowed;
+    }
+    if schema["enum"]
+        .as_array()
+        .is_some_and(|items| !items.contains(value))
+        || schema
+            .get("const")
+            .is_some_and(|expected| expected != value)
+    {
+        return false;
+    }
+    if let Some(ty) = schema["type"].as_str() {
+        let valid = match ty {
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "string" => value.is_string(),
+            "null" => value.is_null(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    if let Some(fields) = value.as_object() {
+        if schema["required"].as_array().is_some_and(|keys| {
+            keys.iter()
+                .any(|k| !k.as_str().is_some_and(|key| fields.contains_key(key)))
+        }) {
+            return false;
+        }
+        return fields.iter().all(|(k, v)| {
+            matches_schema(
+                v,
+                schema["properties"]
+                    .get(k)
+                    .unwrap_or(&schema["additionalProperties"]),
+            )
+        });
+    }
+    if let Some(items) = value.as_array() {
+        let len = items.len() as u64;
+        return schema["minItems"].as_u64().is_none_or(|n| len >= n)
+            && schema["maxItems"].as_u64().is_none_or(|n| len <= n)
+            && items.iter().all(|v| matches_schema(v, &schema["items"]));
+    }
+    true
+}
+
 fn typed(raw: &str, schema: &Value) -> Option<Value> {
     let value = match schema["type"].as_str() {
         Some("string") | None => Value::String(raw.to_owned()),
-        Some(ty) => {
-            let v: Value = serde_json::from_str(raw).ok()?;
-            if !match ty {
-                "integer" => v.is_i64() || v.is_u64(),
-                "number" => v.is_number(),
-                "boolean" => v.is_boolean(),
-                "array" => v.is_array(),
-                "object" => v.is_object(),
-                "null" => v.is_null(),
-                _ => false,
-            } {
-                return None;
-            }
-            v
-        }
+        _ => serde_json::from_str(raw).ok()?,
     };
-    if schema["enum"]
-        .as_array()
-        .is_some_and(|items| !items.contains(&value))
-    {
-        return None;
-    }
-    Some(value)
+    matches_schema(&value, schema).then_some(value)
 }
 
 fn parse(body: &str, tools: &[Value]) -> Option<(String, String)> {
@@ -221,12 +258,9 @@ fn parse(body: &str, tools: &[Value]) -> Option<(String, String)> {
         }
         content = rest.trim_start();
     }
-    if let Some(req) = schema["required"].as_array() {
-        for key in req {
-            if !args.contains_key(key.as_str()?) {
-                return None;
-            }
-        }
+    let obj = serde_json::to_value(&args).ok()?;
+    if !matches_schema(&obj, schema) {
+        return None;
     }
     Some((name.to_owned(), serde_json::to_string(&args).ok()?))
 }
@@ -453,6 +487,21 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_arguments_must_match_before_delivery() {
+        let schema = json!({"type":"array","minItems":1,"items":{"type":"object","required":["id"],"properties":{"id":{"type":"integer","enum":[2,3]}},"additionalProperties":false}});
+        assert!(typed(r#"[{"id":3}]"#, &schema).is_some());
+        for bad in [
+            "[]",
+            "[{}]",
+            r#"[{"id":1}]"#,
+            r#"[{"id":"2"}]"#,
+            r#"[{"id":2,"extra":true}]"#,
+        ] {
+            assert!(typed(bad, &schema).is_none());
+        }
+    }
 
     fn tool() -> Value {
         json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer"},"city":{"type":"string"}},"required":["id"],"additionalProperties":false}}})

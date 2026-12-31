@@ -369,7 +369,7 @@ whole message or indexed SSE deltas, with finish_reason tool_calls.
 Return one tool message with the matching tool_call_id per call.
 Execution and permission checks belong to the client. Validate arguments
 against the application's full schema before executing them. The parser
-checks top-level parameter types, required names, enum and extra keys.
+checks nested parameter types, required names, enum, array lengths and extra keys.
 Strict JSON Schema mode is refused. This remains greedy text generation.
 
 In LAMU select the offload tier explicitly before requesting 1m. Use
@@ -384,3 +384,21 @@ lamu chat -m qwen4
 To return to interactive GPU use, set context to 32k and context_tier
 to gpu. Chat also supports /ctx 1k, /ctx 32k, /ctx 128k and /ctx max
 within the selected tier. Rescan the model after upgrading to register per-window budgets. The engine also enforces its own memory floor at startup.
+
+### Conversation reuse
+
+LAMU terminal chat supplies its conversation ID automatically. With an
+authenticated local API request, use a stable `x-lamu-conversation-id`
+per conversation and always send the complete history. LAMU scopes the
+hint to that caller, project, model and service lifetime. Set
+`cache_prompt: false` to opt out. Only an exact extension of the last
+consumed token sequence can hit. Changes to the template, tools, injected
+memories or transcript may force a full prefill. The engine exposes
+`tritium_tokens_reused_total`, `tritium_prefill_submitted_tokens` and
+`tritium_prefill_prompt_tokens` at /metrics. These are engine-wide counters
+and gauges. The latter two describe the most recent prefill.
+
+See [ADR 0208](../../docs/adr/0208-qwen4-session.md) for the optional
+encrypted slot, prefill geometry and mapped-host staging experiments.
+Run scripts/qwen4-session.py and scripts/qwen4-agent-check.py only on a
+dedicated endpoint. Both use synthetic data and simulated tool results.

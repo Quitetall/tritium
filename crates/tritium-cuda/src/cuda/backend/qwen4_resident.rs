@@ -50,6 +50,7 @@ use super::salt_v2_runtime::{
 };
 use super::*;
 
+mod checkpoint;
 mod lowrank;
 use lowrank::{LayerCorrections, LowRank, Site};
 pub use lowrank::{
@@ -876,6 +877,7 @@ pub struct Qwen4Resident {
     _rotation: Vec<RotationScratch>,
     /// QSA scratch (decode, then the batched prefill's), when built with QSA.
     _qsa: Vec<QsaBuffers>,
+    qsa_shape: Option<(usize, usize, usize)>,
     buffers: Buffers,
     /// Every state buffer `reset` zeroes.
     resettable: Vec<(sys::CUdeviceptr, usize)>,
@@ -1424,10 +1426,19 @@ impl CudaBackend {
         // The capture plan (a parity aid) keeps token-by-token prefill.
         let batched = !spec.capture_layers && experts < 1024;
         let chunk = if host_kv { 64 } else { QWEN4_PREFILL_CHUNK }.min(spec.max_context);
+        // The grouping kernel and both row consumers share this limit.
+        // Size the queue and its launch bound from the same value.
+        let group_rows = match std::env::var("TRITIUM_QWEN4_EXPERT_GROUP").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            Ok("4") => 4,
+            Ok("8") | Err(std::env::VarError::NotPresent) => SALT_V2_STREAM_ROWS_MAX,
+            _ => return Err(invalid("Qwen4 expert group must be 1, 2, 4 or 8")),
+        };
         let max_items = move |m: usize| {
-            (m * top_k).div_ceil(SALT_V2_STREAM_ROWS_MAX as usize)
+            (m * top_k).div_ceil(group_rows as usize)
                 + experts.min(m * top_k)
-                + m.div_ceil(SALT_V2_STREAM_ROWS_MAX as usize)
+                + m.div_ceil(group_rows as usize)
         };
         let rows_buffers = if batched {
             let n = chunk;
@@ -2169,6 +2180,7 @@ impl CudaBackend {
         // selection, then attention from `query` over the selection into
         // `attended`. Runs after the attention prep has written the rows' keys and
         // values.
+        let anchor = host_kv && std::env::var("TRITIUM_QWEN4_QSA_ANCHOR").as_deref() == Ok("1");
         let qsa_attention_ops = |layer: &QsaLayer,
                                  scratch: &QsaBuffers,
                                  ctrl: sys::CUdeviceptr,
@@ -2311,25 +2323,45 @@ impl CudaBackend {
                     let cols = to_u32(qsa.max_selected(), "QSA stage grid")?;
                     let keys = dptr(keys, stream);
                     let values = dptr(values, stream);
-                    ops.push(RowsOp {
-                        function,
-                        grid: Box::new(move |m| (cols, per_rows(m, 1), 1)),
-                        block: (256, 1, 1),
-                        shared: Box::new(|_| 0),
-                        args: vec![
-                            ptr(key_cache),
-                            ptr(value_cache),
-                            ptr(ctrl),
-                            ptr(dptr(&scratch.selected, stream)),
-                            ptr(keys),
-                            ptr(values),
-                            int(kv_width, "QSA KV width")?,
-                            int(ratio, "QSA ratio")?,
-                            int(qsa.block_budget(), "QSA block budget")?,
-                            fixed(Arg::I32(stride)),
-                        ],
-                        phase: Qwen4ResidentPhase::AttentionCore,
-                    });
+                    // Populate query zero first, then look up its sorted selection
+                    // in the same stream. A singleton never accesses a second row.
+                    let passes = if anchor && scratch.selected.len() > cols as usize {
+                        2
+                    } else {
+                        1
+                    };
+                    for pass in 0..passes {
+                        ops.push(RowsOp {
+                            function,
+                            grid: Box::new(move |m| {
+                                let rows = if passes == 1 {
+                                    m
+                                } else if pass == 0 {
+                                    1
+                                } else {
+                                    (m - 1).max(1)
+                                };
+                                (cols, per_rows(rows, 1), 1)
+                            }),
+                            block: (256, 1, 1),
+                            shared: Box::new(|_| 0),
+                            args: vec![
+                                ptr(key_cache),
+                                ptr(value_cache),
+                                ptr(ctrl),
+                                ptr(dptr(&scratch.selected, stream)),
+                                ptr(keys),
+                                ptr(values),
+                                int(kv_width, "QSA KV width")?,
+                                int(ratio, "QSA ratio")?,
+                                int(qsa.block_budget(), "QSA block budget")?,
+                                RowsArg::Rows(Box::new(move |m| {
+                                    Arg::I32(if pass == 1 && m > 1 { -stride } else { stride })
+                                })),
+                            ],
+                            phase: Qwen4ResidentPhase::AttentionCore,
+                        });
+                    }
                     (keys, values, -stride)
                 }
                 (None, None) => (key_cache, value_cache, stride),
@@ -3607,7 +3639,7 @@ impl CudaBackend {
                         fixed(Arg::U32(to_u32(top_k, "top-k")?)),
                         fixed(Arg::U32(to_u32(experts, "experts")?)),
                         fixed(Arg::U32(u32::from(shared_q8.is_none()))),
-                        fixed(Arg::U32(SALT_V2_STREAM_ROWS_MAX)),
+                        fixed(Arg::U32(group_rows)),
                         fixed(Arg::Ptr(dptr(&rb.slot_ids, stream))),
                         fixed(Arg::Ptr(dptr(&rb.items, stream))),
                         fixed(Arg::Ptr(dptr(&rb.item_count, stream))),
@@ -3956,6 +3988,7 @@ impl CudaBackend {
                 all
             },
             _rotation: rot_buffers.into_iter().chain(rot_rows).collect(),
+            qsa_shape: qsa.map(|s| (s.head_dim, s.compress_ratio, s.budget)),
             _qsa: qsa_buffers.map_or_else(Vec::new, |(decode, prefill)| {
                 let mut all = vec![decode];
                 all.extend(prefill);
