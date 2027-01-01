@@ -1325,18 +1325,14 @@ pub unsafe fn hc_pair(
                 let second = weights8(ptr.add(stride));
                 let mut i = 0;
                 #[unroll]
-                while i < 2 {
-                    let ptr = xn.add(j + 4 * i);
-                    let (p, q, r, t): (f32, f32, f32, f32);
-                    ptx_asm!("ld.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") p,out("=f") q,out("=f") r,out("=f") t,in("l") ptr);
-                    a = fm(f32::from_bits(first[2 * i + 0] << 16), p, a);
-                    b = fm(f32::from_bits(second[2 * i + 0] << 16), p, b);
-                    a = fm(f32::from_bits(first[2 * i + 0] & 0xffff0000), q, a);
-                    b = fm(f32::from_bits(second[2 * i + 0] & 0xffff0000), q, b);
-                    a = fm(f32::from_bits(first[2 * i + 1] << 16), r, a);
-                    b = fm(f32::from_bits(second[2 * i + 1] << 16), r, b);
-                    a = fm(f32::from_bits(first[2 * i + 1] & 0xffff0000), t, a);
-                    b = fm(f32::from_bits(second[2 * i + 1] & 0xffff0000), t, b);
+                while i < 8 {
+                    let v = *xn.add(j + i);
+                    a = fm(f32::from_bits((first[i / 2] >> ((i % 2) * 16)) << 16), v, a);
+                    b = fm(
+                        f32::from_bits((second[i / 2] >> ((i % 2) * 16)) << 16),
+                        v,
+                        b,
+                    );
                     i += 1;
                 }
                 j += 256;
