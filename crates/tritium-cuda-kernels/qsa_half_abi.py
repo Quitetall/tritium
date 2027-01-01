@@ -50,6 +50,15 @@ def validate(path, target):
         ("top", "u32"),
         ("experts", "u32"),
     ]
+    expected["feedback"] = [
+        ("emb", "*const u16"), ("table", "*const u8"), ("meta", "*const i64"),
+        ("token", "*const u32"), ("state", "*mut u32"), ("ids", "*mut u32"),
+        ("ctrl", "*mut i32"), ("input", "*mut f32"),
+    ]
+    expected["hc_four"] = dense["q4r_hc_up"]
+    screen = launch_abi.signatures("qwen4_screen")
+    for name in ("pack", "bounds"):
+        expected["tight_" + name] = screen["q4s_" + name]
     if launch_abi.signatures("qsa_half") != expected:
         raise ValueError("QSA KV launch drift")
     return launch_abi.verify_module("qsa_half", path.read_text(), target)

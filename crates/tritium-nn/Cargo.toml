@@ -64,6 +64,7 @@ proptest = { workspace = true }
 # the feature those paths compile out entirely, keeping cpu-only CI (no GPU, no CUDA
 # toolkit) green.
 [features]
+qwen4-feedback = ["cuda", "tritium-cuda/qsa-half"]
 default = []
 # Explicit native scalar QTEA projections; not a browser backend.
 host-qtea = ["dep:tritium-cpu"]

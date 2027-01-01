@@ -58,6 +58,8 @@ pub use lowrank::{
     QWEN4_RESIDENT_LOWRANK_MAX_RANK, Qwen4LowRankResidentTensor, Qwen4LowRankTarget,
     Qwen4ResidentCorrection,
 };
+#[cfg(feature = "qsa-half")]
+mod feedback;
 mod mtp;
 mod qsa_probe;
 mod screen;
@@ -1014,6 +1016,8 @@ impl Kernels {
 /// Built by [`CudaBackend::build_qwen4_resident`]. Holds its own KV cache and
 /// recurrent state; [`Self::reset`] starts a new sequence.
 pub struct Qwen4Resident {
+    #[cfg(feature = "qsa-half")]
+    feedback: Option<feedback::Feedback>,
     backed_until: usize,
     reclaim: bool,
     // Dropped before the target allocations referenced by the draft graphs.
@@ -1439,11 +1443,17 @@ impl CudaBackend {
             _module: Arc::clone(&module),
             functions: Vec::new(),
         };
+        let hc_four = cfg!(feature = "qsa-half")
+            && h == 2048
+            && c == 4
+            && r == 256
+            && std::env::var("TRITIUM_QWEN4_HC_FOUR").as_deref() == Ok("1");
+        let tile = half_kv && std::env::var("TRITIUM_QWEN4_QSA_TILE").as_deref() == Ok("4");
         let fuse_shared = cfg!(feature = "qsa-half")
             && inter == 512
             && std::env::var("TRITIUM_QWEN4_FUSE_SHARED").as_deref() == Ok("1");
         #[cfg(feature = "qsa-half")]
-        let half_module = if half_kv || fuse_shared {
+        let half_module = if half_kv || fuse_shared || hc_four {
             Some(
                 stream
                     .context()
@@ -1459,7 +1469,7 @@ impl CudaBackend {
         let resolve = |module: &Arc<CudaModule>, name: &str| {
             #[cfg(feature = "qsa-half")]
             if let Some(half) = &half_module
-                && (name == "shared_down_mix"
+                && (matches!(name, "shared_down_mix" | "hc_four")
                     || (half_kv
                         && matches!(
                             name,
@@ -1485,7 +1495,10 @@ impl CudaBackend {
         let k_init = kernels.raw(resolve(&module, "q4r_init_streams")?);
         let k_inject = kernels.raw(resolve(&module, "q4r_inject")?);
         let k_hc_down = kernels.raw(resolve(&module, "q4r_hc_down")?);
-        let k_hc_up = kernels.raw(resolve(&module, "q4r_hc_up")?);
+        let k_hc_up = kernels.raw(resolve(
+            &module,
+            if hc_four { "hc_four" } else { "q4r_hc_up" },
+        )?);
         let k_gemv_warp = kernels.raw(resolve(&module, "q4r_gemv_bf16_warp")?);
         let k_fused = if fuse_shared {
             Some(kernels.raw(resolve(&module, "shared_down_mix")?))
@@ -1630,14 +1643,26 @@ impl CudaBackend {
         let chunk = if host_kv { 64 } else { QWEN4_PREFILL_CHUNK }.min(spec.max_context);
         // The grouping kernel and both row consumers share this limit.
         // Size the queue and its launch bound from the same value.
-        let group_rows = match std::env::var("TRITIUM_QWEN4_EXPERT_GROUP").as_deref() {
+        let group_cap = match std::env::var("TRITIUM_QWEN4_EXPERT_GROUP").as_deref() {
+            Ok("auto") => 0,
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("4") => 4,
             Ok("8") | Err(std::env::VarError::NotPresent) => SALT_V2_STREAM_ROWS_MAX,
-            _ => return Err(invalid("Qwen4 expert group must be 1, 2, 4 or 8")),
+            _ => return Err(invalid("Qwen4 expert group must be auto, 1, 2, 4 or 8")),
+        };
+        // Bound group span by expected occupancy, leaving room for skew.
+        let group_for = move |m: usize| {
+            if group_cap == 0 {
+                (2 * (m * top_k).div_ceil(experts))
+                    .next_power_of_two()
+                    .min(SALT_V2_STREAM_ROWS_MAX as usize) as u32
+            } else {
+                group_cap
+            }
         };
         let max_items = move |m: usize| {
+            let group_rows = group_for(m);
             (m * top_k).div_ceil(group_rows as usize)
                 + experts.min(m * top_k)
                 + m.div_ceil(group_rows as usize)
@@ -1682,7 +1707,7 @@ impl CudaBackend {
                     alloc_or_backend("allocate Qwen4 prefill slot ids", &error, 4 * n * slots)
                 })?,
                 items: stream
-                    .alloc_zeros::<u32>(3 * max_items(n))
+                    .alloc_zeros::<u32>(3 * (1..=n).map(max_items).max().unwrap_or_default())
                     .map_err(|error| {
                         alloc_or_backend("allocate Qwen4 prefill expert items", &error, 12 * n)
                     })?,
@@ -2612,7 +2637,8 @@ impl CudaBackend {
                         (if host_kv { 1 } else { fmt })
                             * (to_i32(spec.attention_kv_heads, "kv heads")?
                                 | if mixed_kv && !host_kv { 1 << 30 } else { 0 }
-                                | if rotate_v { 1 << 29 } else { 0 }),
+                                | if rotate_v { 1 << 29 } else { 0 }
+                                | if tile { 1 << 28 } else { 0 }),
                     )),
                     int(spec.attention_head_dim, "head dim")?,
                     fixed(Arg::F32(1.0 / (spec.attention_head_dim as f32).sqrt())),
@@ -3902,7 +3928,7 @@ impl CudaBackend {
                         fixed(Arg::U32(to_u32(top_k, "top-k")?)),
                         fixed(Arg::U32(to_u32(experts, "experts")?)),
                         fixed(Arg::U32(u32::from(shared_q8.is_none()))),
-                        fixed(Arg::U32(group_rows)),
+                        RowsArg::Rows(Box::new(move |m| Arg::U32(group_for(m)))),
                         fixed(Arg::Ptr(dptr(&rb.slot_ids, stream))),
                         fixed(Arg::Ptr(dptr(&rb.items, stream))),
                         fixed(Arg::Ptr(dptr(&rb.item_count, stream))),
@@ -4164,9 +4190,10 @@ impl CudaBackend {
             Qwen4ResidentPhase::Argmax,
         );
         let head = std::mem::take(&mut planner.ops);
-        let screen = if std::env::var_os("TRITIUM_QWEN4_SCREEN").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
+        let screen = if matches!(
+            std::env::var("TRITIUM_QWEN4_SCREEN").as_deref(),
+            Ok("1" | "tight")
+        ) {
             if h != 2048 || spec.vocab != 248320 {
                 return Err(invalid("screen requires Qwen4-35B-A3B head"));
             }
@@ -4255,6 +4282,8 @@ impl CudaBackend {
             None
         };
         let mut resident = Qwen4Resident {
+            #[cfg(feature = "qsa-half")]
+            feedback: None,
             reclaim: reserve.is_some()
                 && std::env::var("TRITIUM_QWEN4_RECLAIM").as_deref() == Ok("1"),
             backed_until: if reserve.is_some() {
@@ -4722,6 +4751,21 @@ impl Qwen4Resident {
             .memcpy_dtoh(&self.buffers.token, &mut token)
             .map_err(|error| driver_err("read Qwen4 token", &error))?;
         Ok(token[0])
+    }
+
+    /// Diagnostic count after a screened greedy step. Synchronizes the stream.
+    /// # Errors
+    /// Requires screening and a readable device buffer.
+    #[doc(hidden)]
+    pub fn refined_rows(&self) -> Result<usize, BackendError> {
+        if self.screen.is_none() {
+            return Err(invalid("screen inactive"));
+        }
+        let logits = self
+            .stream
+            .clone_dtoh(&self.buffers.logits)
+            .map_err(|e| driver_err("read screened logits", &e))?;
+        Ok(logits.iter().filter(|&&x| x != f32::NEG_INFINITY).count())
     }
 
     /// Consume one token and return its full logits row.
