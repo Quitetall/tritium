@@ -43,7 +43,7 @@ def check():
         peak = np.abs(weights).max(axis=1)
         wide = np.abs(x).sum() * (error.max(axis=1) + peak * 0.0001)
         tight = np.linalg.norm(x) * (np.linalg.norm(error, axis=1) + peak * 0.0046)
-        center = dot(codes, x, 1) * scale
+        center = dot(codes, x, 4) * scale
         exact = dot(weights, x, 8)
         for i, bound in enumerate((wide, np.minimum(wide, tight))):
             radius = (bound * 1.001 + 1e-25).astype(np.float32)

@@ -1039,20 +1039,44 @@ pub unsafe fn tight_bounds(
         return;
     }
     unsafe {
+        // All vocabulary rows share the same input. Compute both norms
+        // once per block and load four signed codes per lane per iteration.
+        static mut NORMS: SharedArray<f32, 2> = SharedArray::UNINIT;
+        let norms = SharedArray::as_raw_mut_ptr(&raw mut NORMS);
+        if tx() < 32 {
+            let mut norm = 0f32;
+            let mut sq = 0f32;
+            let mut i = lane();
+            while i < 2048 {
+                let v = *x.add(i);
+                norm += v.abs();
+                sq = fm(v, v, sq);
+                i += 32;
+            }
+            let l1 = warp::<false>(norm);
+            let l2 = warp::<false>(sq).sqrt();
+            if lane() == 0 {
+                *norms = l1;
+                *norms.add(1) = l2;
+            }
+        }
+        thread::sync_threads();
+        let l1 = *norms;
+        let l2 = *norms.add(1);
         let mut acc = 0f32;
-        let mut norm = 0f32;
-        let mut sq = 0f32;
-        let mut i = lane();
+        let mut i = lane() * 4;
         while i < 2048 {
-            let v = *x.add(i);
-            acc = fm(*codes.add(r * 2048 + i) as f32, v, acc);
-            norm += v.abs();
-            sq = fm(v, v, sq);
-            i += 32;
+            let word = *codes.add(r * 2048 + i).cast::<u32>();
+            let (a, b, c, d): (f32, f32, f32, f32);
+            let ptr = x.add(i);
+            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
+            acc = fm(word as i8 as f32, a, acc);
+            acc = fm((word >> 8) as i8 as f32, b, acc);
+            acc = fm((word >> 16) as i8 as f32, c, acc);
+            acc = fm((word >> 24) as i8 as f32, d, acc);
+            i += 128;
         }
         let sum = warp::<false>(acc);
-        let l1 = warp::<false>(norm);
-        let l2 = warp::<false>(sq).sqrt();
         if lane() == 0 {
             let center = sum * *meta.add(r * 2);
             let wide = l1 * *meta.add(r * 2 + 1);
