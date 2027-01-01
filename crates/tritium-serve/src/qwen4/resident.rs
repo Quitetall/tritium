@@ -489,11 +489,8 @@ impl Qwen4Resident {
         eos: u32,
     ) -> Result<Self, Qwen4Error> {
         let elastic = crate::identify::reclaim_device(context);
-        if elastic && (context > 131072 || std::env::var_os("TRITIUM_QWEN4_SNAPSHOT_DIR").is_some())
-        {
-            return Err(Qwen4Error::invalid(
-                "elastic device tier cannot offload or snapshot",
-            ));
+        if elastic && std::env::var_os("TRITIUM_QWEN4_SNAPSHOT_DIR").is_some() {
+            return Err(Qwen4Error::invalid("elastic device tier cannot snapshot"));
         }
         if context == 0 || context > crate::identify::qwen4_limit(&ckpt) {
             return Err(Qwen4Error::Invalid(
@@ -569,9 +566,7 @@ impl Qwen4Resident {
                         capture_layers: false,
                         layers: None,
                     };
-                    let mut model = if elastic && context > 2048 {
-                        Qwen4TernaryResident::load_elastic(&ckpt, &cuda, Some(table), &options)?
-                    } else if context > crate::identify::QWEN4_SERVED_CONTEXT {
+                    let mut model = if context > crate::identify::QWEN4_SERVED_CONTEXT {
                         Qwen4TernaryResident::load_qsa(&ckpt, &cuda, Some(table), &options)?
                     } else {
                         Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?
@@ -645,6 +640,15 @@ impl Qwen4Resident {
                         &|| abort.load(Ordering::Acquire),
                     ) {
                         let _ = reply.send(Err(e));
+                    }
+                    // A cancelled or stateless turn has no owner for its KV.
+                    // Release now, even if the worker stays idle indefinitely.
+                    if elastic
+                        && decoder.prefix.is_none()
+                        && let Err(e) = decoder.model.reset()
+                    {
+                        eprintln!("Qwen4 KV reset failed: {e}");
+                        break;
                     }
                 }
             })?;

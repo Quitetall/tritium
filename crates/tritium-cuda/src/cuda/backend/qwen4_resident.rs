@@ -1181,19 +1181,6 @@ impl CudaBackend {
         spec: &Qwen4ResidentSpec<'_>,
         options: &Qwen4ResidentOptions<'_, '_>,
     ) -> Result<Qwen4Resident, BackendError> {
-        self.build_qwen4_resident_policy(spec, options, false)
-    }
-
-    /// As build_qwen4_resident_with, optionally requiring reclaimable device KV.
-    /// # Errors
-    /// Fails if the requested device configuration cannot be allocated.
-    #[allow(clippy::too_many_lines)]
-    pub fn build_qwen4_resident_policy(
-        &self,
-        spec: &Qwen4ResidentSpec<'_>,
-        options: &Qwen4ResidentOptions<'_, '_>,
-        elastic: bool,
-    ) -> Result<Qwen4Resident, BackendError> {
         let qsa = options.qsa;
         let rotate_v = std::env::var("TRITIUM_QWEN4_KV").as_deref() == Ok("k8v4r");
         let mixed_kv = rotate_v || std::env::var("TRITIUM_QWEN4_KV").as_deref() == Ok("k8v4");
@@ -1232,7 +1219,7 @@ impl CudaBackend {
         let host_kv = half_kv && spec.max_context > 131072;
         let reserve = (!host_kv
             && qsa.is_some()
-            && (elastic || std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1")))
+            && std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1"))
         .then_some(spec.max_context);
         let kw = if packed { 17 } else { 32 };
         let vw = if mixed_kv { 9 } else { kw };
@@ -4269,7 +4256,7 @@ impl CudaBackend {
         };
         let mut resident = Qwen4Resident {
             reclaim: reserve.is_some()
-                && (elastic || std::env::var("TRITIUM_QWEN4_RECLAIM").as_deref() == Ok("1")),
+                && std::env::var("TRITIUM_QWEN4_RECLAIM").as_deref() == Ok("1"),
             backed_until: if reserve.is_some() {
                 0
             } else {
