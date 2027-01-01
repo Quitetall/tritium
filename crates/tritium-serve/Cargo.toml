@@ -40,7 +40,9 @@ futures-core = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 # A backend must be linked for the binary to actually serve a model.
 tritium-cpu = { workspace = true, optional = true }
-tritium-cuda = { workspace = true, optional = true, features = ["cuda"] }
+# Always linked for `tritium_cuda::footprint` (`--identify` sizes the gpu tier);
+# the device code comes with the `cuda` feature.
+tritium-cuda = { workspace = true }
 tritium-runtime = { workspace = true, optional = true }
 tritium-format = { workspace = true }
 tritium-evidence = { workspace = true, optional = true }
@@ -56,10 +58,10 @@ serve = ["dep:tokio", "dep:axum", "dep:tower", "dep:async-stream", "dep:futures-
 qwen4 = ["tritium-nn/tokenizer"]
 # The resident Qwen4 generator on the CUDA backend (`qwen4::Qwen4Resident`),
 # without the HTTP server. `cuda` implies it.
-qwen4-cuda = ["qwen4", "dep:tritium-cuda", "tritium-nn/cuda", "dep:blake3"]
+qwen4-cuda = ["qwen4", "tritium-cuda/cuda", "tritium-nn/cuda", "dep:blake3"]
 # Link the CUDA backend so `--backend cuda` can resolve (requires the pinned Rust images).
 # A cuda build also serves Qwen4 (`--source <checkpoint dir>`).
-cuda = ["serve", "qwen4-cuda", "dep:tritium-cuda", "tritium-nn/cuda"]
+cuda = ["serve", "qwen4-cuda", "tritium-cuda/cuda", "tritium-nn/cuda"]
 qwen4-long = ["cuda", "tritium-nn/qwen4-feedback", "dep:ring", "tritium-cuda/qsa-half"]
 # CUDA release-image-only fault gate; omitted from normal library/server builds.
 device-loss-qualification = ["cuda", "tritium-cuda/device-loss-qualification"]

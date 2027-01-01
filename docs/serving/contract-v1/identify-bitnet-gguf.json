@@ -27,7 +27,7 @@
         "host_bytes": null,
         "max_ctx": 4096,
         "name": "gpu",
-        "vram_bytes": 4195396
+        "vram_bytes": 293540928
       }
     ],
     "trained_max": 4096

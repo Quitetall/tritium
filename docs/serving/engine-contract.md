@@ -106,7 +106,12 @@ below). Use the reported `tools` capability for Qwen4. Vision and embeddings rem
   `weights_bytes + state_bytes + max_ctx * kv_bytes_per_token` on the side that
   holds the model, excluding the backend's context, scratch and allocator
   slack (a few hundred MB on CUDA). Qwen4's `gpu` tier reports the loader's
-  free-memory floor at its maximum. Optional tier `windows` contain
+  free-memory floor at its maximum. BitNet's `gpu` tier reports the CUDA
+  backend's own allocations (`tritium_cuda::footprint`): every layout it keeps
+  of the weights and embedding, the KV and one prompt as long as the context;
+  only the CUDA context and allocator slack are excluded. The CUDA backend
+  sizes BitNet's KV from the GGUF's context length, not from `--ctx`, so the
+  tier's `max_ctx` is that length. Optional tier `windows` contain
   `max_ctx`, `vram_bytes`, `host_bytes` and `kv_type`. Select the smallest
   inclusive bound covering the launch context and use its budgets in
   place of the tier estimates. With no match retain the tier estimates. `null` marks a

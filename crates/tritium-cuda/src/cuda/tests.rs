@@ -32,6 +32,20 @@ fn tq2_vectors() -> Vec<ConformanceVector> {
     v
 }
 
+/// `crate::footprint` copies these so it builds without CUDA; keep them equal.
+#[test]
+fn footprint_mirrors_the_allocator_constants() {
+    use crate::footprint;
+    let widen = |n: usize| u64::try_from(n).unwrap();
+    assert_eq!(footprint::TQ2_0_BLOCK_BYTES, widen(TQ2_0_BLOCK_BYTES));
+    assert_eq!(footprint::TILED_K_MAX, widen(TILED_K_MAX));
+    assert_eq!(footprint::CTRL_WORDS, widen(CTRL_WORDS));
+    assert_eq!(
+        footprint::IMMA_TILE,
+        (widen(IMMA_N), widen(IMMA_K), widen(IMMA_WTILE_BYTES))
+    );
+}
+
 /// Resolve the full ordinary bundle, including modules loaded lazily in serving.
 /// This check never embeds or dispatches the destructive qualification image.
 #[test]
