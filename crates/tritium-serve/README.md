@@ -444,8 +444,9 @@ See [ADR 0210](../../docs/adr/0210-qwen4-elastic.md) for constraints.
 
 ### Experimental device memory management
 
-The long Qwen4 build advertises an additional `elastic` launch tier.
-Use `--elastic-kv` with a device context through 131072. A large ceiling
+For the long Qwen4 build set `TRITIUM_QWEN4_ELASTIC=1` and
+`TRITIUM_QWEN4_RECLAIM=1` for both identification and serving on the
+GPU tier through 131072. Re-identify after changing the environment. A large ceiling
 does not guarantee a large request fits. Each turn checks free memory
 for its prompt and maximum completion. Lower the completion limit or
 shorten the prompt if admission fails. A session reset releases unused

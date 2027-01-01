@@ -11,8 +11,8 @@ profile semantics by default. All changes below are opt-in.
   across provisional writes and rejection at depth three. Sliding no
   longer changes captured addresses. The target keeps its full context.
   A pinned version 2 profile must explicitly set ring=true for ring use.
-* The elastic launch tier passes --elastic-kv and caps device context at
-  131072. The initial free-memory floor above 32K becomes 19500 MiB.
+* Set TRITIUM_QWEN4_ELASTIC=1 and TRITIUM_QWEN4_RECLAIM=1 together
+  for identification and launch on the GPU tier through 131072. The initial free-memory floor above 32K becomes 19500 MiB.
   This prices startup only. Before submitting a turn, reserve backing for
   the prompt and completion limit with 1 GiB headroom. Concurrent CUDA
   allocators can still race the free-memory check. On reset, synchronize
@@ -28,4 +28,4 @@ profile semantics by default. All changes below are opt-in.
   diagnostic measures teacher forcing only. It cannot generate arbitrary
   new continuations without a host embedding and PLE lookup.
 
-Restore the gpu tier and unset experimental variables to revert.
+Unset experimental variables to revert.

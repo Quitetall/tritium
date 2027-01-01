@@ -488,20 +488,7 @@ impl Qwen4Resident {
         end: Vec<u32>,
         eos: u32,
     ) -> Result<Self, Qwen4Error> {
-        Self::load_policy(ckpt, table, ordinal, context, end, eos, false)
-    }
-    /// Load the device tier with optional dynamic admission and reset reclamation.
-    /// # Errors
-    /// As load. Elastic policy cannot be combined with host offload or snapshots.
-    pub fn load_policy(
-        ckpt: Box<Qwen4TernaryCheckpoint>,
-        table: Box<dyn Qwen4PleEmbeddingTable>,
-        ordinal: usize,
-        context: usize,
-        end: Vec<u32>,
-        eos: u32,
-        elastic: bool,
-    ) -> Result<Self, Qwen4Error> {
+        let elastic = crate::identify::reclaim_device(context);
         if elastic && (context > 131072 || std::env::var_os("TRITIUM_QWEN4_SNAPSHOT_DIR").is_some())
         {
             return Err(Qwen4Error::invalid(

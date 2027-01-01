@@ -448,7 +448,6 @@ serving:
   --numerics <tier>         bundle numerics: exact (default, bit-identical host
                             forward) | fast (device-resident CUDA executor, gated
                             on relative error + greedy agreement; exact fallback)
-  --elastic-kv              Qwen4 device KV grows on demand and releases on reset
   --ctx <N>                 max prompt+completion tokens per request (also sizes
                             the fast tier's executor, up to its cap)
   --probe                   print this build's capabilities as JSON and exit; with
@@ -713,11 +712,7 @@ fn resolve_source(path: &str) -> Result<ResolvedSource, Box<dyn std::error::Erro
 /// Load a Qwen4-35B-A3B checkpoint with the engine's shared loader and
 /// resident generator (`tritium_serve::qwen4`, also behind `tritium serve`).
 #[cfg(feature = "cuda")]
-fn load_qwen4(
-    dir: &str,
-    context: usize,
-    elastic: bool,
-) -> Result<Loaded, Box<dyn std::error::Error>> {
+fn load_qwen4(dir: &str, context: usize) -> Result<Loaded, Box<dyn std::error::Error>> {
     use tritium_serve::qwen4::{Qwen4Error, Qwen4Resident};
     let path = std::path::Path::new(dir)
         .canonicalize()
@@ -730,14 +725,13 @@ fn load_qwen4(
         .map_err(|error| format!("--source {dir}: {error}"))
         .map_err(fatal(EXIT_MODEL_INVALID, "model_invalid"))?;
     let eos = tritium_nn::Tokenizer::eos(&assets.tokenizer);
-    let generator = Qwen4Resident::load_policy(
+    let generator = Qwen4Resident::load(
         assets.checkpoint,
         assets.table,
         0,
         context,
         assets.stop_ids,
         eos,
-        elastic,
     )
     .map_err(|error| {
         let (code, class) = match &error {
@@ -756,11 +750,7 @@ fn load_qwen4(
 
 /// A CPU build never resolves a Qwen4 source (`--identify` refuses it first).
 #[cfg(not(feature = "cuda"))]
-fn load_qwen4(
-    dir: &str,
-    context: usize,
-    _elastic: bool,
-) -> Result<Loaded, Box<dyn std::error::Error>> {
+fn load_qwen4(dir: &str, context: usize) -> Result<Loaded, Box<dyn std::error::Error>> {
     Err(Box::new(fatal(
         EXIT_BACKEND_UNAVAILABLE,
         "backend_unavailable",
@@ -904,7 +894,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| format!("{name}: invalid value {s:?}").into())
     }
 
-    let mut elastic = false;
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -961,7 +950,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--allow-incomplete-bundle" => allow_incomplete_bundle = true,
             "--numerics" => numerics = val::<String>(args.next(), "--numerics")?,
-            "--elastic-kv" => elastic = true,
             "--ctx" => ctx = Some(val::<usize>(args.next(), "--ctx")?),
             // -h/--help/-V/--version answered in the pre-scan (they must
             // work even under a broken env/config).
@@ -1011,9 +999,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let serving_qwen4 = qwen4_source.is_some();
-    if elastic && !serving_qwen4 {
-        return Err("--elastic-kv requires Qwen4".into());
-    }
     if allow_incomplete_bundle && bundle_path.is_none() {
         return Err("--allow-incomplete-bundle requires --bundle".into());
     }
@@ -1170,7 +1155,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("--spec: unknown mode {other:?} (try `lookup`)").into()),
     };
     let (loaded, tok, chat_template): Loaded = if let Some((dir, context)) = qwen4_source {
-        load_qwen4(&dir, context, elastic)?
+        load_qwen4(&dir, context)?
     } else if let Some(config) = qtea_config {
         let model = config.load()?;
         eos = tritium_nn::Tokenizer::eos(&model.tokenizer);

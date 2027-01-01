@@ -861,6 +861,21 @@ pub fn qwen4_floor(context: usize) -> u64 {
     }
 }
 
+pub(crate) fn reclaim_device(context: usize) -> bool {
+    cfg!(feature = "qwen4-long")
+        && (2049..=131072).contains(&context)
+        && std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1")
+        && std::env::var("TRITIUM_QWEN4_RECLAIM").as_deref() == Ok("1")
+}
+
+fn launch_floor(context: usize) -> u64 {
+    qwen4_floor(if reclaim_device(context) {
+        context.min(32768)
+    } else {
+        context
+    })
+}
+
 pub(crate) fn kv_mode() -> Option<&'static str> {
     match std::env::var("TRITIUM_QWEN4_KV").as_deref() {
         Ok("int8") if cfg!(feature = "qwen4-long") => Some("int8"),
@@ -887,7 +902,7 @@ fn qwen4_windows(limit: usize, kv_f32: u64, packed: Option<&'static str>) -> Vec
         .chain(std::iter::once(limit))
         .map(|n| WindowBudget {
             max_ctx: n as u64,
-            vram_bytes: qwen4_floor(n),
+            vram_bytes: launch_floor(n),
             host_bytes: if n > 131072 {
                 (n as u64) * kv_bytes(kv_f32, packed) + (4 << 30)
             } else {
@@ -1050,7 +1065,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             max_ctx: gpu as u64,
             // The loader's free-memory floor, which is what a launch needs;
             // resident B3 weights are smaller than the stored D2 files.
-            vram_bytes: Some(qwen4_floor(gpu)),
+            vram_bytes: Some(launch_floor(gpu)),
             // Host use while loading and serving is not modelled yet.
             host_bytes: None,
             windows: qwen4_windows(gpu, kv, packed),
@@ -1098,18 +1113,6 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
         id.launch.insert("offload".into(), args);
     }
     if limit > 2048 {
-        if gpu > 32768 {
-            let mut tier = id.context.tiers[0].clone();
-            tier.name = "elastic";
-            tier.vram_bytes = Some(qwen4_floor(32768));
-            for w in &mut tier.windows {
-                w.vram_bytes = w.vram_bytes.min(qwen4_floor(32768));
-            }
-            id.context.tiers.push(tier);
-            let mut args = id.launch["gpu"].clone();
-            args.push("--elastic-kv".into());
-            id.launch.insert("elastic".into(), args);
-        }
         for args in id.launch.values_mut() {
             args.extend(["--max-completion-tokens".into(), "16384".into()]);
         }
