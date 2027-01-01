@@ -705,6 +705,31 @@ impl Qwen4Resident {
         Ok(())
     }
 
+    /// Consume a prompt chunk whose draft rows are strictly older than
+    /// the first possible attention window. Target state still advances.
+    #[doc(hidden)]
+    pub fn mtp_skip_old(
+        &mut self,
+        embeddings: &[f32],
+        ple: &[f32],
+        prompt_len: usize,
+    ) -> Result<bool> {
+        let Some(d) = self.draft.as_ref() else {
+            return Ok(false);
+        };
+        let n = embeddings.len() / H;
+        if prompt_len > self.max_context
+            || self.position != d.position
+            || n == 0
+            || self.position + n > prompt_len.saturating_sub(d.window)
+        {
+            return Ok(false);
+        }
+        self.feed_rows(embeddings, Some(ple))?;
+        self.draft.as_mut().unwrap().position = self.position;
+        Ok(true)
+    }
+
     /// Consume a prompt body chunk and initialize only its shifted K/V.
     #[doc(hidden)]
     pub fn mtp_prefix(&mut self, embeddings: &[f32], ple: &[f32], shifted: &[u32]) -> Result<()> {

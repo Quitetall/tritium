@@ -2781,6 +2781,13 @@ mod resident {
             }
             for (chunk, shifted) in body.chunks(256).zip(prompt[1..].chunks(256)) {
                 let (e, ple) = self.gather_rows(chunk)?;
+                if self
+                    .executor
+                    .mtp_skip_old(&e, &ple, prompt.len())
+                    .map_err(backend_error)?
+                {
+                    continue;
+                }
                 self.executor
                     .mtp_prefix(&e, &ple, shifted)
                     .map_err(backend_error)?;

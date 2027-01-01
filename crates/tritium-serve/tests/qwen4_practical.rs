@@ -248,6 +248,8 @@ fn cache_logits() {
 #[ignore = "local Qwen4 comparison fixture"]
 fn paired_generation() {
     let prompt = [760, 6511, 314, 9338, 369];
+    let count = std::env::var("QKV_NEW").map_or(16, |v| v.parse::<usize>().unwrap());
+    assert!((2..=2048 - prompt.len()).contains(&count));
     let load = Instant::now();
     let mut ids = Vec::new();
     let start;
@@ -262,7 +264,7 @@ fn paired_generation() {
         let row = model.runner().forward_last(&prompt, &mut cache).unwrap();
         ids.push(best(&row) as u32);
         start = Instant::now();
-        for _ in 1..16 {
+        for _ in 1..count {
             let row = model
                 .runner()
                 .forward_last(&ids[ids.len() - 1..], &mut cache)
@@ -286,7 +288,7 @@ fn paired_generation() {
         println!("ternary CUDA load {:?}", load.elapsed());
         ids.push(model.prefill(&prompt).unwrap());
         start = Instant::now();
-        for _ in 1..16 {
+        for _ in 1..count {
             ids.push(model.step(*ids.last().unwrap()).unwrap());
         }
     }
@@ -332,4 +334,59 @@ fn grow_in_place() {
         assert_eq!(model.step(t).unwrap(), want);
     }
     assert_eq!(after, model.executor().kv_device_bytes());
+}
+
+#[test]
+#[ignore = "admitted Qwen4 CUDA and compact draft, 16K real prompt"]
+fn windowed_long() {
+    let assets =
+        tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: 32768,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model =
+        Qwen4TernaryResident::load_qsa(&assets.checkpoint, &cuda, Some(assets.table), &options)
+            .unwrap();
+    let body = include_str!("../../../docs/serving/engine-contract.md").repeat(5);
+    let tokens = assets.tokenizer.encode(&body).unwrap();
+    let prefix = &tokens[..16384];
+    let mut want = vec![model.prefill(prefix).unwrap()];
+    while want.len() < 64 {
+        want.push(model.step(*want.last().unwrap()).unwrap());
+    }
+    model.reset().unwrap();
+    model
+        .attach_mtp(
+            &cuda,
+            Path::new(&std::env::var("QKV_DRAFT").unwrap()),
+            Some(Path::new(&std::env::var("QKV_COMPACT").unwrap())),
+        )
+        .unwrap();
+    model.executor_mut().prepare_serving_graphs().unwrap();
+    let mut pending = vec![model.prefill_mtp(prefix).unwrap()];
+    let (mut seen, mut accepted, mut proposed) = (0, 0, 0);
+    loop {
+        for &id in &pending {
+            assert_eq!(id, want[seen]);
+            seen += 1;
+        }
+        if seen >= 63 {
+            break;
+        }
+        let mut trial = vec![*pending.last().unwrap()];
+        trial.extend(
+            model
+                .executor_mut()
+                .mtp_propose(&pending, 3.min(63 - seen))
+                .unwrap(),
+        );
+        proposed += trial.len() - 1;
+        pending = model.verify_mtp(&trial).unwrap();
+        accepted += pending.len() - 1;
+    }
+    println!("windowed parity {seen} accepted {accepted}/{proposed}");
+    assert!(proposed > 0);
 }

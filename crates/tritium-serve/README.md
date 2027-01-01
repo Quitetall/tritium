@@ -421,3 +421,23 @@ For developer verification set `TRITIUM_QWEN4_VERIFY=1` and
 Run the ignored qwen4_practical indexed_rollback test under GPU admission.
 Existing 2K profiles cannot enable indexed drafting. No qualified
 long-context speed profile ships with this change.
+
+### Elastic Qwen4 experiments
+
+On the device QSA tier, set `TRITIUM_QWEN4_ELASTIC=1` before starting
+the engine. Select the largest context you intend to use at load time.
+The model keeps its CUDA graphs while physical KV backing grows in
+allocation granules, retained until unload. The engine still checks
+headroom for the configured tier. Host offload, index storage and
+workspace do not grow dynamically. Disk snapshots are incompatible.
+
+`TRITIUM_QWEN4_MTP_WINDOW=1024` bounds draft attention to 1,024 cells.
+It skips draft work on whole prompt chunks before the window and leaves
+the target unchanged. Indexed verification supports a 32K target with
+the window and both verification switches. Serving still requires a
+qualified, pinned version 2 profile with matching context and window.
+
+`TRITIUM_QWEN4_KV=k8v4` packs values into four bits and keys into eight
+bits, with 32-element groups. Choose the same mode for identification
+and serving. `TRITIUM_QWEN4_HOST_DMA=1` stages batched host writes.
+See [ADR 0210](../../docs/adr/0210-qwen4-elastic.md) for constraints.
