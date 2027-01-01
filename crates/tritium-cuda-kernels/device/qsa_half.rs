@@ -1138,10 +1138,14 @@ pub unsafe fn delta_pair(
                 let ptr = x.add(base + 4 * i);
                 let (p, q, r, t): (f32, f32, f32, f32);
                 ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") p,out("=f") q,out("=f") r,out("=f") t,in("l") ptr);
-                for (j, f) in [p, q, r, t].into_iter().enumerate() {
-                    da = fm((u[i] >> (j * 8)) as i8 as f32, f, da);
-                    db = fm((v[i] >> (j * 8)) as i8 as f32, f, db);
-                }
+                da = fm(u[i] as i8 as f32, p, da);
+                db = fm(v[i] as i8 as f32, p, db);
+                da = fm((u[i] >> 8) as i8 as f32, q, da);
+                db = fm((v[i] >> 8) as i8 as f32, q, db);
+                da = fm((u[i] >> 16) as i8 as f32, r, da);
+                db = fm((v[i] >> 16) as i8 as f32, r, db);
+                da = fm((u[i] >> 24) as i8 as f32, t, da);
+                db = fm((v[i] >> 24) as i8 as f32, t, db);
                 i += 1;
             }
             a = fm(half(*s.add(off / 32)), da, a);
