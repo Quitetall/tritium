@@ -361,7 +361,10 @@ fn windowed_long() {
             .unwrap();
     let body = include_str!("../../../docs/serving/engine-contract.md").repeat(5);
     let tokens = assets.tokenizer.encode(&body).unwrap();
-    let prefix = &tokens[..16384];
+    // For the 1024 window run use 16430 to cross the 16th ring boundary
+    // during verification, with provisional writes on either side.
+    let start = std::env::var("QKV_PREFIX").map_or(16384, |n| n.parse::<usize>().unwrap());
+    let prefix = &tokens[..start];
     let mut want = vec![model.prefill(prefix).unwrap()];
     while want.len() < 64 {
         want.push(model.step(*want.last().unwrap()).unwrap());
@@ -375,7 +378,16 @@ fn windowed_long() {
         )
         .unwrap();
     model.executor_mut().prepare_serving_graphs().unwrap();
-    println!("draft bytes {}", model.executor().draft_kv_bytes());
+    let mut proposals = blake3::Hasher::new();
+    let bytes = model.executor().draft_kv_bytes();
+    println!("draft bytes {bytes}");
+    let mut slots = options.max_context;
+    if std::env::var("TRITIUM_QWEN4_MTP_RING").as_deref() == Ok("1")
+        && let Ok(window) = std::env::var("TRITIUM_QWEN4_MTP_WINDOW")
+    {
+        slots = slots.min(window.parse::<usize>().unwrap() + 3);
+    }
+    assert_eq!(bytes, slots * 4096);
     let mut pending = vec![model.prefill_mtp(prefix).unwrap()];
     let (mut seen, mut accepted, mut proposed) = (0, 0, 0);
     loop {
@@ -393,10 +405,15 @@ fn windowed_long() {
                 .mtp_propose(&pending, 3.min(63 - seen))
                 .unwrap(),
         );
+        proposals.update(&[trial.len() as u8]);
+        for token in &trial {
+            proposals.update(&token.to_le_bytes());
+        }
         proposed += trial.len() - 1;
         pending = model.verify_mtp(&trial).unwrap();
         accepted += pending.len() - 1;
     }
+    println!("trial digest {}", proposals.finalize());
     println!("windowed parity {seen} accepted {accepted}/{proposed}");
     assert!(proposed > 0);
 }
