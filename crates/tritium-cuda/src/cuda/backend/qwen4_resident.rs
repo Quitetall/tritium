@@ -1444,6 +1444,19 @@ impl CudaBackend {
             _module: Arc::clone(&module),
             functions: Vec::new(),
         };
+        // The HC up and ordinary Q8 kernels derive row from blockDim.
+        // Keep HC down fixed: its RMS reduction depends on 256 threads.
+        let warp_count = |key: &str| -> Result<u32, BackendError> {
+            match std::env::var(key).as_deref() {
+                Ok("2") => Ok(2),
+                Ok("4") => Ok(4),
+                Ok("8") | Err(std::env::VarError::NotPresent) => Ok(8),
+                Ok("16") => Ok(16),
+                _ => Err(invalid(format!("{key} expects 2, 4, 8 or 16 warps"))),
+            }
+        };
+        let hc_warps = warp_count("TRITIUM_QWEN4_HC_WARPS")?;
+        let delta_warps = warp_count("TRITIUM_QWEN4_DELTA_WARPS")?;
         let hc_pair = cfg!(feature = "qsa-half")
             && h == 2048
             && c == 4
@@ -1948,14 +1961,19 @@ impl CudaBackend {
                     && matches!(tensor.columns, 2048 | 4096)
                     && input.is_multiple_of(16)
             });
+            let warps = if phase == Qwen4ResidentPhase::DeltaNetProjection && pair.is_none() {
+                delta_warps
+            } else {
+                8
+            };
             planner.launch(
                 pair.unwrap_or(k_gemv_q8),
                 (
-                    blocks(tensor.rows, if pair.is_some() { 16 } else { 8 })?,
+                    blocks(tensor.rows, if pair.is_some() { 16 } else { warps })?,
                     1,
                     1,
                 ),
-                (256, 1, 1),
+                (warps * 32, 1, 1),
                 0,
                 vec![
                     planner.ptr(&tensor.codes),
@@ -2114,8 +2132,8 @@ impl CudaBackend {
             );
             planner.launch(
                 k_hc_up,
-                (blocks(h, 8)?, 1, 1),
-                (256, 1, 1),
+                (blocks(h, hc_warps)?, 1, 1),
+                (hc_warps * 32, 1, 1),
                 to_u32(rows * 4, "mixer rows")?,
                 vec![
                     planner.ptr(up),

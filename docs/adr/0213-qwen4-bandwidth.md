@@ -33,3 +33,9 @@ additional floats after row metadata. Stream order makes the norms
 visible to all screening blocks without a block-local barrier. Each
 executor owns its buffers. HC paired rows use aligned vector loads of
 four activations at a time from the 2048-element shared array.
+
+TRITIUM_QWEN4_HC_WARPS sets the up-projection block size in warps.
+TRITIUM_QWEN4_DELTA_WARPS controls the ordinary one-row Q8 DeltaNet
+decode projection. Each accepts 2, 4, 8 (default) or 16. The paired
+DeltaNet implementation always uses eight warps. HC down retains its
+fixed RMS reduction, independent of the up-projection geometry.
