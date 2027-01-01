@@ -485,9 +485,29 @@ fn bitnet(
         index_bytes_per_token: Some(0),
         streamed_bytes: Some(0),
     };
-    // Tier bytes are weights as stored + full-context KV; they exclude the
-    // backend's own context, scratch, and any repacking of the stored weights.
+    // CPU: weights as stored + full-context KV, excluding scratch.
     let resident = weights.saturating_add(ctx.saturating_mul(kv));
+    // CUDA keeps several layouts of the weights and embedding; count its own
+    // allocations at the GGUF context, plus one prompt that long. The CUDA
+    // context and allocator slack stay excluded.
+    let vocab = file
+        .tensors
+        .iter()
+        .find(|t| t.name == "token_embd.weight")
+        .and_then(|t| t.dims.get(1))
+        .map_or(0, |&rows| u32::try_from(rows).unwrap_or(u32::MAX));
+    let device = tritium_cuda::footprint::DecoderShape {
+        layers: cfg.n_layers,
+        n_embd: cfg.n_embd,
+        n_head: cfg.n_head,
+        n_head_kv: cfg.n_head_kv,
+        head_dim: cfg.head_dim,
+        n_ff: cfg.n_ff,
+        vocab,
+        max_ctx: cfg.n_ctx,
+    }
+    .device_bytes()
+    .peak();
     id.context = Context {
         trained_max: Some(ctx),
         tiers: vec![
@@ -501,7 +521,7 @@ fn bitnet(
             Tier {
                 name: "gpu",
                 max_ctx: ctx,
-                vram_bytes: Some(resident),
+                vram_bytes: Some(device),
                 // The loader reads the file into host memory, uploads and drops it;
                 // steady-state host use on CUDA is not modelled.
                 host_bytes: None,

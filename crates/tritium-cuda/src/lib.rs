@@ -35,10 +35,13 @@
 //! [`BackendError::UnsupportedFormat`](tritium_spec::BackendError::UnsupportedFormat).
 #![deny(unsafe_code)]
 
-// The default (no-`cuda`) build is intentionally inert: it carries only docs and a
-// compile/type sanity test. Everything device-facing lives in the `cuda` module.
+// The default (no-`cuda`) build is intentionally inert: it carries docs, a
+// compile/type sanity test and the device-memory arithmetic in `footprint`.
+// Everything device-facing lives in the `cuda` module.
 #[cfg(feature = "cuda")]
 mod cuda;
+
+pub mod footprint;
 
 #[cfg(feature = "device-loss-qualification")]
 #[doc(hidden)]

@@ -37,6 +37,13 @@ see `docs/v1.0-api-freeze-audit.md` for the tier policy.
 
 ### Changed
 
+- **`--identify` sizes BitNet's `gpu` tier from the CUDA backend's own
+  allocations** (`tritium_cuda::footprint`). It used to report the GGUF's
+  weight bytes plus the KV: 1,725 MiB for BitNet 2B4T at 4,096 tokens, where the
+  engine held 4,302 MiB, because CUDA keeps the embedding in two precisions
+  and the ternary weights in up to three layouts. The tier now counts those,
+  the KV and one full-length prompt: 5,636 MiB for the same model. The CUDA
+  context is still left to the engine manager.
 - **The Qwen4 route accepts the full OpenAI request** (ADR 0200 §4). It used
   to refuse any field outside a fixed list, so every LAMU request got a 400.
   It now applies the shared request table, with `temperature` neutral only (0,
