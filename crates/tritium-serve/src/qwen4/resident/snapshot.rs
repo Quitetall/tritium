@@ -39,7 +39,8 @@ impl Cache {
             || !meta.is_dir()
             || meta.mode() & 0o077 != 0
             || context > 32768
-            || crate::identify::packed_kv()
+            || crate::identify::kv_mode().is_some()
+            || std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1")
             || std::env::var_os("TRITIUM_QWEN4_MTP_PROFILE").is_some()
             || !ckpt.dir().join("ple-t2.safetensors").is_file()
         {

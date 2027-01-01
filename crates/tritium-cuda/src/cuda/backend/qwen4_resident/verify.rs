@@ -446,6 +446,7 @@ impl Qwen4Resident {
         {
             return Err(invalid("invalid verification geometry"));
         }
+        self.ensure_kv(self.position + n)?;
         self.prepare_rows(n)?;
         let rb = &mut self.prefill.as_mut().unwrap().buffers;
         let mut input = Vec::with_capacity(embeddings.len() + ple.len());

@@ -26,6 +26,7 @@ pub(super) struct Draft {
     ctrl: CudaSlice<i32>,
     packed: bool,
     pub(super) position: usize,
+    window: usize,
 }
 
 impl Draft {
@@ -46,6 +47,18 @@ impl Draft {
             return Err(invalid(
                 "native MTP requires the same CUDA backend and fresh admitted Qwen4-35B-A3B verifier",
             ));
+        }
+        let window = match std::env::var("TRITIUM_QWEN4_MTP_WINDOW") {
+            Ok(s) => s
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (256..=8192).contains(n) && *n <= target.max_context)
+                .ok_or_else(|| invalid("invalid MTP attention window"))?,
+            Err(std::env::VarError::NotPresent) => target.max_context,
+            _ => return Err(invalid("invalid MTP window")),
+        };
+        if window > 8192 {
+            return Err(invalid("MTP above 8192 requires a bounded draft window"));
         }
         let mut ptr = HashMap::new();
         let mut weights = Vec::new();
@@ -235,6 +248,7 @@ impl Draft {
             ctrl,
             packed,
             position: 0,
+            window,
         })
     }
 
@@ -436,17 +450,20 @@ impl Draft {
             return Ok(ops);
         }
 
+        // Keep absolute RoPE positions and cache writes. Shift only the
+        // attention read base, using the independent relative length in ctrl[2].
+        let skip = (self.position + n).saturating_sub(self.window) as u64;
         run(
             "q35_attention",
             (16, 1, 1),
             256,
-            to_u32(target.max_context * 4, "draft attention scratch")?,
+            to_u32(self.window * 4, "draft attention scratch")?,
             vec![
                 P(p(&rb.query) + last * 4096 * 4),
-                P(keys),
-                P(values),
+                P(keys + skip * 512 * 4),
+                P(values + skip * 512 * 4),
                 P(p(&b.attended)),
-                P(ctrl + last * 16),
+                P(ctrl + last * 16 + 8),
                 I(16),
                 I(2),
                 I(256),
@@ -688,6 +705,31 @@ impl Qwen4Resident {
         Ok(())
     }
 
+    /// Consume a prompt chunk whose draft rows are strictly older than
+    /// the first possible attention window. Target state still advances.
+    #[doc(hidden)]
+    pub fn mtp_skip_old(
+        &mut self,
+        embeddings: &[f32],
+        ple: &[f32],
+        prompt_len: usize,
+    ) -> Result<bool> {
+        let Some(d) = self.draft.as_ref() else {
+            return Ok(false);
+        };
+        let n = embeddings.len() / H;
+        if prompt_len > self.max_context
+            || self.position != d.position
+            || n == 0
+            || self.position + n > prompt_len.saturating_sub(d.window)
+        {
+            return Ok(false);
+        }
+        self.feed_rows(embeddings, Some(ple))?;
+        self.draft.as_mut().unwrap().position = self.position;
+        Ok(true)
+    }
+
     /// Consume a prompt body chunk and initialize only its shifted K/V.
     #[doc(hidden)]
     pub fn mtp_prefix(&mut self, embeddings: &[f32], ple: &[f32], shifted: &[u32]) -> Result<()> {
@@ -765,8 +807,9 @@ impl Qwen4Resident {
             return Err(invalid("invalid MTP input"));
         }
         let key = (n, predict);
-        let cache = n <= 4;
-        let plan = if d.graphs.contains_key(&key) {
+        // Captured attention pointers are valid only before the window slides.
+        let cache = n <= 4 && (!predict || d.position + n <= d.window);
+        let plan = if cache && d.graphs.contains_key(&key) {
             None
         } else {
             Some(d.plan(self, n, predict)?)
@@ -778,7 +821,12 @@ impl Qwen4Resident {
         let d = self.draft.as_mut().unwrap();
         let mut ctrl = Vec::with_capacity(n * 4);
         for (i, id) in ids.iter().enumerate() {
-            ctrl.extend([(d.position + i) as i32, *id as i32, 0, 0]);
+            ctrl.extend([
+                (d.position + i) as i32,
+                *id as i32,
+                (d.position + i).min(d.window - 1) as i32,
+                0,
+            ]);
         }
         self.stream
             .memcpy_htod(&ctrl, &mut d.ctrl.slice_mut(..4 * n))
