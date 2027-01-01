@@ -27,7 +27,8 @@ impl Screen {
         {
             return Err(invalid("unexpected Qwen4 head layout"));
         }
-        let tight = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("tight");
+        let parallel = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("parallel");
+        let tight = parallel || std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("tight");
         #[cfg(feature = "qsa-half")]
         let extra = if tight {
             Some(
@@ -53,8 +54,9 @@ impl Screen {
         let meta = stream
             .alloc_zeros::<f32>(N * if tight { 3 } else { 2 })
             .map_err(|e| driver_err("head metadata", &e))?;
+        const PARTIALS: usize = N.div_ceil(1024);
         let lower = stream
-            .alloc_zeros::<f32>(N)
+            .alloc_zeros::<f32>(N + if parallel { PARTIALS } else { 0 })
             .map_err(|e| driver_err("head lower", &e))?;
         let cutoff = stream
             .alloc_zeros::<f32>(1)
@@ -98,7 +100,18 @@ impl Screen {
             blocks,
             vec![q, s, x, y, l, n],
         )?);
-        ops.push(make("q4s_cutoff", 1, vec![l, n, c])?);
+        if parallel {
+            // A separate suffix avoids racing blocks that still read lower values.
+            let partial = Arg::Ptr(dptr(&lower, stream) + (N * 4) as u64);
+            ops.push(make("tight_partial", PARTIALS as u32, vec![l, n, partial])?);
+            ops.push(make(
+                "q4s_cutoff",
+                1,
+                vec![partial, Arg::U32(PARTIALS as u32), c],
+            )?);
+        } else {
+            ops.push(make("q4s_cutoff", 1, vec![l, n, c])?);
+        }
         ops.push(make("q4s_refine", blocks, vec![w, x, c, y, n])?);
         ops.extend_from_slice(&head[3..]);
         eprintln!("Qwen4 Oxide greedy BF16 screen active");

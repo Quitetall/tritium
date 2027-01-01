@@ -1444,6 +1444,13 @@ impl CudaBackend {
             _module: Arc::clone(&module),
             functions: Vec::new(),
         };
+        let hc_pair = cfg!(feature = "qsa-half")
+            && h == 2048
+            && c == 4
+            && r == 256
+            && std::env::var("TRITIUM_QWEN4_HC_PAIR").as_deref() == Ok("1");
+        let delta_pair = cfg!(feature = "qsa-half")
+            && std::env::var("TRITIUM_QWEN4_DELTA_PAIR").as_deref() == Ok("1");
         let hc_four = cfg!(feature = "qsa-half")
             && h == 2048
             && c == 4
@@ -1454,7 +1461,7 @@ impl CudaBackend {
             && inter == 512
             && std::env::var("TRITIUM_QWEN4_FUSE_SHARED").as_deref() == Ok("1");
         #[cfg(feature = "qsa-half")]
-        let half_module = if half_kv || fuse_shared || hc_four {
+        let half_module = if half_kv || fuse_shared || hc_four || hc_pair || delta_pair {
             Some(
                 stream
                     .context()
@@ -1470,15 +1477,17 @@ impl CudaBackend {
         let resolve = |module: &Arc<CudaModule>, name: &str| {
             #[cfg(feature = "qsa-half")]
             if let Some(half) = &half_module
-                && (matches!(name, "shared_down_mix" | "hc_four")
-                    || (half_kv
-                        && matches!(
-                            name,
-                            "q35_attn_prep"
-                                | "q35_attn_prep_rows"
-                                | "q4r_qsa_attention_rows"
-                                | "q4r_qsa_stage"
-                        )))
+                && (matches!(
+                    name,
+                    "shared_down_mix" | "hc_four" | "hc_pair" | "delta_pair"
+                ) || (half_kv
+                    && matches!(
+                        name,
+                        "q35_attn_prep"
+                            | "q35_attn_prep_rows"
+                            | "q4r_qsa_attention_rows"
+                            | "q4r_qsa_stage"
+                    )))
             {
                 return half
                     .load_function(name)
@@ -1495,7 +1504,10 @@ impl CudaBackend {
         };
         let k_init = kernels.raw(resolve(&module, "q4r_init_streams")?);
         let k_inject = kernels.raw(resolve(&module, "q4r_inject")?);
-        let k_hc_down = kernels.raw(resolve(&module, "q4r_hc_down")?);
+        let k_hc_down = kernels.raw(resolve(
+            &module,
+            if hc_pair { "hc_pair" } else { "q4r_hc_down" },
+        )?);
         let k_hc_up = kernels.raw(resolve(
             &module,
             if hc_four { "hc_four" } else { "q4r_hc_up" },
@@ -1522,6 +1534,11 @@ impl CudaBackend {
         let k_ple_conv_rows = kernels.raw(resolve(&module, "q4r_ple_conv_rows")?);
         let k_group_experts = kernels.raw(resolve(&module, "q4r_group_experts")?);
         let k_gemv_q8 = kernels.raw(resolve(&module, "q4r_gemv_q8_warp")?);
+        let k_pair = if delta_pair {
+            Some(kernels.raw(resolve(&module, "delta_pair")?))
+        } else {
+            None
+        };
         let k_gemv_q8_rows = kernels.raw(resolve(&module, "q4r_gemv_q8_warp_rows")?);
         let q35 = &self.qwen35_decode_module;
         let k_deltanet = kernels.raw(resolve(&module, "q4r_deltanet_core")?);
@@ -1925,9 +1942,19 @@ impl CudaBackend {
                   output: sys::CUdeviceptr,
                   phase: Qwen4ResidentPhase|
          -> Result<(), BackendError> {
+            let pair = k_pair.filter(|_| {
+                phase == Qwen4ResidentPhase::DeltaNetProjection
+                    && tensor.rows.is_multiple_of(2)
+                    && matches!(tensor.columns, 2048 | 4096)
+                    && input.is_multiple_of(16)
+            });
             planner.launch(
-                k_gemv_q8,
-                (blocks(tensor.rows, 8)?, 1, 1),
+                pair.unwrap_or(k_gemv_q8),
+                (
+                    blocks(tensor.rows, if pair.is_some() { 16 } else { 8 })?,
+                    1,
+                    1,
+                ),
                 (256, 1, 1),
                 0,
                 vec![
@@ -2061,7 +2088,11 @@ impl CudaBackend {
             }
             planner.launch(
                 k_hc_down,
-                (blocks(rows, 8)?, to_u32(c, "hc_count")?, 1),
+                (
+                    blocks(rows, if hc_pair { 16 } else { 8 })?,
+                    to_u32(c, "hc_count")?,
+                    1,
+                ),
                 (256, 1, 1),
                 to_u32(h * 4, "hidden")?,
                 vec![
@@ -4193,7 +4224,7 @@ impl CudaBackend {
         let head = std::mem::take(&mut planner.ops);
         let screen = if matches!(
             std::env::var("TRITIUM_QWEN4_SCREEN").as_deref(),
-            Ok("1" | "tight")
+            Ok("1" | "tight" | "parallel")
         ) {
             if h != 2048 || spec.vocab != 248320 {
                 return Err(invalid("screen requires Qwen4-35B-A3B head"));
