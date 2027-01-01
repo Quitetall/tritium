@@ -1368,7 +1368,7 @@ pub unsafe fn tight_partial(bounds: *const f32, n: u32, out: *mut f32) {
 }
 
 // Integer vocabulary screen. Layout following the two residual bounds:
-// N code norms, four input statistics and 2048 signed activation codes.
+// N code norms, four input statistics and two 2048-byte activation planes.
 #[kernel]
 pub unsafe fn int_input(x: *const f32, stats: *mut f32) {
     if tx() >= 32 {
@@ -1405,7 +1405,15 @@ pub unsafe fn int_input(x: *const f32, stats: *mut f32) {
             let q = q.clamp(-127, 127);
             *codes.add(i) = q as i8;
             let e = fm(-(q as f32), scale, v);
-            err = fm(e, e, err);
+            // Encode the first residual in a second signed byte.
+            // The first quantizer leaves at most about half a step.
+            let step = scale / 252.;
+            let correction: i32;
+            ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") correction,in("f") e/step,options(register_only));
+            let correction = correction.clamp(-127, 127);
+            *codes.add(2048 + i) = correction as i8;
+            let tail = fm(-(correction as f32), step, e);
+            err = fm(tail, tail, err);
             i += 32;
         }
         let residual = warp::<false>(err).sqrt();
@@ -1440,16 +1448,21 @@ pub unsafe fn int_bounds(
         let stats = meta.add(4 * n);
         let act = stats.add(4).cast::<i8>();
         let mut acc = 0i32;
+        let mut residual = 0i32;
         let mut i = lane() * 16;
         while i < 2048 {
             let w = q8_weights(codes.add(r * 2048 + i));
             let v = q8_weights(act.add(i));
+            let extra = q8_weights(act.add(2048 + i));
             let mut j = 0;
             #[unroll]
             while j < 4 {
                 let next: i32;
                 ptx_asm!("dp4a.s32.s32 %0, %1, %2, %3;",out("=r") next,in("r") w[j],in("r") v[j],in("r") acc,options(register_only));
                 acc = next;
+                let tail: i32;
+                ptx_asm!("dp4a.s32.s32 %0, %1, %2, %3;",out("=r") tail,in("r") w[j],in("r") extra[j],in("r") residual,options(register_only));
+                residual = tail;
                 j += 1;
             }
             i += 512;
@@ -1460,10 +1473,13 @@ pub unsafe fn int_bounds(
             let other: i32;
             ptx_asm!("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;",out("=r") other,in("r") acc,in("r") offset);
             acc = acc.wrapping_add(other);
+            let more: i32;
+            ptx_asm!("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;",out("=r") more,in("r") residual,in("r") offset);
+            residual = residual.wrapping_add(more);
             offset /= 2;
         }
         if lane() == 0 {
-            let center = (acc as f32 * *stats) * *meta.add(2 * r);
+            let center = fm(residual as f32, *stats / 252., acc as f32 * *stats) * *meta.add(2 * r);
             let wide = *stats.add(1) * *meta.add(2 * r + 1);
             let narrow = *stats.add(2) * *meta.add(2 * n + r);
             let radius = wide.min(narrow) + *stats.add(3) * *meta.add(3 * n + r) + 1e-25;

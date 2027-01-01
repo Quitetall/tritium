@@ -21,7 +21,7 @@ def dot(w, x, width):
 
 def check():
     rng = np.random.default_rng(304)
-    totals = np.zeros(3, dtype=int)
+    totals = np.zeros(4, dtype=int)
     for trial in range(96):
         weights = rng.standard_normal((128, 2048), dtype=np.float32)
         weights *= np.float32(10.0 ** ((trial % 12) - 8))
@@ -55,11 +55,20 @@ def check():
         approx = (integer.astype(np.float32) * sx) * scale
         residual = x.astype(np.float64) - activation.astype(np.float64) * sx
         correction = np.linalg.norm(codes, axis=1) * scale * np.linalg.norm(residual)
+        step = sx / np.float32(252)
+        extra = np.rint(residual.astype(np.float32) / step).clip(-127, 127)
+        second = codes.astype(np.int32) @ extra.astype(np.int32)
+        refined = (
+            (integer.astype(np.float32) * sx).astype(np.float64) + step * second.astype(np.float64)
+        ).astype(np.float32) * scale
+        tail = np.linalg.norm(residual - extra.astype(np.float64) * step)
+        remaining = np.linalg.norm(codes, axis=1) * scale * tail
         combined = np.minimum(wide, tight)
         for i, (estimate, bound) in enumerate((
             (center, wide),
             (center, combined),
             (approx, combined + correction * 1.001),
+            (refined, combined + remaining * 1.001),
         )):
             radius = (bound * 1.001 + 1e-25).astype(np.float32)
             low, high = estimate - radius, estimate + radius
@@ -69,7 +78,7 @@ def check():
             if np.where(keep, exact, -np.inf).argmax() != exact.argmax():
                 raise AssertionError(("lost winner", trial, i))
             totals[i] += keep.sum()
-    print("96 trials, 12288 rows. Refined rows (wide, tight, dp4a)", totals.tolist())
+    print("96 trials, 12288 rows. Refined rows (wide, tight, one byte, two bytes)", totals.tolist())
 
 
 if __name__ == "__main__":

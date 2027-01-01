@@ -56,7 +56,7 @@ impl Screen {
             .map_err(|e| driver_err("head codes", &e))?;
         let meta = stream
             .alloc_zeros::<f32>(if integer {
-                4 * N + 4 + 2048 / 4
+                4 * N + 4 + 2 * 2048 / 4
             } else if once {
                 3 * N + 2
             } else if tight {

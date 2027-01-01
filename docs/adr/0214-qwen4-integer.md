@@ -17,7 +17,7 @@ and verification on their existing head paths.
   the screening margins and inflate both new norms by 1.001. Tiny,
   extreme or nonfinite input peaks outside the supported range force
   full refinement. Keep equal scores. The auxiliary allocation adds
-  one float per row and 516 words for activation codes and statistics
+  one float per row and 1028 words for activation codes and statistics
   over the parallel screen. These experiments do not certify all FP32
   edge cases.
 * TRITIUM_QWEN4_FUSE_DELTA=1 dispatches one grid over adjacent QKV and
@@ -33,3 +33,9 @@ and verification on their existing head paths.
   and avoid any activation read for the padding of word twelve.
   Each block stays within one slot because both row counts are divisible
   by eight. No change to the stored planes or their order.
+
+The retained DP4A implementation represents X as two signed-byte
+planes with scales sx and sx/252. The second quantizes the residual
+of the first. Each packed weight word feeds two independent integer
+accumulators. Use the measured residual after both planes in the bound.
+The one-plane control remains in the CPU test and experiment history.
