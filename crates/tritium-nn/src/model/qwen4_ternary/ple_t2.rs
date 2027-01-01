@@ -131,6 +131,19 @@ impl Qwen4PleShardTable {
 }
 
 impl PackedRows {
+    #[cfg(feature = "qwen4-feedback")]
+    pub(super) fn copy_b3(&self, dst: &mut [u8]) -> Result<(), NnError> {
+        let file = &self.file;
+        if self.codec != Codec::B3 || prepack::stamp(&file.file)? != self.stamp {
+            return Err(io_error(&file.path, "invalid B3 snapshot"));
+        }
+        read_exact_at(&file.file, dst, file.data_start).map_err(|e| io_error(&file.path, e))?;
+        if prepack::stamp(&file.file)? != self.stamp {
+            return Err(io_error(&file.path, "B3 changed during copy"));
+        }
+        Ok(())
+    }
+
     pub(super) fn gather(&self, rows: &[u64], out: &mut [f32], count: u64) -> Result<(), NnError> {
         let file = &self.file;
         if prepack::stamp(&file.file)? != self.stamp {

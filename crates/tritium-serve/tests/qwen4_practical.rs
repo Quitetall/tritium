@@ -220,22 +220,34 @@ fn cache_logits() {
         include_str!("../src/qwen4/resident.rs"),
         include_str!("../../../docs/serving/engine-contract.md"),
     ] {
-        let tokens = assets.tokenizer.encode(text).unwrap();
-        for n in [2049, 4097] {
+        let long = std::env::var("QKV_LONG").as_deref() == Ok("1");
+        let tokens = assets
+            .tokenizer
+            .encode(&text.repeat(if long { 6 } else { 1 }))
+            .unwrap();
+        for n in if long { [8193, 16385] } else { [2049, 4097] } {
             model.reset().unwrap();
+            let prefill = Instant::now();
             model.feed_batch(&tokens[..n]).unwrap();
+            // Synchronize with a real prediction before timing the remaining rows.
+            let mut decode = Instant::now();
             println!("backed {n} {}", model.executor().kv_device_bytes());
             let mut hash = blake3::Hasher::new();
             let mut top = Vec::new();
             let mut nll = 0.;
             for pair in tokens[n..n + 33].windows(2) {
                 let row = model.step_logits(pair[0]).unwrap();
+                if top.is_empty() {
+                    println!("prefix_ms {n} {}", prefill.elapsed().as_secs_f64() * 1000.);
+                    decode = Instant::now();
+                }
                 top.push(best(&row));
                 nll -= distribution(&row)[pair[1] as usize].ln();
                 for v in row {
                     hash.update(&v.to_le_bytes());
                 }
             }
+            println!("suffix_ms {n} {}", decode.elapsed().as_secs_f64() * 1000.);
             assert!(nll.is_finite());
             println!("cache {n} {} {} {:?}", hash.finalize(), nll / 32., top);
         }
@@ -474,5 +486,94 @@ fn matched_trace() {
             "profile {:?}",
             model.profile_step(*targets.last().unwrap()).unwrap()
         );
+    }
+}
+
+/// Separate free generation from forced inputs. Include the first sample in
+/// parity but exclude prefill, graph setup and the continuation probe in time.
+#[test]
+#[ignore = "admitted 4090, pinned Qwen4 checkpoint and mapped B3 memory"]
+fn feedback_parity() {
+    let assets =
+        tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: 2048,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model =
+        Qwen4TernaryResident::load(&assets.checkpoint, &cuda, Some(assets.table), &options)
+            .unwrap();
+    let device = std::env::var("QKV_FEEDBACK").as_deref() == Ok("1");
+    let screen = std::env::var_os("TRITIUM_QWEN4_SCREEN").is_some();
+    model.executor_mut().prepare_serving_graphs().unwrap();
+    if device {
+        let start = Instant::now();
+        model.prepare_feedback().unwrap();
+        println!("feedback setup {:?}", start.elapsed());
+    }
+    let doc = assets
+        .tokenizer
+        .encode(include_str!("../../../docs/serving/engine-contract.md"))
+        .unwrap();
+    for (case, prompt) in [
+        ("short", &[760, 6511, 314, 9338, 369][..]),
+        ("text", &doc[..256]),
+    ] {
+        let mut reference = None;
+        let modes = match std::env::var("QKV_FIRST").as_deref() {
+            Ok("device") if device => ["device", "host", "host", "device", "full"],
+            Ok("host") => ["host", "device", "device", "host", "full"],
+            _ => ["full", "host", "device", "device", "host"],
+        };
+        for mode in modes {
+            if !device && mode == "device" {
+                continue;
+            }
+            model.reset().unwrap();
+            let first = model.prefill(prompt).unwrap();
+            let mut ids = vec![first];
+            let start = Instant::now();
+            if mode == "device" {
+                ids.extend(model.feedback_steps(first, 1).unwrap());
+                ids.extend(model.feedback_steps(ids[1], 126).unwrap());
+            } else {
+                for _ in 1..128 {
+                    let token = *ids.last().unwrap();
+                    let next = if mode == "full" {
+                        best(&model.step_logits(token).unwrap()) as u32
+                    } else {
+                        model.step(token).unwrap()
+                    };
+                    ids.push(next);
+                }
+            }
+            let seconds = start.elapsed().as_secs_f64();
+            assert_eq!(model.position(), prompt.len() + 127);
+            let tail = model.step_logits(ids[127]).unwrap();
+            let mut hash = blake3::Hasher::new();
+            for v in tail {
+                hash.update(&v.to_le_bytes());
+            }
+            println!(
+                "greedy {case} {mode} seconds={seconds} tail={} ids={ids:?}",
+                hash.finalize()
+            );
+            assert_eq!(
+                reference.get_or_insert_with(|| (ids.clone(), hash.finalize())),
+                &(ids, hash.finalize())
+            );
+        }
+        if screen {
+            model.reset().unwrap();
+            let mut id = model.prefill(prompt).unwrap();
+            let mut counts = Vec::new();
+            for _ in 0..16 {
+                id = model.step(id).unwrap();
+                counts.push(model.executor().refined_rows().unwrap());
+            }
+            println!("refined {case} {counts:?}");
+        }
     }
 }

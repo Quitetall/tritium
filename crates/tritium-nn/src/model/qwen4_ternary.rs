@@ -1260,6 +1260,14 @@ impl Qwen4PleShardTable {
 }
 
 impl Qwen4PleEmbeddingTable for Qwen4PleShardTable {
+    #[cfg(feature = "qwen4-feedback")]
+    fn copy_b3(&self, dst: &mut [u8]) -> Result<(), NnError> {
+        match &self.storage {
+            PleStorage::T2(packed) if self.rows * 56 == dst.len() as u64 => packed.copy_b3(dst),
+            _ => Err(NnError::Backend("invalid feedback table".into())),
+        }
+    }
+
     fn rows(&self) -> u64 {
         self.rows
     }
@@ -2500,6 +2508,48 @@ mod resident {
             })
         }
 
+        /// Pin the 35B B3 table for fixed-length GPU generation.
+        #[cfg(feature = "qwen4-feedback")]
+        #[doc(hidden)]
+        pub fn prepare_feedback(&mut self) -> Result<(), NnError> {
+            let ple = self.ple.as_ref().ok_or_else(|| backend_error("no PLE"))?;
+            let h = &ple.hasher;
+            if h.context_len() != 2
+                || h.ngram_heads() != 16
+                || h.multipliers().len() != 3
+                || ple.table.rows() != 160_003_584
+                || ple.table.row_dim() != 128
+            {
+                return Err(backend_error("unsupported PLE geometry"));
+            }
+            let mut meta = h.multipliers().to_vec();
+            meta.push(h.eos_token_id());
+            meta.extend_from_slice(h.head_vocab_sizes());
+            meta.extend_from_slice(h.head_offsets());
+            self.executor
+                .prepare_feedback(&self.embedding.bits, &meta, |dst| {
+                    ple.table.copy_b3(dst).map_err(|e| e.to_string())
+                })
+                .map_err(backend_error)
+        }
+
+        /// Feed one seed and generate a fixed number of greedy predictions.
+        #[cfg(feature = "qwen4-feedback")]
+        #[doc(hidden)]
+        pub fn feedback_steps(&mut self, seed: u32, count: usize) -> Result<Vec<u32>, NnError> {
+            let ple = self.ple.as_mut().ok_or_else(|| backend_error("no PLE"))?;
+            let history: [i64; 2] = ple.context.as_slice().try_into().map_err(backend_error)?;
+            let ids = self
+                .executor
+                .feedback_steps(seed, history.map(|id| id as u32), count)
+                .map_err(backend_error)?;
+            for id in std::iter::once(seed).chain(ids.iter().copied().take(count - 1)) {
+                ple.context.rotate_left(1);
+                ple.context[1] = i64::from(id);
+            }
+            Ok(ids)
+        }
+
         /// Replace the PLE n-gram table (for example with an in-memory one).
         ///
         /// # Errors
@@ -2518,6 +2568,8 @@ mod resident {
                     got: table.rows() as usize,
                 });
             }
+            #[cfg(feature = "qwen4-feedback")]
+            self.executor.clear_feedback();
             ple.table = table;
             Ok(())
         }

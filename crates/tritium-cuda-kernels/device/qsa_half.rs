@@ -351,7 +351,8 @@ pub unsafe fn q4r_qsa_attention_rows(
     let packed = n_kv < 0;
     let mixed = n_kv.unsigned_abs() & 0x40000000 != 0;
     let rotated_v = n_kv.unsigned_abs() & 0x20000000 != 0;
-    let n_kv = (n_kv.unsigned_abs() & 0x1fffffff) as usize;
+    let tiled = n_kv.unsigned_abs() & 0x10000000 != 0;
+    let n_kv = (n_kv.unsigned_abs() & 0x0fffffff) as usize;
     let head_dim = head_dim as usize;
     let ratio = ratio as usize;
     let block_budget = block_budget as usize;
@@ -416,7 +417,32 @@ pub unsafe fn q4r_qsa_attention_rows(
         let mut i = tx();
         while i < head_dim {
             let mut v = 0.0;
-            for j in 0..count {
+            let mut j = 0;
+            if tiled {
+                while j + 4 <= count {
+                    let mut vals = [0f32; 4];
+                    for k in 0..4 {
+                        let pos = if staged {
+                            row * select_stride + j + k
+                        } else if dense {
+                            j + k
+                        } else {
+                            *selected.add(row * select_stride + j + k) as usize
+                        };
+                        vals[k] = load_value(
+                            value_cache,
+                            (pos * n_kv + kv) * head_dim + i,
+                            packed,
+                            mixed,
+                        );
+                    }
+                    for k in 0..4 {
+                        v = (*scores.add(j + k)).mul_add(vals[k], v);
+                    }
+                    j += 4;
+                }
+            }
+            while j < count {
                 let pos = if staged {
                     row * select_stride + j
                 } else if dense {
@@ -428,6 +454,7 @@ pub unsafe fn q4r_qsa_attention_rows(
                     load_value(value_cache, (pos * n_kv + kv) * head_dim + i, packed, mixed),
                     v,
                 );
+                j += 1;
             }
             *out.add(base + i) = if rotated_v { rotate32(v * f) } else { v * f };
             i += threads();
@@ -782,6 +809,290 @@ pub unsafe fn shared_down_mix(
             }
             let gate = 1. / (1. + (-*router.add(experts as usize)).exp());
             *out.add(row) = fm(gate, shared, sum);
+        }
+    }
+}
+
+// One block. Keep the two raw history IDs and absolute cursor between graph
+// launches. Each thread owns its error slot, including across bad rows.
+#[kernel]
+pub unsafe fn feedback(
+    emb: *const u16,
+    table: *const u8,
+    meta: *const i64,
+    token: *const u32,
+    state: *mut u32,
+    ids: *mut u32,
+    ctrl: *mut i32,
+    input: *mut f32,
+) {
+    unsafe {
+        let t = tx();
+        let id = *token;
+        let valid = id < 248320;
+        let word = if valid { id as usize } else { 0 };
+        let prev = *state.add(2) as i64;
+        let older = if prev == *meta.add(3) {
+            prev
+        } else {
+            *state.add(1) as i64
+        };
+        let pair = (word as i64).wrapping_mul(*meta) ^ prev.wrapping_mul(*meta.add(1));
+        let mut bad = !valid;
+        let mut i = t;
+        while i < 2048 {
+            *input.add(i) = f32::from_bits((*emb.add(word * 2048 + i) as u32) << 16);
+            let h = i / 128;
+            let col = i % 128;
+            let hash = if h < 8 {
+                pair
+            } else {
+                pair ^ older.wrapping_mul(*meta.add(2))
+            };
+            let m = *meta.add(4 + h);
+            let rem = hash % m;
+            let row = (*meta.add(20 + h) + if rem < 0 { rem + m } else { rem }) as usize;
+            let rec = table.add(row * 56);
+            let a = half(*rec.add(52).cast::<u16>());
+            let b = half(*rec.add(54).cast::<u16>());
+            let x = *rec.add(col / 5) as u32;
+            let y = *rec.add(26 + col / 5) as u32;
+            bad |= !a.is_finite()
+                || !b.is_finite()
+                || x >= 243
+                || y >= 243
+                || (col >= 125 && (x / 27 != 4 || y / 27 != 4));
+            let div = match col % 5 {
+                0 => 1,
+                1 => 3,
+                2 => 9,
+                3 => 27,
+                _ => 81,
+            };
+            *input.add(2048 + i) =
+                a * ((x / div % 3) as f32 - 1.) + b * ((y / div % 3) as f32 - 1.);
+            i += 256;
+        }
+        if bad {
+            *state.add(4 + t) = 1;
+        }
+        thread::sync_threads();
+        if t == 0 {
+            *ctrl = *state as i32;
+            *ctrl.add(1) = 0;
+            *ctrl.add(2) = 0;
+            *ctrl.add(3) = 0;
+            *ids.add(*state.add(3) as usize) = id;
+            *state += 1;
+            *state.add(1) = prev as u32;
+            *state.add(2) = word as u32;
+            *state.add(3) += 1;
+        }
+    }
+}
+
+// Fold four stream partials once per block and reuse each low activation
+// for the four up projections. Preserve the eight-column lane grouping.
+#[kernel]
+pub unsafe fn hc_four(
+    w: *const u16,
+    p: *const f32,
+    out: *mut f32,
+    normed: *const f32,
+    mixed: *mut f32,
+    rows: u32,
+    h: u32,
+    c: u32,
+    k: u32,
+    inv: f32,
+) {
+    let low = DynamicSharedArray::<f32>::get();
+    unsafe {
+        let mut r = tx();
+        while r < rows as usize {
+            let a = p.add(r * c as usize);
+            let z = (*a + *a.add(1) + *a.add(2) + *a.add(3)) * inv;
+            let v = if r < k as usize {
+                z / (1. + (-z).exp())
+            } else {
+                2. * (1. / (1. + (-z).exp()))
+            };
+            *low.add(r) = v;
+            if bx() == 0 {
+                *out.add(r) = v;
+            }
+            r += threads();
+        }
+        thread::sync_threads();
+        let col = bx() * (threads() / 32) + tx() / 32;
+        if col < h as usize {
+            let base = w.add(col * 256 + lane() * 8);
+            let stride = h as usize * 256;
+            let mut a = 0.;
+            let mut b = 0.;
+            let mut d = 0.;
+            let mut e = 0.;
+            for i in 0..8 {
+                let v = *low.add(lane() * 8 + i);
+                a = fm(f32::from_bits((*base.add(i) as u32) << 16), v, a);
+                b = fm(f32::from_bits((*base.add(stride + i) as u32) << 16), v, b);
+                d = fm(
+                    f32::from_bits((*base.add(2 * stride + i) as u32) << 16),
+                    v,
+                    d,
+                );
+                e = fm(
+                    f32::from_bits((*base.add(3 * stride + i) as u32) << 16),
+                    v,
+                    e,
+                );
+            }
+            let mut acc = 0.;
+            for (i, s) in [
+                warp::<false>(a),
+                warp::<false>(b),
+                warp::<false>(d),
+                warp::<false>(e),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                acc = fm(
+                    1. / (1. + (-s).exp()),
+                    *normed.add(col + i * h as usize),
+                    acc,
+                );
+            }
+            if lane() == 0 {
+                *mixed.add(col) = acc / 4.;
+            }
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+    let r = bx() * 8 + tx() / 32;
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        let mut peak = 0f32;
+        let mut col = lane();
+        while col < 2048 {
+            let a = f32::from_bits((*w.add(2048 * r + col) as u32) << 16).abs();
+            peak = if a.is_finite() {
+                peak.max(a)
+            } else {
+                f32::INFINITY
+            };
+            col += 32;
+        }
+        peak = warp::<true>(peak);
+        let valid = peak == 0. || (peak >= 1e-20 && peak < 1e10);
+        let scale = if valid && peak > 0. { peak / 127. } else { 1. };
+        col = lane();
+        let mut error = 0f32;
+        let mut sq = 0f32;
+        while col < 2048 {
+            let i = r * 2048 + col;
+            let a = f32::from_bits((*w.add(i) as u32) << 16);
+            let q: i32;
+            let x = if valid { a / scale } else { 0. };
+            ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") x,options(register_only));
+            let code = q.clamp(-127, 127) as i8;
+            *codes.add(i) = code;
+            let delta = fm(-(code as f32), scale, a).abs();
+            error = error.max(delta);
+            sq = fm(delta, delta, sq);
+            col += 32;
+        }
+        error = warp::<true>(error);
+        let l2 = warp::<false>(sq).sqrt();
+        if lane() == 0 {
+            *meta.add(2 * r) = scale;
+            *meta.add(2 * n as usize + r) = if valid {
+                (l2 + peak * 0.0046) * 1.001
+            } else {
+                f32::INFINITY
+            };
+            *meta.add(2 * r + 1) = if valid {
+                (error + peak * 0.0001) * 1.001
+            } else {
+                f32::INFINITY
+            };
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn tight_bounds(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+) {
+    let r = bx() * 8 + tx() / 32;
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        // All vocabulary rows share the same input. Compute both norms
+        // once per block and load four signed codes per lane per iteration.
+        static mut NORMS: SharedArray<f32, 2> = SharedArray::UNINIT;
+        let norms = SharedArray::as_raw_mut_ptr(&raw mut NORMS);
+        if tx() < 32 {
+            let mut norm = 0f32;
+            let mut sq = 0f32;
+            let mut i = lane();
+            while i < 2048 {
+                let v = *x.add(i);
+                norm += v.abs();
+                sq = fm(v, v, sq);
+                i += 32;
+            }
+            let l1 = warp::<false>(norm);
+            let l2 = warp::<false>(sq).sqrt();
+            if lane() == 0 {
+                *norms = l1;
+                *norms.add(1) = l2;
+            }
+        }
+        thread::sync_threads();
+        let l1 = *norms;
+        let l2 = *norms.add(1);
+        let mut acc = 0f32;
+        let mut i = lane() * 4;
+        while i < 2048 {
+            let word = *codes.add(r * 2048 + i).cast::<u32>();
+            let (a, b, c, d): (f32, f32, f32, f32);
+            let ptr = x.add(i);
+            ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") a,out("=f") b,out("=f") c,out("=f") d,in("l") ptr);
+            acc = fm(word as i8 as f32, a, acc);
+            acc = fm((word >> 8) as i8 as f32, b, acc);
+            acc = fm((word >> 16) as i8 as f32, c, acc);
+            acc = fm((word >> 24) as i8 as f32, d, acc);
+            i += 128;
+        }
+        let sum = warp::<false>(acc);
+        if lane() == 0 {
+            let center = sum * *meta.add(r * 2);
+            let wide = l1 * *meta.add(r * 2 + 1);
+            let narrow = l2 * *meta.add(2 * n as usize + r);
+            let radius = if l2 >= 1e-15 && l2.is_finite() {
+                wide.min(narrow) + 1e-25
+            } else {
+                wide + 1e-25
+            };
+            let ok = radius.is_finite() && l1 < 1e20 && center.is_finite();
+            *upper.add(r) = if ok { center + radius } else { f32::INFINITY };
+            *lower.add(r) = if ok {
+                center - radius
+            } else {
+                f32::NEG_INFINITY
+            };
         }
     }
 }

@@ -341,6 +341,13 @@ impl Qwen4PleNgramHasher {
 /// production implementations will be memory-mapped, quantized or host-pinned;
 /// [`Qwen4PleF32Table`] is the in-memory reference.
 pub trait Qwen4PleEmbeddingTable: Send + Sync {
+    /// Copy an immutable B3 snapshot for mapped device reads.
+    #[cfg(feature = "qwen4-feedback")]
+    #[doc(hidden)]
+    fn copy_b3(&self, _dst: &mut [u8]) -> Result<(), NnError> {
+        Err(NnError::Backend("feedback requires B3 storage".into()))
+    }
+
     /// Number of rows (the padded n-gram vocabulary).
     fn rows(&self) -> u64;
     /// Width of one row (`ple_embed_dim / ngram_heads`).

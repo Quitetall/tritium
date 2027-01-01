@@ -27,11 +27,31 @@ impl Screen {
         {
             return Err(invalid("unexpected Qwen4 head layout"));
         }
+        let tight = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("tight");
+        #[cfg(feature = "qsa-half")]
+        let extra = if tight {
+            Some(
+                stream
+                    .context()
+                    .load_module(Ptx::from_src(include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/qsa_half.ptx"
+                    ))))
+                    .map_err(|e| driver_err("tight head", &e))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "qsa-half"))]
+        let extra: Option<Arc<CudaModule>> = None;
+        if tight && extra.is_none() {
+            return Err(invalid("tight screen requires qsa-half"));
+        }
         let codes = stream
             .alloc_zeros::<i8>(N * 2048)
             .map_err(|e| driver_err("head codes", &e))?;
         let meta = stream
-            .alloc_zeros::<f32>(N * 2)
+            .alloc_zeros::<f32>(N * if tight { 3 } else { 2 })
             .map_err(|e| driver_err("head metadata", &e))?;
         let lower = stream
             .alloc_zeros::<f32>(N)
@@ -40,8 +60,12 @@ impl Screen {
             .alloc_zeros::<f32>(1)
             .map_err(|e| driver_err("head cutoff", &e))?;
         let mut make = |name: &str, blocks, args| -> Result<Op, BackendError> {
-            let f = kernels
-                .oxide
+            let module = if name.starts_with("tight_") {
+                extra.as_ref().unwrap()
+            } else {
+                &kernels.oxide
+            };
+            let f = module
                 .load_function(name)
                 .map_err(|e| driver_err("screen kernel", &e))?;
             Ok(Op::Launch {
@@ -62,9 +86,18 @@ impl Screen {
         let y = Arg::Ptr(dptr(&buffers.logits, stream));
         let l = Arg::Ptr(dptr(&lower, stream));
         let c = Arg::Ptr(dptr(&cutoff, stream));
-        make("q4s_pack", blocks, vec![w, q, s, n])?.run(stream.cu_stream())?;
+        make(
+            if tight { "tight_pack" } else { "q4s_pack" },
+            blocks,
+            vec![w, q, s, n],
+        )?
+        .run(stream.cu_stream())?;
         let mut ops = head[..2].to_vec();
-        ops.push(make("q4s_bounds", blocks, vec![q, s, x, y, l, n])?);
+        ops.push(make(
+            if tight { "tight_bounds" } else { "q4s_bounds" },
+            blocks,
+            vec![q, s, x, y, l, n],
+        )?);
         ops.push(make("q4s_cutoff", 1, vec![l, n, c])?);
         ops.push(make("q4s_refine", blocks, vec![w, x, c, y, n])?);
         ops.extend_from_slice(&head[3..]);
