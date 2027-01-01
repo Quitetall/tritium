@@ -32,7 +32,7 @@ jobs:
       # Prebuilt binaries via taiki-e/install-action (matches ci.yml's lane style).
       # Pinned versions keep the gate reproducible; mdbook-linkcheck is the backend
       # mdbook invokes during `build`.
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
         with:
           tool: mdbook@0.4.43,mdbook-linkcheck@0.7.7
       - name: build the book + check links
