@@ -1025,24 +1025,10 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
     }
 }
 
+// One warp computes norms in the same order as the per-block path.
 #[kernel]
-pub unsafe fn tight_bounds(
-    codes: *const i8,
-    meta: *const f32,
-    x: *const f32,
-    upper: *mut f32,
-    lower: *mut f32,
-    n: u32,
-) {
-    let r = bx() * 8 + tx() / 32;
-    if r >= n as usize {
-        return;
-    }
+pub unsafe fn tight_norms(x: *const f32, norms: *mut f32) {
     unsafe {
-        // All vocabulary rows share the same input. Compute both norms
-        // once per block and load four signed codes per lane per iteration.
-        static mut NORMS: SharedArray<f32, 2> = SharedArray::UNINIT;
-        let norms = SharedArray::as_raw_mut_ptr(&raw mut NORMS);
         if tx() < 32 {
             let mut norm = 0f32;
             let mut sq = 0f32;
@@ -1060,9 +1046,81 @@ pub unsafe fn tight_bounds(
                 *norms.add(1) = l2;
             }
         }
-        thread::sync_threads();
-        let l1 = *norms;
-        let l2 = *norms.add(1);
+    }
+}
+
+#[kernel]
+pub unsafe fn tight_bounds(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+) {
+    let r = bx() * 8 + tx() / 32;
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        bounds::<false>(codes, meta, x, upper, lower, n, r);
+    }
+}
+
+#[kernel]
+pub unsafe fn tight_once(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+) {
+    let r = bx() * 8 + tx() / 32;
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        bounds::<true>(codes, meta, x, upper, lower, n, r);
+    }
+}
+
+#[device]
+unsafe fn bounds<const ONCE: bool>(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+    r: usize,
+) {
+    unsafe {
+        let (l1, l2) = if ONCE {
+            (*meta.add(3 * n as usize), *meta.add(3 * n as usize + 1))
+        } else {
+            static mut NORMS: SharedArray<f32, 2> = SharedArray::UNINIT;
+            let norms = SharedArray::as_raw_mut_ptr(&raw mut NORMS);
+            if tx() < 32 {
+                let mut norm = 0f32;
+                let mut sq = 0f32;
+                let mut i = lane();
+                while i < 2048 {
+                    let v = *x.add(i);
+                    norm += v.abs();
+                    sq = fm(v, v, sq);
+                    i += 32;
+                }
+                let l1 = warp::<false>(norm);
+                let l2 = warp::<false>(sq).sqrt();
+                if lane() == 0 {
+                    *norms = l1;
+                    *norms.add(1) = l2;
+                }
+            }
+            thread::sync_threads();
+            (*norms, *norms.add(1))
+        };
         let mut acc = 0f32;
         let mut i = lane() * 4;
         while i < 2048 {
@@ -1267,14 +1325,18 @@ pub unsafe fn hc_pair(
                 let second = weights8(ptr.add(stride));
                 let mut i = 0;
                 #[unroll]
-                while i < 8 {
-                    let v = *xn.add(j + i);
-                    a = fm(f32::from_bits((first[i / 2] >> ((i % 2) * 16)) << 16), v, a);
-                    b = fm(
-                        f32::from_bits((second[i / 2] >> ((i % 2) * 16)) << 16),
-                        v,
-                        b,
-                    );
+                while i < 2 {
+                    let ptr = xn.add(j + 4 * i);
+                    let (p, q, r, t): (f32, f32, f32, f32);
+                    ptx_asm!("ld.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") p,out("=f") q,out("=f") r,out("=f") t,in("l") ptr);
+                    a = fm(f32::from_bits(first[2 * i + 0] << 16), p, a);
+                    b = fm(f32::from_bits(second[2 * i + 0] << 16), p, b);
+                    a = fm(f32::from_bits(first[2 * i + 0] & 0xffff0000), q, a);
+                    b = fm(f32::from_bits(second[2 * i + 0] & 0xffff0000), q, b);
+                    a = fm(f32::from_bits(first[2 * i + 1] << 16), r, a);
+                    b = fm(f32::from_bits(second[2 * i + 1] << 16), r, b);
+                    a = fm(f32::from_bits(first[2 * i + 1] & 0xffff0000), t, a);
+                    b = fm(f32::from_bits(second[2 * i + 1] & 0xffff0000), t, b);
                     i += 1;
                 }
                 j += 256;

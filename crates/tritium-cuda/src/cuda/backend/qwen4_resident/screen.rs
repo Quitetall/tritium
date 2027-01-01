@@ -27,7 +27,8 @@ impl Screen {
         {
             return Err(invalid("unexpected Qwen4 head layout"));
         }
-        let parallel = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("parallel");
+        let once = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("once");
+        let parallel = once || std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("parallel");
         let tight = parallel || std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("tight");
         #[cfg(feature = "qsa-half")]
         let extra = if tight {
@@ -52,7 +53,7 @@ impl Screen {
             .alloc_zeros::<i8>(N * 2048)
             .map_err(|e| driver_err("head codes", &e))?;
         let meta = stream
-            .alloc_zeros::<f32>(N * if tight { 3 } else { 2 })
+            .alloc_zeros::<f32>(N * if tight { 3 } else { 2 } + if once { 2 } else { 0 })
             .map_err(|e| driver_err("head metadata", &e))?;
         const PARTIALS: usize = N.div_ceil(1024);
         let lower = stream
@@ -95,8 +96,18 @@ impl Screen {
         )?
         .run(stream.cu_stream())?;
         let mut ops = head[..2].to_vec();
+        if once {
+            let norms = Arg::Ptr(dptr(&meta, stream) + (3 * N * 4) as u64);
+            ops.push(make("tight_norms", 1, vec![x, norms])?);
+        }
         ops.push(make(
-            if tight { "tight_bounds" } else { "q4s_bounds" },
+            if once {
+                "tight_once"
+            } else if tight {
+                "tight_bounds"
+            } else {
+                "q4s_bounds"
+            },
             blocks,
             vec![q, s, x, y, l, n],
         )?);

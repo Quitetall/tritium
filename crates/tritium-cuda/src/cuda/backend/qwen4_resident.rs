@@ -4224,7 +4224,7 @@ impl CudaBackend {
         let head = std::mem::take(&mut planner.ops);
         let screen = if matches!(
             std::env::var("TRITIUM_QWEN4_SCREEN").as_deref(),
-            Ok("1" | "tight" | "parallel")
+            Ok("1" | "tight" | "parallel" | "once")
         ) {
             if h != 2048 || spec.vocab != 248320 {
                 return Err(invalid("screen requires Qwen4-35B-A3B head"));

@@ -59,6 +59,8 @@ def validate(path, target):
     screen = launch_abi.signatures("qwen4_screen")
     for name in ("pack", "bounds"):
         expected["tight_" + name] = screen["q4s_" + name]
+    expected["tight_norms"] = [("x", "*const f32"), ("norms", "*mut f32")]
+    expected["tight_once"] = screen["q4s_bounds"]
     expected["tight_partial"] = screen["q4s_cutoff"]
     expected["delta_pair"] = dense["q4r_gemv_q8_warp"]
     expected["hc_pair"] = dense["q4r_hc_down"]

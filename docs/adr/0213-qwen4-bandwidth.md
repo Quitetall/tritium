@@ -26,3 +26,10 @@ extra instrumented steps after each prompt. These timings always include
 the exhaustive head. Compare the compressed head using greedy runs.
 Check the IDs and the next-step full logit hash against an unmodified
 configuration as well as the per-process reference.
+
+TRITIUM_QWEN4_SCREEN=once also uses the parallel cutoff. A single warp
+computes both input norms with the original lane order. Reserve two
+additional floats after row metadata. Stream order makes the norms
+visible to all screening blocks without a block-local barrier. Each
+executor owns its buffers. HC paired rows use aligned vector loads of
+four activations at a time from the 2048-element shared array.
