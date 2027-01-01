@@ -327,6 +327,9 @@ fn grow_in_place() {
     }
     let after = model.executor().kv_device_bytes();
     println!("decode growth {before} -> {after}");
+    assert_eq!(model.executor_mut().trim_kv(0).unwrap(), 0);
+    assert!(model.executor_mut().admit_kv(131072, usize::MAX).is_err());
+    assert_eq!(model.executor().kv_device_bytes(), after);
     assert!(after > before);
     model.reset().unwrap();
     model.feed_batch(&tokens[..2048]).unwrap();
@@ -334,6 +337,12 @@ fn grow_in_place() {
         assert_eq!(model.step(t).unwrap(), want);
     }
     assert_eq!(after, model.executor().kv_device_bytes());
+    model.reset().unwrap();
+    let dropped = model.executor_mut().trim_kv(0).unwrap();
+    assert_eq!(model.executor().kv_device_bytes(), 0);
+    println!("reclaimed manually {dropped} after reset");
+    model.feed_batch(&tokens[..2048]).unwrap();
+    assert_eq!(model.executor().kv_device_bytes(), before);
 }
 
 #[test]
@@ -366,6 +375,7 @@ fn windowed_long() {
         )
         .unwrap();
     model.executor_mut().prepare_serving_graphs().unwrap();
+    println!("draft bytes {}", model.executor().draft_kv_bytes());
     let mut pending = vec![model.prefill_mtp(prefix).unwrap()];
     let (mut seen, mut accepted, mut proposed) = (0, 0, 0);
     loop {
@@ -389,4 +399,63 @@ fn windowed_long() {
     }
     println!("windowed parity {seen} accepted {accepted}/{proposed}");
     assert!(proposed > 0);
+}
+
+#[test]
+#[ignore = "requires admitted RTX 4090 and Qwen4"]
+fn matched_trace() {
+    let assets =
+        tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: 2048,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model =
+        Qwen4TernaryResident::load(&assets.checkpoint, &cuda, Some(assets.table), &options)
+            .unwrap();
+    model.executor_mut().prepare_serving_graphs().unwrap();
+    let doc = assets
+        .tokenizer
+        .encode(include_str!("../../../docs/serving/engine-contract.md"))
+        .unwrap();
+    let follow = std::env::var("FOLLOW")
+        .unwrap()
+        .split(',')
+        .map(|v| v.trim().parse::<u32>().unwrap())
+        .collect::<Vec<_>>();
+    for (prompt, targets) in [
+        (&[760, 6511, 314, 9338, 369][..], follow.as_slice()),
+        (&doc[..256], &doc[256..384]),
+    ] {
+        println!("trace {prompt:?} {targets:?}");
+        let input = &targets[..targets.len() - 1];
+        let mut baseline = None;
+        for replay in [false, true, true, false] {
+            model.reset().unwrap();
+            let mut result = vec![model.prefill(prompt).unwrap()];
+            let start = Instant::now();
+            if replay {
+                let (e, p) = model.gather_rows(input).unwrap();
+                result.extend(model.executor_mut().replay_rows(&e, &p).unwrap());
+            } else {
+                for &t in input {
+                    result.push(model.step(t).unwrap());
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            assert_eq!(model.position(), prompt.len() + input.len());
+            assert_eq!(baseline.get_or_insert_with(|| result.clone()), &result);
+            println!(
+                "replay {replay} steps {} seconds {elapsed} matches {} ids {result:?}",
+                input.len(),
+                result.iter().zip(targets).filter(|(a, b)| a == b).count()
+            );
+        }
+        println!(
+            "profile {:?}",
+            model.profile_step(*targets.last().unwrap()).unwrap()
+        );
+    }
 }

@@ -441,3 +441,17 @@ qualified, pinned version 2 profile with matching context and window.
 bits, with 32-element groups. Choose the same mode for identification
 and serving. `TRITIUM_QWEN4_HOST_DMA=1` stages batched host writes.
 See [ADR 0210](../../docs/adr/0210-qwen4-elastic.md) for constraints.
+
+### Experimental device memory management
+
+The long Qwen4 build advertises an additional `elastic` launch tier.
+Use `--elastic-kv` with a device context through 131072. A large ceiling
+does not guarantee a large request fits. Each turn checks free memory
+for its prompt and maximum completion. Lower the completion limit or
+shorten the prompt if admission fails. A session reset releases unused
+physical mappings while preserving weights and graph addresses.
+
+For bounded draft storage use `TRITIUM_QWEN4_MTP_RING=1` together with
+`TRITIUM_QWEN4_MTP_WINDOW=1024` and a matching pinned ring profile.
+No performance profile is shipped. See [ADR 0211](../../docs/adr/0211-qwen4-ring.md)
+for the experimental rotated value cache and shared expert fusion.

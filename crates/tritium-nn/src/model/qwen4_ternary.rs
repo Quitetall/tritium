@@ -2005,7 +2005,7 @@ mod resident {
             table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
             options: &Qwen4ResidentLoadOptions,
         ) -> Result<Self, NnError> {
-            Self::load_with(checkpoint, cuda, table, options, false)
+            Self::load_with(checkpoint, cuda, table, options, false, false)
         }
 
         /// [`Self::load`] with QSA attention: every attention layer's indexer
@@ -2024,7 +2024,19 @@ mod resident {
             table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
             options: &Qwen4ResidentLoadOptions,
         ) -> Result<Self, NnError> {
-            Self::load_with(checkpoint, cuda, table, options, true)
+            Self::load_with(checkpoint, cuda, table, options, true, false)
+        }
+
+        /// Indexed model with on-demand device KV and reset reclamation.
+        /// # Errors
+        /// As load_qsa, including failure to reserve stable CUDA addresses.
+        pub fn load_elastic(
+            checkpoint: &Qwen4TernaryCheckpoint,
+            cuda: &CudaBackend,
+            table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
+            options: &Qwen4ResidentLoadOptions,
+        ) -> Result<Self, NnError> {
+            Self::load_with(checkpoint, cuda, table, options, true, true)
         }
 
         #[allow(clippy::too_many_lines)]
@@ -2034,6 +2046,7 @@ mod resident {
             table: Option<Box<dyn Qwen4PleEmbeddingTable>>,
             options: &Qwen4ResidentLoadOptions,
             qsa: bool,
+            elastic: bool,
         ) -> Result<Self, NnError> {
             let text = checkpoint.text();
             let h = text.hidden_size as usize;
@@ -2487,7 +2500,7 @@ mod resident {
                 rotations: &layer_rotations,
             };
             let executor = cuda
-                .build_qwen4_resident_with(&spec, &build)
+                .build_qwen4_resident_policy(&spec, &build, elastic)
                 .map_err(backend_error)?;
             let ple_dim = ple_config.map_or(0, |config| config.embed_dim as usize);
             Ok(Self {

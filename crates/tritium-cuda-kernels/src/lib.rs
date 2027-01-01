@@ -103,7 +103,7 @@ mod tests {
             ("tq", include_str!("../device/tq.rs"), 13),
             ("imma", include_str!("../device/imma.rs"), 9),
             ("deltanet", include_str!("../device/deltanet.rs"), 2),
-            ("qsa_half", include_str!("../device/qsa_half.rs"), 4),
+            ("qsa_half", include_str!("../device/qsa_half.rs"), 7),
             ("qwen4_moe", include_str!("../device/qwen4_moe.rs"), 3),
             (
                 "qwen35_decode",

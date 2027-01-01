@@ -115,6 +115,25 @@ unsafe fn load_kv(ptr: *const u16, i: usize, packed: bool) -> f32 {
     }
 }
 
+// Normalized 32-point Walsh-Hadamard. Self-inverse within a warp.
+#[device]
+fn rotate32(mut value: f32) -> f32 {
+    let mut step = 1u32;
+    while step < 32 {
+        let pair: f32;
+        unsafe {
+            ptx_asm!("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;",out("=f") pair,in("f") value,in("r") step);
+        }
+        value = if lane() & step as usize == 0 {
+            value + pair
+        } else {
+            pair - value
+        };
+        step *= 2;
+    }
+    value * 0.17677669
+}
+
 // One warp packs 32 symmetric value codes and a shared FP16 scale.
 // Adjacent lanes exchange their codes, leaving one byte writer per pair.
 #[device]
@@ -169,7 +188,8 @@ unsafe fn prep(
     let packed = kv & 0x80000000 != 0;
     let mixed = kv & 0x40000000 != 0;
     let local = kv & 0x20000000 != 0;
-    let kv = kv & 0x1fffffff;
+    let rotated_v = kv & 0x10000000 != 0;
+    let kv = kv & 0x0fffffff;
     let lanes = DynamicSharedArray::<f32>::get();
     let j = tx();
     let query = bx() < heads;
@@ -187,7 +207,8 @@ unsafe fn prep(
             } else {
                 value = *k.add(kv_at);
                 if mixed {
-                    store_v4(vc, dst, *v.add(kv_at));
+                    let value = *v.add(kv_at);
+                    store_v4(vc, dst, if rotated_v { rotate32(value) } else { value });
                 } else {
                     store_kv(vc, dst, *v.add(kv_at), packed);
                 }
@@ -329,7 +350,8 @@ pub unsafe fn q4r_qsa_attention_rows(
     let n_head = n_head.unsigned_abs() as usize;
     let packed = n_kv < 0;
     let mixed = n_kv.unsigned_abs() & 0x40000000 != 0;
-    let n_kv = (n_kv.unsigned_abs() & 0x3fffffff) as usize;
+    let rotated_v = n_kv.unsigned_abs() & 0x20000000 != 0;
+    let n_kv = (n_kv.unsigned_abs() & 0x1fffffff) as usize;
     let head_dim = head_dim as usize;
     let ratio = ratio as usize;
     let block_budget = block_budget as usize;
@@ -407,7 +429,7 @@ pub unsafe fn q4r_qsa_attention_rows(
                     v,
                 );
             }
-            *out.add(base + i) = v * f;
+            *out.add(base + i) = if rotated_v { rotate32(v * f) } else { v * f };
             i += threads();
         }
     }
@@ -498,6 +520,268 @@ pub unsafe fn q4r_qsa_stage(
                 *packed_values.add(dst) = *source_values.add(src);
             }
             i += threads();
+        }
+    }
+}
+
+// Draft ring. Keep absolute position for RoPE and relative length for attention.
+#[device]
+unsafe fn prep_ring(
+    qg: *const f32,
+    k: *const f32,
+    v: *const f32,
+    qn: *const f32,
+    kn: *const f32,
+    freq: *const f32,
+    qout: *mut f32,
+    gout: *mut f32,
+    kc: *mut f32,
+    vc: *mut f32,
+    ctrl: *const i32,
+    heads: usize,
+    kv: usize,
+    dim: usize,
+    rot: usize,
+    eps: f32,
+    t: usize,
+    tmp: *mut f32,
+) {
+    let lanes = DynamicSharedArray::<f32>::get();
+    let j = tx();
+    let query = bx() < heads;
+    let h = if query { bx() } else { bx() - heads };
+    unsafe {
+        let pos = *ctrl.add(4 * t) as usize;
+        let at = (t * heads + h) * dim + j;
+        let kv_at = (t * kv + h) * dim + j;
+        let capacity = *ctrl.add(4 * t + 3) as usize;
+        let dst = ((pos % capacity) * kv + h) * dim + j;
+        let mut value = 0.;
+        if j < dim {
+            if query {
+                value = *qg.add((t * heads + h) * 2 * dim + j);
+                *gout.add(at) = *qg.add((t * heads + h) * 2 * dim + j + dim);
+            } else {
+                value = *k.add(kv_at);
+                *vc.add(dst) = *v.add(kv_at);
+            }
+        }
+        let inv = inv(reduce::<false>(value * value, tmp) / dim as f32 + eps);
+        if j < dim {
+            let w = if query { *qn.add(j) } else { *kn.add(j) };
+            *lanes.add(j) = value * inv * (1. + w);
+        }
+        thread::sync_threads();
+        if j < dim {
+            let mut rotated = *lanes.add(j);
+            if j < rot {
+                let half = rot / 2;
+                let n = j % half;
+                let theta = pos as f32 * *freq.add(n);
+                let a = *lanes.add(n);
+                let b = *lanes.add(n + half);
+                let sin = theta.sin();
+                let cos = theta.cos();
+                rotated = if j < half {
+                    fm(a, cos, -b * sin)
+                } else {
+                    fm(b, cos, a * sin)
+                };
+            }
+            if query {
+                *qout.add(at) = rotated;
+            } else {
+                *kc.add(dst) = rotated;
+            }
+        }
+    }
+}
+#[device]
+unsafe fn attention(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    y: *mut f32,
+    ctrl: *const i32,
+    heads: usize,
+    kv: usize,
+    dim: usize,
+    scale: f32,
+    t: usize,
+    tmp: *mut f32,
+) {
+    let scores = DynamicSharedArray::<f32>::get();
+    let stride = kv * dim;
+    let base = bx() / (heads / kv) * dim;
+    let off = (t * heads + bx()) * dim;
+    unsafe {
+        let n = *ctrl.add(2) as usize + 1;
+        let capacity = *ctrl.add(3) as usize;
+        let start = *ctrl as usize + 1 - n;
+        let mut i = tx() / 32;
+        while i < n {
+            let mut dot = 0.;
+            let mut j = lane();
+            while j < dim {
+                dot = fm(
+                    *q.add(off + j),
+                    *k.add(((start + i) % capacity) * stride + base + j),
+                    dot,
+                );
+                j += 32;
+            }
+            let s = warp::<false>(dot);
+            if lane() == 0 {
+                *scores.add(i) = s * scale;
+            }
+            i += threads() / 32;
+        }
+        thread::sync_threads();
+        i = tx();
+        let mut mx = f32::NEG_INFINITY;
+        while i < n {
+            mx = mx.max(*scores.add(i));
+            i += threads();
+        }
+        let peak = reduce::<true>(mx, tmp);
+        i = tx();
+        let mut sum = 0.;
+        while i < n {
+            let x = (*scores.add(i) - peak).exp();
+            *scores.add(i) = x;
+            sum += x;
+            i += threads();
+        }
+        let inv = 1. / reduce::<false>(sum, tmp);
+        thread::sync_threads();
+        let mut j = tx();
+        while j < dim {
+            let mut acc = 0.;
+            i = 0;
+            while i < n {
+                acc = fm(
+                    *scores.add(i),
+                    *v.add(((start + i) % capacity) * stride + base + j),
+                    acc,
+                );
+                i += 1;
+            }
+            *y.add(off + j) = acc * inv;
+            j += threads();
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn draft_attention(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    y: *mut f32,
+    ctrl: *const i32,
+    heads: u32,
+    kv: u32,
+    dim: u32,
+    scale: f32,
+) {
+    static mut TMP: SharedArray<f32, 32> = SharedArray::UNINIT;
+    unsafe {
+        attention(
+            q,
+            k,
+            v,
+            y,
+            ctrl,
+            heads as usize,
+            kv as usize,
+            dim as usize,
+            scale,
+            0,
+            SharedArray::as_raw_mut_ptr(&raw mut TMP),
+        );
+    }
+}
+
+#[kernel]
+pub unsafe fn draft_prep_rows(
+    qg: *const f32,
+    k: *const f32,
+    v: *const f32,
+    qn: *const f32,
+    kn: *const f32,
+    freq: *const f32,
+    qout: *mut f32,
+    gout: *mut f32,
+    kc: *mut f32,
+    vc: *mut f32,
+    ctrl: *const i32,
+    heads: u32,
+    kv: u32,
+    dim: u32,
+    rot: u32,
+    eps: f32,
+) {
+    static mut TMP: SharedArray<f32, 32> = SharedArray::UNINIT;
+    unsafe {
+        prep_ring(
+            qg,
+            k,
+            v,
+            qn,
+            kn,
+            freq,
+            qout,
+            gout,
+            kc,
+            vc,
+            ctrl,
+            heads as usize,
+            kv as usize,
+            dim as usize,
+            rot as usize,
+            eps,
+            y(),
+            SharedArray::as_raw_mut_ptr(&raw mut TMP),
+        );
+    }
+}
+
+/// Combine a 512-wide shared Q8 down projection with routed experts.
+/// Preserve the original 16 products per lane and reduction order.
+#[kernel]
+pub unsafe fn shared_down_mix(
+    codes: *const i8,
+    scales: *const u16,
+    act: *const f32,
+    routed: *const f32,
+    weights: *const f32,
+    router: *const f32,
+    out: *mut f32,
+    width: u32,
+    top: u32,
+    experts: u32,
+) {
+    let row = bx() * (threads() / 32) + tx() / 32;
+    let width = width as usize;
+    if row >= width {
+        return;
+    }
+    unsafe {
+        let start = row * 512 + lane() * 16;
+        let mut dot = 0.;
+        let mut j = 0;
+        while j < 16 {
+            dot = fm(*codes.add(start + j) as f32, *act.add(lane() * 16 + j), dot);
+            j += 1;
+        }
+        let shared = warp::<false>(fm(half(*scales.add(start / 32)), dot, 0.));
+        if lane() == 0 {
+            let mut sum = 0.;
+            for i in 0..top as usize {
+                sum = fm(*weights.add(i), *routed.add(i * width + row), sum);
+            }
+            let gate = 1. / (1. + (-*router.add(experts as usize)).exp());
+            *out.add(row) = fm(gate, shared, sum);
         }
     }
 }

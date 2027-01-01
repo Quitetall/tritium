@@ -1015,6 +1015,7 @@ impl Kernels {
 /// recurrent state; [`Self::reset`] starts a new sequence.
 pub struct Qwen4Resident {
     backed_until: usize,
+    reclaim: bool,
     // Dropped before the target allocations referenced by the draft graphs.
     draft: Option<mtp::Draft>,
     draft_profile: bool,
@@ -1180,23 +1181,37 @@ impl CudaBackend {
         spec: &Qwen4ResidentSpec<'_>,
         options: &Qwen4ResidentOptions<'_, '_>,
     ) -> Result<Qwen4Resident, BackendError> {
+        self.build_qwen4_resident_policy(spec, options, false)
+    }
+
+    /// As build_qwen4_resident_with, optionally requiring reclaimable device KV.
+    /// # Errors
+    /// Fails if the requested device configuration cannot be allocated.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_qwen4_resident_policy(
+        &self,
+        spec: &Qwen4ResidentSpec<'_>,
+        options: &Qwen4ResidentOptions<'_, '_>,
+        elastic: bool,
+    ) -> Result<Qwen4Resident, BackendError> {
         let qsa = options.qsa;
-        let mixed_kv = std::env::var("TRITIUM_QWEN4_KV").as_deref() == Ok("k8v4");
+        let rotate_v = std::env::var("TRITIUM_QWEN4_KV").as_deref() == Ok("k8v4r");
+        let mixed_kv = rotate_v || std::env::var("TRITIUM_QWEN4_KV").as_deref() == Ok("k8v4");
         let packed = match std::env::var("TRITIUM_QWEN4_KV") {
             Err(std::env::VarError::NotPresent) => false,
             Ok(v)
-                if matches!(v.as_str(), "int8" | "k8v4")
+                if matches!(v.as_str(), "int8" | "k8v4" | "k8v4r")
                     && qsa.is_none()
                     && spec.max_context <= 2048 =>
             {
                 false
             }
             Ok(v)
-                if matches!(v.as_str(), "int8" | "k8v4")
+                if matches!(v.as_str(), "int8" | "k8v4" | "k8v4r")
                     && qsa.is_some()
                     && cfg!(feature = "qsa-half")
                     && spec.attention_head_dim.is_multiple_of(32)
-                    && spec.attention_kv_heads < 1 << 29
+                    && spec.attention_kv_heads < 1 << 28
                     && spec
                         .attention_kv_heads
                         .checked_mul(spec.attention_head_dim)
@@ -1210,12 +1225,14 @@ impl CudaBackend {
                 ));
             }
         };
+        let mixed_kv = mixed_kv && packed;
+        let rotate_v = rotate_v && packed;
         let half_kv =
             packed || cfg!(feature = "qsa-half") && qsa.is_some() && spec.max_context > 32768;
         let host_kv = half_kv && spec.max_context > 131072;
         let reserve = (!host_kv
             && qsa.is_some()
-            && std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1"))
+            && (elastic || std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1")))
         .then_some(spec.max_context);
         let kw = if packed { 17 } else { 32 };
         let vw = if mixed_kv { 9 } else { kw };
@@ -1435,8 +1452,11 @@ impl CudaBackend {
             _module: Arc::clone(&module),
             functions: Vec::new(),
         };
+        let fuse_shared = cfg!(feature = "qsa-half")
+            && inter == 512
+            && std::env::var("TRITIUM_QWEN4_FUSE_SHARED").as_deref() == Ok("1");
         #[cfg(feature = "qsa-half")]
-        let half_module = if half_kv {
+        let half_module = if half_kv || fuse_shared {
             Some(
                 stream
                     .context()
@@ -1452,13 +1472,15 @@ impl CudaBackend {
         let resolve = |module: &Arc<CudaModule>, name: &str| {
             #[cfg(feature = "qsa-half")]
             if let Some(half) = &half_module
-                && matches!(
-                    name,
-                    "q35_attn_prep"
-                        | "q35_attn_prep_rows"
-                        | "q4r_qsa_attention_rows"
-                        | "q4r_qsa_stage"
-                )
+                && (name == "shared_down_mix"
+                    || (half_kv
+                        && matches!(
+                            name,
+                            "q35_attn_prep"
+                                | "q35_attn_prep_rows"
+                                | "q4r_qsa_attention_rows"
+                                | "q4r_qsa_stage"
+                        )))
             {
                 return half
                     .load_function(name)
@@ -1478,6 +1500,11 @@ impl CudaBackend {
         let k_hc_down = kernels.raw(resolve(&module, "q4r_hc_down")?);
         let k_hc_up = kernels.raw(resolve(&module, "q4r_hc_up")?);
         let k_gemv_warp = kernels.raw(resolve(&module, "q4r_gemv_bf16_warp")?);
+        let k_fused = if fuse_shared {
+            Some(kernels.raw(resolve(&module, "shared_down_mix")?))
+        } else {
+            None
+        };
         let k_moe_combine = kernels.raw(resolve(&module, "q4r_moe_combine")?);
         let k_ple_gate = kernels.raw(resolve(&module, "q4r_ple_gate")?);
         let k_ple_conv = kernels.raw(resolve(&module, "q4r_ple_conv")?);
@@ -2597,7 +2624,8 @@ impl CudaBackend {
                     fixed(Arg::I32(
                         (if host_kv { 1 } else { fmt })
                             * (to_i32(spec.attention_kv_heads, "kv heads")?
-                                | if mixed_kv && !host_kv { 1 << 30 } else { 0 }),
+                                | if mixed_kv && !host_kv { 1 << 30 } else { 0 }
+                                | if rotate_v { 1 << 29 } else { 0 }),
                     )),
                     int(spec.attention_head_dim, "head dim")?,
                     fixed(Arg::F32(1.0 / (spec.attention_head_dim as f32).sqrt())),
@@ -3218,7 +3246,8 @@ impl CudaBackend {
                         Kv::allocate(stream, kv_elements, half_kv, host_kv, vw, reserve)?;
                     let kv_arg = to_i32(spec.attention_kv_heads, "kv heads")?
                         | if packed { i32::MIN } else { 0 }
-                        | if mixed_kv { 1 << 30 } else { 0 };
+                        | if mixed_kv { 1 << 30 } else { 0 }
+                        | if rotate_v { 1 << 28 } else { 0 };
                     let threads = to_u32(head_dim, "head dim")?;
                     planner.launch(
                         k_attn_prep,
@@ -3777,45 +3806,69 @@ impl CudaBackend {
                 inter,
                 down_table,
             )?;
-            if let Some(shared) = shared_q8 {
-                q8(
-                    &mut planner,
-                    &shared.down,
-                    dptr(&buffers.expert_act, stream) + (top_k * inter * 4) as u64,
-                    dptr(&buffers.expert_out, stream) + (top_k * h * 4) as u64,
+            if let (Some(kernel), Some(shared)) = (k_fused, shared_q8)
+                && layer.lowrank_corrections.is_empty()
+            {
+                planner.launch(
+                    kernel,
+                    (to_u32(h, "width")?.div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    vec![
+                        planner.ptr(&shared.down.codes),
+                        planner.ptr(&shared.down.scales),
+                        Arg::Ptr(dptr(&buffers.expert_act, stream) + (top_k * inter * 4) as u64),
+                        planner.ptr(&buffers.expert_out),
+                        planner.ptr(&buffers.expert_weights),
+                        planner.ptr(&buffers.router_logits),
+                        planner.ptr(&buffers.branch),
+                        Arg::U32(h as u32),
+                        Arg::U32(top_k as u32),
+                        Arg::U32(experts as u32),
+                    ],
                     Qwen4ResidentPhase::Experts,
-                )?;
+                );
+            } else {
+                if let Some(shared) = shared_q8 {
+                    q8(
+                        &mut planner,
+                        &shared.down,
+                        dptr(&buffers.expert_act, stream) + (top_k * inter * 4) as u64,
+                        dptr(&buffers.expert_out, stream) + (top_k * h * 4) as u64,
+                        Qwen4ResidentPhase::Experts,
+                    )?;
+                }
+                for (target, geometry, site) in down_sites(
+                    dptr(&buffers.expert_act, stream),
+                    dptr(&buffers.expert_out, stream),
+                    dptr(&buffers.expert_ids, stream),
+                ) {
+                    corrector.decode(
+                        &mut planner,
+                        &mut corrections,
+                        target,
+                        geometry,
+                        site,
+                        Qwen4ResidentPhase::Experts,
+                    )?;
+                }
+                planner.launch(
+                    k_moe_combine,
+                    (blocks(h, ELEMENTWISE_THREADS)?, 1, 1),
+                    (ELEMENTWISE_THREADS, 1, 1),
+                    0,
+                    vec![
+                        planner.ptr(&buffers.expert_out),
+                        planner.ptr(&buffers.expert_weights),
+                        planner.ptr(&buffers.router_logits),
+                        planner.ptr(&buffers.branch),
+                        Arg::I32(h_i),
+                        Arg::I32(to_i32(top_k, "top-k")?),
+                        Arg::I32(to_i32(experts, "experts")?),
+                    ],
+                    Qwen4ResidentPhase::MoeGlue,
+                );
             }
-            for (target, geometry, site) in down_sites(
-                dptr(&buffers.expert_act, stream),
-                dptr(&buffers.expert_out, stream),
-                dptr(&buffers.expert_ids, stream),
-            ) {
-                corrector.decode(
-                    &mut planner,
-                    &mut corrections,
-                    target,
-                    geometry,
-                    site,
-                    Qwen4ResidentPhase::Experts,
-                )?;
-            }
-            planner.launch(
-                k_moe_combine,
-                (blocks(h, ELEMENTWISE_THREADS)?, 1, 1),
-                (ELEMENTWISE_THREADS, 1, 1),
-                0,
-                vec![
-                    planner.ptr(&buffers.expert_out),
-                    planner.ptr(&buffers.expert_weights),
-                    planner.ptr(&buffers.router_logits),
-                    planner.ptr(&buffers.branch),
-                    Arg::I32(h_i),
-                    Arg::I32(to_i32(top_k, "top-k")?),
-                    Arg::I32(to_i32(experts, "experts")?),
-                ],
-                Qwen4ResidentPhase::MoeGlue,
-            );
             if let Some(rb) = &rows_buffers {
                 let n = chunk;
                 gemv_rows(
@@ -4215,6 +4268,8 @@ impl CudaBackend {
             None
         };
         let mut resident = Qwen4Resident {
+            reclaim: reserve.is_some()
+                && (elastic || std::env::var("TRITIUM_QWEN4_RECLAIM").as_deref() == Ok("1")),
             backed_until: if reserve.is_some() {
                 0
             } else {
@@ -4346,6 +4401,9 @@ impl Qwen4Resident {
                 .map_err(|error| driver_err("reset Qwen4 resident state", &error))?;
         }
         self.position = 0;
+        if self.reclaim {
+            self.trim_kv(0)?;
+        }
         Ok(())
     }
 
@@ -4811,4 +4869,77 @@ fn time_ops<'a>(
     );
     phases.sort_by_key(|entry| entry.0);
     Ok((phases, total))
+}
+
+#[cfg(feature = "qsa-half")]
+impl Qwen4Resident {
+    /// Replay teacher-forced rows with one upload and one result transfer.
+    /// The caller supplies embeddings and PLE rows in sequence order.
+    ///
+    /// # Errors
+    /// Returns an error for invalid shapes, provisional state or device failures.
+    pub fn replay_rows(
+        &mut self,
+        embeddings: &[f32],
+        ple: &[f32],
+    ) -> Result<Vec<u32>, BackendError> {
+        let n = embeddings.len() / self.hidden;
+        if n == 0
+            || n > 2048
+            || n > self.max_context - self.position
+            || embeddings.len() != n * self.hidden
+            || ple.len() != n * self.ple_dim
+            || self.screen.is_some()
+            || self
+                .verification
+                .as_ref()
+                .is_some_and(|v| v.saved.is_some())
+        {
+            return Err(invalid("invalid Qwen4 replay batch"));
+        }
+        let width = self.hidden + self.ple_dim;
+        let mut rows = Vec::with_capacity(n * (4 + width));
+        for i in 0..n {
+            rows.extend([f32::from_bits((self.position + i) as u32), 0., 0., 0.]);
+            rows.extend_from_slice(&embeddings[i * self.hidden..(i + 1) * self.hidden]);
+            rows.extend_from_slice(&ple[i * self.ple_dim..(i + 1) * self.ple_dim]);
+        }
+        self.ensure_kv(self.position + n)?;
+        let data = self
+            .stream
+            .clone_htod(&rows)
+            .map_err(|e| driver_err("replay inputs", &e))?;
+        let tokens = self
+            .stream
+            .alloc_zeros::<u32>(n)
+            .map_err(|e| driver_err("replay outputs", &e))?;
+        let raw = self.stream.cu_stream();
+        for i in 0..n {
+            let src = dptr(&data, &self.stream) + (i * (width + 4) * 4) as u64;
+            Op::Copy {
+                src,
+                dst: dptr(&self.buffers.ctrl, &self.stream),
+                bytes: 16,
+            }
+            .run(raw)?;
+            Op::Copy {
+                src: src + 16,
+                dst: dptr(&self.buffers.input, &self.stream),
+                bytes: width * 4,
+            }
+            .run(raw)?;
+            self.run_body()?;
+            self.run_head()?;
+            Op::Copy {
+                src: dptr(&self.buffers.token, &self.stream),
+                dst: dptr(&tokens, &self.stream) + (4 * i) as u64,
+                bytes: 4,
+            }
+            .run(raw)?;
+            self.position += 1;
+        }
+        self.stream
+            .clone_dtoh(&tokens)
+            .map_err(|e| driver_err("replay token ids", &e))
+    }
 }

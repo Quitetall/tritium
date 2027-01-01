@@ -25,6 +25,8 @@ struct Profile {
     context: Option<usize>,
     #[serde(default)]
     window: Option<usize>,
+    #[serde(default)]
+    ring: bool,
     device: String,
     prepack: String,
     draft: std::path::PathBuf,
@@ -123,6 +125,10 @@ fn dispatch(
     let p: Profile = serde_json::from_slice(&bytes).ok()?;
     let pin = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_PREPACK")?);
     let window = std::env::var_os("TRITIUM_QWEN4_MTP_WINDOW");
+    let ring = std::env::var("TRITIUM_QWEN4_MTP_RING").as_deref() == Ok("1");
+    if ring != p.ring || (ring && (p.version != 2 || window.is_none())) {
+        return None;
+    }
     let qualified = match p.version {
         1 => context == 2048 && p.context.is_none() && p.window.is_none() && window.is_none(),
         2 => {
@@ -263,6 +269,10 @@ impl Decoder {
             }
             self.model.position()
         };
+        self.model
+            .executor_mut()
+            .admit_kv(req.prompt_tokens.len() + req.max_new, 1024 << 20)
+            .map_err(|e| GenError::Backend(e.to_string()))?;
         progress
             .prompt
             .store(req.prompt_tokens.len() as u64, Ordering::Relaxed);
@@ -478,6 +488,26 @@ impl Qwen4Resident {
         end: Vec<u32>,
         eos: u32,
     ) -> Result<Self, Qwen4Error> {
+        Self::load_policy(ckpt, table, ordinal, context, end, eos, false)
+    }
+    /// Load the device tier with optional dynamic admission and reset reclamation.
+    /// # Errors
+    /// As load. Elastic policy cannot be combined with host offload or snapshots.
+    pub fn load_policy(
+        ckpt: Box<Qwen4TernaryCheckpoint>,
+        table: Box<dyn Qwen4PleEmbeddingTable>,
+        ordinal: usize,
+        context: usize,
+        end: Vec<u32>,
+        eos: u32,
+        elastic: bool,
+    ) -> Result<Self, Qwen4Error> {
+        if elastic && (context > 131072 || std::env::var_os("TRITIUM_QWEN4_SNAPSHOT_DIR").is_some())
+        {
+            return Err(Qwen4Error::invalid(
+                "elastic device tier cannot offload or snapshot",
+            ));
+        }
         if context == 0 || context > crate::identify::qwen4_limit(&ckpt) {
             return Err(Qwen4Error::Invalid(
                 "context outside checkpoint tiers".into(),
@@ -535,7 +565,11 @@ impl Qwen4Resident {
                         .and_then(|(_, telemetry)| telemetry.sample_synchronized())
                         .map_err(|e| Qwen4Error::BackendInit(e.to_string()))?
                         .device_free_bytes;
-                    let floor = crate::identify::qwen4_floor(context);
+                    let floor = crate::identify::qwen4_floor(if elastic {
+                        context.min(32768)
+                    } else {
+                        context
+                    });
                     if free < floor {
                         return Err(Qwen4Error::InsufficientMemory(format!(
                             "Qwen4 needs {} MiB free VRAM; {} MiB available on cuda:{ordinal}",
@@ -548,7 +582,9 @@ impl Qwen4Resident {
                         capture_layers: false,
                         layers: None,
                     };
-                    let mut model = if context > crate::identify::QWEN4_SERVED_CONTEXT {
+                    let mut model = if elastic && context > 2048 {
+                        Qwen4TernaryResident::load_elastic(&ckpt, &cuda, Some(table), &options)?
+                    } else if context > crate::identify::QWEN4_SERVED_CONTEXT {
                         Qwen4TernaryResident::load_qsa(&ckpt, &cuda, Some(table), &options)?
                     } else {
                         Qwen4TernaryResident::load(&ckpt, &cuda, Some(table), &options)?

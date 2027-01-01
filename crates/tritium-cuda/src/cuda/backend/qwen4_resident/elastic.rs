@@ -75,6 +75,23 @@ impl Range {
             .ok_or_else(|| invalid("KV range overflow"))
     }
 
+    fn trim(&mut self, keep: usize) -> Result<(), BackendError> {
+        while let Some(&len) = self.spans.last() {
+            let begin = self.mapped - len;
+            if begin < keep {
+                break;
+            }
+            // SAFETY: caller synchronized the owning stream. Pop only entire
+            // trailing mappings, and leave the virtual reservation intact.
+            #[allow(unsafe_code)]
+            unsafe { sys::cuMemUnmap(self.base + begin as u64, len).result() }
+                .map_err(|e| driver_err("trim KV", &e))?;
+            self.spans.pop();
+            self.mapped = begin;
+        }
+        Ok(())
+    }
+
     fn grow(&mut self, end: usize) -> Result<(), BackendError> {
         let target = self.target(end)?;
         if target <= self.mapped {
@@ -139,6 +156,80 @@ impl Qwen4Resident {
                 Kv::Host(_) => 0,
             })
             .sum()
+    }
+
+    /// Release unused elastic suffixes without moving live KV or graph pointers.
+    /// After a reset, a zero retain count releases every physical mapping.
+    ///
+    /// # Errors
+    /// Refuses an active speculative transaction, or returns the CUDA error.
+    pub fn trim_kv(&mut self, retain: usize) -> Result<usize, BackendError> {
+        if self
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.saved.is_some())
+        {
+            return Err(invalid("cannot reclaim a provisional KV sequence"));
+        }
+        if !self
+            ._layers
+            .iter()
+            .flat_map(|l| &l._kv)
+            .any(|kv| matches!(kv, Kv::Virtual(_)))
+        {
+            return Ok(0);
+        }
+        let before = self.kv_device_bytes();
+        let end = self.position.max(retain);
+        if end >= self.backed_until || before == 0 {
+            return Ok(0);
+        }
+        self.stream
+            .synchronize()
+            .map_err(|e| driver_err("KV release barrier", &e))?;
+        // Conservative even if a later mapping fails to release.
+        self.backed_until = end;
+        for kv in self._layers.iter_mut().flat_map(|l| &mut l._kv) {
+            if let Kv::Virtual(r) = kv {
+                r.trim(r.target(end)?)?;
+            }
+        }
+        Ok(before - self.kv_device_bytes())
+    }
+
+    /// Check a prospective sequence against current free memory, then back
+    /// it before submission. Successful growth never exceeds the tier cap.
+    ///
+    /// # Errors
+    /// Invalid length, insufficient free bytes or a CUDA mapping failure.
+    pub fn admit_kv(&mut self, end: usize, reserve: usize) -> Result<(), BackendError> {
+        if end > self.max_context {
+            return Err(invalid("KV request beyond context"));
+        }
+        if end <= self.backed_until {
+            return Ok(());
+        }
+        let mut need = 0usize;
+        for kv in self._layers.iter().flat_map(|l| &l._kv) {
+            if let Kv::Virtual(r) = kv {
+                need = need
+                    .checked_add(r.target(end)?.saturating_sub(r.mapped))
+                    .ok_or_else(|| invalid("KV budget overflow"))?;
+            }
+        }
+        if need > 0 {
+            let (free, _) = self
+                .stream
+                .context()
+                .mem_get_info()
+                .map_err(|e| driver_err("KV headroom", &e))?;
+            if need > free.saturating_sub(reserve) {
+                return Err(invalid(format!(
+                    "elastic KV needs {need} more bytes with {reserve} reserved, {free} free"
+                )));
+            }
+        }
+        self.ensure_kv(end)
     }
 
     pub(super) fn ensure_kv(&mut self, end: usize) -> Result<(), BackendError> {

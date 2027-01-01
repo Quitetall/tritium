@@ -864,6 +864,7 @@ pub fn qwen4_floor(context: usize) -> u64 {
 pub(crate) fn kv_mode() -> Option<&'static str> {
     match std::env::var("TRITIUM_QWEN4_KV").as_deref() {
         Ok("int8") if cfg!(feature = "qwen4-long") => Some("int8"),
+        Ok("k8v4r") if cfg!(feature = "qwen4-long") => Some("k8v4r"),
         Ok("k8v4") if cfg!(feature = "qwen4-long") => Some("k8v4"),
         _ => None,
     }
@@ -871,7 +872,7 @@ pub(crate) fn kv_mode() -> Option<&'static str> {
 pub(crate) fn kv_bytes(f32_bytes: u64, mode: Option<&str>) -> u64 {
     match mode {
         Some("int8") => f32_bytes / 128 * 34,
-        Some("k8v4") => f32_bytes / 128 * 26,
+        Some("k8v4" | "k8v4r") => f32_bytes / 128 * 26,
         _ => f32_bytes / 2,
     }
 }
@@ -1097,6 +1098,18 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
         id.launch.insert("offload".into(), args);
     }
     if limit > 2048 {
+        if gpu > 32768 {
+            let mut tier = id.context.tiers[0].clone();
+            tier.name = "elastic";
+            tier.vram_bytes = Some(qwen4_floor(32768));
+            for w in &mut tier.windows {
+                w.vram_bytes = w.vram_bytes.min(qwen4_floor(32768));
+            }
+            id.context.tiers.push(tier);
+            let mut args = id.launch["gpu"].clone();
+            args.push("--elastic-kv".into());
+            id.launch.insert("elastic".into(), args);
+        }
         for args in id.launch.values_mut() {
             args.extend(["--max-completion-tokens".into(), "16384".into()]);
         }
