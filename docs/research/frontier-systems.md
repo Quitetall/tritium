@@ -233,3 +233,5 @@ See [native KV, stream scheduling and indexed MTP](qwen4-kv-2026-12-31.md) for t
 [Compressed heads, four-stream fusion and GPU feedback](qwen4-feedback.md) extend Paper IV.
 
 [Parallel vocabulary cutoff and paired projections](qwen4-bandwidth.md) continue Paper IV.
+
+[Integer screening, joint DeltaNet and P2 staging](qwen4-integer.md) extend Paper IV.
