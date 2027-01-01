@@ -23,6 +23,8 @@ struct Profile {
     version: u32,
     #[serde(default)]
     context: Option<usize>,
+    #[serde(default)]
+    window: Option<usize>,
     device: String,
     prepack: String,
     draft: std::path::PathBuf,
@@ -106,7 +108,7 @@ fn dispatch(
     use tritium_spec::TernaryBackend;
     let path = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_MTP_PROFILE")?);
     if !path.is_absolute()
-        || !(2048..=8192).contains(&context)
+        || !(2048..=32768).contains(&context)
         // Match the benchmark's 22,000 MiB floor, not 22 GiB. This sample
         // is after CUDA context creation; also check current headroom below.
         || free < 22_000 << 20
@@ -120,10 +122,18 @@ fn dispatch(
     }
     let p: Profile = serde_json::from_slice(&bytes).ok()?;
     let pin = PathBuf::from(std::env::var_os("TRITIUM_QWEN4_PREPACK")?);
+    let window = std::env::var_os("TRITIUM_QWEN4_MTP_WINDOW");
     let qualified = match p.version {
-        1 => context == 2048 && p.context.is_none(),
+        1 => context == 2048 && p.context.is_none() && p.window.is_none() && window.is_none(),
         2 => {
             context > 2048
+                && match window {
+                    None => p.window.is_none() && context <= 8192,
+                    Some(w) => p.window.is_some_and(|n| {
+                        (256..=8192.min(context)).contains(&n)
+                            && w == std::ffi::OsStr::new(&n.to_string())
+                    }),
+                }
                 && p.context == Some(context)
                 && !crate::identify::packed_kv()
                 && std::env::var("TRITIUM_QWEN4_VERIFY_QSA").as_deref() == Ok("1")
@@ -488,11 +498,7 @@ impl Qwen4Resident {
                 .unwrap_or(0)
                 * 1024;
             let required = context as u64
-                * (if crate::identify::packed_kv() {
-                    10880
-                } else {
-                    20480
-                })
+                * crate::identify::kv_bytes(40960, crate::identify::kv_mode())
                 + (4u64 << 30);
             if available < required {
                 return Err(Qwen4Error::InsufficientMemory(format!(

@@ -14,6 +14,9 @@ impl Qwen4Resident {
             }
             for kv in &layer._kv {
                 let bytes = match kv {
+                    Kv::Virtual(_) => {
+                        return Err(invalid("elastic KV snapshots are not supported"));
+                    }
                     Kv::Device(v) => v.len() * 4,
                     Kv::Int8(v) | Kv::Half(v) => v.len() * 2,
                     Kv::Host(_) => return Err(invalid("mapped KV snapshots are not supported")),

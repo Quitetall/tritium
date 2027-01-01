@@ -131,7 +131,7 @@ fn indexed_rollback() {
         tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
     let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
     let options = Qwen4ResidentLoadOptions {
-        max_context: 8192,
+        max_context: std::env::var("CTX").map_or(8192, |s| s.parse().unwrap()),
         capture_layers: false,
         layers: None,
     };
@@ -215,6 +215,7 @@ fn cache_logits() {
     let mut model =
         Qwen4TernaryResident::load_qsa(&assets.checkpoint, &cuda, Some(assets.table), &options)
             .unwrap();
+    println!("initial_kv {}", model.executor().kv_device_bytes());
     for text in [
         include_str!("../src/qwen4/resident.rs"),
         include_str!("../../../docs/serving/engine-contract.md"),
@@ -223,6 +224,7 @@ fn cache_logits() {
         for n in [2049, 4097] {
             model.reset().unwrap();
             model.feed_batch(&tokens[..n]).unwrap();
+            println!("backed {n} {}", model.executor().kv_device_bytes());
             let mut hash = blake3::Hasher::new();
             let mut top = Vec::new();
             let mut nll = 0.;
@@ -238,4 +240,96 @@ fn cache_logits() {
             println!("cache {n} {} {} {:?}", hash.finalize(), nll / 32., top);
         }
     }
+}
+
+/// Fixed token-ID comparison. Keep the same-Q8 host arm distinct from CUDA
+/// ternary execution. Initialization and first decision are outside decode.
+#[test]
+#[ignore = "local Qwen4 comparison fixture"]
+fn paired_generation() {
+    let prompt = [760, 6511, 314, 9338, 369];
+    let load = Instant::now();
+    let mut ids = Vec::new();
+    let start;
+    if let Ok(first) = std::env::var("QKV_GGUF") {
+        use tritium_nn::Qwen4MoeGgufLanguageModel as Model;
+        let splits = Model::split_paths(Path::new(&first)).unwrap();
+        let config = std::fs::read_to_string(std::env::var("QKV_CONFIG").unwrap()).unwrap();
+        let model =
+            Model::load(&splits, &config, Box::new(tritium_cpu::CpuBackend::new())).unwrap();
+        let mut cache = model.runner().new_cache(2048).unwrap();
+        println!("Q8 host load {:?}", load.elapsed());
+        let row = model.runner().forward_last(&prompt, &mut cache).unwrap();
+        ids.push(best(&row) as u32);
+        start = Instant::now();
+        for _ in 1..16 {
+            let row = model
+                .runner()
+                .forward_last(&ids[ids.len() - 1..], &mut cache)
+                .unwrap();
+            ids.push(best(&row) as u32);
+        }
+    } else {
+        let assets =
+            tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None)
+                .unwrap();
+        let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+        let options = Qwen4ResidentLoadOptions {
+            max_context: 2048,
+            capture_layers: false,
+            layers: None,
+        };
+        let mut model =
+            Qwen4TernaryResident::load(&assets.checkpoint, &cuda, Some(assets.table), &options)
+                .unwrap();
+        model.executor_mut().prepare_serving_graphs().unwrap();
+        println!("ternary CUDA load {:?}", load.elapsed());
+        ids.push(model.prefill(&prompt).unwrap());
+        start = Instant::now();
+        for _ in 1..16 {
+            ids.push(model.step(*ids.last().unwrap()).unwrap());
+        }
+    }
+    println!(
+        "paired {:?} seconds={} ids={ids:?}",
+        prompt,
+        start.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+#[ignore = "exclusive GPU, elastic growth across a live decode boundary"]
+fn grow_in_place() {
+    let assets =
+        tritium_serve::qwen4::open(Path::new(&std::env::var("Q").unwrap()), None, None).unwrap();
+    let cuda = tritium_cuda::CudaBackend::new(0).unwrap();
+    let options = Qwen4ResidentLoadOptions {
+        max_context: 131072,
+        capture_layers: false,
+        layers: None,
+    };
+    let mut model =
+        Qwen4TernaryResident::load_qsa(&assets.checkpoint, &cuda, Some(assets.table), &options)
+            .unwrap();
+    model.executor_mut().prepare_serving_graphs().unwrap();
+    assert_eq!(model.executor().kv_device_bytes(), 0);
+    let tokens = assets
+        .tokenizer
+        .encode(include_str!("../src/qwen4/resident.rs"))
+        .unwrap();
+    model.feed_batch(&tokens[..2048]).unwrap();
+    let before = model.executor().kv_device_bytes();
+    let mut answers = vec![];
+    for &t in &tokens[2048..2056] {
+        answers.push(model.step(t).unwrap());
+    }
+    let after = model.executor().kv_device_bytes();
+    println!("decode growth {before} -> {after}");
+    assert!(after > before);
+    model.reset().unwrap();
+    model.feed_batch(&tokens[..2048]).unwrap();
+    for (&t, want) in tokens[2048..2056].iter().zip(answers) {
+        assert_eq!(model.step(t).unwrap(), want);
+    }
+    assert_eq!(after, model.executor().kv_device_bytes());
 }

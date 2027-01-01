@@ -115,6 +115,36 @@ unsafe fn load_kv(ptr: *const u16, i: usize, packed: bool) -> f32 {
     }
 }
 
+// One warp packs 32 symmetric value codes and a shared FP16 scale.
+// Adjacent lanes exchange their codes, leaving one byte writer per pair.
+#[device]
+unsafe fn store_v4(ptr: *mut u16, i: usize, x: f32) {
+    unsafe {
+        let bits = narrow((warp::<true>(x.abs()) / 7.).max(0.000000059604645));
+        let base = ptr.add(i / 32 * 9);
+        let q = ((x / half(bits)).round().max(-7.).min(7.) as i32 + 7) as u32;
+        let other: u32;
+        ptx_asm!("shfl.sync.bfly.b32 %0, %1, 1, 31, 0xffffffff;",out("=r") other,in("r") q);
+        if lane() == 0 {
+            *base.add(8) = bits;
+        }
+        if lane() % 2 == 0 {
+            *base.cast::<u8>().add(i % 32 / 2) = (q | (other << 4)) as u8;
+        }
+    }
+}
+#[device]
+unsafe fn load_value(ptr: *const u16, i: usize, packed: bool, mixed: bool) -> f32 {
+    unsafe {
+        if mixed {
+            let base = ptr.add(i / 32 * 9);
+            let pair = *base.cast::<u8>().add(i % 32 / 2);
+            (((pair >> ((i % 2) * 4)) & 15) as f32 - 7.) * half(*base.add(8))
+        } else {
+            load_kv(ptr, i, packed)
+        }
+    }
+}
 #[device]
 unsafe fn prep(
     qg: *const f32,
@@ -137,7 +167,9 @@ unsafe fn prep(
     tmp: *mut f32,
 ) {
     let packed = kv & 0x80000000 != 0;
-    let kv = kv & 0x7fffffff;
+    let mixed = kv & 0x40000000 != 0;
+    let local = kv & 0x20000000 != 0;
+    let kv = kv & 0x1fffffff;
     let lanes = DynamicSharedArray::<f32>::get();
     let j = tx();
     let query = bx() < heads;
@@ -146,7 +178,7 @@ unsafe fn prep(
         let pos = *ctrl.add(4 * t) as usize;
         let at = (t * heads + h) * dim + j;
         let kv_at = (t * kv + h) * dim + j;
-        let dst = (pos * kv + h) * dim + j;
+        let dst = ((if local { t } else { pos }) * kv + h) * dim + j;
         let mut value = 0.;
         if j < dim {
             if query {
@@ -154,7 +186,11 @@ unsafe fn prep(
                 *gout.add(at) = *qg.add((t * heads + h) * 2 * dim + j + dim);
             } else {
                 value = *k.add(kv_at);
-                store_kv(vc, dst, *v.add(kv_at), packed);
+                if mixed {
+                    store_v4(vc, dst, *v.add(kv_at));
+                } else {
+                    store_kv(vc, dst, *v.add(kv_at), packed);
+                }
             }
         }
         let inv = inv(reduce::<false>(value * value, tmp) / dim as f32 + eps);
@@ -292,7 +328,8 @@ pub unsafe fn q4r_qsa_attention_rows(
     let row = y() + (n_head < 0) as usize;
     let n_head = n_head.unsigned_abs() as usize;
     let packed = n_kv < 0;
-    let n_kv = n_kv.unsigned_abs() as usize;
+    let mixed = n_kv.unsigned_abs() & 0x40000000 != 0;
+    let n_kv = (n_kv.unsigned_abs() & 0x3fffffff) as usize;
     let head_dim = head_dim as usize;
     let ratio = ratio as usize;
     let block_budget = block_budget as usize;
@@ -366,7 +403,7 @@ pub unsafe fn q4r_qsa_attention_rows(
                     *selected.add(row * select_stride + j) as usize
                 };
                 v = (*scores.add(j)).mul_add(
-                    load_kv(value_cache, (pos * n_kv + kv) * head_dim + i, packed),
+                    load_value(value_cache, (pos * n_kv + kv) * head_dim + i, packed, mixed),
                     v,
                 );
             }
@@ -395,7 +432,8 @@ pub unsafe fn q4r_qsa_stage(
 ) {
     unsafe {
         let packed = width < 0;
-        let width = width.unsigned_abs() as usize;
+        let mixed = width.unsigned_abs() & 0x40000000 != 0;
+        let width = (width.unsigned_abs() & 0x3fffffff) as usize;
         let cached = stride < 0;
         let stride = stride.unsigned_abs() as usize;
         let row = y() + cached as usize;
@@ -454,7 +492,7 @@ pub unsafe fn q4r_qsa_stage(
             let src = src_row * width + i;
             if packed && source_keys == keys {
                 *packed_keys.add(dst) = narrow(load_kv(keys, src, true));
-                *packed_values.add(dst) = narrow(load_kv(values, src, true));
+                *packed_values.add(dst) = narrow(load_value(values, src, true, mixed));
             } else {
                 *packed_keys.add(dst) = *source_keys.add(src);
                 *packed_values.add(dst) = *source_values.add(src);
