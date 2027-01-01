@@ -861,10 +861,6 @@ pub fn qwen4_floor(context: usize) -> u64 {
     }
 }
 
-pub(crate) fn packed_kv() -> bool {
-    kv_mode().is_some()
-}
-
 pub(crate) fn kv_mode() -> Option<&'static str> {
     match std::env::var("TRITIUM_QWEN4_KV").as_deref() {
         Ok("int8") if cfg!(feature = "qwen4-long") => Some("int8"),

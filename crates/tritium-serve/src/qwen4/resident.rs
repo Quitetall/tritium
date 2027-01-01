@@ -135,7 +135,7 @@ fn dispatch(
                     }),
                 }
                 && p.context == Some(context)
-                && !crate::identify::packed_kv()
+                && crate::identify::kv_mode().is_none()
                 && std::env::var("TRITIUM_QWEN4_VERIFY_QSA").as_deref() == Ok("1")
         }
         _ => false,
