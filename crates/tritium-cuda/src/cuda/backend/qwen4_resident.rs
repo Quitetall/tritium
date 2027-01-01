@@ -913,7 +913,8 @@ impl Kv {
         }
         if host {
             // SAFETY: n is the checked context times KV width. The executor
-            // writes each row before reading it. No CPU slice is exposed.
+            // writes each KV row before reading it. Feedback initializes
+            // the complete mapping before exposing a CPU slice.
             #[allow(unsafe_code)]
             let mut allocation = unsafe {
                 stream

@@ -50,6 +50,17 @@ impl Qwen4Resident {
         let Kv::Host(mut table) = Kv::allocate(s, ROWS * 28, true, true, 32, None)? else {
             return Err(invalid("unmapped PLE table"));
         };
+        // SAFETY: cuMemHostAlloc returns unset storage. Initialize the entire
+        // exclusive mapping before handing a typed slice to the table reader.
+        // No device operation has been submitted against this allocation.
+        let ptr = table
+            ._allocation
+            .as_mut_ptr()
+            .map_err(|e| driver_err("feedback snapshot", &e))?;
+        #[allow(unsafe_code)]
+        unsafe {
+            ptr.write_bytes(0, ROWS * 28);
+        }
         let data = table
             ._allocation
             .as_mut_slice()
