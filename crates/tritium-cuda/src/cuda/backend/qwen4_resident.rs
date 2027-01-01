@@ -1471,6 +1471,11 @@ impl CudaBackend {
             && std::env::var("TRITIUM_QWEN4_STAGE_P2").as_deref() == Ok("1");
         let delta_pair = cfg!(feature = "qsa-half")
             && std::env::var("TRITIUM_QWEN4_DELTA_PAIR").as_deref() == Ok("1");
+        let expert_warps = if stage {
+            warp_count("TRITIUM_QWEN4_P2_WARPS")?
+        } else {
+            SALT_V2_STREAM_WARPS
+        };
         let hc_four = cfg!(feature = "qsa-half")
             && h == 2048
             && c == 4
@@ -3760,10 +3765,15 @@ impl CudaBackend {
                                  table: u32|
              -> Result<(), BackendError> {
                 let total = to_u32(stacked_slots * rows_per_expert, "expert rows")?;
+                let warps = if staged.is_some() {
+                    expert_warps
+                } else {
+                    SALT_V2_STREAM_WARPS
+                };
                 planner.launch(
                     staged.unwrap_or(k_experts),
-                    (total.div_ceil(SALT_V2_STREAM_WARPS), 1, 1),
-                    (SALT_V2_STREAM_WARPS * 32, 1, 1),
+                    (total.div_ceil(warps), 1, 1),
+                    (warps * 32, 1, 1),
                     if staged.is_some() {
                         to_u32(k * 4, "expert input")?
                     } else {

@@ -27,15 +27,19 @@ and verification on their existing head paths.
   behavior for other formats. The recurrent output projection depends
   on intermediate states and stays separate.
 * TRITIUM_QWEN4_STAGE_P2=1 stages a 512- or 2048-element activation
-  once per eight adjacent expert rows. Read packed words with a streaming
+  once per block of adjacent expert rows. Read packed words with a streaming
   cache hint. Restrict dispatch to verified uniform two-plane B3 gate
   and down matrices. Preserve the G128 scale boundary inside word six
   and avoid any activation read for the padding of word twelve.
   Each block stays within one slot because both row counts are divisible
-  by eight. No change to the stored planes or their order.
+  by the selected warp count. No change to the stored planes or their order.
 
 The retained DP4A implementation represents X as two signed-byte
 planes with scales sx and sx/252. The second quantizes the residual
 of the first. Each packed weight word feeds two independent integer
 accumulators. Use the measured residual after both planes in the bound.
 The one-plane control remains in the CPU test and experiment history.
+
+When staging is enabled, TRITIUM_QWEN4_P2_WARPS selects two, four,
+eight (default) or sixteen adjacent rows per block. All threads
+participate in both the input copy and the trit lookup table barrier.

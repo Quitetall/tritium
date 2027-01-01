@@ -1632,10 +1632,10 @@ pub unsafe fn p2_stage(
     k: u32,
     _bytes: u32,
 ) {
-    // Exactly eight adjacent rows of a single expert per block.
+    // Host restricts block size to an integral divisor of the expert rows.
     static mut TABLE: SharedArray<u32, 256> = SharedArray::UNINIT;
     let input = DynamicSharedArray::<f32>::get();
-    let local_block = bx() * 8;
+    let local_block = bx() * (threads() / 32);
     let slot = local_block / rows as usize;
     if slot >= slots as usize {
         return;
@@ -1645,7 +1645,7 @@ pub unsafe fn p2_stage(
         let mut j = tx();
         while j < k as usize {
             *input.add(j) = *x.add((slot / group as usize) * stride as usize + j);
-            j += 256;
+            j += threads();
         }
         lut(table);
         let id = *ids.add(slot);
