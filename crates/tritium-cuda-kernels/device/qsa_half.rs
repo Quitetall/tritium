@@ -970,8 +970,8 @@ pub unsafe fn hc_four(
     }
 }
 
-#[kernel]
-pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+#[device]
+unsafe fn pack_bounds<const INTEGER: bool>(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
     let r = bx() * 8 + tx() / 32;
     if r >= n as usize {
         return;
@@ -992,6 +992,7 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
         let valid = peak == 0. || (peak >= 1e-20 && peak < 1e10);
         let scale = if valid && peak > 0. { peak / 127. } else { 1. };
         col = lane();
+        let mut code_sq = 0f32;
         let mut error = 0f32;
         let mut sq = 0f32;
         while col < 2048 {
@@ -1002,15 +1003,22 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
             ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") x,options(register_only));
             let code = q.clamp(-127, 127) as i8;
             *codes.add(i) = code;
+            if INTEGER {
+                code_sq = fm(code as f32, code as f32, code_sq);
+            }
             let delta = fm(-(code as f32), scale, a).abs();
             error = error.max(delta);
             sq = fm(delta, delta, sq);
             col += 32;
         }
+        let code_norm = warp::<false>(code_sq).sqrt() * scale;
         error = warp::<true>(error);
         let l2 = warp::<false>(sq).sqrt();
         if lane() == 0 {
             *meta.add(2 * r) = scale;
+            if INTEGER {
+                *meta.add(3 * n as usize + r) = code_norm * 1.001;
+            }
             *meta.add(2 * n as usize + r) = if valid {
                 (l2 + peak * 0.0046) * 1.001
             } else {
@@ -1022,6 +1030,18 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
                 f32::INFINITY
             };
         }
+    }
+}
+#[kernel]
+pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+    unsafe {
+        pack_bounds::<false>(w, codes, meta, n);
+    }
+}
+#[kernel]
+pub unsafe fn int_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+    unsafe {
+        pack_bounds::<true>(w, codes, meta, n);
     }
 }
 
@@ -1363,6 +1383,289 @@ pub unsafe fn tight_partial(bounds: *const f32, n: u32, out: *mut f32) {
         let value = reduce::<true>(peak, SharedArray::as_raw_mut_ptr(&raw mut TMP));
         if tx() == 0 {
             *out.add(bx()) = value;
+        }
+    }
+}
+
+// Integer vocabulary screen. Layout following the two residual bounds:
+// N code norms, four input statistics and two 2048-byte activation planes.
+#[kernel]
+pub unsafe fn int_input(x: *const f32, stats: *mut f32) {
+    if tx() >= 32 {
+        return;
+    }
+    unsafe {
+        let mut peak = 0f32;
+        let mut sq = 0f32;
+        let mut l1 = 0f32;
+        let mut i = lane();
+        while i < 2048 {
+            let v = *x.add(i);
+            peak = if v.is_finite() {
+                peak.max(v.abs())
+            } else {
+                f32::INFINITY
+            };
+            sq = fm(v, v, sq);
+            l1 += v.abs();
+            i += 32;
+        }
+        let peak = warp::<true>(peak);
+        let l2 = warp::<false>(sq).sqrt();
+        let l1 = warp::<false>(l1);
+        let valid = peak == 0. || (peak >= 1e-14 && peak < 1e14);
+        let scale = if valid && peak > 0. { peak / 127. } else { 1. };
+        let codes = stats.add(4).cast::<i8>();
+        let mut err = 0.;
+        i = lane();
+        while i < 2048 {
+            let v = if valid { *x.add(i) } else { 0. };
+            let q: i32;
+            ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") v/scale,options(register_only));
+            let q = q.clamp(-127, 127);
+            *codes.add(i) = q as i8;
+            let e = fm(-(q as f32), scale, v);
+            // Encode the first residual in a second signed byte.
+            // The first quantizer leaves at most about half a step.
+            let step = scale / 252.;
+            let correction: i32;
+            ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") correction,in("f") e/step,options(register_only));
+            let correction = correction.clamp(-127, 127);
+            *codes.add(2048 + i) = correction as i8;
+            let tail = fm(-(correction as f32), step, e);
+            err = fm(tail, tail, err);
+            i += 32;
+        }
+        let residual = warp::<false>(err).sqrt();
+        if lane() == 0 {
+            *stats = scale;
+            *stats.add(1) = l1;
+            *stats.add(2) = l2;
+            *stats.add(3) = if valid {
+                residual * 1.001
+            } else {
+                f32::INFINITY
+            };
+        }
+    }
+}
+
+#[kernel]
+pub unsafe fn int_bounds(
+    codes: *const i8,
+    meta: *const f32,
+    _x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+) {
+    let r = bx() * 8 + tx() / 32;
+    let n = n as usize;
+    if r >= n {
+        return;
+    }
+    unsafe {
+        let stats = meta.add(4 * n);
+        let act = stats.add(4).cast::<i8>();
+        let mut acc = 0i32;
+        let mut residual = 0i32;
+        let mut i = lane() * 16;
+        while i < 2048 {
+            let w = q8_weights(codes.add(r * 2048 + i));
+            let v = q8_weights(act.add(i));
+            let extra = q8_weights(act.add(2048 + i));
+            let mut j = 0;
+            #[unroll]
+            while j < 4 {
+                let next: i32;
+                ptx_asm!("dp4a.s32.s32 %0, %1, %2, %3;",out("=r") next,in("r") w[j],in("r") v[j],in("r") acc,options(register_only));
+                acc = next;
+                let tail: i32;
+                ptx_asm!("dp4a.s32.s32 %0, %1, %2, %3;",out("=r") tail,in("r") w[j],in("r") extra[j],in("r") residual,options(register_only));
+                residual = tail;
+                j += 1;
+            }
+            i += 512;
+        }
+        // 2048 * 127^2 fits signed i32. Reduce before rounding to f32.
+        let mut offset = 16u32;
+        while offset > 0 {
+            let other: i32;
+            ptx_asm!("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;",out("=r") other,in("r") acc,in("r") offset);
+            acc = acc.wrapping_add(other);
+            let more: i32;
+            ptx_asm!("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;",out("=r") more,in("r") residual,in("r") offset);
+            residual = residual.wrapping_add(more);
+            offset /= 2;
+        }
+        if lane() == 0 {
+            let center = fm(residual as f32, *stats / 252., acc as f32 * *stats) * *meta.add(2 * r);
+            let wide = *stats.add(1) * *meta.add(2 * r + 1);
+            let narrow = *stats.add(2) * *meta.add(2 * n + r);
+            let radius = wide.min(narrow) + *stats.add(3) * *meta.add(3 * n + r) + 1e-25;
+            let ok = radius.is_finite() && center.is_finite() && (*stats.add(3)).is_finite();
+            *upper.add(r) = if ok { center + radius } else { f32::INFINITY };
+            *lower.add(r) = if ok {
+                center - radius
+            } else {
+                f32::NEG_INFINITY
+            };
+        }
+    }
+}
+
+// Single grid over both Q8 matrices. Each warp retains the original
+// sixteen-element dot order and shares the same input vector.
+#[kernel]
+pub unsafe fn delta_qkv_z(
+    w: *const i8,
+    s: *const u16,
+    z: *const i8,
+    t: *const u16,
+    x: *const f32,
+    a: *mut f32,
+    b: *mut f32,
+    split: u32,
+    total: u32,
+) {
+    let row = bx() * (threads() / 32) + tx() / 32;
+    if row >= total as usize {
+        return;
+    }
+    let (weight, scales, out, r) = if row < split as usize {
+        (w, s, a, row)
+    } else {
+        (z, t, b, row - split as usize)
+    };
+    let mut sum = 0.;
+    unsafe {
+        let mut i = lane() * 16;
+        while i < 2048 {
+            let off = r * 2048 + i;
+            let words = q8_weights(weight.add(off));
+            let mut dot = 0.;
+            let mut j = 0;
+            #[unroll]
+            while j < 4 {
+                let ptr = x.add(i + j * 4);
+                let (u, v, p, q): (f32, f32, f32, f32);
+                ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") u,out("=f") v,out("=f") p,out("=f") q,in("l") ptr);
+                let word = words[j];
+                dot = fm(word as i8 as f32, u, dot);
+                dot = fm((word >> 8) as i8 as f32, v, dot);
+                dot = fm((word >> 16) as i8 as f32, p, dot);
+                dot = fm((word >> 24) as i8 as f32, q, dot);
+                j += 1;
+            }
+            sum = fm(half(*scales.add(off / 32)), dot, sum);
+            i += 512;
+        }
+        let value = warp::<false>(sum);
+        if lane() == 0 {
+            *out.add(r) = value;
+        }
+    }
+}
+
+#[device]
+unsafe fn lut(ptr: *mut u32) {
+    unsafe {
+        let mut i = tx();
+        while i < 256 {
+            let v = i as u32;
+            *ptr.add(i) =
+                v % 3 | (v / 3 % 3) << 2 | (v / 9 % 3) << 4 | (v / 27 % 3) << 6 | (v / 81 % 3) << 8;
+            i += threads();
+        }
+        thread::sync_threads();
+    }
+}
+#[kernel]
+pub unsafe fn p2_stage(
+    x: *const f32,
+    d: *const u64,
+    ids: *const u32,
+    out: *mut f32,
+    slots: u32,
+    rows: u32,
+    experts: u32,
+    group: u32,
+    stride: u32,
+    k: u32,
+    _bytes: u32,
+) {
+    // Host restricts block size to an integral divisor of the expert rows.
+    static mut TABLE: SharedArray<u32, 256> = SharedArray::UNINIT;
+    let input = DynamicSharedArray::<f32>::get();
+    let local_block = bx() * (threads() / 32);
+    let slot = local_block / rows as usize;
+    if slot >= slots as usize {
+        return;
+    }
+    unsafe {
+        let table = SharedArray::as_raw_mut_ptr(&raw mut TABLE);
+        let mut j = tx();
+        while j < k as usize {
+            *input.add(j) = *x.add((slot / group as usize) * stride as usize + j);
+            j += threads();
+        }
+        lut(table);
+        let id = *ids.add(slot);
+        let local = local_block % rows as usize + tx() / 32;
+        if id >= experts {
+            if lane() == 0 {
+                *out.add(slot * rows as usize + local) = f32::NAN;
+            }
+            return;
+        }
+        let row = id as usize * rows as usize + local;
+        let tiles = k as usize / 256;
+        let w = (*d as *const u32).add(row * tiles * 26);
+        let scales = (*d.add(1) as *const u16).add(row * tiles * 4);
+        let mut sum = 0.;
+        let mut i = lane();
+        while i < tiles * 26 {
+            let plane = i / 13;
+            let word = i % 13;
+            let code: u32;
+            let ptr = w.add(i);
+            ptx_asm!("ld.global.cs.u32 %0, [%1];",out("=r") code,in("l") ptr);
+            let offset = (plane / 2) * 256 + word * 20;
+            let mut digits = [0u32; 4];
+            let mut b = 0;
+            #[unroll]
+            while b < 4 {
+                digits[b] = *table.add(((code >> (8 * b)) & 255) as usize);
+                b += 1;
+            }
+            let mut lo = 0.;
+            let mut hi = 0.;
+            let mut j = 0;
+            #[unroll]
+            while j < 20 {
+                let digit = (digits[j / 5] >> (2 * (j % 5))) & 3;
+                let v = if word == 12 && j >= 16 {
+                    0.
+                } else {
+                    *input.add(offset + j)
+                };
+                let trit = f32::from_bits(0x4b000000 | digit) - 8388609.;
+                if j < 8 {
+                    lo = fm(trit, v, lo);
+                } else {
+                    hi = fm(trit, v, hi);
+                }
+                j += 1;
+            }
+            let a = half(*scales.add(plane * 2));
+            let b = half(*scales.add(plane * 2 + 1));
+            sum = fm(if word <= 6 { a } else { b }, lo, sum);
+            sum = fm(if word <= 5 { a } else { b }, hi, sum);
+            i += 32;
+        }
+        let dot = warp::<false>(sum);
+        if lane() == 0 {
+            *out.add(slot * rows as usize + local) = dot;
         }
     }
 }
