@@ -861,9 +861,25 @@ pub fn qwen4_floor(context: usize) -> u64 {
     }
 }
 
+pub(crate) fn reclaim_device(context: usize) -> bool {
+    cfg!(feature = "qwen4-long")
+        && (2049..=131072).contains(&context)
+        && std::env::var("TRITIUM_QWEN4_ELASTIC").as_deref() == Ok("1")
+        && std::env::var("TRITIUM_QWEN4_RECLAIM").as_deref() == Ok("1")
+}
+
+fn launch_floor(context: usize) -> u64 {
+    qwen4_floor(if reclaim_device(context) {
+        context.min(32768)
+    } else {
+        context
+    })
+}
+
 pub(crate) fn kv_mode() -> Option<&'static str> {
     match std::env::var("TRITIUM_QWEN4_KV").as_deref() {
         Ok("int8") if cfg!(feature = "qwen4-long") => Some("int8"),
+        Ok("k8v4r") if cfg!(feature = "qwen4-long") => Some("k8v4r"),
         Ok("k8v4") if cfg!(feature = "qwen4-long") => Some("k8v4"),
         _ => None,
     }
@@ -871,7 +887,7 @@ pub(crate) fn kv_mode() -> Option<&'static str> {
 pub(crate) fn kv_bytes(f32_bytes: u64, mode: Option<&str>) -> u64 {
     match mode {
         Some("int8") => f32_bytes / 128 * 34,
-        Some("k8v4") => f32_bytes / 128 * 26,
+        Some("k8v4" | "k8v4r") => f32_bytes / 128 * 26,
         _ => f32_bytes / 2,
     }
 }
@@ -886,7 +902,7 @@ fn qwen4_windows(limit: usize, kv_f32: u64, packed: Option<&'static str>) -> Vec
         .chain(std::iter::once(limit))
         .map(|n| WindowBudget {
             max_ctx: n as u64,
-            vram_bytes: qwen4_floor(n),
+            vram_bytes: launch_floor(n),
             host_bytes: if n > 131072 {
                 (n as u64) * kv_bytes(kv_f32, packed) + (4 << 30)
             } else {
@@ -1049,7 +1065,7 @@ fn qwen4(dir: &Path, mut id: Identity, binary: Binary) -> io::Result<Identity> {
             max_ctx: gpu as u64,
             // The loader's free-memory floor, which is what a launch needs;
             // resident B3 weights are smaller than the stored D2 files.
-            vram_bytes: Some(qwen4_floor(gpu)),
+            vram_bytes: Some(launch_floor(gpu)),
             // Host use while loading and serving is not modelled yet.
             host_bytes: None,
             windows: qwen4_windows(gpu, kv, packed),

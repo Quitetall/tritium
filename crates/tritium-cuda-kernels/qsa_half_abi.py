@@ -35,6 +35,21 @@ def validate(path, target):
         ("budget", "i32"),
         ("stride", "i32"),
     ]
+    dense = launch_abi.signatures("qwen4")
+    expected["draft_attention"] = dense["q35_attention"]
+    expected["draft_prep_rows"] = dense["q35_attn_prep_rows"]
+    expected["shared_down_mix"] = [
+        ("codes", "*const i8"),
+        ("scales", "*const u16"),
+        ("act", "*const f32"),
+        ("routed", "*const f32"),
+        ("weights", "*const f32"),
+        ("router", "*const f32"),
+        ("out", "*mut f32"),
+        ("width", "u32"),
+        ("top", "u32"),
+        ("experts", "u32"),
+    ]
     if launch_abi.signatures("qsa_half") != expected:
         raise ValueError("QSA KV launch drift")
     return launch_abi.verify_module("qsa_half", path.read_text(), target)

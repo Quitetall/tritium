@@ -27,6 +27,7 @@ pub(super) struct Draft {
     packed: bool,
     pub(super) position: usize,
     window: usize,
+    capacity: usize,
 }
 
 impl Draft {
@@ -223,14 +224,43 @@ impl Draft {
             fun.insert(name, f.cu_function());
             functions.push(f);
         }
+        // At most two provisional rows are written beyond the committed
+        // cursor at depth three. Reserve three so a rewind never aliases
+        // a still-visible key, including at a wrap boundary.
+        let capacity = target.max_context;
+        #[cfg(feature = "qsa-half")]
+        let capacity = if window + 3 < target.max_context
+            && std::env::var("TRITIUM_QWEN4_MTP_RING").as_deref() == Ok("1")
+        {
+            let module = stream
+                .context()
+                .load_module(Ptx::from_src(include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/qsa_half.ptx"
+                ))))
+                .map_err(|e| driver_err("load draft ring", &e))?;
+            for (slot, name) in [
+                ("q35_attention", "draft_attention"),
+                ("q35_attn_prep_rows", "draft_prep_rows"),
+            ] {
+                let f = module
+                    .load_function(name)
+                    .map_err(|e| driver_err("draft ring kernel", &e))?;
+                fun.insert(slot, f.cu_function());
+                functions.push(f);
+            }
+            window + 3
+        } else {
+            capacity
+        };
         let emb = stream
             .clone_htod(embedding)
             .map_err(|e| driver_err("draft embedding", &e))?;
         let keys = stream
-            .alloc_zeros::<f32>(target.max_context * 512)
+            .alloc_zeros::<f32>(capacity * 512)
             .map_err(|e| driver_err("draft keys", &e))?;
         let values = stream
-            .alloc_zeros::<f32>(target.max_context * 512)
+            .alloc_zeros::<f32>(capacity * 512)
             .map_err(|e| driver_err("draft values", &e))?;
         let ctrl = stream
             .alloc_zeros::<i32>(N * 4)
@@ -249,6 +279,7 @@ impl Draft {
             packed,
             position: 0,
             window,
+            capacity,
         })
     }
 
@@ -452,7 +483,12 @@ impl Draft {
 
         // Keep absolute RoPE positions and cache writes. Shift only the
         // attention read base, using the independent relative length in ctrl[2].
-        let skip = (self.position + n).saturating_sub(self.window) as u64;
+        let ring = self.capacity < target.max_context;
+        let skip = if ring {
+            0
+        } else {
+            (self.position + n).saturating_sub(self.window) as u64
+        };
         run(
             "q35_attention",
             (16, 1, 1),
@@ -463,7 +499,7 @@ impl Draft {
                 P(keys + skip * 512 * 4),
                 P(values + skip * 512 * 4),
                 P(p(&b.attended)),
-                P(ctrl + last * 16 + 8),
+                P(ctrl + last * 16 + if ring { 0 } else { 8 }),
                 I(16),
                 I(2),
                 I(256),
@@ -776,6 +812,14 @@ impl Qwen4Resident {
         Ok(proposals)
     }
 
+    /// Allocated draft key and value bytes, excluding the target.
+    #[must_use]
+    pub fn draft_kv_bytes(&self) -> usize {
+        self.draft
+            .as_ref()
+            .map_or(0, |d| (d._keys.len() + d._values.len()) * 4)
+    }
+
     pub(super) fn prepare_draft(&mut self) -> Result<()> {
         for n in 1..=verify::MAX_ROWS {
             let d = self
@@ -808,7 +852,8 @@ impl Qwen4Resident {
         }
         let key = (n, predict);
         // Captured attention pointers are valid only before the window slides.
-        let cache = n <= 4 && (!predict || d.position + n <= d.window);
+        let cache =
+            n <= 4 && (d.capacity < self.max_context || !predict || d.position + n <= d.window);
         let plan = if cache && d.graphs.contains_key(&key) {
             None
         } else {
@@ -825,7 +870,7 @@ impl Qwen4Resident {
                 (d.position + i) as i32,
                 *id as i32,
                 (d.position + i).min(d.window - 1) as i32,
-                0,
+                d.capacity as i32,
             ]);
         }
         self.stream
