@@ -220,22 +220,34 @@ fn cache_logits() {
         include_str!("../src/qwen4/resident.rs"),
         include_str!("../../../docs/serving/engine-contract.md"),
     ] {
-        let tokens = assets.tokenizer.encode(text).unwrap();
-        for n in [2049, 4097] {
+        let long = std::env::var("QKV_LONG").as_deref() == Ok("1");
+        let tokens = assets
+            .tokenizer
+            .encode(&text.repeat(if long { 6 } else { 1 }))
+            .unwrap();
+        for n in if long { [8193, 16385] } else { [2049, 4097] } {
             model.reset().unwrap();
+            let prefill = Instant::now();
             model.feed_batch(&tokens[..n]).unwrap();
+            // Synchronize with a real prediction before timing the remaining rows.
+            let mut decode = Instant::now();
             println!("backed {n} {}", model.executor().kv_device_bytes());
             let mut hash = blake3::Hasher::new();
             let mut top = Vec::new();
             let mut nll = 0.;
             for pair in tokens[n..n + 33].windows(2) {
                 let row = model.step_logits(pair[0]).unwrap();
+                if top.is_empty() {
+                    println!("prefix_ms {n} {}", prefill.elapsed().as_secs_f64() * 1000.);
+                    decode = Instant::now();
+                }
                 top.push(best(&row));
                 nll -= distribution(&row)[pair[1] as usize].ln();
                 for v in row {
                     hash.update(&v.to_le_bytes());
                 }
             }
+            println!("suffix_ms {n} {}", decode.elapsed().as_secs_f64() * 1000.);
             assert!(nll.is_finite());
             println!("cache {n} {} {} {:?}", hash.finalize(), nll / 32., top);
         }
@@ -510,7 +522,12 @@ fn feedback_parity() {
         ("text", &doc[..256]),
     ] {
         let mut reference = None;
-        for mode in ["full", "host", "device", "device", "host"] {
+        let modes = match std::env::var("QKV_FIRST").as_deref() {
+            Ok("device") if device => ["device", "host", "host", "device", "full"],
+            Ok("host") => ["host", "device", "device", "host", "full"],
+            _ => ["full", "host", "device", "device", "host"],
+        };
+        for mode in modes {
             if !device && mode == "device" {
                 continue;
             }
