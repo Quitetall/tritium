@@ -27,8 +27,10 @@ impl Screen {
         {
             return Err(invalid("unexpected Qwen4 head layout"));
         }
+        let integer = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("dp4a");
         let once = std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("once");
-        let parallel = once || std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("parallel");
+        let parallel =
+            integer || once || std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("parallel");
         let tight = parallel || std::env::var("TRITIUM_QWEN4_SCREEN").as_deref() == Ok("tight");
         #[cfg(feature = "qsa-half")]
         let extra = if tight {
@@ -53,7 +55,15 @@ impl Screen {
             .alloc_zeros::<i8>(N * 2048)
             .map_err(|e| driver_err("head codes", &e))?;
         let meta = stream
-            .alloc_zeros::<f32>(N * if tight { 3 } else { 2 } + if once { 2 } else { 0 })
+            .alloc_zeros::<f32>(if integer {
+                4 * N + 4 + 2048 / 4
+            } else if once {
+                3 * N + 2
+            } else if tight {
+                3 * N
+            } else {
+                2 * N
+            })
             .map_err(|e| driver_err("head metadata", &e))?;
         const PARTIALS: usize = N.div_ceil(1024);
         let lower = stream
@@ -63,7 +73,7 @@ impl Screen {
             .alloc_zeros::<f32>(1)
             .map_err(|e| driver_err("head cutoff", &e))?;
         let mut make = |name: &str, blocks, args| -> Result<Op, BackendError> {
-            let module = if name.starts_with("tight_") {
+            let module = if name.starts_with("tight_") || name.starts_with("int_") {
                 extra.as_ref().unwrap()
             } else {
                 &kernels.oxide
@@ -90,18 +100,29 @@ impl Screen {
         let l = Arg::Ptr(dptr(&lower, stream));
         let c = Arg::Ptr(dptr(&cutoff, stream));
         make(
-            if tight { "tight_pack" } else { "q4s_pack" },
+            if integer {
+                "int_pack"
+            } else if tight {
+                "tight_pack"
+            } else {
+                "q4s_pack"
+            },
             blocks,
             vec![w, q, s, n],
         )?
         .run(stream.cu_stream())?;
         let mut ops = head[..2].to_vec();
-        if once {
+        if integer {
+            let stats = Arg::Ptr(dptr(&meta, stream) + (4 * N * 4) as u64);
+            ops.push(make("int_input", 1, vec![x, stats])?);
+        } else if once {
             let norms = Arg::Ptr(dptr(&meta, stream) + (3 * N * 4) as u64);
             ops.push(make("tight_norms", 1, vec![x, norms])?);
         }
         ops.push(make(
-            if once {
+            if integer {
+                "int_bounds"
+            } else if once {
                 "tight_once"
             } else if tight {
                 "tight_bounds"

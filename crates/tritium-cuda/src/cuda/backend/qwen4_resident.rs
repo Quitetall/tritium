@@ -1462,6 +1462,13 @@ impl CudaBackend {
             && c == 4
             && r == 256
             && std::env::var("TRITIUM_QWEN4_HC_PAIR").as_deref() == Ok("1");
+        let fused = cfg!(feature = "qsa-half")
+            && h == 2048
+            && std::env::var("TRITIUM_QWEN4_FUSE_DELTA").as_deref() == Ok("1");
+        let stage = cfg!(feature = "qsa-half")
+            && h == 2048
+            && inter == 512
+            && std::env::var("TRITIUM_QWEN4_STAGE_P2").as_deref() == Ok("1");
         let delta_pair = cfg!(feature = "qsa-half")
             && std::env::var("TRITIUM_QWEN4_DELTA_PAIR").as_deref() == Ok("1");
         let hc_four = cfg!(feature = "qsa-half")
@@ -1474,25 +1481,31 @@ impl CudaBackend {
             && inter == 512
             && std::env::var("TRITIUM_QWEN4_FUSE_SHARED").as_deref() == Ok("1");
         #[cfg(feature = "qsa-half")]
-        let half_module = if half_kv || fuse_shared || hc_four || hc_pair || delta_pair {
-            Some(
-                stream
-                    .context()
-                    .load_module(Ptx::from_src(include_str!(concat!(
-                        env!("OUT_DIR"),
-                        "/qsa_half.ptx"
-                    ))))
-                    .map_err(|e| driver_err("load QSA FP16 module", &e))?,
-            )
-        } else {
-            None
-        };
+        let half_module =
+            if half_kv || fuse_shared || hc_four || hc_pair || delta_pair || fused || stage {
+                Some(
+                    stream
+                        .context()
+                        .load_module(Ptx::from_src(include_str!(concat!(
+                            env!("OUT_DIR"),
+                            "/qsa_half.ptx"
+                        ))))
+                        .map_err(|e| driver_err("load QSA FP16 module", &e))?,
+                )
+            } else {
+                None
+            };
         let resolve = |module: &Arc<CudaModule>, name: &str| {
             #[cfg(feature = "qsa-half")]
             if let Some(half) = &half_module
                 && (matches!(
                     name,
-                    "shared_down_mix" | "hc_four" | "hc_pair" | "delta_pair"
+                    "shared_down_mix"
+                        | "hc_four"
+                        | "hc_pair"
+                        | "delta_pair"
+                        | "delta_qkv_z"
+                        | "p2_stage"
                 ) || (half_kv
                     && matches!(
                         name,
@@ -1569,6 +1582,16 @@ impl CudaBackend {
         let k_router = kernels.raw(resolve(moe, "q4_router_topk")?);
         let k_swiglu = kernels.raw(resolve(moe, "q4_expert_swiglu")?);
         let k_stream_multi = kernels.raw(self.func_salt_v2_stream_multi.clone());
+        let k_fused_delta = if fused {
+            Some(kernels.raw(resolve(&module, "delta_qkv_z")?))
+        } else {
+            None
+        };
+        let k_stage = if stage {
+            Some(kernels.raw(resolve(&module, "p2_stage")?))
+        } else {
+            None
+        };
         let k_experts = kernels.raw(self.func_salt_v2_stream_experts.clone());
         let k_stream_rows = kernels.raw(self.func_salt_v2_stream_rows.clone());
         let k_experts_rows = kernels.raw(self.func_salt_v2_stream_rows_experts.clone());
@@ -2977,16 +3000,44 @@ impl CudaBackend {
                         1,
                         Qwen4ResidentPhase::DeltaNetProjection,
                     )?;
-                    descriptors.extend(project_split(
-                        &mut planner,
-                        &[
-                            (qkv, dptr(&buffers.qkv, stream)),
-                            (z, dptr(&buffers.z, stream)),
-                        ],
-                        mixer_in,
-                        mixed,
-                        Qwen4ResidentPhase::DeltaNetProjection,
-                    )?);
+                    if let (Some(kernel), Qwen4ResidentLinear::Q8(q), Qwen4ResidentLinear::Q8(gate)) =
+                        (k_fused_delta, qkv, z)
+                        && mixed.is_multiple_of(16)
+                        && q.rows == 8192
+                        && gate.rows == 4096
+                    {
+                        // The Q8 members use the unrotated input, as in project_split.
+                        let total = to_u32(q.rows + gate.rows, "DeltaNet joint rows")?;
+                        planner.launch(
+                            kernel,
+                            (total.div_ceil(delta_warps), 1, 1),
+                            (delta_warps * 32, 1, 1),
+                            0,
+                            vec![
+                                planner.ptr(&q.codes),
+                                planner.ptr(&q.scales),
+                                planner.ptr(&gate.codes),
+                                planner.ptr(&gate.scales),
+                                Arg::Ptr(mixed),
+                                planner.ptr(&buffers.qkv),
+                                planner.ptr(&buffers.z),
+                                Arg::U32(to_u32(q.rows, "DeltaNet split")?),
+                                Arg::U32(total),
+                            ],
+                            Qwen4ResidentPhase::DeltaNetProjection,
+                        );
+                    } else {
+                        descriptors.extend(project_split(
+                            &mut planner,
+                            &[
+                                (qkv, dptr(&buffers.qkv, stream)),
+                                (z, dptr(&buffers.z, stream)),
+                            ],
+                            mixer_in,
+                            mixed,
+                            Qwen4ResidentPhase::DeltaNetProjection,
+                        )?);
+                    }
                     for (target, output, rows) in [
                         (Qwen4LowRankTarget::DeltaNetQkv, &buffers.qkv, conv_width),
                         (Qwen4LowRankTarget::DeltaNetZ, &buffers.z, value_width),
@@ -3650,6 +3701,11 @@ impl CudaBackend {
                 "expert gate_up",
             )?;
             let down_table = check(&layer.experts_down, stacked * h, inter, "expert down")?;
+            let staged = k_stage.filter(|_| {
+                [&layer.experts_gate_up, &layer.experts_down]
+                    .iter()
+                    .all(|t| uniform_b3(t) && t.plane_count == 2 * t.tile_count)
+            });
             let (k_experts, k_experts_rows) =
                 if uniform_b3(&layer.experts_gate_up) && uniform_b3(&layer.experts_down) {
                     (uniform_kernels[2], uniform_kernels[3])
@@ -3705,10 +3761,14 @@ impl CudaBackend {
              -> Result<(), BackendError> {
                 let total = to_u32(stacked_slots * rows_per_expert, "expert rows")?;
                 planner.launch(
-                    k_experts,
+                    staged.unwrap_or(k_experts),
                     (total.div_ceil(SALT_V2_STREAM_WARPS), 1, 1),
                     (SALT_V2_STREAM_WARPS * 32, 1, 1),
-                    SALT_V2_B3_TABLE_BYTES + table * SALT_V2_STREAM_WARPS,
+                    if staged.is_some() {
+                        to_u32(k * 4, "expert input")?
+                    } else {
+                        SALT_V2_B3_TABLE_BYTES + table * SALT_V2_STREAM_WARPS
+                    },
                     vec![
                         planner.ptr(input),
                         planner.ptr(descriptor),
@@ -4242,7 +4302,7 @@ impl CudaBackend {
         let head = std::mem::take(&mut planner.ops);
         let screen = if matches!(
             std::env::var("TRITIUM_QWEN4_SCREEN").as_deref(),
-            Ok("1" | "tight" | "parallel" | "once")
+            Ok("1" | "tight" | "parallel" | "once" | "dp4a")
         ) {
             if h != 2048 || spec.vocab != 248320 {
                 return Err(invalid("screen requires Qwen4-35B-A3B head"));

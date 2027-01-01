@@ -21,7 +21,7 @@ def dot(w, x, width):
 
 def check():
     rng = np.random.default_rng(304)
-    totals = np.zeros(2, dtype=int)
+    totals = np.zeros(3, dtype=int)
     for trial in range(96):
         weights = rng.standard_normal((128, 2048), dtype=np.float32)
         weights *= np.float32(10.0 ** ((trial % 12) - 8))
@@ -45,16 +45,31 @@ def check():
         tight = np.linalg.norm(x) * (np.linalg.norm(error, axis=1) + peak * 0.0046)
         center = dot(codes, x, 4) * scale
         exact = dot(weights, x, 8)
-        for i, bound in enumerate((wide, np.minimum(wide, tight))):
+        # Bound W*x - (scale*codes)*(sx*activation) by splitting
+        # (W-scale*codes)*x and (scale*codes)*(x-sx*activation).
+        sx = np.max(np.abs(x)) / np.float32(127) or np.float32(1)
+        activation = np.rint(x / sx).clip(-127, 127)
+        integer = codes.astype(np.int32) @ activation.astype(np.int32)
+        if np.max(np.abs(integer)) > 2048 * 127**2:
+            raise AssertionError("integer overflow")
+        approx = (integer.astype(np.float32) * sx) * scale
+        residual = x.astype(np.float64) - activation.astype(np.float64) * sx
+        correction = np.linalg.norm(codes, axis=1) * scale * np.linalg.norm(residual)
+        combined = np.minimum(wide, tight)
+        for i, (estimate, bound) in enumerate((
+            (center, wide),
+            (center, combined),
+            (approx, combined + correction * 1.001),
+        )):
             radius = (bound * 1.001 + 1e-25).astype(np.float32)
-            low, high = center - radius, center + radius
+            low, high = estimate - radius, estimate + radius
             keep = high >= low.max()
             if not (np.all(low <= exact) and np.all(exact <= high)):
                 raise AssertionError(("interval violation", trial, i))
             if np.where(keep, exact, -np.inf).argmax() != exact.argmax():
                 raise AssertionError(("lost winner", trial, i))
             totals[i] += keep.sum()
-    print("96 trials, 12288 rows. Refined rows (wide, tight)", totals.tolist())
+    print("96 trials, 12288 rows. Refined rows (wide, tight, dp4a)", totals.tolist())
 
 
 if __name__ == "__main__":

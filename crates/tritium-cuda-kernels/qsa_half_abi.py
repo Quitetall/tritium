@@ -64,6 +64,15 @@ def validate(path, target):
     expected["tight_partial"] = screen["q4s_cutoff"]
     expected["delta_pair"] = dense["q4r_gemv_q8_warp"]
     expected["hc_pair"] = dense["q4r_hc_down"]
+    expected["int_pack"] = screen["q4s_pack"]
+    expected["int_input"] = [("x", "*const f32"), ("stats", "*mut f32")]
+    expected["int_bounds"] = [("_x" if k == "x" else k, v) for k, v in screen["q4s_bounds"]]
+    expected["delta_qkv_z"] = [
+        ("w", "*const i8"), ("s", "*const u16"), ("z", "*const i8"),
+        ("t", "*const u16"), ("x", "*const f32"), ("a", "*mut f32"),
+        ("b", "*mut f32"), ("split", "u32"), ("total", "u32"),
+    ]
+    expected["p2_stage"] = dense["salt_v2_stream_f32_experts"]
     if launch_abi.signatures("qsa_half") != expected:
         raise ValueError("QSA KV launch drift")
     return launch_abi.verify_module("qsa_half", path.read_text(), target)
