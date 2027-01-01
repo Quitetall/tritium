@@ -38,7 +38,7 @@ per warp. HC denotes the hyper-connection down projection. All rows
 except the first two use the indicated changes on top of tight screening.
 
 | Screen | Paired rows | Short tok/s | Text tok/s | HC ms | DeltaNet ms |
-|---|---|---|---:|---:|
+|---|---|---|---|---:|---:|
 | Exhaustive | None | 157.73, 157.96 | 145.54, 145.97 | 1.551 | 1.510 |
 | Tight | None | 166.92, 166.96 | 153.21, 152.68 | 1.504 | 1.482 |
 | Parallel | None | 171.86, 172.93 | 157.62, 157.31 | 1.511 | 1.484 |
@@ -74,7 +74,7 @@ The two parallel-cutoff trials with both pairing switches enabled
 recovered from 95 to 172 tokens/s. All outputs and tail hashes matched.
 
 | Screen | Paired rows | Short tok/s | Text tok/s | HC ms | DeltaNet ms |
-|---|---|---|---:|---:|
+|---|---|---|---|---:|---:|
 | Tight | DeltaNet | 163.06, 162.86 | 150.07, 150.29 | 1.578 | 1.529 |
 | Parallel | DeltaNet | 168.58, 169.70 | 155.71, 155.65 | 1.603 | 1.537 |
 | Parallel | None | 170.05, 170.51 | 155.89, 156.01 | 1.626 | 1.543 |
@@ -109,7 +109,7 @@ last controls differ by more than most candidate effects. Do not
 promote a geometry from the best individual trial.
 
 | Arm | Short tok/s | Text tok/s | HC ms | DeltaNet ms |
-|---|---|---:|---:|
+|---|---|---|---:|---:|
 | geo g8 | 167.85, 167.54 | 152.55, 153.71 | 1.648 | 1.541 |
 | geo d4 | 167.27, 166.93 | 153.28, 153.30 | 1.644 | 1.548 |
 | geo u16 | 169.78, 169.55 | 154.32, 152.63 | 1.699 | 1.585 |
@@ -128,7 +128,7 @@ passed, as did each head control. The once-per-token norm pass does
 not show a clear improvement. Prefer parallel for the next evaluation.
 
 | Arm | Short tok/s | Text tok/s | HC ms | DeltaNet ms |
-|---|---|---:|---:|
+|---|---|---|---:|---:|
 | retest oh | 170.80, 171.56 | 157.47, 157.55 | 1.564 | 1.503 |
 | retest combo | 172.65, 173.03 | 157.70, 158.14 | 1.516 | 1.501 |
 | retest parallel | 173.35, 173.50 | 159.00, 158.71 | 1.509 | 1.488 |
@@ -141,7 +141,7 @@ sequence in that process, the second reuses it. OS page cache remains
 uncontrolled. Order is HC up / DeltaNet warps per block.
 
 | Geometry | Short tok/s | Text tok/s | HC ms | DeltaNet ms |
-|---|---|---:|---:|
+|---|---|---|---:|---:|
 | 8 / 8 | 160.78, 173.20 | 148.38, 154.59 | 1.528 | 1.500 |
 | 4 / 16 | 154.99, 170.99 | 144.98, 155.87 | 1.584 | 1.519 |
 | 4 / 16 | 167.08, 171.10 | 152.32, 157.94 | 1.545 | 1.495 |
