@@ -227,3 +227,5 @@ decode workloads. The 150 and 800 tok/s targets remain unmeasured here.
 See [native KV, stream scheduling and indexed MTP](qwen4-kv-2026-12-31.md) for the follow-up experiments.
 
 [Elastic KV, windowed MTP, DMA, mixed precision and the Strata pilot](qwen4-elastic-2027-01-01.md) extend the serving experiments.
+
+[Ring-buffer MTP, physical reclamation and matched Strata traces](qwen4-ring-2027-01-01.md) continue Paper IV.
