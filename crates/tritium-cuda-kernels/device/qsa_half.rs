@@ -1025,24 +1025,10 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
     }
 }
 
+// One warp computes norms in the same order as the per-block path.
 #[kernel]
-pub unsafe fn tight_bounds(
-    codes: *const i8,
-    meta: *const f32,
-    x: *const f32,
-    upper: *mut f32,
-    lower: *mut f32,
-    n: u32,
-) {
-    let r = bx() * 8 + tx() / 32;
-    if r >= n as usize {
-        return;
-    }
+pub unsafe fn tight_norms(x: *const f32, norms: *mut f32) {
     unsafe {
-        // All vocabulary rows share the same input. Compute both norms
-        // once per block and load four signed codes per lane per iteration.
-        static mut NORMS: SharedArray<f32, 2> = SharedArray::UNINIT;
-        let norms = SharedArray::as_raw_mut_ptr(&raw mut NORMS);
         if tx() < 32 {
             let mut norm = 0f32;
             let mut sq = 0f32;
@@ -1060,9 +1046,81 @@ pub unsafe fn tight_bounds(
                 *norms.add(1) = l2;
             }
         }
-        thread::sync_threads();
-        let l1 = *norms;
-        let l2 = *norms.add(1);
+    }
+}
+
+#[kernel]
+pub unsafe fn tight_bounds(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+) {
+    let r = bx() * 8 + tx() / 32;
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        bounds::<false>(codes, meta, x, upper, lower, n, r);
+    }
+}
+
+#[kernel]
+pub unsafe fn tight_once(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+) {
+    let r = bx() * 8 + tx() / 32;
+    if r >= n as usize {
+        return;
+    }
+    unsafe {
+        bounds::<true>(codes, meta, x, upper, lower, n, r);
+    }
+}
+
+#[device]
+unsafe fn bounds<const ONCE: bool>(
+    codes: *const i8,
+    meta: *const f32,
+    x: *const f32,
+    upper: *mut f32,
+    lower: *mut f32,
+    n: u32,
+    r: usize,
+) {
+    unsafe {
+        let (l1, l2) = if ONCE {
+            (*meta.add(3 * n as usize), *meta.add(3 * n as usize + 1))
+        } else {
+            static mut NORMS: SharedArray<f32, 2> = SharedArray::UNINIT;
+            let norms = SharedArray::as_raw_mut_ptr(&raw mut NORMS);
+            if tx() < 32 {
+                let mut norm = 0f32;
+                let mut sq = 0f32;
+                let mut i = lane();
+                while i < 2048 {
+                    let v = *x.add(i);
+                    norm += v.abs();
+                    sq = fm(v, v, sq);
+                    i += 32;
+                }
+                let l1 = warp::<false>(norm);
+                let l2 = warp::<false>(sq).sqrt();
+                if lane() == 0 {
+                    *norms = l1;
+                    *norms.add(1) = l2;
+                }
+            }
+            thread::sync_threads();
+            (*norms, *norms.add(1))
+        };
         let mut acc = 0f32;
         let mut i = lane() * 4;
         while i < 2048 {
@@ -1093,6 +1151,218 @@ pub unsafe fn tight_bounds(
             } else {
                 f32::NEG_INFINITY
             };
+        }
+    }
+}
+
+// Each warp consumes two Q8 rows and shares each activation load.
+// Preserve the sixteen-FMA dot and four/eight scale accumulation order.
+#[device]
+unsafe fn q8_weights(ptr: *const i8) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        ptx_asm!("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];",out("=r") a,out("=r") b,out("=r") c,out("=r") d,in("l") ptr);
+    }
+    [a, b, c, d]
+}
+
+#[kernel]
+pub unsafe fn delta_pair(
+    w: *const i8,
+    s: *const u16,
+    x: *const f32,
+    y: *mut f32,
+    rows: u32,
+    k: u32,
+) {
+    let row = 2 * (bx() * 8 + tx() / 32);
+    if row + 1 >= rows as usize {
+        return;
+    }
+    let width = k as usize;
+    let mut a = 0.;
+    let mut b = 0.;
+    let mut base = lane() * 16;
+    unsafe {
+        while base < width {
+            let off = row * width + base;
+            let u = q8_weights(w.add(off));
+            let v = q8_weights(w.add(off + width));
+            let mut da = 0.;
+            let mut db = 0.;
+            let mut i = 0;
+            #[unroll]
+            while i < 4 {
+                let ptr = x.add(base + 4 * i);
+                let (p, q, r, t): (f32, f32, f32, f32);
+                ptx_asm!("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];",out("=f") p,out("=f") q,out("=f") r,out("=f") t,in("l") ptr);
+                da = fm(u[i] as i8 as f32, p, da);
+                db = fm(v[i] as i8 as f32, p, db);
+                da = fm((u[i] >> 8) as i8 as f32, q, da);
+                db = fm((v[i] >> 8) as i8 as f32, q, db);
+                da = fm((u[i] >> 16) as i8 as f32, r, da);
+                db = fm((v[i] >> 16) as i8 as f32, r, db);
+                da = fm((u[i] >> 24) as i8 as f32, t, da);
+                db = fm((v[i] >> 24) as i8 as f32, t, db);
+                i += 1;
+            }
+            a = fm(half(*s.add(off / 32)), da, a);
+            b = fm(half(*s.add((off + width) / 32)), db, b);
+            base += 512;
+        }
+        let a = warp::<false>(a);
+        let b = warp::<false>(b);
+        if lane() == 0 {
+            *y.add(row) = a;
+            *y.add(row + 1) = b;
+        }
+    }
+}
+#[device]
+unsafe fn weights8(w: *const u16) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        ptx_asm!("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];",out("=r") a,out("=r") b,out("=r") c,out("=r") d,in("l") w);
+    }
+    [a, b, c, d]
+}
+#[device]
+unsafe fn mix_stream(
+    x: *const f32,
+    branch: *const f32,
+    gain: f32,
+    add: bool,
+    norm: *const f32,
+    xn: *mut f32,
+    state: *mut f32,
+    normed: *mut f32,
+    write: bool,
+    h: usize,
+    eps: f32,
+    tmp: *mut f32,
+) -> f32 {
+    unsafe {
+        let first = tx() * 8;
+        let mut values = [0f32; 8];
+        let mut weights = [0f32; 8];
+        let mut sum = 0.;
+        if first < h {
+            let mut j = 0;
+            #[unroll]
+            while j < 8 {
+                let i = first + j;
+                let v = if add {
+                    fm(*branch.add(i), gain, *x.add(i))
+                } else {
+                    *x.add(i)
+                };
+                values[j] = v;
+                weights[j] = 1. + *norm.add(i);
+                sum = fm(v, v, sum);
+                *xn.add(i) = v * weights[j];
+                j += 1;
+            }
+        }
+        let inv = inv(reduce::<false>(sum, tmp) / h as f32 + eps);
+        if write && first < h {
+            let mut j = 0;
+            #[unroll]
+            while j < 8 {
+                *state.add(first + j) = values[j];
+                *normed.add(first + j) = values[j] * inv * weights[j];
+                j += 1;
+            }
+        }
+        inv
+    }
+}
+#[kernel]
+pub unsafe fn hc_pair(
+    x: *const f32,
+    state: *mut f32,
+    branch: *const f32,
+    gains: *const f32,
+    mode: u32,
+    norm: *const f32,
+    w: *const u16,
+    partial: *mut f32,
+    normed: *mut f32,
+    rows: u32,
+    h: u32,
+    c: u32,
+    eps: f32,
+) {
+    static mut TMP: SharedArray<f32, 32> = SharedArray::UNINIT;
+    let xn = DynamicSharedArray::<f32>::get();
+    let h = h as usize;
+    let off = y() * h;
+    unsafe {
+        let gain = if mode == 1 { *gains.add(y()) } else { 0. };
+        let inv = mix_stream(
+            if mode == 2 { x } else { x.add(off) },
+            branch,
+            gain,
+            mode == 1,
+            norm.add(off),
+            xn,
+            state.add(off),
+            normed.add(off),
+            bx() == 0,
+            h,
+            eps,
+            SharedArray::as_raw_mut_ptr(&raw mut TMP),
+        );
+        thread::sync_threads();
+        let r = 2 * (bx() * 8 + tx() / 32);
+        if r < rows as usize {
+            let stride = h * c as usize;
+            let mut a = 0.;
+            let mut b = 0.;
+            let mut j = lane() * 8;
+            while j < h {
+                let ptr = w.add(r * stride + off + j);
+                let first = weights8(ptr);
+                let second = weights8(ptr.add(stride));
+                let mut i = 0;
+                #[unroll]
+                while i < 8 {
+                    let v = *xn.add(j + i);
+                    a = fm(f32::from_bits((first[i / 2] >> ((i % 2) * 16)) << 16), v, a);
+                    b = fm(
+                        f32::from_bits((second[i / 2] >> ((i % 2) * 16)) << 16),
+                        v,
+                        b,
+                    );
+                    i += 1;
+                }
+                j += 256;
+            }
+            let dot = warp::<false>(a);
+            let next = warp::<false>(b);
+            if lane() == 0 {
+                *partial.add(r * c as usize + y()) = dot * inv;
+                *partial.add((r + 1) * c as usize + y()) = next * inv;
+            }
+        }
+    }
+}
+
+// Reduce the per-row lower bounds in parallel before the final cutoff.
+// One block per 1024 rows, including the partially occupied final block.
+#[kernel]
+pub unsafe fn tight_partial(bounds: *const f32, n: u32, out: *mut f32) {
+    static mut TMP: SharedArray<f32, 32> = SharedArray::UNINIT;
+    unsafe {
+        let mut peak = f32::NEG_INFINITY;
+        for i in 0..4 {
+            let row = bx() * 1024 + tx() + 256 * i;
+            if row < n as usize {
+                peak = peak.max(*bounds.add(row));
+            }
+        }
+        let value = reduce::<true>(peak, SharedArray::as_raw_mut_ptr(&raw mut TMP));
+        if tx() == 0 {
+            *out.add(bx()) = value;
         }
     }
 }

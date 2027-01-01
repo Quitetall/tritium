@@ -565,6 +565,15 @@ fn feedback_parity() {
                 &(ids, hash.finalize())
             );
         }
+        if std::env::var_os("QKV_PHASES").is_some() {
+            let (ids, _) = reference.as_ref().unwrap();
+            model.reset().unwrap();
+            model.feed_batch(prompt).unwrap();
+            for &id in &ids[..4] {
+                let (phases, total) = model.profile_step(id).unwrap();
+                println!("phases {case} {total} {phases:?}");
+            }
+        }
         if screen {
             model.reset().unwrap();
             let mut id = model.prefill(prompt).unwrap();

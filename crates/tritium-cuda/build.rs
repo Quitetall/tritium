@@ -149,9 +149,9 @@ fn main() {
     }
     if env::var_os("CARGO_FEATURE_QSA_HALF").is_some() {
         let digest = match target {
-            "sm_75" => "2b91941528eb59d13eb927dcfe205163bfb18800ceab68ab918fd027ade52c70",
-            "sm_80" => "bc97694c5cd0964a0e6e0fbdc136c3ec2ffebea960b1f5e295e83d1ff65d08ac",
-            "sm_89" => "2528c5b647a8df68e27bbabaab813d79e68bb77418b25b423041a339d8e6acc2",
+            "sm_75" => "e44255b421f6480a929dcc86ba969b8fd33ca4ee305aeeb4f40620e1d3a3d0c4",
+            "sm_80" => "23c46cbf02531632e6fda7963a210d928acf7df29838974ee09d65fea57b8b8e",
+            "sm_89" => "7dea02b81213b560ec69cf454ee921dcdebac2d011ad852ad40a9a4dd73d3846",
             _ => unreachable!(),
         };
         if let Some(root) = &bundle {
