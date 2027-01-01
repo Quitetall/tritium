@@ -970,8 +970,8 @@ pub unsafe fn hc_four(
     }
 }
 
-#[kernel]
-pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+#[device]
+unsafe fn pack_bounds<const INTEGER: bool>(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
     let r = bx() * 8 + tx() / 32;
     if r >= n as usize {
         return;
@@ -992,6 +992,7 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
         let valid = peak == 0. || (peak >= 1e-20 && peak < 1e10);
         let scale = if valid && peak > 0. { peak / 127. } else { 1. };
         col = lane();
+        let mut code_sq = 0f32;
         let mut error = 0f32;
         let mut sq = 0f32;
         while col < 2048 {
@@ -1002,15 +1003,22 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
             ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") x,options(register_only));
             let code = q.clamp(-127, 127) as i8;
             *codes.add(i) = code;
+            if INTEGER {
+                code_sq = fm(code as f32, code as f32, code_sq);
+            }
             let delta = fm(-(code as f32), scale, a).abs();
             error = error.max(delta);
             sq = fm(delta, delta, sq);
             col += 32;
         }
+        let code_norm = warp::<false>(code_sq).sqrt() * scale;
         error = warp::<true>(error);
         let l2 = warp::<false>(sq).sqrt();
         if lane() == 0 {
             *meta.add(2 * r) = scale;
+            if INTEGER {
+                *meta.add(3 * n as usize + r) = code_norm * 1.001;
+            }
             *meta.add(2 * n as usize + r) = if valid {
                 (l2 + peak * 0.0046) * 1.001
             } else {
@@ -1022,6 +1030,18 @@ pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) 
                 f32::INFINITY
             };
         }
+    }
+}
+#[kernel]
+pub unsafe fn tight_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+    unsafe {
+        pack_bounds::<false>(w, codes, meta, n);
+    }
+}
+#[kernel]
+pub unsafe fn int_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
+    unsafe {
+        pack_bounds::<true>(w, codes, meta, n);
     }
 }
 
@@ -1547,64 +1567,6 @@ pub unsafe fn delta_qkv_z(
     }
 }
 
-#[kernel]
-pub unsafe fn int_pack(w: *const u16, codes: *mut i8, meta: *mut f32, n: u32) {
-    let r = bx() * 8 + tx() / 32;
-    if r >= n as usize {
-        return;
-    }
-    unsafe {
-        let mut peak = 0f32;
-        let mut col = lane();
-        while col < 2048 {
-            let a = f32::from_bits((*w.add(2048 * r + col) as u32) << 16).abs();
-            peak = if a.is_finite() {
-                peak.max(a)
-            } else {
-                f32::INFINITY
-            };
-            col += 32;
-        }
-        peak = warp::<true>(peak);
-        let valid = peak == 0. || (peak >= 1e-20 && peak < 1e10);
-        let scale = if valid && peak > 0. { peak / 127. } else { 1. };
-        col = lane();
-        let mut code_sq = 0f32;
-        let mut error = 0f32;
-        let mut sq = 0f32;
-        while col < 2048 {
-            let i = r * 2048 + col;
-            let a = f32::from_bits((*w.add(i) as u32) << 16);
-            let q: i32;
-            let x = if valid { a / scale } else { 0. };
-            ptx_asm!("cvt.rni.s32.f32 %0, %1;",out("=r") q,in("f") x,options(register_only));
-            let code = q.clamp(-127, 127) as i8;
-            *codes.add(i) = code;
-            code_sq = fm(code as f32, code as f32, code_sq);
-            let delta = fm(-(code as f32), scale, a).abs();
-            error = error.max(delta);
-            sq = fm(delta, delta, sq);
-            col += 32;
-        }
-        let code_norm = warp::<false>(code_sq).sqrt() * scale;
-        error = warp::<true>(error);
-        let l2 = warp::<false>(sq).sqrt();
-        if lane() == 0 {
-            *meta.add(2 * r) = scale;
-            *meta.add(3 * n as usize + r) = code_norm * 1.001;
-            *meta.add(2 * n as usize + r) = if valid {
-                (l2 + peak * 0.0046) * 1.001
-            } else {
-                f32::INFINITY
-            };
-            *meta.add(2 * r + 1) = if valid {
-                (error + peak * 0.0001) * 1.001
-            } else {
-                f32::INFINITY
-            };
-        }
-    }
-}
 #[device]
 unsafe fn lut(ptr: *mut u32) {
     unsafe {
